@@ -8868,6 +8868,31 @@ void TestNewShaderRecompilerCfgPostEndTargetMergePS() {
   CheckSpirvBinaryValidates(result.spirv);
 }
 
+void TestNewShaderRecompilerCfgIdenticalBranchTargets() {
+  using namespace ShaderRecompiler;
+
+  const uint32_t shader[] = {EncodeSopp(0x01)};
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  auto result = RecompileForTest(shader, options);
+  auto &program = result.program;
+  Check(!program.dispatcher_fallback && program.blocks.size() == 1u,
+        "identical-target fixture needs a single structured entry block");
+
+  auto *entry = program.blocks.front();
+  auto *merge = program.block_storage.emplace_back(std::make_unique<IR::Block>()).get();
+  merge->id = entry->id + 1u;
+  program.blocks.push_back(merge);
+  entry->AddBranch(merge);
+  entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
+                       .true_block = merge, .false_block = merge, .merge_block = merge};
+  entry->SetCondition(IR::Value(true));
+
+  const auto spirv = Spirv::EmitProgram(program, options.input_info);
+  Check(!SpirvContainsOpcode(spirv, spv::OpSelectionMerge),
+        "identical-target branch emitted a selection merge");
+  CheckSpirvBinaryValidates(spirv);
+}
+
 void TestNewShaderRecompilerCfgLoopBreakContinue() {
   const uint32_t shader[] = {
       EncodeSMovB32(0, 128),       // s0 = 0
@@ -18856,6 +18881,7 @@ int main(int argc, char **argv) {
   TestNewShaderRecompilerStructuredU64Phi();
   TestNewShaderRecompilerCfgTerminalExitMergePS();
   TestNewShaderRecompilerCfgPostEndTargetMergePS();
+  TestNewShaderRecompilerCfgIdenticalBranchTargets();
   TestNewShaderRecompilerCfgLoopBreakContinue();
   TestNewShaderRecompilerCfgLoopHeaderDynamicScalarBufferLoadStructured();
   TestNewShaderRecompilerCfgLoopHeaderBufferLoadStructured();
