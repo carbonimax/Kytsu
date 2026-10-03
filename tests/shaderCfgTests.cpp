@@ -8890,6 +8890,10 @@ void TestNewShaderRecompilerCfgIdenticalBranchTargets() {
   const auto spirv = Spirv::EmitProgram(program, options.input_info);
   Check(!SpirvContainsOpcode(spirv, spv::OpSelectionMerge),
         "identical-target branch emitted a selection merge");
+  Check(!SpirvContainsOpcode(spirv, spv::OpBranchConditional),
+        "identical-target branch emitted a conditional branch");
+  Check(SpirvInstructionOpcodeCount(spirv, spv::OpBranch) == 2u,
+        "expected the function entry edge and the unconditional edge to the merge");
   CheckSpirvBinaryValidates(spirv);
 }
 
