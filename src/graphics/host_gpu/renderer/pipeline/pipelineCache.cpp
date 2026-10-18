@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
+#include "graphics/host_gpu/renderer/pipeline/polygonMode.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -93,28 +94,6 @@ uint8_t RemapSourceAlphaToSrc1Color(uint8_t factor) {
 		case Prospero::BlendFactor::kOneMinusSrcAlpha:
 			return static_cast<uint8_t>(Prospero::BlendFactor::kOneMinusSrc1Color);
 		default: return factor;
-	}
-}
-
-vk::PolygonMode ResolvePolygonMode(const HW::ModeControl& mode, bool cull_front, bool cull_back) {
-	// PA_SU_SC_MODE_CNTL.POLY_MODE disables both per-face modes when it is zero.
-	if (mode.poly_mode == 0) {
-		return vk::PolygonMode::eFill;
-	}
-	EXIT_NOT_IMPLEMENTED(mode.poly_mode != 1);
-	if (cull_front && cull_back) {
-		return vk::PolygonMode::eFill;
-	}
-	if (!cull_front && !cull_back && mode.polymode_front_ptype != mode.polymode_back_ptype) {
-		EXIT("Pipeline: different polygon modes for two visible faces are unsupported\n");
-	}
-	// Vulkan has one polygon mode. A culled face does not constrain that mode.
-	const auto polygon_mode = cull_front ? mode.polymode_back_ptype : mode.polymode_front_ptype;
-	switch (polygon_mode) {
-		case 0: return vk::PolygonMode::ePoint;
-		case 1: return vk::PolygonMode::eLine;
-		case 2: return vk::PolygonMode::eFill;
-		default: EXIT("Pipeline: invalid polygon mode %u\n", polygon_mode);
 	}
 }
 
@@ -2281,7 +2260,7 @@ bool PipelineCache::MakeGraphicsKey(const HW::Context& ctx, const HW::UserConfig
 	const bool rect_list = Prospero::IsRectList(ucfg.GetPrimType());
 	static_params.provoking_vtx_last = mc.provoking_vtx_last;
 	static_params.polygon_mode =
-	    ResolvePolygonMode(mc, !rect_list && mc.cull_front, !rect_list && mc.cull_back);
+	    ResolvePolygonMode(mc, !rect_list && mc.cull_front, !rect_list && mc.cull_back, m_graphics.fill_mode_non_solid_enabled);
 	const bool mesh = vs_input_info.stage.program->stage == ShaderType::Mesh;
 	if (vertex_info.size() == 3) {
 		KYTY_KEY_CHECK(vs_input_info.tess.input_control_points == 0 ||
