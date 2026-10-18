@@ -1352,9 +1352,7 @@ void WindowContext::CreateVulkan() {
 #endif
 
 #if defined(__APPLE__)
-	// MoltenVK lacks VK_EXT_depth_clip_enable; the renderer falls back to default depth clipping
-	// on macOS. It also requires VK_KHR_portability_subset per the Vulkan portability spec.
-	device_extensions.push_back("VK_KHR_portability_subset");
+	// MoltenVK falls back to default depth clipping on macOS.
 #else
 	device_extensions.push_back(VK_EXT_DEPTH_CLIP_ENABLE_EXTENSION_NAME);
 #endif
@@ -1414,6 +1412,13 @@ void WindowContext::CreateVulkan() {
 			device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 			graphic_ctx.memory_budget_ext_enabled = true;
 		}
+#if defined(__APPLE__)
+		// MoltenVK requires VK_KHR_portability_subset; a conformant driver (KosmicKrisp) does not
+		// expose it, and requesting it there fails vkCreateDevice.
+		if (HasExtension(available_extensions, "VK_KHR_portability_subset")) {
+			device_extensions.push_back("VK_KHR_portability_subset");
+		}
+#endif
 		if (DeviceFault::RequestedByEnvironment() &&
 		    HasExtension(available_extensions, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
 			device_extensions.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
