@@ -11,6 +11,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
+#include "graphics/shader/recompiler/ir/passes/ExecBranches.h"
 #include "graphics/shader/recompiler/ir/passes/LaunchedLaneFolding.h"
 #include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
@@ -747,6 +748,14 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		if (const auto traced = IR::TraceTraversalsWithRayQueries(ir); traced != 0) {
 			LOGF("ShaderRecompiler %s ray query traversals: hash=0x%016" PRIx64 " loops=%u\n",
 			     StageName(ir.stage), ir.shader_hash, traced);
+		}
+	}
+	// Not when one invocation emulates two guest lanes: a branch would skip both.
+	if (const auto* workgroup = ShaderWorkgroupInput(ir.stage, options.input_info);
+	    options.profile->exec_branches && !(workgroup != nullptr && ir.wave_size == 64u &&
+	                                        workgroup->host_subgroup_size == 32u)) {
+		if (const auto converted = IR::BranchExecRegions(ir); converted != 0) {
+			LOGF("%s exec branches: regions=%" PRIu32 "\n", GetDumpLabel(options), converted);
 		}
 	}
 	// After the ray query matcher, so that it sees the same IR with or without this pass.
