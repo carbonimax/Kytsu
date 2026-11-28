@@ -743,6 +743,11 @@ void DefineModule(EmitterState& state) {
 			state.scratch_variable[half] = state.builder.AllocateId();
 		}
 	}
+	if (state.program.vgpr_array_count != 0) {
+		for (uint32_t half = 0; half < state.lane_count; half++) {
+			state.vgpr_array_variable[half] = state.builder.AllocateId();
+		}
+	}
 	state.main_func = state.builder.AllocateId();
 	if (state.program.stage == ShaderType::Mesh) {
 		state.mesh_guest_func = state.builder.AllocateId();
@@ -925,6 +930,11 @@ void DefineModule(EmitterState& state) {
 	if (state.program.info.function_scratch) {
 		for (uint32_t half = 0; half < state.lane_count; half++) {
 			state.builder.AddName(state.scratch_variable[half], "scratch_dwords");
+		}
+	}
+	if (state.program.vgpr_array_count != 0) {
+		for (uint32_t half = 0; half < state.lane_count; half++) {
+			state.builder.AddName(state.vgpr_array_variable[half], "vgpr_array");
 		}
 	}
 }

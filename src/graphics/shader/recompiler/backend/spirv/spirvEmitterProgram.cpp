@@ -716,6 +716,18 @@ void EmitProgram(EmitterState& state) {
 			    state.scratch_variable[half], spv::StorageClassFunction);
 		}
 	}
+	if (state.program.vgpr_array_count != 0) {
+		// Zero-initialised: a register read before any write is 0, as in the SSA path.
+		const auto pointer = TypeU32ArrayPointer(state, spv::StorageClassFunction,
+		                                         state.program.vgpr_array_count);
+		const auto array = state.builder.Type(spv::OpTypeArray, TypeU32(state),
+		                                      ConstantU32(state, state.program.vgpr_array_count));
+		const auto zero  = state.builder.Constant(spv::OpConstantNull, array);
+		for (uint32_t half = 0; half < state.lane_count; half++) {
+			state.builder.AddFunction(spv::OpVariable, pointer, state.vgpr_array_variable[half],
+			                          spv::StorageClassFunction, zero);
+		}
+	}
 	if (state.pixel_valid_mask_variable != 0) {
 		state.builder.AddFunction(spv::OpVariable,
 		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),

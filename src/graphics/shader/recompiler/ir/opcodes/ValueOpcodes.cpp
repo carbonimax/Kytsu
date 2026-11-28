@@ -94,6 +94,7 @@ bool HasSideEffects(ValueOpcode opcode) {
 		case ValueOpcode::ReferenceU32:
 		case ValueOpcode::SetAttribute:
 		case ValueOpcode::SetTessellationAttribute:
+		case ValueOpcode::SetVectorRegArray:
 		case ValueOpcode::MeshAllocate:
 		case ValueOpcode::StoreCompletion:
 		case ValueOpcode::DataCacheInvalidate:

@@ -1131,6 +1131,33 @@ uint32_t EmitReadRealtimeClock(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return EmitNative<spv::OpCompositeExtract, IR::Type::U64>(state, product, 1u);
 }
 
+namespace {
+
+uint32_t VectorRegArrayElement(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto& state = ctx.state;
+	if (state.vgpr_array_variable[ctx.half] == 0) {
+		ctx.Fail(inst, "register array was not declared");
+	}
+	const auto pointer = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain,
+	                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)), pointer,
+	                          state.vgpr_array_variable[ctx.half], ctx.Arg(inst, 0));
+	return pointer;
+}
+
+} // namespace
+
+void EmitGetVectorRegArray(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto pointer = VectorRegArrayElement(ctx, inst);
+	const auto value   = ctx.state.builder.AllocateId();
+	ctx.state.builder.AddFunction(spv::OpLoad, TypeU32(ctx.state), value, pointer);
+	ctx.Define(inst, value);
+}
+
+void EmitSetVectorRegArray(ValueEmitContext& ctx, const IR::Inst& inst) {
+	ctx.state.builder.AddFunction(spv::OpStore, VectorRegArrayElement(ctx, inst), ctx.Arg(inst, 1));
+}
+
 void EmitUnreachable(ValueEmitContext& ctx, const IR::Inst& inst) {
 	ctx.Fail(inst, "must be lowered before SPIR-V emission");
 }

@@ -36937,8 +36937,11 @@ TestCase Vop1MoveRelFirstLaneIndex(bool restore_lane_zero) {
   AppendStoreVgprAtLaneDwordOffset(&code, 15, 0, 6);
   AppendEnd(&code);
   test.expected = {lane_zero_reg, 15, 99, 55, lane_zero_reg, lane_zero_reg, 15, 55, 15};
-  // Two extracted bits times three can reach only v12 through v21.
-  if (!restore_lane_zero) test.max_spirv_words = 2600;
+  // Two extracted bits times three can reach only v12 through v21 (the register array keeps the
+  // whole window).
+  const char *array = std::getenv("KYTY_MOVREL_ARRAY");
+  if (!restore_lane_zero && (array == nullptr || std::strcmp(array, "1") != 0))
+    test.max_spirv_words = 2600;
   test.opcodes = {O::V_BFE_U32, O::V_MUL_U32_U24, O::V_READFIRSTLANE_B32,
                   O::V_MOVRELS_B32, O::V_MOVRELD_B32};
   return test;
@@ -37010,6 +37013,60 @@ TestCase Vop1MoveRelDestinationSkipsLaneSpill() {
   test.opcodes = {O::V_WRITELANE_B32,     O::S_MOV_B32,     O::V_MOV_B32,
                   O::V_READFIRSTLANE_B32, O::V_MOVRELD_B32, O::V_READLANE_B32,
                   O::BUFFER_STORE_DWORD,  O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 4;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
+// A forty-register window (v20-v59) with a runtime M0, wide enough for KYTY_MOVREL_ARRAY: a
+// partial-EXEC V_MOVRELD then a direct read, a direct write then V_MOVRELS, and M0 at the last
+// candidate and one past it (the write is dropped, the read returns v0).
+TestCase Vop1MoveRelWideWindow() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  const auto set_m0 = [&](u32 value) {
+    code.push_back(EncodeVop1(0x02, 124, Vgpr(0)));             // m0 = readfirstlane v0 (0)
+    code.push_back(EncodeSop2(0x00, 124, 124, 255));            // m0 += value
+    code.push_back(value);
+  };
+  for (u32 reg = 20; reg <= 59; reg++)
+    AppendVMovLiteral(&code, reg, 0x52000000u + reg);
+  AppendVMovLiteral(&code, 1, 0x12345678u);
+  set_m0(7);
+  code.push_back(EncodeSop1(0x04, 8, 126));                     // s[8:9] = exec
+  code.push_back(EncodeVopc(0xc2, InlineU32(0), 0));            // vcc = v0 == 0
+  code.push_back(EncodeSop1(0x04, 126, 106));                   // exec = vcc
+  code.push_back(EncodeVop1(0x42, 20, Vgpr(1)));                // v[20 + 7] = v1, lane 0
+  code.push_back(EncodeSop1(0x04, 126, 8));                     // exec = s[8:9]
+  AppendStoreVgprAtLaneDwordOffset(&code, 27, 0, 0);
+  AppendVMovLiteral(&code, 28, 0x0badf00du);
+  set_m0(8);
+  code.push_back(EncodeVop1(0x43, 2, Vgpr(20)));                // v2 = v[20 + 8]
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, 4);
+  set_m0(39);
+  code.push_back(EncodeVop1(0x42, 20, Vgpr(1)));                // v59 = v1
+  set_m0(40);
+  code.push_back(EncodeVop1(0x42, 20, Vgpr(2)));                // past v59: no write
+  code.push_back(EncodeVop1(0x43, 3, Vgpr(20)));                // past v59: v3 = v0
+  AppendStoreVgprAtLaneDwordOffset(&code, 3, 0, 8);
+  AppendStoreVgprAtLaneDwordOffset(&code, 59, 0, 12);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Vop1MoveRelWideWindow";
+  test.code = code;
+  test.expected = {0x12345678u, 0x5200001bu, 0x5200001bu, 0x5200001bu,
+                   0x0badf00du, 0x0badf00du, 0x0badf00du, 0x0badf00du,
+                   0u,          1u,          2u,          3u,
+                   0x12345678u, 0x12345678u, 0x12345678u, 0x12345678u};
+  test.opcodes = {O::V_MOV_B32,     O::V_READFIRSTLANE_B32, O::S_ADD_U32,
+                  O::S_MOV_B64,     O::V_CMP_EQ_U32,        O::V_MOVRELD_B32,
+                  O::V_MOVRELS_B32, O::V_ADD_NC_U32,        O::V_LSHLREV_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.compute_info.threads_num[0] = 4;
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
@@ -64200,6 +64257,8 @@ int main(int argc, char **argv) {
     CheckMoveRelWaterfallFill();
     RunCase(&vulkan, Vop1MoveRelDestination());
     RunCase(&vulkan, Vop1MoveRelDestinationSkipsLaneSpill());
+    RunCase(&vulkan, Vop1MoveRelWideWindow());
+    for (bool restore : {false, true}) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(restore));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-select-forward-only") == 0) {

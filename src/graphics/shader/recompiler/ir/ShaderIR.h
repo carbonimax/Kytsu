@@ -806,6 +806,12 @@ struct Program: ResourcePlan {
 	uint32_t                      wave_size      = 64;
 	uint32_t                      scratch_dwords = 0;
 	bool                          dispatcher_fallback = false;
+	// KYTY_MOVREL_ARRAY: v[first, first + count) live in a per-invocation array (count 0: none).
+	uint32_t                      vgpr_array_first = 0;
+	uint32_t                      vgpr_array_count = 0;
+	// Registers of that window kept as SSA values: lane accesses (scalar spills, first-lane reads)
+	// that resource tracking follows. MOVRELs reach them with one select each.
+	std::vector<uint32_t>         vgpr_array_holes;
 	struct ScalarWrite { uint32_t pc; ScalarReg reg; Value value; };
 	std::vector<ScalarWrite>      scalar_writes;
 	// Typed memory and export instructions reference shader-local metadata by dense index.
