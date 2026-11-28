@@ -1187,7 +1187,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			}
 		}
 	}
-	if (MovrelArray()) {
+	if (MovrelArray() && options.vgpr_array) {
 		// From the lowest MOVREL base to the vector limit: every register a MOVREL can reach,
 		// whatever M0 holds.
 		uint32_t first = UINT32_MAX;

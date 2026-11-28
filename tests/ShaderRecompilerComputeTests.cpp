@@ -37075,6 +37075,41 @@ TestCase Vop1MoveRelWideWindow() {
   return test;
 }
 
+// The store descriptor's first dword passes through v40, a plain register of the MOVREL window
+// (v20-v59): with KYTY_MOVREL_ARRAY the shader must fall back to SSA registers for tracking.
+TestCase Vop1MoveRelWindowDescriptor() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  for (u32 reg = 20; reg <= 59; reg++)
+    AppendVMovLiteral(&code, reg, 0x52000000u + reg);
+  code.push_back(EncodeVop1(0x01, 40, 48));                     // v40 = s48
+  code.push_back(EncodeVop1(0x01, 41, Vgpr(40)));               // v41 = v40
+  code.push_back(EncodeVop1(0x02, 52, Vgpr(41)));               // s52 = readfirstlane v41
+  for (u32 dword = 1; dword < 4u; dword++)
+    code.push_back(EncodeSop1(0x03, 52 + dword, 48 + dword));   // s[53:55] = s[49:51]
+  code.push_back(EncodeVop1(0x02, 124, Vgpr(0)));               // m0 = readfirstlane v0 (0)
+  code.push_back(EncodeVop1(0x43, 2, Vgpr(20)));                // v2 = v[20 + 0]
+  code.push_back(EncodeVop2(0x1a, 31, InlineU32(2), 0));        // v31 = lane * 4
+  code.push_back(EncodeMubuf0(0x1cu));
+  code.push_back(EncodeMubuf1(2, 13, 31));                      // store v2 through s[52:55]
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Vop1MoveRelWindowDescriptor";
+  test.code = code;
+  test.expected = {0x52000014u, 0x52000014u, 0x52000014u, 0x52000014u};
+  test.opcodes = {O::V_MOV_B32,     O::V_READFIRSTLANE_B32, O::S_MOV_B32,
+                  O::V_MOVRELS_B32, O::V_LSHLREV_B32,       O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 4;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
 TestCase CubeIdCapturedNegationAndOutputScale() {
   using O = ShaderOpcode;
 
@@ -64258,6 +64293,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, Vop1MoveRelDestination());
     RunCase(&vulkan, Vop1MoveRelDestinationSkipsLaneSpill());
     RunCase(&vulkan, Vop1MoveRelWideWindow());
+    RunCase(&vulkan, Vop1MoveRelWindowDescriptor());
     for (bool restore : {false, true}) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(restore));
     return 0;
   }
