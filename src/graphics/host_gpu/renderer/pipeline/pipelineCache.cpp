@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -2391,6 +2392,7 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		PerfStats::ScopedTimer perf_timer(PerfStats::Counter::GfxPipelineNs,
 		                                  PerfStats::Counter::GfxPipelineCount);
+		const Sync::ScopedHostStall host_stall;
 		if (pending != nullptr) {
 			TakePending(*pending);
 			pipeline = pending->pipeline;
@@ -2654,6 +2656,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		PerfStats::ScopedTimer perf_timer(PerfStats::Counter::CsPipelineNs,
 		                                  PerfStats::Counter::CsPipelineCount);
+		const Sync::ScopedHostStall host_stall;
 		CreatePipelineInternal(m_graphics, pipeline, *input_info.stage.module, m_driver_cache);
 	}
 	if (PerfStats::CompileLogEnabled()) {

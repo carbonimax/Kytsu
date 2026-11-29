@@ -4459,7 +4459,7 @@ int KYTY_SYSV_ABI AgcDriverSetHsOffchipParam(uint64_t value0, uint64_t value1, u
 bool KYTY_SYSV_ABI AgcDriverIsCaptureInProgress() {
 	PRINT_NAME();
 
-	return false;
+	return Graphics::Sync::HostStallActive();
 }
 
 int KYTY_SYSV_ABI AgcDriverRegisterDefaultOwner() {

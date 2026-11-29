@@ -3,6 +3,7 @@
 
 #include "kernel/eventQueue.h"
 
+#include <atomic>
 #include <cstdint>
 
 namespace Libs::Graphics {
@@ -12,6 +13,20 @@ class Buffer;
 class RenderContext;
 
 namespace Sync {
+
+// The GPU side waits on host-only work (a pipeline created or waited for at draw or dispatch time).
+// AgcDriverIsCaptureInProgress reports it, as for a GPU paused by a capture tool, so a game whose
+// GPU-hang watchdog skips paused time does not stop on a long first-use compile.
+inline std::atomic<uint32_t> g_host_stalls {0};
+class ScopedHostStall {
+public:
+	ScopedHostStall() noexcept { g_host_stalls.fetch_add(1, std::memory_order_relaxed); }
+	~ScopedHostStall() { g_host_stalls.fetch_sub(1, std::memory_order_relaxed); }
+	ScopedHostStall(const ScopedHostStall&)            = delete;
+	ScopedHostStall& operator=(const ScopedHostStall&) = delete;
+};
+// KYTY_HOST_STALL_AS_CAPTURE=0 disables the report.
+[[nodiscard]] bool HostStallActive() noexcept;
 
 [[nodiscard]] bool     ScaleReferenceClock(uint64_t host_ticks, uint64_t host_frequency,
                                            uint64_t& value);
