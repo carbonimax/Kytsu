@@ -56,6 +56,9 @@ struct Profile {
 	bool ray_query = false;
 	// shaderEarlyAndLateFragmentTests (VK_AMD_shader_early_and_late_fragment_tests).
 	bool early_and_late_fragment_tests = false;
+	// OpFConvert to f16 under RoundingModeRTE 16 gives the bits of EmitF32BitsToF16RteBits
+	// (v_cvt_f16_f32): AMD with shaderFloat16 and the 16/64-bit float controls it needs.
+	bool native_f16_rte = false;
 };
 
 // Descriptor range of a storage binding of `range` bytes whose shader leaves loads and plain stores

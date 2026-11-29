@@ -1070,6 +1070,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --vop3-conversions-only)
 	add_test(NAME shader_recompiler_f16_rounding
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --f16-rounding-only)
+	add_test(NAME shader_recompiler_f16_native
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --f16-native-only)
 	add_test(NAME shader_recompiler_quadmask
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --quadmask-only)
 	add_test(NAME shader_recompiler_integer16_ternary

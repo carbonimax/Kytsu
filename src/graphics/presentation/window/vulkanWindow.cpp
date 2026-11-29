@@ -752,6 +752,23 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	graphics.denorm_preserve_f32 =
 	    float_controls.shaderDenormPreserveFloat32 == VK_TRUE &&
 	    float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
+	// Native f16 rounding (Profile::native_f16_rte): modules declare RTE and denorm preserve for
+	// 16 and 64 bits only, so 32 bits must be independent. KYTY_F16_NATIVE=0 keeps the integer path.
+	const char* f16_native  = std::getenv("KYTY_F16_NATIVE");
+	graphics.f16_rte_native =
+	    (f16_native == nullptr || f16_native[0] != '0') &&
+	    properties2.properties.vendorID == 0x1002u && supported_features12.shaderFloat16 == VK_TRUE &&
+	    float_controls.roundingModeIndependence != vk::ShaderFloatControlsIndependence::eNone &&
+	    float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone &&
+	    float_controls.shaderRoundingModeRTEFloat16 == VK_TRUE &&
+	    float_controls.shaderRoundingModeRTEFloat64 == VK_TRUE &&
+	    float_controls.shaderDenormPreserveFloat16 == VK_TRUE &&
+	    float_controls.shaderDenormPreserveFloat64 == VK_TRUE &&
+	    float_controls.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE;
+	if (graphics.f16_rte_native) {
+		features12.shaderFloat16 = VK_TRUE;
+	}
+	LOGF("Vulkan f16 conversion: %s\n", graphics.f16_rte_native ? "native" : "software");
 	graphics.subgroup_size                 = properties11.subgroupSize;
 	graphics.vertex_subgroups_supported    = static_cast<bool>(properties11.subgroupSupportedStages & vk::ShaderStageFlagBits::eVertex);
 	graphics.min_subgroup_size             = subgroup_size_control.minSubgroupSize;

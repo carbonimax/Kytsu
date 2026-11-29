@@ -2360,6 +2360,8 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
 }
 
 bool g_host_denorm_preserve_f32 = false;
+// Profile::native_f16_rte of every compiled case: the device gate, cleared by KYTY_F16_NATIVE=0.
+bool g_host_f16_native = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
 ShaderRecompiler::IR::ResourcePlan LoadedResourcePlan(const char *name,
@@ -2393,6 +2395,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   options.stage = ShaderType::Compute;
   ShaderProfile profile = *test.profile;
   profile.denorm_preserve_f32 = g_host_denorm_preserve_f32;
+  profile.native_f16_rte = g_host_f16_native;
   options.profile = &profile;
   options.dump_ir = true;
   options.emit_debug_info = true; // Checks find variables and functions by OpName.
@@ -2619,7 +2622,9 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
 
   ShaderRecompiler::CompileOptions options;
   options.stage = ShaderType::Pixel;
-  options.profile = &Maintenance8Profile;
+  ShaderProfile profile = Maintenance8Profile;
+  profile.native_f16_rte = g_host_f16_native;
+  options.profile = &profile;
   options.dump_ir = false;
   options.input_info.pixel = &pixel_info;
   options.user_data = user_data;
@@ -28291,6 +28296,7 @@ private:
                 ? "no Vulkan graphics+compute device with shaderInt64 and bufferDeviceAddress"
                 : "no Vulkan graphics+compute device with fragment barycentrics and 64-bit LDS/image atomics");
     m_physical_device.getMemoryProperties(&m_memory_properties);
+    bool f16_native_controls = false;
     {
       vk::PhysicalDeviceFloatControlsProperties float_controls{};
       vk::PhysicalDeviceProperties2 properties{};
@@ -28299,6 +28305,18 @@ private:
       g_host_denorm_preserve_f32 =
           float_controls.shaderDenormPreserveFloat32 == VK_TRUE &&
           float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
+      // The production gate of the native f16 conversion (vulkanWindow.cpp), less shaderFloat16.
+      const char *f16_native = std::getenv("KYTY_F16_NATIVE");
+      f16_native_controls =
+          (f16_native == nullptr || f16_native[0] != '0') &&
+          properties.properties.vendorID == 0x1002u &&
+          float_controls.roundingModeIndependence != vk::ShaderFloatControlsIndependence::eNone &&
+          float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone &&
+          float_controls.shaderRoundingModeRTEFloat16 == VK_TRUE &&
+          float_controls.shaderRoundingModeRTEFloat64 == VK_TRUE &&
+          float_controls.shaderDenormPreserveFloat16 == VK_TRUE &&
+          float_controls.shaderDenormPreserveFloat64 == VK_TRUE &&
+          float_controls.shaderSignedZeroInfNanPreserveFloat16 == VK_TRUE;
     }
 
     const char *pervertex = std::getenv("KYTY_PERVERTEX_EXPERIMENTAL");
@@ -28553,6 +28571,8 @@ private:
       device_features12.timelineSemaphore = min_lod_fallback || portable_graphics;
     }
     if (relaxed) device_features12.shaderBufferInt64Atomics = want_buffer_int64_atomics;
+    g_host_f16_native = full && f16_native_controls && available_features12.shaderFloat16;
+    device_features12.shaderFloat16 = g_host_f16_native;
     m_buffer_int64_atomics = device_features12.shaderBufferInt64Atomics == VK_TRUE;
     vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentric{};
     barycentric.sType = vk::StructureType::ePhysicalDeviceFragmentShaderBarycentricFeaturesKHR;
@@ -29328,12 +29348,57 @@ u32 FmaHalfReference(u32 a, u32 b, u32 c) {
   return DoubleToHalf(sum);
 }
 
+// A formatted f16 store keeps the host pack's rounding (toward zero on AMD) in a module whose
+// V_CVT_F16_F32 makes it declare RoundingModeRTE 16. Lane values keep the driver from folding.
+TestCase Float16StoreBesideNativeConversion() {
+  using O = ShaderOpcode;
+  constexpr u32 lanes = 64, k1 = 0x3f807e63u, k2 = 0x3e9a209bu;
+  std::vector<u32> code;
+  AppendVMovLiteral(&code, 6, k1);
+  AppendVMovLiteral(&code, 7, k2);
+  code.push_back(EncodeVop1(0x01, 20, Vgpr(0)));   // record = lane
+  code.push_back(EncodeVop1(0x06, 5, Vgpr(0)));    // v_cvt_f32_u32
+  code.push_back(EncodeVop2(0x08, 0, Vgpr(5), 6)); // x = lane * k1
+  code.push_back(EncodeVop2(0x08, 1, Vgpr(0), 7)); // x * k2
+  code.push_back(EncodeVop2(0x04, 2, 128u, 0));    // 0 - x
+  code.push_back(EncodeVop1(0x0a, 3, Vgpr(0)));    // v_cvt_f16_f32
+  code.push_back(EncodeVop1(0x0b, 3, Vgpr(3)));    // v_cvt_f32_f16
+  code.push_back(EncodeMubuf0(0x07u, 0, true, false));
+  code.push_back(EncodeMubuf1(0, 0, 20));
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "Float16StoreBesideNativeConversion";
+  test.compute_info.threads_num[0] = lanes;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  test.code = std::move(code);
+  test.initial = std::vector<u32>(lanes * 2u, 0xdeadbeefu);
+  for (u32 lane = 0; lane < lanes; lane++) {
+    const float x = static_cast<float>(lane) * std::bit_cast<float>(k1);
+    const auto bits = [](float value) { return std::bit_cast<u32>(value); };
+    test.expected.push_back(FloatBitsToHalf(bits(x), true) |
+                            (FloatBitsToHalf(bits(x * std::bit_cast<float>(k2)), true) << 16u));
+    test.expected.push_back(FloatBitsToHalf(bits(0.0f - x), true) |
+                            (FloatBitsToHalf(bits(x), false) << 16u));
+  }
+  test.user_data = MakeStructuredStorageBufferData(
+      8, lanes, false, BufferFormat(Prospero::BufferFormat::k16_16_16_16Float));
+  test.has_user_data = true;
+  test.opcodes = {O::V_MOV_B32, O::V_CVT_F32_U32, O::V_MUL_F32, O::V_SUB_F32, O::V_CVT_F16_F32,
+                  O::V_CVT_F32_F16, O::BUFFER_STORE_FORMAT_XYZW, O::S_ENDPGM};
+  if (g_host_f16_native) test.required_spirv = {"RoundingModeRTE 16"};
+  return test;
+}
+
 // f32 -> f16 results of the f16 ALU (round to nearest even, the default MODE rounding, with
 // KYTY_F16_ROUNDING unset or 1) and of V_CVT_PKRTZ_F16_F32 (toward zero), bit for bit, over
 // edge halves and floats (signed zeros, denormals, ties, max finite, overflow, NaNs) and random
 // words. An arithmetic NaN must be a quiet NaN; a converted NaN keeps sign and top payload.
-// With KYTY_F16_ROUNDING=0 it only reports the mismatches of the old path.
-u32 CheckF16Rounding(VulkanHarness *vulkan) {
+// With KYTY_F16_ROUNDING=0 it only reports the mismatches of the old path. `results_out`
+// collects every output word, to compare the native and software conversions.
+u32 CheckF16Rounding(VulkanHarness *vulkan, std::vector<u32> *results_out = nullptr) {
   using O = ShaderOpcode;
   constexpr u32 lanes = 64, inputs = 3, outputs = 11;
   TestCase test;
@@ -29399,6 +29464,22 @@ u32 CheckF16Rounding(VulkanHarness *vulkan) {
       floats.push_back(std::bit_cast<u32>(value));
     }
   }
+  // Every exponent with dropped bits at and around the tie and both kept last bits, then every
+  // tie position of the f16 denormal range.
+  for (u32 exponent = 0; exponent < 256u; exponent++) {
+    for (const u32 kept : {0x000000u, 0x002000u, 0x3fc000u, 0x7fe000u}) {
+      for (const u32 dropped : {0x0000u, 0x0001u, 0x0fffu, 0x1000u, 0x1001u, 0x1fffu}) {
+        floats.push_back((exponent << 23u) | kept | dropped);
+      }
+    }
+  }
+  for (u32 exponent = 100; exponent < 114u; exponent++) {
+    for (u32 bit = 0; bit < 23u; bit++) {
+      for (const u32 mantissa : {(1u << bit) - 1u, 1u << bit, (1u << bit) + 1u, 0x7fffffu >> bit}) {
+        floats.push_back((exponent << 23u) | (mantissa & 0x7fffffu));
+      }
+    }
+  }
   for (size_t i = 0, count = floats.size(); i < count; i++) floats.push_back(floats[i] ^ 0x80000000u);
   u32 seed = 0x2545f491u;
   const auto next = [&] { seed ^= seed << 13u; seed ^= seed >> 17u; seed ^= seed << 5u; return seed; };
@@ -29413,6 +29494,7 @@ u32 CheckF16Rounding(VulkanHarness *vulkan) {
 
   const char *mode = std::getenv("KYTY_F16_ROUNDING");
   const bool nearest_even = mode == nullptr || mode[0] != '0';
+  if (nearest_even && g_host_f16_native) test.required_spirv = {" OpFConvert ", "RoundingModeRTE 16"};
   const auto compiled = CompileCase(test, vulkan->SubgroupSize());
   constexpr const char *names[outputs] = {"v_pk_add_f16", "v_pk_mul_f16", "v_pk_fma_f16",
                                           "v_pk_fmac_f16", "v_pk_add_f16 op_sel/neg", "v_add_f16",
@@ -29431,6 +29513,7 @@ u32 CheckF16Rounding(VulkanHarness *vulkan) {
     vulkan->Dispatch(test, compiled, buffer, nullptr, nullptr, nullptr, nullptr, nullptr);
     const auto results = vulkan->ReadBuffer(test.name, buffer, initial.size());
     vulkan->DestroyBuffer(&buffer);
+    if (results_out != nullptr) results_out->insert(results_out->end(), results.begin(), results.end());
     for (u32 lane = 0; lane < lanes && base + lane < words.size(); lane++) {
       const auto &w = words[base + lane];
       for (u32 output = 0; output < outputs; output++) {
@@ -35919,7 +36002,8 @@ TestCase VectorFractF16CapturedAndEdges() {
   test.decoded_counts = {{"V_FRACT_F16 v9, v7", inputs.size()}};
   test.ir_counts = {{" = FPFract32 ", inputs.size()}};
   test.required_spirv = {" Fract ", " UnpackHalf2x16 "};
-  test.forbidden_spirv = {"OpCapability Float16"};
+  // The native f16 conversion needs Float16; the math itself stays in f32.
+  if (!g_host_f16_native) test.forbidden_spirv = {"OpCapability Float16"};
   return test;
 }
 
@@ -36031,7 +36115,8 @@ TestCase VectorCosF16CapturedSdwaAndEdges() {
                           1}};
   test.ir_counts = {{" = FPCos ", 6}};
   test.required_spirv = {" RoundEven ", " Sin "};
-  test.forbidden_spirv = {"OpCapability Float16"};
+  // The native f16 conversion needs Float16; the math itself stays in f32.
+  if (!g_host_f16_native) test.forbidden_spirv = {"OpCapability Float16"};
   return test;
 }
 
@@ -36077,7 +36162,8 @@ TestCase VectorSinF16SdwaAndEdges() {
                           1}};
   test.ir_counts = {{" = FPSin ", 9}};
   test.required_spirv = {" RoundEven ", " Sin "};
-  test.forbidden_spirv = {"OpCapability Float16"};
+  // The native f16 conversion needs Float16; the math itself stays in f32.
+  if (!g_host_f16_native) test.forbidden_spirv = {"OpCapability Float16"};
   return test;
 }
 
@@ -64179,6 +64265,36 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--f16-rounding-only") == 0) {
     VulkanHarness vulkan;
     return CheckF16Rounding(&vulkan) == 0u ? 0 : 1;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--f16-native-only") == 0) {
+    // The native f16 conversion must give the software conversion's bits, word for word, and
+    // leave the host pack of formatted stores (toward zero on AMD) alone.
+    VulkanHarness vulkan;
+    if (!g_host_f16_native) {
+      g_host_f16_native = true;
+      auto store = Float16StoreBesideNativeConversion();
+      store.compile_only = true;
+      RunCase(&vulkan, store);
+      std::printf("[compute] %-32s compile only (no native f16 conversion on this device)\n",
+                  "F16Native");
+      return 0;
+    }
+    std::array<std::vector<u32>, 2> results;
+    u32 off = 0;
+    for (const bool native : {false, true}) {
+      g_host_f16_native = native;
+      off += CheckF16Rounding(&vulkan, &results[native ? 1 : 0]);
+      RunCase(&vulkan, Float16StoreBesideNativeConversion());
+    }
+    u32 differ = 0;
+    for (size_t i = 0; i < results[0].size(); i++) {
+      if (results[0][i] != results[1][i] && differ++ < 16u) {
+        std::printf("[compute]   word %zu software=%08x native=%08x\n", i, results[0][i], results[1][i]);
+      }
+    }
+    std::printf("[compute] %-32s %zu words, %u differ between software and native\n", "F16Native",
+                results[0].size(), differ);
+    return off == 0u && differ == 0u && results[0].size() == results[1].size() ? 0 : 1;
   }
   if (argc == 2 && std::strcmp(argv[1], "--cvt-pkrtz-only") == 0) {
     VulkanHarness vulkan;
