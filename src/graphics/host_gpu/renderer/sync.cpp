@@ -9,12 +9,21 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
 namespace Libs::Graphics::Sync {
 
 constexpr uint64_t GRAPHICS_REFERENCE_CLOCK_FREQUENCY = 100000000;
+
+bool HostStallActive() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_HOST_STALL_AS_CAPTURE");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled && g_host_stalls.load(std::memory_order_relaxed) != 0;
+}
 
 bool ScaleReferenceClock(uint64_t host_ticks, uint64_t host_frequency, uint64_t& value) {
 	if (host_frequency == 0) {
