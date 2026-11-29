@@ -1187,7 +1187,10 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			}
 		}
 	}
-	if (MovrelArray() && options.vgpr_array) {
+	// Pixel and compute stages only: tessellation lowering matches register values the array hides,
+	// and a vertex shader with a few MOVRELs over a wide window ran 3x slower from scratch traffic.
+	const bool array_stage = options.stage == ShaderType::Pixel || options.stage == ShaderType::Compute;
+	if (MovrelArray() && options.vgpr_array && array_stage) {
 		// From the lowest MOVREL base to the vector limit: every register a MOVREL can reach,
 		// whatever M0 holds.
 		uint32_t first = UINT32_MAX;
