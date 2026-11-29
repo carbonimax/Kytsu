@@ -1078,12 +1078,12 @@ void CountNewSaveexecForms(const Decoder::Program& decoded, uint64_t shader_hash
 	}
 }
 
-// KYTY_MOVREL_ARRAY=1 keeps the registers that V_MOVRELS/V_MOVRELD can reach in a per-invocation
-// array indexed by M0, instead of a select per candidate register. Read once.
+// On by default (KYTY_MOVREL_ARRAY=0 turns it off): keeps the registers that V_MOVRELS/V_MOVRELD can
+// reach in a per-invocation array indexed by M0, instead of a select per candidate register. Read once.
 bool MovrelArray() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_MOVREL_ARRAY");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
 	return enabled;
 }

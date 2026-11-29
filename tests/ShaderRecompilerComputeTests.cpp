@@ -36940,7 +36940,7 @@ TestCase Vop1MoveRelFirstLaneIndex(bool restore_lane_zero) {
   // Two extracted bits times three can reach only v12 through v21 (the register array keeps the
   // whole window).
   const char *array = std::getenv("KYTY_MOVREL_ARRAY");
-  if (!restore_lane_zero && (array == nullptr || std::strcmp(array, "1") != 0))
+  if (!restore_lane_zero && array != nullptr && std::strcmp(array, "0") == 0)
     test.max_spirv_words = 2600;
   test.opcodes = {O::V_BFE_U32, O::V_MUL_U32_U24, O::V_READFIRSTLANE_B32,
                   O::V_MOVRELS_B32, O::V_MOVRELD_B32};
