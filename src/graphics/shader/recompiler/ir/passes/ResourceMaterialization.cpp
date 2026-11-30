@@ -1532,7 +1532,7 @@ static std::vector<ResourceBlock> ResourceControlFlow(const Program& program, co
 			case CFG::TerminatorKind::Branch: successors = std::span(targets).first(1); break;
 			case CFG::TerminatorKind::ConditionalBranch:
 				successors      = targets;
-				block.condition = info.condition;
+				block.condition = info.Condition();
 				break;
 			case CFG::TerminatorKind::IndirectBranch: successors = info.ImmSuccessors(); break;
 			case CFG::TerminatorKind::Return: break;
@@ -1788,7 +1788,7 @@ static UniformFillPlan AnalyzeUniformFill(const Program& program) {
 		// A forward skip to the merge block, taken when no lane would store.
 		Value guard;
 		if (store != nullptr || term.false_block == nullptr ||
-		    term.false_block != term.merge_block || !IsAnyLaneCondition(block->condition, guard))
+		    term.false_block != term.merge_block || !IsAnyLaneCondition(block->Condition(), guard))
 			return {};
 		skip_guards.push_back(guard);
 		block = term.true_block;

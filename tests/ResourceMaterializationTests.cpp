@@ -684,7 +684,7 @@ void TestWrittenDescriptorPredicateReads(bool memory_condition) {
        Value(memory_condition ? 0x8000u : 4u)});
   auto &store_block = AddValueBlock(program);
   AddValueBlock(program);
-  program.blocks[0]->condition = Value(&condition);
+  program.blocks[0]->SetCondition(Value(&condition));
   program.blocks[0]->terminator.kind =
       Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
   program.blocks[0]->terminator.true_block = program.blocks[1];
@@ -760,7 +760,7 @@ void TestResourceFreeBranchSkipsMemoryPredicate() {
   auto &condition = block.AppendNewInst(ValueOpcode::IEqual32, {Value(&read), Value(0u)});
   AddValueBlock(program);
   AddValueBlock(program);
-  program.blocks[0]->condition = Value(&condition);
+  program.blocks[0]->SetCondition(Value(&condition));
   program.blocks[0]->terminator.kind = TerminatorKind::ConditionalBranch;
   program.blocks[0]->terminator.true_block = program.blocks[1];
   program.blocks[0]->terminator.false_block = program.blocks[2];
@@ -808,7 +808,7 @@ void TestSharedControlPredicates() {
     for (uint32_t i = 0; i < 3; ++i) AddValueBlock(program);
     AddBufferRead(program, *program.blocks[3]);
     for (uint32_t i = 0; i < 2; ++i) {
-      program.blocks[i]->condition = condition;
+      program.blocks[i]->SetCondition(condition);
       program.blocks[i]->terminator.kind = TerminatorKind::ConditionalBranch;
       program.blocks[i]->terminator.true_block = program.blocks[i == 0 ? 1 : 3];
       program.blocks[i]->terminator.false_block = program.blocks[2];
@@ -865,7 +865,7 @@ void TestNestedExecPredicatesReuseReads() {
     condition = emit(ValueOpcode::LogicalAnd,
         {mask, emit(ValueOpcode::LogicalOr, {condition, condition})});
   }
-  entry.condition = condition;
+  entry.SetCondition(condition);
   entry.terminator.kind = TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &use;
   entry.terminator.false_block = &exit;
@@ -1018,7 +1018,7 @@ void TestEmptyTraversalSkipsUnmappedDescriptor(bool independent_mask, bool count
     block.terminator.kind = other ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
     block.terminator.true_block = &target;
     block.terminator.false_block = other;
-    block.condition = condition;
+    if (other) block.SetCondition(condition);
     block.AddBranch(&target);
     if (other) block.AddBranch(other);
   };
@@ -1170,8 +1170,8 @@ void TestBranchOnWrittenBufferNotCaptured(bool unsigned_bound, bool written) {
   count.Instruction()->SetFlags(MemoryFlags{.index = buffer_index});
   const auto lane = emit(entry, ValueOpcode::GetBuiltin,
       {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)});
-  entry.condition = unsigned_bound ? emit(entry, ValueOpcode::ULessThan32, {lane, count})
-                                   : emit(entry, ValueOpcode::INotEqual32, {count, Value(0u)});
+  entry.SetCondition(unsigned_bound ? emit(entry, ValueOpcode::ULessThan32, {lane, count})
+                                   : emit(entry, ValueOpcode::INotEqual32, {count, Value(0u)}));
   entry.terminator.kind = TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &use;
   entry.terminator.false_block = program.blocks[2];
@@ -1241,7 +1241,7 @@ void TestCyclicControlPredicatesRemainUnknown() {
   q.AddPhiOperand(&entry, Value(true));
   q.AddPhiOperand(&left, a);
   const auto branch = [](Block &block, Value condition, Block &yes, Block &no) {
-    block.condition = condition;
+    block.SetCondition(condition);
     block.terminator.kind = TerminatorKind::ConditionalBranch;
     block.terminator.true_block = &yes;
     block.terminator.false_block = &no;
@@ -1278,7 +1278,7 @@ void TestBackEdgeReachesPhiPredecessor() {
     block.terminator.kind = other ? TerminatorKind::ConditionalBranch : TerminatorKind::Branch;
     block.terminator.true_block = &target;
     block.terminator.false_block = other;
-    block.condition = condition;
+    if (other) block.SetCondition(condition);
     block.AddBranch(&target);
     if (other) block.AddBranch(other);
   };
@@ -2138,7 +2138,7 @@ void TestUnreachedImageIgnoresSharedDescriptor(bool atomic64) {
   guarded.AppendNewInst(atomic64 ? ValueOpcode::ImageAtomicUMax64 : ValueOpcode::ImageAtomicUMax32,
                         {Value(0u), Value(0u), Value(0u), Value(true)})
       .SetFlags(MemoryFlags{.index = 1});
-  entry.condition = Value(&entry.AppendNewInst(ValueOpcode::INotEqual32, {user(1), Value(0u)}));
+  entry.SetCondition(Value(&entry.AppendNewInst(ValueOpcode::INotEqual32, {user(1), Value(0u)})));
   entry.terminator.kind = TerminatorKind::ConditionalBranch;
   entry.terminator.true_block = &guarded;
   entry.terminator.false_block = &done;
