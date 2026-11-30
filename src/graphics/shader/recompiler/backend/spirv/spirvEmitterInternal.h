@@ -96,6 +96,9 @@ struct EmitterState {
 	bool                                            resource_min_lod = true;
 	IR::PushData::Window                            push_data;
 	bool                                            f32_denorms_preserved = false;
+	bool                                            f16_native            = false; // Profile::native_f16_rte
+	bool                                            f16_native_used       = false;
+	uint32_t                                        f16x2_type            = 0;
 	uint32_t                                        debug_source = 0;
 	uint32_t                                        void_type = 0;
 	uint32_t                                        bool_type = 0;

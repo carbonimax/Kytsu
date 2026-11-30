@@ -73,8 +73,22 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u
 	        ? 2u
 	        : 1u;
+	// f64 modules keep the software conversion: their 64-bit float modes stay undeclared.
+	state.f16_native = profile.native_f16_rte && !program.info.float64;
 	DefineModule(state);
 	EmitProgram(state);
+	if (state.f16_native_used) {
+		// The device's 16- and 64-bit modes may not be independent: declare both widths.
+		state.builder.RequireCapability(spv::CapabilityFloat16);
+		state.builder.RequireCapability(spv::CapabilityRoundingModeRTE);
+		state.builder.RequireCapability(spv::CapabilityDenormPreserve);
+		for (const uint32_t width: {16u, 64u}) {
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeRoundingModeRTE, width);
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDenormPreserve, width);
+		}
+		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
+		                               16u);
+	}
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
 	                            "main", state.interface_variables);
 

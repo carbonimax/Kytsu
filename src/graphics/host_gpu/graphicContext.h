@@ -47,6 +47,7 @@ struct GraphicContext {
 	bool                               provoking_vertex_last_enabled         = false;
 	bool                               maintenance8_enabled                  = false;
 	bool                               denorm_preserve_f32                   = false;
+	bool                               f16_rte_native                        = false;
 	// Stencil image -> image copies into attachment images are lost (ResolveStencilCopyViaBuffer).
 	bool                               stencil_copy_via_buffer               = false;
 	bool                               ray_query_enabled                     = false;

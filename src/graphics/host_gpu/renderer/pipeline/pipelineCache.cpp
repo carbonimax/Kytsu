@@ -1025,7 +1025,8 @@ struct PipelineCache::ProgramCache {
 		           .r8g8_srgb_views = graphics.r8g8_srgb_views,
 		           .relaxed_float   = Config::RelaxedShaderFloatEnabled(),
 		           .ray_query       = graphics.ray_query_enabled,
-		           .early_and_late_fragment_tests = graphics.early_and_late_fragment_tests_enabled} {
+		           .early_and_late_fragment_tests = graphics.early_and_late_fragment_tests_enabled,
+		           .native_f16_rte = graphics.f16_rte_native} {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 	}
 	~ProgramCache() {

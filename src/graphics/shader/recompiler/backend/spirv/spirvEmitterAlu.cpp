@@ -267,19 +267,34 @@ uint32_t EmitConvertU8U32(EmitterState& state, uint32_t arg0) {
 	return EmitNative<spv::OpBitwiseAnd, IR::Type::U8>(state, arg0, ConstantU32(state, 0xffu));
 }
 
+// Both halves of an f32 pair rounded to nearest even by the host, as the bits of a u32.
+static uint32_t EmitNativeF32x2ToF16x2Bits(EmitterState& state, uint32_t pair) {
+	if (state.f16x2_type == 0) {
+		state.f16x2_type = state.builder.Type(spv::OpTypeVector,
+		                                      state.builder.Type(spv::OpTypeFloat, 16), 2);
+	}
+	state.f16_native_used = true;
+	return Unary(state, spv::OpBitcast, TypeU32(state),
+	             Unary(state, spv::OpFConvert, state.f16x2_type, pair));
+}
+
 uint32_t EmitConvertF16F32(EmitterState& state, uint32_t arg0) {
-	if (F16RoundNearestEven()) {
+	if (F16RoundNearestEven() && !state.f16_native) {
 		return EmitF32BitsToF16RteBits(state, EmitBitcastF32ToU32(state, arg0));
 	}
 	const auto pair = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair, arg0,
 	                          ConstantF32(state, 0));
-	return EmitGlslPackHalf2x16(state, pair);
+	return F16RoundNearestEven() ? EmitNativeF32x2ToF16x2Bits(state, pair)
+	                             : EmitGlslPackHalf2x16(state, pair);
 }
 
 uint32_t EmitPackHalf2x16(EmitterState& state, uint32_t pair) {
 	if (!F16RoundNearestEven()) {
 		return EmitGlslPackHalf2x16(state, pair);
+	}
+	if (state.f16_native) {
+		return EmitNativeF32x2ToF16x2Bits(state, pair);
 	}
 	const auto half = [&](uint32_t index) {
 		return EmitF32BitsToF16RteBits(
