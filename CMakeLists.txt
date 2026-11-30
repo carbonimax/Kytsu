@@ -205,11 +205,30 @@ endif()
 # Profile-guided optimisation of Kyty's own code (clang / clang-cl). instrument: the emulator writes
 # LLVM_PROFILE_FILE (default default_<id>.profraw in its working dir) when its window closes;
 # merge with `llvm-profdata merge -o kyty.profdata *.profraw`. use: optimise with that file.
-# The flags enter the shader store key, so each mode starts with its own store.
-set(KYTY_PGO "OFF" CACHE STRING "Profile-guided optimisation: OFF, instrument or use")
-set(KYTY_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata read by KYTY_PGO=use")
+# The mode enters the shader store key, so each mode starts with its own store.
+# Default: use with the checked-in profile (pgo/README.md) for clang-cl, when that clang reads it.
+set(kyty_pgo_checked_in "${CMAKE_CURRENT_SOURCE_DIR}/pgo/kyty-fd5f8406.profdata")
+# Static functions are named by file name only, so the profile matches in any checkout.
+set(kyty_pgo_names "SHELL:-mllvm -static-func-full-module-prefix=false")
+set(kyty_pgo_default "OFF")
+if(NOT DEFINED CACHE{KYTY_PGO} AND WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang"
+   AND CMAKE_CXX_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+	include(CheckCXXSourceCompiles)
+	set(CMAKE_REQUIRED_FLAGS "-fprofile-use=${kyty_pgo_checked_in} -mllvm -static-func-full-module-prefix=false")
+	check_cxx_source_compiles("int main() { return 0; }" KYTY_PGO_CHECKED_IN_READABLE)
+	unset(CMAKE_REQUIRED_FLAGS)
+	if(KYTY_PGO_CHECKED_IN_READABLE)
+		set(kyty_pgo_default "use")
+	endif()
+endif()
+set(KYTY_PGO "${kyty_pgo_default}" CACHE STRING "Profile-guided optimisation: OFF, instrument or use")
+set(KYTY_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata read by KYTY_PGO=use (empty: the checked-in one)")
+if(NOT KYTY_PGO_PROFILE)
+	set(KYTY_PGO_PROFILE "${kyty_pgo_checked_in}")
+endif()
+message(STATUS "KYTY_PGO: ${KYTY_PGO}")
 if(KYTY_PGO STREQUAL "instrument")
-	add_compile_options(-fprofile-generate)
+	add_compile_options(-fprofile-generate "${kyty_pgo_names}")
 	add_compile_definitions(KYTY_PGO_INSTRUMENT=1)
 	if(MSVC)
 		# lld-link is not told where clang keeps clang_rt.profile (the objects name it in /DEFAULTLIB).
@@ -223,8 +242,9 @@ elseif(KYTY_PGO STREQUAL "use")
 	if(NOT EXISTS "${KYTY_PGO_PROFILE}")
 		message(FATAL_ERROR "KYTY_PGO=use needs KYTY_PGO_PROFILE=<merged .profdata>")
 	endif()
-	# Code changed since the training run only loses its counts (a "hash mismatch" warning); it still builds.
-	add_compile_options("-fprofile-use=${KYTY_PGO_PROFILE}" -Wno-profile-instr-unprofiled)
+	# Code changed since the training run only loses its counts (the silenced "hash mismatch" warning).
+	add_compile_options("-fprofile-use=${KYTY_PGO_PROFILE}" "${kyty_pgo_names}" -Wno-profile-instr-unprofiled
+	                    -Wno-backend-plugin)
 elseif(NOT KYTY_PGO STREQUAL "OFF")
 	message(FATAL_ERROR "KYTY_PGO must be OFF, instrument or use (got ${KYTY_PGO})")
 endif()
@@ -243,6 +263,8 @@ add_subdirectory("${KYTY_SOURCE_DIR}/common" "${CMAKE_CURRENT_BINARY_DIR}/common
 # for all configurations; give each its own once the store runs in more than Release.
 string(TOUPPER "${CMAKE_BUILD_TYPE}" kyty_store_config)
 get_directory_property(kyty_store_options COMPILE_OPTIONS)
+# The profile's path differs per checkout; its counts never change what the code computes.
+list(TRANSFORM kyty_store_options REPLACE "^-fprofile-use=.*" "-fprofile-use")
 get_directory_property(kyty_store_definitions COMPILE_DEFINITIONS)
 string(JOIN "\n" kyty_store_build
 	"${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} ${CMAKE_CXX_COMPILER_ARCHITECTURE_ID}"
