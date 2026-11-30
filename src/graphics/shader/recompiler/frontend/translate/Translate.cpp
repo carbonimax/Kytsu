@@ -1193,16 +1193,22 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 	if (MovrelArray() && options.vgpr_array && array_stage) {
 		// From the lowest MOVREL base to the vector limit: every register a MOVREL can reach,
 		// whatever M0 holds.
-		uint32_t first = UINT32_MAX;
+		uint32_t first   = UINT32_MAX;
+		uint32_t movrels = 0;
 		for (const auto& instruction: decoded.instructions) {
 			if (instruction.opcode == Decoder::Opcode::V_MOVRELS_B32) {
 				first = std::min<uint32_t>(first, instruction.src0.reg);
+				movrels++;
 			} else if (instruction.opcode == Decoder::Opcode::V_MOVRELD_B32) {
 				first = std::min<uint32_t>(first, instruction.dst.reg);
+				movrels++;
 			}
 		}
 		// A narrow window keeps its cheap selects, and with them the M0 bound proofs (fills).
-		if (first < vector_limit && vector_limit - first >= 16u) {
+		// Fewer than 8 MOVRELs keep the selects too: every plain access to the window would go
+		// through the array (scratch on AMD), and that lost 30 % to 3x on shaders with 1 to 4
+		// MOVRELs, while 18 and 48 MOVRELs gained.
+		if (first < vector_limit && vector_limit - first >= 16u && movrels >= 8u) {
 			result.vgpr_array_first = first;
 			result.vgpr_array_count = vector_limit - first;
 			for (const auto& instruction: decoded.instructions) {
