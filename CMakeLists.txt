@@ -838,6 +838,14 @@ target_include_directories(rtc_tests PRIVATE ${inc_headers})
 
 add_kyty_full_emulator_test(ajm_instance_tests "${KYTY_TESTS_DIR}/AjmInstanceTests.cpp")
 
+add_executable(voice_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/VoiceTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libVoice.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(voice_tests common kyty_test_gtest)
+target_include_directories(voice_tests PRIVATE ${inc_headers})
+
 add_executable(playgo_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PlayGoTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/libPlayGo.cpp"
@@ -1116,6 +1124,7 @@ if(BUILD_TESTING)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
 	add_test(NAME http2_abort_request COMMAND $<TARGET_FILE:http2_abort_request_tests>)
 	add_test(NAME rtc COMMAND $<TARGET_FILE:rtc_tests>)
+	add_test(NAME voice COMMAND $<TARGET_FILE:voice_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
@@ -1339,6 +1348,7 @@ if(BUILD_TESTING)
 		http_uri_parse_tests
 		http2_abort_request_tests
 		rtc_tests
+		voice_tests
 		playgo_tests
 		vr_tracker2_tests
 		psml_tests
