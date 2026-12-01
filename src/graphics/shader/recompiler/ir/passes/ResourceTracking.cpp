@@ -4772,7 +4772,8 @@ private:
 		                           memory.kind == ResourceKind::ScalarBuffer;
 	}
 
-	uint32_t AddImage(uint32_t source, const MemoryInfo& memory, ValueOpcode op, uint32_t pc) {
+	uint32_t AddImage(uint32_t source, const MemoryInfo& memory, ValueOpcode op, uint32_t pc,
+	                  bool unread_or) {
 		const auto resource_class = ImageOpcodeInfoOf(op).resource_class;
 		const bool atomic64 = ImageOpcodeInfoOf(op).access == ImageAccess::Atomic &&
 		                      memory.data_bits == 64u;
@@ -4790,6 +4791,7 @@ private:
 			    image.depth_compare == depth && image.r128 == memory.image_r128 &&
 			    image.atomic64 == atomic64) {
 				image.cube |= memory.image_cube;
+				image.unread_or_only &= unread_or;
 				Merge(image, op, pc);
 				image.min_lod_sampler_exact &= (memory.image_sample_flags & Decoder::ImageSampleFlagUnnormalized) == 0;
 				image.implicit_only = image.implicit_only && implicit;
@@ -4810,6 +4812,7 @@ private:
 		image.cube           = memory.image_cube;
 		image.atomic64       = atomic64;
 		image.implicit_only  = implicit;
+		image.unread_or_only = unread_or;
 		Merge(image, op, pc);
 		image.min_lod_sampler_exact &= (memory.image_sample_flags & Decoder::ImageSampleFlagUnnormalized) == 0;
 		m_info.images.push_back(image);
@@ -5013,7 +5016,8 @@ private:
 			GetHandle(inst.Arg(0), ValueOpcode::GetImageResource, 8, flags.pc,
 			          memory.resource * 4u, handle, source);
 		}
-		resource = AddImage(source, memory, op, flags.pc);
+		resource = AddImage(source, memory, op, flags.pc,
+		                    op == ValueOpcode::ImageAtomicOr32 && !inst.HasUses());
 		if (resource == UINT32_MAX) {
 			Fail(flags.pc, "image resource limit exceeded");
 		}
