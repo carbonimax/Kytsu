@@ -28,6 +28,7 @@
 #include <fmt/format.h>
 #include <map>
 #include <span>
+#include <unordered_set>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler {
@@ -36,6 +37,42 @@ namespace {
 
 const char* GetDumpLabel(const CompileOptions& options) {
 	return options.dump_label != nullptr ? options.dump_label : "ShaderRecompiler";
+}
+
+// Resource tracking follows descriptor dwords through SSA values only: true when a descriptor
+// dword computed in registers depends on an element of the KYTY_MOVREL_ARRAY register array.
+bool DescriptorReadsVgprArray(const IR::Program& program) {
+	std::vector<const IR::Inst*> work;
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			switch (inst.GetOpcode()) {
+				case IR::ValueOpcode::GetBufferResource:
+				case IR::ValueOpcode::GetImageResource:
+				case IR::ValueOpcode::GetSamplerResource:
+				case IR::ValueOpcode::GetAddressResource: work.push_back(&inst); break;
+				default: break;
+			}
+		}
+	}
+	std::unordered_set<const IR::Inst*> seen(work.begin(), work.end());
+	while (!work.empty()) {
+		const auto* inst = work.back();
+		work.pop_back();
+		const auto op = inst->GetOpcode();
+		if (op == IR::ValueOpcode::GetVectorRegArray) return true;
+		// A memory read's address only selects a table entry (indirect descriptors), and a first-lane
+		// read's active mask only picks the lane (waterfall loops): tracking accepts both at runtime.
+		const bool memory_read = op == IR::ValueOpcode::ReadConst ||
+		                         IR::BufferAccessOf(op) != IR::BufferAccess::None ||
+		                         IR::AddressOpcodeInfoOf(op).access != IR::AddressAccess::None;
+		const size_t args =
+		    memory_read ? 0u : (op == IR::ValueOpcode::ReadFirstLane ? 1u : inst->NumArgs());
+		for (size_t index = 0; index < args; index++) {
+			const auto* arg = inst->Arg(index).Resolve().TryInstruction();
+			if (arg != nullptr && seen.insert(arg).second) work.push_back(arg);
+		}
+	}
+	return false;
 }
 
 std::string MakeIrDump(std::string_view cfg, const IR::Program& ir) {
@@ -600,6 +637,12 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
 	     static_cast<uint64_t>(ir.blocks.size()), phase_ms());
 	IR::RewriteToSsa(ir.blocks);
+	if (ir.vgpr_array_count != 0 && DescriptorReadsVgprArray(ir)) {
+		LOGF("%s MOVREL array dropped: a descriptor depends on it\n", GetDumpLabel(options));
+		translate_options.vgpr_array = false;
+		ir = Frontend::TranslateProgram(decoded, cfg, translate_options);
+		IR::RewriteToSsa(ir.blocks);
+	}
 	const auto simplify = [&ir] {
 		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
 		IR::RemoveIdentities(ir);

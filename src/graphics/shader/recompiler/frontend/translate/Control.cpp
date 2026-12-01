@@ -428,6 +428,22 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 	// M0 indexes with all its bits; an M0 past the last register reads v0.
 	const auto base     = inst.src0.reg;
 	const auto m0       = ReadU32(ConditionOperand(Decoder::OperandKind::M0));
+	if (program.vgpr_array_count != 0) {
+		// Range [base, limit) lies inside the register array (TranslateProgram picks it so).
+		const auto offset   = IR::U32(IR::Value(base - program.vgpr_array_first));
+		const auto in_range = ir.ULessThan(m0, IR::U32(IR::Value(current_vector_limit - base)));
+		const auto index    = ir.Select(in_range, ir.IAdd(m0, offset), offset);
+		auto element = IR::U32(ir.Emit(IR::ValueOpcode::GetVectorRegArray, {index}));
+		for (const auto hole: program.vgpr_array_holes) {
+			if (hole >= base) {
+				element = ir.Select(ir.IEqual(m0, IR::U32(IR::Value(hole - base))),
+				                    ir.GetVectorReg(static_cast<IR::VectorReg>(hole)), element);
+			}
+		}
+		WriteOperand(DestinationOperand(inst),
+		             ir.Select(in_range, element, ir.GetVectorReg(static_cast<IR::VectorReg>(0))));
+		return;
+	}
 	if (!MovrelReadMux()) {
 		auto selected = ir.GetVectorReg(static_cast<IR::VectorReg>(0));
 		for (uint32_t index = base; index < current_vector_limit; index++) {
@@ -474,11 +490,32 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
 	const auto m0    = ReadU32(ConditionOperand(Decoder::OperandKind::M0));
 	// Between its first lane write and last lane read a VGPR holds spilled SGPRs, which no
 	// indexed register tuple overlaps, so the first such VGPR above the base ends the tuple.
-	for (uint32_t index = base; index < current_vector_limit; index++) {
-		const auto [first_write, last_read] = lane_spills[index];
-		if (index != base && first_write < current_pc && current_pc < last_read) {
-			break;
+	const auto tuple_end = [&] {
+		for (uint32_t index = base + 1u; index < current_vector_limit; index++) {
+			const auto [first_write, last_read] = lane_spills[index];
+			if (first_write < current_pc && current_pc < last_read) {
+				return index;
+			}
 		}
+		return current_vector_limit;
+	}();
+	if (program.vgpr_array_count != 0) {
+		const auto offset   = IR::U32(IR::Value(base - program.vgpr_array_first));
+		const auto in_range = ir.ULessThan(m0, IR::U32(IR::Value(tuple_end - base)));
+		const auto index    = ir.Select(in_range, ir.IAdd(m0, offset), offset);
+		const auto old      = IR::U32(ir.Emit(IR::ValueOpcode::GetVectorRegArray, {index}));
+		const auto write    = ir.LogicalAnd(ir.GetExec(), in_range);
+		ir.Emit(IR::ValueOpcode::SetVectorRegArray, {index, ir.Select(write, value, old)});
+		for (const auto hole: program.vgpr_array_holes) {
+			if (hole >= base && hole < tuple_end) {
+				const auto reg   = static_cast<IR::VectorReg>(hole);
+				const auto match = ir.LogicalAnd(write, ir.IEqual(m0, IR::U32(IR::Value(hole - base))));
+				ir.SetVectorReg(reg, ir.Select(match, value, ir.GetVectorReg(reg)));
+			}
+		}
+		return;
+	}
+	for (uint32_t index = base; index < tuple_end; index++) {
 		const auto reg   = static_cast<IR::VectorReg>(index);
 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
 		match.Instruction()->SetFlags(IR::IntegerCompareFlags {.register_index = true});

@@ -1078,6 +1078,44 @@ void CountNewSaveexecForms(const Decoder::Program& decoded, uint64_t shader_hash
 	}
 }
 
+// On by default (KYTY_MOVREL_ARRAY=0 turns it off): keeps the registers that V_MOVRELS/V_MOVRELD can
+// reach in a per-invocation array indexed by M0, instead of a select per candidate register. Read once.
+bool MovrelArray() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_MOVREL_ARRAY");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+// Plain accesses to registers of the array range become constant-index array accesses, so the
+// MOVREL accesses and the plain ones see one storage, in program order.
+void LowerVectorRegArray(IR::Program& program) {
+	const auto first = program.vgpr_array_first;
+	const auto end   = first + program.vgpr_array_count;
+	for (auto* block: program.blocks) {
+		for (auto it = block->begin(); it != block->end(); ++it) {
+			const auto op = it->GetOpcode();
+			if (op != IR::ValueOpcode::GetVectorRegister &&
+			    op != IR::ValueOpcode::SetVectorRegister) {
+				continue;
+			}
+			const auto reg = IR::RegIndex(it->Arg(0).VectorRegister());
+			if (reg < first || reg >= end || std::ranges::binary_search(program.vgpr_array_holes, reg)) {
+				continue;
+			}
+			const auto index = IR::Value(reg - first);
+			if (op == IR::ValueOpcode::GetVectorRegister) {
+				const auto load = block->PrependNewInst(it, IR::ValueOpcode::GetVectorRegArray, {index});
+				it->ReplaceUsesWith(IR::Value(&*load), false);
+			} else {
+				block->PrependNewInst(it, IR::ValueOpcode::SetVectorRegArray, {index, it->Arg(1)});
+				it->Invalidate();
+			}
+		}
+	}
+}
+
 } // namespace
 
 IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& cfg,
@@ -1147,6 +1185,48 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				auto& last = lane_spills[instruction.src0.reg].second;
 				last       = std::max(last, instruction.pc);
 			}
+		}
+	}
+	// Pixel and compute stages only: tessellation lowering matches register values the array hides,
+	// and a vertex shader with a few MOVRELs over a wide window ran 3x slower from scratch traffic.
+	const bool array_stage = options.stage == ShaderType::Pixel || options.stage == ShaderType::Compute;
+	if (MovrelArray() && options.vgpr_array && array_stage) {
+		// From the lowest MOVREL base to the vector limit: every register a MOVREL can reach,
+		// whatever M0 holds.
+		uint32_t first   = UINT32_MAX;
+		uint32_t movrels = 0;
+		for (const auto& instruction: decoded.instructions) {
+			if (instruction.opcode == Decoder::Opcode::V_MOVRELS_B32) {
+				first = std::min<uint32_t>(first, instruction.src0.reg);
+				movrels++;
+			} else if (instruction.opcode == Decoder::Opcode::V_MOVRELD_B32) {
+				first = std::min<uint32_t>(first, instruction.dst.reg);
+				movrels++;
+			}
+		}
+		// A narrow window keeps its cheap selects, and with them the M0 bound proofs (fills).
+		// Fewer than 8 MOVRELs keep the selects too: every plain access to the window would go
+		// through the array (scratch on AMD), and that lost 30 % to 3x on shaders with 1 to 4
+		// MOVRELs, while 18 and 48 MOVRELs gained.
+		if (first < vector_limit && vector_limit - first >= 16u && movrels >= 8u) {
+			result.vgpr_array_first = first;
+			result.vgpr_array_count = vector_limit - first;
+			for (const auto& instruction: decoded.instructions) {
+				uint32_t reg = UINT32_MAX;
+				if (instruction.opcode == Decoder::Opcode::V_WRITELANE_B32) {
+					reg = instruction.dst.reg;
+				} else if ((instruction.opcode == Decoder::Opcode::V_READLANE_B32 ||
+				            instruction.opcode == Decoder::Opcode::V_READFIRSTLANE_B32) &&
+				           instruction.src0.kind == Decoder::OperandKind::Vgpr) {
+					reg = instruction.src0.reg;
+				}
+				if (reg >= first && reg < vector_limit) {
+					result.vgpr_array_holes.push_back(reg);
+				}
+			}
+			std::ranges::sort(result.vgpr_array_holes);
+			const auto [dup, last] = std::ranges::unique(result.vgpr_array_holes);
+			result.vgpr_array_holes.erase(dup, last);
 		}
 	}
 
@@ -1541,6 +1621,9 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			translator.TranslateInstruction(instruction);
 		}
 		translator.AddBranchCondition(cfg, cfg_block, *block);
+	}
+	if (result.vgpr_array_count != 0) {
+		LowerVectorRegArray(result);
 	}
 	return result;
 }

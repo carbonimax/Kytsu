@@ -388,6 +388,8 @@ inline constexpr auto EmitGetScalarRegister          = EmitUnreachable;
 inline constexpr auto EmitSetScalarRegister          = EmitUnreachable;
 inline constexpr auto EmitGetVectorRegister          = EmitUnreachable;
 inline constexpr auto EmitSetVectorRegister          = EmitUnreachable;
+void                  EmitGetVectorRegArray(ValueEmitContext& ctx, const IR::Inst& inst);
+void                  EmitSetVectorRegArray(ValueEmitContext& ctx, const IR::Inst& inst);
 inline constexpr auto EmitGetGotoVariable            = EmitUnreachable;
 inline constexpr auto EmitSetGotoVariable            = EmitUnreachable;
 inline constexpr auto EmitGetScc                     = EmitUnreachable;

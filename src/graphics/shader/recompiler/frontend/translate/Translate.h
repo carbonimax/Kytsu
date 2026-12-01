@@ -29,6 +29,8 @@ struct TranslateOptions {
 	uint32_t                      user_data_count     = 64;
 	ShaderStageInputInfo          input_info;
 	const EmbeddedFetchPlan*      embedded_fetch = nullptr;
+	// KYTY_MOVREL_ARRAY may keep the MOVREL register window in an array (false: SSA registers only).
+	bool                          vgpr_array     = true;
 };
 
 IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& cfg,
