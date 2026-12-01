@@ -270,7 +270,7 @@ if(TARGET OpenAL AND CLANG)
 		)
 	else()
 		target_compile_options(OpenAL PRIVATE
-			"$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${_kyty_openal_fix_header}>"
+			"$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include \"${_kyty_openal_fix_header}\">"
 		)
 		if(LINUX)
 			# Clang <= 19 with libstdc++ 14 rejects is_constructible_v on std::array of a nested struct with NSDMIs.
