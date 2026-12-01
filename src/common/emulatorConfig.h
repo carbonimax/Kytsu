@@ -61,6 +61,7 @@ struct ConfigOptions {
 	int32_t                user_id                     = DEFAULT_USER_ID;
 	std::string            audio_input_device;
 	AudioOutput            audio_output                = AudioOutput::TV;
+	bool                   audio_3d_enabled            = false;
 	std::optional<ControllerColor> controller_color;
 	uint32_t               controller_speaker_volume      = 50;
 	uint32_t               controller_vibration_intensity = 100;
@@ -136,6 +137,7 @@ int32_t  GetUserId();
 const std::string& GetAudioInputDevice();
 AudioOutput GetAudioOutput();
 OutputResolution GetOutputResolution();
+bool Audio3dEnabled();
 const std::optional<ControllerColor>& GetControllerColor();
 uint32_t GetControllerSpeakerVolume();
 uint32_t GetControllerVibrationIntensity();

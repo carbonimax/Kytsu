@@ -61,6 +61,10 @@ OutputResolution GetOutputResolution() {
 	return g_config->output_resolution;
 }
 
+bool Audio3dEnabled() {
+	return g_config->audio_3d_enabled;
+}
+
 const std::optional<ControllerColor>& GetControllerColor() {
 	return g_config->controller_color;
 }
