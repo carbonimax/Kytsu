@@ -53,6 +53,15 @@ int main(int argc, char* argv[]) {
 		restored.ReadSettings(&settings);
 		Check(restored.GameSettings() == changed.GameSettings(), "options saved off by this launcher stay off");
 	}
+	for (const char* unknown: {"7", "UHD|FHD", "8K"}) {
+		QSettings settings(temporary.filePath("resolution.ini"), QSettings::IniFormat);
+		settings.setValue("output_resolution", QString::fromLatin1(unknown));
+		Configuration read_back;
+		read_back.output_resolution = Configuration::OutputResolution::FHD;
+		read_back.ReadSettings(&settings);
+		Check(read_back.output_resolution == Configuration::OutputResolution::Auto,
+		      "unknown output_resolution falls back to Auto");
+	}
 	std::puts("LauncherSettingsTests: ok");
 	return 0;
 }
