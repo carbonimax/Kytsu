@@ -699,6 +699,15 @@ static bool ExecSelectForwarding() {
 	return enabled;
 }
 
+// KYTY_EXEC_SELECT_DEMAND=1 also runs ForwardDemandedSelects (default off). Read once.
+static bool DemandedSelectForwarding() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_EXEC_SELECT_DEMAND");
+		return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
 CompileResult CompileProgram(TranslateResult translated, const CompileOptions& options,
                              const IR::ResourceSpecialization& specialization,
                              IR::PushData::Window push_data) {
@@ -763,6 +772,9 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	if (ExecSelectForwarding()) {
 		IR::ForwardGuardedSelects(ir.blocks);
 		IR::EliminateDeadCode(ir.blocks);
+		if (DemandedSelectForwarding()) {
+			IR::ForwardDemandedSelects(ir.blocks);
+		}
 	}
 
 	IR::CollectShaderInfo(ir, options.input_info, options.host_features.buffer_int64_atomics);
