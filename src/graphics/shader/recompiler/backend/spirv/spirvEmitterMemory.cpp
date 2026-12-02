@@ -946,7 +946,8 @@ uint32_t LoadFormattedPrepared(ValueEmitContext& ctx, const IR::Inst& inst,
 			const auto pair = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 2), pair,
 			                          low, high);
-			packed[word] = EmitGlslPackHalf2x16(state, pair);
+			// Round to nearest even like D16 image results: the host PackHalf2x16 truncates on AMD.
+			packed[word] = EmitPackHalf2x16(state, pair);
 		}
 	}
 	return ConstructU32Composite(state, components, packed);
