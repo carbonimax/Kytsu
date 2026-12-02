@@ -4,6 +4,7 @@
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/LaunchedLaneFolding.h"
 #include "graphics/shader/recompiler/ir/passes/Optimizations.h"
+#include "graphics/shader/recompiler/ir/passes/PrivateLaneSlots.h"
 #include "graphics/shader/recompiler/ir/passes/SelectForwarding.h"
 
 #include <cstdio>
@@ -309,6 +310,79 @@ void TestDemandedSelects() {
 	Check(RunDemandedSelect(SelectUser::TwoUsers) == 1u, "demand: select with an unguarded use kept");
 }
 
+// A store and a load at 4 * LaneId + offset in a private LDS array of `dwords` words.
+struct LaneSlotShape {
+	ShaderType   stage     = ShaderType::Pixel;
+	uint32_t     dwords    = 128;
+	uint32_t     offset    = 256;
+	uint32_t     shift     = 2;
+	bool         lane      = true;               // false: another per-invocation value
+	ResourceKind extra     = ResourceKind::None; // one more access of this kind, unknown address
+	uint32_t     secondary = 0;
+};
+
+uint32_t RunLaneSlots(const LaneSlotShape& shape) {
+	Fixture f;
+	f.program.stage   = shape.stage;
+	const auto memory = [&](ResourceKind kind, uint32_t offset) {
+		MemoryInfo info;
+		info.kind             = kind;
+		info.offset           = offset;
+		info.secondary_offset = shape.secondary;
+		f.program.memory_info.push_back(info);
+		return static_cast<uint64_t>(f.program.memory_info.size() - 1u);
+	};
+	const auto lane    = shape.lane ? f.Emit(ValueOpcode::LaneId) : UserData(f, 0);
+	const auto address = f.Emit(ValueOpcode::ShiftLeftLogical32, {lane, Value(shape.shift)});
+	const auto store   = f.Emit(ValueOpcode::WriteSharedU32, {address, UserData(f, 1), Value(true)},
+	                            memory(ResourceKind::Lds, 0));
+	const auto load    = f.Emit(ValueOpcode::LoadSharedU32, {address, Value(true)},
+	                            memory(ResourceKind::Lds, shape.offset));
+	f.Use(load);
+	if (shape.extra != ResourceKind::None) {
+		f.Use(f.Emit(ValueOpcode::LoadSharedU32, {UserData(f, 2), Value(true)}, memory(shape.extra, 0)));
+	}
+	const auto folded   = FoldPrivateLaneSlots(f.program, shape.dwords);
+	const bool constant = store.Instruction()->Arg(0).IsImmediate() &&
+	                      load.Instruction()->Arg(0).IsImmediate();
+	Check(constant == (folded != 0u), "lane slots: reported accesses");
+	return folded;
+}
+
+void TestPrivateLaneSlots() {
+	Check(RunLaneSlots({}) == 2u, "lane slots: pixel shader folded");
+	LaneSlotShape shape;
+	shape.stage = ShaderType::Vertex;
+	Check(RunLaneSlots(shape) == 2u, "lane slots: vertex shader folded");
+	shape       = {};
+	shape.extra = ResourceKind::Gds;
+	Check(RunLaneSlots(shape) == 2u, "lane slots: GDS access ignored");
+	const auto kept = [](const LaneSlotShape& each, const char* message) {
+		Check(RunLaneSlots(each) == 0u, message);
+	};
+	shape       = {};
+	shape.stage = ShaderType::Compute;
+	kept(shape, "lane slots: shared LDS kept");
+	shape        = {};
+	shape.dwords = 127;
+	kept(shape, "lane slots: lane 63 out of bounds kept");
+	shape       = {};
+	shape.shift = 3;
+	kept(shape, "lane slots: other stride kept");
+	shape      = {};
+	shape.lane = false;
+	kept(shape, "lane slots: other index kept");
+	shape       = {};
+	shape.extra = ResourceKind::Lds;
+	kept(shape, "lane slots: unknown LDS address kept");
+	shape           = {};
+	shape.secondary = 4;
+	kept(shape, "lane slots: paired access kept");
+	shape        = {};
+	shape.offset = 254;
+	kept(shape, "lane slots: unaligned offset kept");
+}
+
 } // namespace
 
 // The IR asserts report through these; the passes under test never reach them.
@@ -338,6 +412,7 @@ int main(int argc, char** argv) {
 		Run("lanes fold", TestLaunchedLaneFold);
 		Run("lanes kept", TestLaunchedLaneKept);
 		Run("demanded selects", TestDemandedSelects);
+		Run("private lane slots", TestPrivateLaneSlots);
 	} catch (const std::exception& exception) {
 		std::fprintf(stderr, "FAILED: %s\n", exception.what());
 		return 1;
@@ -354,4 +429,5 @@ int main(int argc, char** argv) {
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.cpp"
 #include "graphics/shader/recompiler/ir/passes/LaunchedLaneFolding.cpp"
 #include "graphics/shader/recompiler/ir/passes/Optimizations.cpp"
+#include "graphics/shader/recompiler/ir/passes/PrivateLaneSlots.cpp"
 #include "graphics/shader/recompiler/ir/passes/SelectForwarding.cpp"

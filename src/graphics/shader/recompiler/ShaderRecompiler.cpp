@@ -13,6 +13,7 @@
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ExecBranches.h"
 #include "graphics/shader/recompiler/ir/passes/LaunchedLaneFolding.h"
+#include "graphics/shader/recompiler/ir/passes/PrivateLaneSlots.h"
 #include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -766,6 +767,17 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	                                        workgroup->host_subgroup_size == 32u)) {
 		if (const auto converted = IR::BranchExecRegions(ir); converted != 0) {
 			LOGF("%s exec branches: regions=%" PRIu32 "\n", GetDumpLabel(options), converted);
+		}
+	}
+	if ((options.optimizations & IR::ShaderOptPrivateLaneSlots) != 0 &&
+	    (ir.stage == ShaderType::Pixel || ir.stage == ShaderType::Vertex)) {
+		const auto& input      = options.input_info;
+		const auto  lds_dwords = ir.stage == ShaderType::Pixel
+		                             ? (input.pixel != nullptr ? input.pixel->lds_size_dwords : 0u)
+		                             : (input.vertex != nullptr ? input.vertex->lds_size_dwords : 0u);
+		if (const auto folded = IR::FoldPrivateLaneSlots(ir, lds_dwords); folded != 0) {
+			IR::EliminateDeadCode(ir.blocks);
+			LOGF("%s private lane slots: accesses=%" PRIu32 "\n", GetDumpLabel(options), folded);
 		}
 	}
 	// After the ray query matcher, so that it sees the same IR with or without this pass.

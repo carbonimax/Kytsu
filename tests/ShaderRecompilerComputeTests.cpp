@@ -1716,6 +1716,7 @@ struct GraphicsCase {
   u32 height = 1;
   std::vector<u32> gds_initial;
   std::vector<u32> expected_gds;
+  u32 pixel_lds_dwords = 0;
 };
 
 struct GraphicsResult {
@@ -2617,6 +2618,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   pixel_info.ps_single_sample = test.samples == vk::SampleCountFlagBits::e1;
   pixel_info.custom_interpolation_mask = test.pixel_custom_interpolation_mask;
   pixel_info.object_primitive_id = !test.object_ids.empty();
+  pixel_info.lds_size_dwords = test.pixel_lds_dwords;
   for (u32 i = 0; i < std::size(pixel_info.interpolator_settings); i++) {
     pixel_info.interpolator_settings[i] = i;
   }
@@ -55758,6 +55760,60 @@ GraphicsCase GraphicsDsAddtidScratchExport() {
            O::DS_READ_ADDTID_B32, O::EXP, O::S_ENDPGM}};
 }
 
+// Two lane slots, rewritten and read back by every pixel of a quad grid.
+GraphicsCase GraphicsDsAddtidLaneSlots() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  code.push_back(EncodeSMovB32(124, InlineU32(0)));
+  AppendVMovLiteral(&code, 0, 0x3f000000u); // 0.5
+  AppendVMovLiteral(&code, 1, 0x3e800000u); // 0.25
+  code.push_back(EncodeDs0(0xb0, 0)); // ds_write_addtid_b32 v1
+  code.push_back(EncodeDs1(0, 1, 0));
+  code.push_back(EncodeDs0(0xb0, 256)); // ds_write_addtid_b32 v1 offset:256
+  code.push_back(EncodeDs1(0, 1, 0));
+  code.push_back(EncodeDs0(0xb0, 0)); // ds_write_addtid_b32 v0
+  code.push_back(EncodeDs1(0, 0, 0));
+  code.push_back(EncodeDs0(0xb1, 0)); // ds_read_addtid_b32 v4
+  code.push_back(EncodeDs1(4, 0, 0));
+  code.push_back(EncodeDs0(0xb1, 256)); // ds_read_addtid_b32 v5 offset:256
+  code.push_back(EncodeDs1(5, 0, 0));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 5, 4, 5));
+  AppendEnd(&code);
+
+  GraphicsCase test{"GraphicsDsAddtidLaneSlots",
+                    code,
+                    {},
+                    {O::S_MOV_B32, O::V_MOV_B32, O::DS_WRITE_ADDTID_B32,
+                     O::DS_READ_ADDTID_B32, O::EXP, O::S_ENDPGM}};
+  test.width = test.height = 8;
+  test.pixel_lds_dwords = 128;
+  for (u32 i = 0; i < test.width * test.height * 2; i++)
+    test.expected_pixel.insert(test.expected_pixel.end(), {0x3f000000u, 0x3e800000u});
+  return test;
+}
+
+// KYTY_SHADER_OPT_LANE_SLOTS=1: the private LDS array is indexed with constants.
+void CheckAddtidLaneSlots() {
+  using ShaderRecompiler::IR::ValueOpcode;
+  const auto test = GraphicsDsAddtidLaneSlots();
+  const bool folded = (ShaderRecompiler::IR::ShaderOptimizationsFromEnvironment() &
+                       ShaderRecompiler::IR::ShaderOptPrivateLaneSlots) != 0;
+  u32 accesses = 0;
+  const auto compiled = CompileFragmentCase(test);
+  for (const auto *block : compiled.program.blocks)
+    for (const auto &inst : *block) {
+      if (inst.GetOpcode() != ValueOpcode::LoadSharedU32 &&
+          inst.GetOpcode() != ValueOpcode::WriteSharedU32)
+        continue;
+      accesses++;
+      Require(test.name, "lane slots", inst.Arg(0).Resolve().IsImmediate() == folded,
+              "the lane slots did not follow the switch");
+    }
+  Require(test.name, "lane slots", accesses == 5, "unexpected LDS accesses");
+}
+
 GraphicsCase GraphicsDsAppendHelperQuad() {
   using O = ShaderOpcode;
   std::vector<u32> code;
@@ -57152,6 +57208,7 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsFrontFaceBits(true, true),
       GraphicsFlatInterpolatorExport(),
       GraphicsDsAddtidScratchExport(),
+      GraphicsDsAddtidLaneSlots(),
       GraphicsDsAppendSkipsHelperLanes(false),
       GraphicsDsAppendSkipsHelperLanes(true),
       GraphicsDsOrderedCountSkipsHelperLanes(),
@@ -64890,6 +64947,12 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--exec-branches-only") == 0) {
     VulkanHarness vulkan;
     for (const auto &test : ExecBranchCases()) RunCase(&vulkan, test);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--lane-slots-only") == 0) {
+    VulkanHarness vulkan;
+    CheckAddtidLaneSlots();
+    RunGraphicsCase(&vulkan, GraphicsDsAddtidLaneSlots());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-select-forward-only") == 0) {

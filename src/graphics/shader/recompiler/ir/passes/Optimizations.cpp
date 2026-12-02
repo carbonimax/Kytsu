@@ -26,6 +26,7 @@ uint32_t ShaderOptimizationsFromEnvironment() {
 		uint32_t result = 0;
 		if (EnvSwitch("KYTY_SHADER_OPT_LANES", true)) result |= ShaderOptLaunchedLanes;
 		if (EnvSwitch("KYTY_SHADER_OPT_LANES_64", false)) result |= ShaderOptLaunchedLanes64;
+		if (EnvSwitch("KYTY_SHADER_OPT_LANE_SLOTS", false)) result |= ShaderOptPrivateLaneSlots;
 		return result;
 	}));
 	return mask;

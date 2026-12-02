@@ -11,10 +11,11 @@ enum ShaderOptimization : uint32_t {
 	ShaderOptLaunchedLanes = 1u << 0u, // KYTY_SHADER_OPT_LANES
 	// KYTY_SHADER_OPT_LANES_64 (default off): also the mask form built from 64 - (count & 0xff).
 	ShaderOptLaunchedLanes64 = 1u << 1u,
+	ShaderOptPrivateLaneSlots = 1u << 2u, // KYTY_SHADER_OPT_LANE_SLOTS (default off)
 };
 
 inline constexpr uint32_t AllShaderOptimizations =
-    ShaderOptLaunchedLanes | ShaderOptLaunchedLanes64;
+    ShaderOptLaunchedLanes | ShaderOptLaunchedLanes64 | ShaderOptPrivateLaneSlots;
 
 // Read once per process.
 [[nodiscard]] uint32_t ShaderOptimizationsFromEnvironment();
