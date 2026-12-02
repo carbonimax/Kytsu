@@ -553,6 +553,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		}
 	}
 	if (depth.image_id) {
+		depth.desc.info.metadata.clear_word = std::bit_cast<uint32_t>(depth.depth_clear_value);
+		// The image keeps the clear value for pending HTile clears applied outside a depth bind.
 		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
 		const auto& metadata   = depth.desc.info.metadata;
 		const auto  aspects    = depth.desc.view_info.aspect;

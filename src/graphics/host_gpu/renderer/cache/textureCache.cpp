@@ -874,6 +874,22 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	if (cached.binding.is_bound || cached.binding.is_target) {
 		cached.binding.needs_rebind = true;
 	}
+	// The depth surface last bound with an HTile range holds its pending clears. A texel alias has
+	// no HTile and may write only some tiles before the next depth bind, so a single-subresource
+	// owner first applies the clear that bind would load. Array clears may be stale or outside the
+	// HTile.
+	const auto metadata  = m_surface_metas.find(cached.info.metadata.range.address);
+	const bool owns_meta = metadata != m_surface_metas.end() &&
+	                       metadata->second.depth_address == cached.info.data.address;
+	if (owns_meta && metadata->second.clear_mask.test(0) && !info.IsDepth() &&
+	    cached.info.resources == ImageSubresources {} &&
+	    (ImageAspectMask(cached.backing.format) & vk::ImageAspectFlagBits::eDepth)) {
+		vk::ClearValue clear {};
+		clear.depthStencil.depth =
+		    std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word));
+		ClearImage(m_scheduler.Current(), cached_id, cached.backing.format,
+		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
+	}
 	if (cached.backing.samples == replacement.backing.samples) {
 		const bool copy_supported =
 		    cached.backing.samples == 1 || cached.backing.format == replacement.backing.format ||
