@@ -658,7 +658,8 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	// With real vertex subgroups every invocation of a wave64 vertex shader is a launched lane.
 	if ((options.optimizations & IR::ShaderOptLaunchedLanes) != 0 &&
 	    options.host_features.vertex_subgroups) {
-		if (const auto folded = IR::FoldLaunchedLaneTests(ir); folded != 0) {
+		const bool from_64 = (options.optimizations & IR::ShaderOptLaunchedLanes64) != 0;
+		if (const auto folded = IR::FoldLaunchedLaneTests(ir, from_64); folded != 0) {
 			LOGF("%s launched-lane folding: tests=%" PRIu32 "\n", GetDumpLabel(options), folded);
 		}
 	}

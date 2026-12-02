@@ -9,9 +9,12 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 // off. The shader store keys its records on these switches.
 enum ShaderOptimization : uint32_t {
 	ShaderOptLaunchedLanes = 1u << 0u, // KYTY_SHADER_OPT_LANES
+	// KYTY_SHADER_OPT_LANES_64 (default off): also the mask form built from 64 - (count & 0xff).
+	ShaderOptLaunchedLanes64 = 1u << 1u,
 };
 
-inline constexpr uint32_t AllShaderOptimizations = ShaderOptLaunchedLanes;
+inline constexpr uint32_t AllShaderOptimizations =
+    ShaderOptLaunchedLanes | ShaderOptLaunchedLanes64;
 
 // Read once per process.
 [[nodiscard]] uint32_t ShaderOptimizationsFromEnvironment();

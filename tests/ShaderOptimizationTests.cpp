@@ -84,6 +84,9 @@ struct LaneTestShape {
 	bool       merge          = true;
 	bool       swap_halves    = false;
 	bool       commuted       = false;
+	bool       subtract_64    = false; // ~0 >> (64 - (count & low_bits)), the other guest form
+	uint32_t   low_bits       = 0xffu;
+	bool       from_64        = true; // KYTY_SHADER_OPT_LANES_64
 };
 
 struct LaneTestResult {
@@ -111,7 +114,11 @@ LaneTestResult RunLaneTest(const LaneTestShape& shape) {
 		                       : f.Emit(ValueOpcode::BitwiseOr32, {count, Value(shape.merged_bits)}, 0, ballot_block);
 	}
 	// The guest computes the mask after the branch, from the value it kept in s3.
-	const auto negative = f.Emit(ValueOpcode::ISub32, {Value(0u), count}, 0, body);
+	if (shape.subtract_64) {
+		count = shape.commuted ? f.Emit(ValueOpcode::BitwiseAnd32, {Value(shape.low_bits), count}, 0, body)
+		                       : f.Emit(ValueOpcode::BitwiseAnd32, {count, Value(shape.low_bits)}, 0, body);
+	}
+	const auto negative = f.Emit(ValueOpcode::ISub32, {Value(shape.subtract_64 ? 64u : 0u), count}, 0, body);
 	const auto mask     = f.Emit(ValueOpcode::ShiftRightLogical64, {Value(~uint64_t {0}), negative}, 0, body);
 	const auto lo       = f.Emit(ValueOpcode::CompositeExtractU64, {mask, Value(shape.swap_halves ? 1u : 0u)}, 0, body);
 	const auto hi       = f.Emit(ValueOpcode::CompositeExtractU64, {mask, Value(shape.swap_halves ? 0u : 1u)}, 0, body);
@@ -125,7 +132,7 @@ LaneTestResult RunLaneTest(const LaneTestShape& shape) {
 	// An EXEC-masked VGPR write: the select keeps the old value in lanes the test rejects.
 	const auto written  = f.Emit(ValueOpcode::SelectU32, {active, UserData(f, 2, body), UserData(f, 3, body)}, 0, body);
 	f.Use(written, body);
-	const auto folded = FoldLaunchedLaneTests(f.program);
+	const auto folded = FoldLaunchedLaneTests(f.program, shape.from_64);
 	f.Simplify();
 	return {folded, f.Count(ValueOpcode::INotEqual32), f.Count(ValueOpcode::ShiftRightLogical64), f.Count(ValueOpcode::Ballot)};
 }
@@ -144,6 +151,16 @@ void TestLaunchedLaneFold() {
 	LaneTestShape aligned;
 	aligned.merged_bits = 0x40u;
 	Check(RunLaneTest(aligned).folded == 1u, "lanes: merged bits above the shift range folded");
+	LaneTestShape negated;
+	negated.from_64 = false;
+	Check(RunLaneTest(negated).folded == 1u, "lanes: 0 - count folded without the 64 form");
+	LaneTestShape wide;
+	wide.subtract_64       = true;
+	const auto wide_result = RunLaneTest(wide);
+	Check(wide_result.folded == 1u && wide_result.wide_shifts == 0u && wide_result.ballots == 0u,
+	      "lanes: 64 - (count & 0xff) folded");
+	wide.commuted = true;
+	Check(RunLaneTest(wide).folded == 1u, "lanes: commuted 64 - (count & 0xff) folded");
 }
 
 // Anything that is not that exact test, or not a wave64 vertex shader, is left alone.
@@ -170,6 +187,19 @@ void TestLaunchedLaneKept() {
 	shape             = {};
 	shape.swap_halves = true;
 	kept(shape, "lanes: swapped mask halves kept");
+	shape             = {};
+	shape.subtract_64 = true;
+	shape.from_64     = false;
+	kept(shape, "lanes: 64 - (count & 0xff) kept with the switch off");
+	shape.from_64     = true;
+	shape.low_bits    = 0x3fu;
+	kept(shape, "lanes: 64 - (count & 0x3f) kept");
+	shape.low_bits    = 0xffu;
+	shape.merged_bits = 0x80u;
+	kept(shape, "lanes: merged bits inside the count byte kept");
+	shape.merged_bits = 1u << 28u;
+	shape.ballot_late = true;
+	kept(shape, "lanes: 64 form, ballot outside the entry block kept");
 }
 
 } // namespace
