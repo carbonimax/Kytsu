@@ -114,6 +114,9 @@ void Configuration::ReadGameSettingsValues(const Settings& s) {
 	if (EnumToText(present_mode).isEmpty()) {
 		present_mode = PresentMode::Mailbox;
 	}
+	if (EnumToText(output_resolution).isEmpty()) {
+		output_resolution = OutputResolution::Auto;
+	}
 	KYTY_CFG_GET(fullscreen_enabled);
 	KYTY_CFG_GET(hdr_enabled);
 	KYTY_CFG_GET(hide_cursor_enabled);
