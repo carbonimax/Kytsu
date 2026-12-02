@@ -863,13 +863,73 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 	return result;
 }
 
+// Source row lane of each row lane for the DPP controls that read within the caller's row of 16
+// (row_shl, row_shr, row_ror, row_mirror, row_half_mirror, row_share, row_xmask); a lane a shift
+// vacates keeps its own index (its read is discarded). Empty for the other controls.
+static std::optional<std::array<uint32_t, 16>> DppRowSources(const IR::DppMoveFlags& flags) {
+	const auto c = flags.control;
+	if (flags.dpp8 || c <= 0xffu) return std::nullopt;
+	std::array<uint32_t, 16> source {};
+	for (uint32_t i = 0; i < 16; i++) {
+		const uint32_t k = c & 0xfu;
+		if (c >= 0x101u && c <= 0x10fu) source[i] = i + k < 16 ? i + k : i;
+		else if (c >= 0x111u && c <= 0x11fu) source[i] = i >= k ? i - k : i;
+		else if (c >= 0x121u && c <= 0x12fu) source[i] = (i - k) & 15u;
+		else if (c == 0x140u) source[i] = 15u - i;
+		else if (c == 0x141u) source[i] = i ^ 7u;
+		else if (c >= 0x150u && c <= 0x15fu) source[i] = k;
+		else if (c >= 0x160u && c <= 0x16fu) source[i] = i ^ k;
+		else return std::nullopt;
+	}
+	return source;
+}
+
+// Reads lane (row | source[row lane]) as lane ^ mask, one fixed-mask shuffle-xor per distinct mask,
+// picked per row lane by a constant lane set.
+static uint32_t EmitDppRowXorShuffle(ValueEmitContext& ctx, const IR::Inst& inst,
+                                     const std::array<uint32_t, 16>& source) {
+	auto&                              state = ctx.state;
+	std::array<uint32_t, 16>           lanes {};  // lane set per mask
+	for (uint32_t i = 0; i < 16; i++) lanes[i ^ source[i]] |= 1u << i;
+	const auto row_lane = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitSubgroupLocalInvocationId(state),
+	                                    ConstantU32(state, 15));
+	const auto own      = ctx.Arg(inst, 0);
+	uint32_t   result   = 0;
+	for (uint32_t mask = 0; mask < 16; mask++) {
+		if (lanes[mask] == 0) continue;
+		const auto value =
+		    mask == 0 ? own
+		              : EmitNative<spv::OpGroupNonUniformShuffleXor, IR::Type::U32>(
+		                    state, ConstantU32(state, spv::ScopeSubgroup), own,
+		                    ConstantU32(state, mask));
+		if (result == 0) {
+			result = value;
+			continue;
+		}
+		const auto bit = EmitBinaryU32(
+		    state, spv::OpBitwiseAnd,
+		    EmitBinaryU32(state, spv::OpShiftRightLogical, ConstantU32(state, lanes[mask]), row_lane),
+		    ConstantU32(state, 1));
+		result = Select(state, TypeU32(state),
+		                Binary(state, spv::OpINotEqual, TypeBool(state), bit, ConstantU32(state, 0)),
+		                value, result);
+	}
+	return result;
+}
+
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::DppMoveFlags>();
 	const auto target   = EmitDppTargetLane(state, flags);
-	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
+	// Two emulated halves keep the shuffle by lane (each half's value lives in another operand), and so
+	// does fetch-inactive: its source may be a helper lane, which a driver may leave out of the xor.
+	const auto row = state.profile.dpp_row_xor && ctx.other_half == nullptr && !flags.fetch_inactive
+	                     ? DppRowSources(flags)
+	                     : std::nullopt;
+	const auto shuffled = row ? EmitDppRowXorShuffle(ctx, inst, *row) : ctx.Shuffle(inst, 0, target.lane);
 	if (flags.fetch_inactive) {
-		return shuffled;
+		// A lane a row shift vacates still reads 0 (with BOUND_CTRL; otherwise it is not written).
+		return Select(state, TypeU32(state), target.valid, shuffled, ConstantU32(state, 0));
 	}
 	const auto ballot        = ctx.Ballot(inst.Arg(1));
 	const auto source_active = EmitBallotLaneActiveBool(state, ballot, target.lane);
