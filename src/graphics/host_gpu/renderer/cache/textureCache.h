@@ -283,13 +283,13 @@ private:
 	void                      FreeImage(ImageId id);
 	void                      TouchImage(Image& image);
 	void                      TrackImage(ImageId id);
-	void                      TrackImageHead(ImageId id);
-	void                      TrackImageTail(ImageId id);
 	void                      UntrackImage(ImageId id);
 	// Stops watching [address, track_addr_end): the watch keeps its prefix below address.
 	void                      UntrackImageFrom(ImageId id, uint64_t address);
 	void                      UntrackImageHead(ImageId id);
 	void                      UntrackImageTail(ImageId id);
+	// Marks the image CPU dirty if the guest wrote to its untracked head or tail page.
+	void                      MarkDirtyIfEdgesModified(Image& image);
 	void                      MarkAsMaybeDirty(ImageId id, Image& image);
 	void                      TrackImageDownload(ImageId id, Image& image);
 	[[nodiscard]] static bool SameBacking(const ImageInfo& cached, const ImageInfo& requested,

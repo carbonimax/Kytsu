@@ -190,6 +190,9 @@ public:
 	bool             registered     = false;
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
+	// XXH3 of the image's bytes on its untracked head and tail pages; 0 while tracked.
+	uint64_t         head_hash      = 0;
+	uint64_t         tail_hash      = 0;
 	ImageId          depth_id {};
 	// Another description of the same guest bytes stays registered beside this one while both
 	// only mirror those bytes (KYTY_IMAGE_CHURN_OPT); a GPU write to either drops the others.
