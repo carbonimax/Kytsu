@@ -3907,17 +3907,31 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
 
+// KYTY_BUFFER_IDLE_FRAMES (default 60; 0 = only under memory pressure): buffers no draw or
+// dispatch touched for this many frames are collected even below the memory trigger. Each
+// registered buffer keeps its pages write-watched and in the BDA page table, so stale ones over
+// memory the guest rewrites cost faults and synchronizations for data nothing reads.
+static uint64_t BufferIdleFrames() {
+	static const uint64_t frames = [] {
+		const char* value = std::getenv("KYTY_BUFFER_IDLE_FRAMES");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {60};
+	}();
+	return frames;
+}
+
 void BufferCache::RunGarbageCollector() {
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
-	if (m_total_used_memory < m_trigger_gc_memory) {
+	const auto pass = BufferCachePolicy::PlanGc(m_total_used_memory, m_trigger_gc_memory,
+	                                            m_critical_gc_memory, tick, BufferIdleFrames());
+	if (!pass.run) {
 		return;
 	}
 
-	const bool     aggressive = m_total_used_memory >= m_critical_gc_memory;
-	const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
+	const bool     aggressive = pass.aggressive;
+	const uint64_t age        = pass.age;
 	const size_t   limit      = aggressive ? 64 : 32;
 
 	std::vector<BufferId> dirty_buffers;
@@ -3967,7 +3981,23 @@ void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
 }
 
+// KYTY_BDA_SYNC_FLAG (default 1; 0 always takes the queue lock as before).
+static bool BdaSyncFlag() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BDA_SYNC_FLAG");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+bool BufferCache::HasPendingBdaSync() const noexcept {
+	return !BdaSyncFlag() || m_bda_sync.Pending();
+}
+
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
+	if (!HasPendingBdaSync()) {
+		return;
+	}
 	// Take before walking: writes queued during synchronization remain pending.
 	const auto pending = TakeBdaSync();
 	const bool deferred = BeginDeferredUploads();
@@ -3984,13 +4014,11 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
-	std::lock_guard lock(m_bda_sync_mutex);
 	m_bda_sync.Add(begin, end - begin);
 }
 
 RangeSet BufferCache::TakeBdaSync() {
-	std::lock_guard lock(m_bda_sync_mutex);
-	return std::exchange(m_bda_sync, {});
+	return m_bda_sync.Take();
 }
 
 void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size) {

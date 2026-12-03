@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/cache/bufferCachePolicy.h"
 #include "graphics/host_gpu/renderer/cache/streamReusePolicy.h"
 
 #include <array>
@@ -182,6 +183,9 @@ public:
 	// Synchronizes the queued BDA ranges that are mapped, with deferred uploads (see
 	// BeginDeferredUploads).
 	void               SynchronizeBda(const RangeSet& mapped);
+	// False when no range is queued, so SynchronizeBda would find nothing (KYTY_BDA_SYNC_FLAG=0:
+	// always true).
+	[[nodiscard]] bool HasPendingBdaSync() const noexcept;
 	void               SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size);
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void                   QueueBdaSync(uint64_t vaddr, uint64_t size);
@@ -414,8 +418,7 @@ private:
 	std::vector<std::shared_ptr<EagerPublish>> m_eager_publishes;
 	uint64_t              m_side_completed = 0;
 	MemoryTracker                                     m_memory_tracker;
-	std::mutex                                        m_bda_sync_mutex;
-	RangeSet                                          m_bda_sync;
+	BufferCachePolicy::PendingRanges                  m_bda_sync;
 	StreamBuffer                                      m_staging_buffer;
 	struct BatchRange {
 		vk::Buffer buffer;

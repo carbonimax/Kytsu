@@ -207,9 +207,13 @@ void RenderContext::PrepareBda() {
 		Log::WriteToConsoleAndLog("GPU: using buffer device address (BDA) shader memory access.\n");
 		return true;
 	}();
+	m_fault_process_pending = true;
+	// Most draws find nothing queued: skip the mapped-ranges lock for them.
+	if (!m_buffer_cache.HasPendingBdaSync()) {
+		return;
+	}
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	m_buffer_cache.SynchronizeBda(m_mapped_ranges);
-	m_fault_process_pending = true;
 }
 
 void RenderContext::RunGarbageCollector() {
