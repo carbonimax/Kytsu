@@ -364,6 +364,7 @@ void ImageHeap::Release(uint32_t entry) {
 	const auto index = entry & ElementMask;
 	if (index == 0u || --m_elements[index].refs != 0u) return;
 	auto& element = m_elements[index];
+	if (element.image) m_by_serial.Remove(element.serial, index);
 	Mark(index, State::Stale);
 	auto& textures = m_context.GetTextureCache();
 	if (auto* image = textures.m_slot_images.try_get(element.image);
@@ -396,19 +397,29 @@ void ImageHeap::Mark(uint32_t index, State state) {
 	}
 }
 
-// Calls fn with each selected element of an image in m_changes, sorted by serial; true if any.
+// Calls fn with each selected element of an image in m_changes, sorted by serial, in ascending
+// element order; true if any.
 template <typename Fn>
 bool ImageHeap::ForEachChanged(Fn&& fn) {
-	bool found = false;
-	for (uint32_t index = 1; !m_changes.empty() && index < m_elements.size(); ++index) {
-		const auto& element = m_elements[index];
-		if (element.refs != 0u && element.image &&
-		    std::ranges::binary_search(m_changes, element.serial, {}, &Image::HeapChange::serial)) {
-			fn(index);
-			found = true;
+	if (!ImageHeapPolicy::SerialIndexEnabled()) {
+		bool found = false;
+		for (uint32_t index = 1; !m_changes.empty() && index < m_elements.size(); ++index) {
+			const auto& element = m_elements[index];
+			if (element.refs != 0u && element.image &&
+			    std::ranges::binary_search(m_changes, element.serial, {},
+			                               &Image::HeapChange::serial)) {
+				fn(index);
+				found = true;
+			}
 		}
+		return found;
 	}
-	return found;
+	const auto& changed = m_by_serial.Collect(m_changes, [&](uint32_t index, uint64_t serial) {
+		const auto& element = m_elements[index];
+		return element.refs != 0u && element.image && element.serial == serial;
+	});
+	for (const auto index: changed) fn(index);
+	return !changed.empty();
 }
 
 // Moves the slots of every view off marked elements; pending draws keep reading those.
@@ -561,8 +572,14 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		stale = true;
 		return true;
 	};
-	// Discovery applies the color metadata clears written since the last draw.
-	std::erase_if(m_dcc, retry);
+	// Discovery applies the color metadata clears written since the last draw. With KYTY_DCC_GATE,
+	// a pass after which no watched metadata changed and no image was created finds nothing new.
+	auto& buffers = m_context.GetBufferCache();
+	if (m_dcc_gate.ShouldRetry(ImageHeapPolicy::DccGateEnabled(), stale,
+	                           {buffers.WatchedColorMetadataGeneration(),
+	                            Image::serials.load(std::memory_order_relaxed)})) {
+		std::erase_if(m_dcc, retry);
+	}
 	// Held elements retry once an image is created, such as a render target of their extent.
 	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
 	    m_held_serial != serial) {
@@ -580,9 +597,16 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			image.heap_refs.fetch_add(1u, std::memory_order_relaxed);
 			element.image      = binding.image_id;
 			element.serial     = image.serial;
+			m_by_serial.Add(image.serial, index);
 			binding.layout     = image.ReadLayout();
 			binding.image_view = textures.FindTexture(binding.image_id, binding.desc);
-			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) m_dcc.push_back(index);
+			if (binding.desc.info.metadata.kind == ImageMetadataKind::Dcc) {
+				m_dcc.push_back(index);
+				if (ImageHeapPolicy::DccGateEnabled()) {
+					const auto& range = binding.desc.info.metadata.range;
+					buffers.WatchColorMetadata(range.address, range.size);
+				}
+			}
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (!binding.desc.info.data.Empty()) {
 			m_held.push_back(index);

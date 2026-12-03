@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/streamReusePolicy.h"
+#include "graphics/host_gpu/renderer/pipeline/imageHeapPolicy.h"
 
 #include <array>
 #include <atomic>
@@ -165,6 +166,12 @@ public:
 	// under an unchanged epoch still holds.
 	[[nodiscard]] uint64_t ColorMetadataEpoch() const {
 		return m_color_metadata_epoch.load(std::memory_order_relaxed);
+	}
+	// Color metadata an image heap applies clears from on each draw (KYTY_DCC_GATE). The
+	// generation moves when a GPU write, download or write-back touches one of these ranges.
+	void WatchColorMetadata(uint64_t vaddr, uint64_t size) { m_watched_metadata.Watch(vaddr, size); }
+	[[nodiscard]] uint64_t WatchedColorMetadataGeneration() const {
+		return m_watched_metadata.Generation();
 	}
 	// Advances whenever a buffer is registered or unregistered (GPU thread).
 	[[nodiscard]] uint64_t BufferSetEpoch() const noexcept { return m_buffer_set_epoch; }
@@ -392,6 +399,7 @@ private:
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	std::atomic<uint64_t>                             m_color_metadata_epoch {0};
+	ImageHeapPolicy::WatchedRanges                    m_watched_metadata;
 	// Leaf lock: taken under TextureCache::m_lock (WritePublishTick), never takes another lock.
 	std::mutex                                        m_pending_mutex;
 	std::vector<PendingPublish>                       m_pending_publishes;

@@ -664,6 +664,12 @@ add_executable(stream_reuse_policy_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(stream_reuse_policy_tests PRIVATE ${inc_headers})
 
+add_executable(image_heap_policy_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ImageHeapPolicyTests.cpp"
+)
+target_link_libraries(image_heap_policy_tests common)
+target_include_directories(image_heap_policy_tests PRIVATE ${inc_headers})
+
 add_executable(async_pipeline_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/AsyncPipelinePolicyTests.cpp"
 )
@@ -1080,6 +1086,7 @@ if(BUILD_TESTING)
 	add_test(NAME aliased_color_pass_policy COMMAND $<TARGET_FILE:aliased_color_pass_policy_tests>)
 	add_test(NAME dispatch_chain_policy COMMAND $<TARGET_FILE:dispatch_chain_policy_tests>)
 	add_test(NAME stream_reuse_policy COMMAND $<TARGET_FILE:stream_reuse_policy_tests>)
+	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
 	add_test(NAME async_pipeline_policy COMMAND $<TARGET_FILE:async_pipeline_policy_tests>)
 	add_test(NAME tess_pretranslate_policy COMMAND $<TARGET_FILE:tess_pretranslate_policy_tests>)
 	add_test(NAME staging_memory_policy COMMAND $<TARGET_FILE:staging_memory_policy_tests>)
@@ -1309,6 +1316,7 @@ if(BUILD_TESTING)
 		aliased_color_pass_policy_tests
 		dispatch_chain_policy_tests
 		stream_reuse_policy_tests
+		image_heap_policy_tests
 		async_pipeline_policy_tests
 		tess_pretranslate_policy_tests
 		staging_memory_policy_tests
