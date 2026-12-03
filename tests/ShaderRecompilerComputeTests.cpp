@@ -2362,6 +2362,8 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
 bool g_host_denorm_preserve_f32 = false;
 // Profile::native_f16_rte of every compiled case: the device gate, cleared by KYTY_F16_NATIVE=0.
 bool g_host_f16_native = false;
+// Profile::dpp_row_xor of every compiled case: the device gate, or KYTY_DPP_ROW_XOR.
+bool g_host_dpp_row_xor = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
 ShaderRecompiler::IR::ResourcePlan LoadedResourcePlan(const char *name,
@@ -2396,6 +2398,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   ShaderProfile profile = *test.profile;
   profile.denorm_preserve_f32 = g_host_denorm_preserve_f32;
   profile.native_f16_rte = g_host_f16_native;
+  profile.dpp_row_xor = g_host_dpp_row_xor;
   options.profile = &profile;
   options.dump_ir = true;
   options.emit_debug_info = true; // Checks find variables and functions by OpName.
@@ -2624,6 +2627,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   options.stage = ShaderType::Pixel;
   ShaderProfile profile = Maintenance8Profile;
   profile.native_f16_rte = g_host_f16_native;
+  profile.dpp_row_xor = g_host_dpp_row_xor;
   options.profile = &profile;
   options.dump_ir = false;
   options.input_info.pixel = &pixel_info;
@@ -28305,6 +28309,11 @@ private:
       g_host_denorm_preserve_f32 =
           float_controls.shaderDenormPreserveFloat32 == VK_TRUE &&
           float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
+      // The production gate of the in-row DPP reads (vulkanWindow.cpp).
+      const char *dpp_row_xor = std::getenv("KYTY_DPP_ROW_XOR");
+      g_host_dpp_row_xor = dpp_row_xor != nullptr && dpp_row_xor[0] != '\0'
+                               ? dpp_row_xor[0] != '0'
+                               : properties.properties.vendorID == 0x1002u;
       // The production gate of the native f16 conversion (vulkanWindow.cpp), less shaderFloat16.
       const char *f16_native = std::getenv("KYTY_F16_NATIVE");
       f16_native_controls =
@@ -36571,6 +36580,43 @@ TestCase VectorDppMirrorAndRotate(u32 wave_size) {
   return test;
 }
 
+// Every row_shl and row_shr amount, BOUND_CTRL set so a vacated lane reads 0. A partial wave launches
+// 40 lanes: a source lane that did not launch is inactive and reads 0 too.
+TestCase VectorDppRowShiftsAllAmounts(u32 wave_size, bool partial) {
+  using O = ShaderOpcode;
+  const u32 threads = partial ? 40u : wave_size;
+  TestCase test;
+  const char *names[2][2] = {
+      {"VectorDppRowShiftsAllAmountsWave32", "VectorDppRowShiftsAllAmountsWave64"},
+      {"VectorDppRowShiftsPartialWave32", "VectorDppRowShiftsPartialWave64"}};
+  test.name = names[partial][wave_size == 64];
+  auto &code = test.code;
+  AppendVMovU32(&code, 1, 100);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(0), 1));
+  for (u32 control = 0x101u; control <= 0x11fu; ++control) {
+    if (control == 0x110u) continue;
+    code.push_back(EncodeVop1(0x01, 2, 250));
+    code.push_back(EncodeVop1Dpp(1, control) | 1u << 19);
+    AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, u32(test.expected.size()));
+    const u32 amount = control & 15u;
+    for (u32 lane = 0; lane < threads; ++lane) {
+      const u32 row_lane = lane & 15u;
+      const bool left = control < 0x110u;
+      const bool inside =
+          left ? row_lane + amount < 16u && lane + amount < threads : row_lane >= amount;
+      test.expected.push_back(inside ? 100 + (left ? lane + amount : lane - amount) : 0u);
+    }
+  }
+  AppendEnd(&code);
+  test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.wave_size = wave_size;
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
 TestCase VectorDppBankMaskPreservesDestination() {
   using O = ShaderOpcode;
 
@@ -36650,6 +36696,62 @@ TestCase VectorDppInactiveSource(bool row_shift, bool bound_ctrl, u32 wave_size)
   test.compute_info.threads_num[0] = wave_size;
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
+// Fetch-inactive reads EXEC-disabled lanes; a lane a row shift vacates still follows BOUND_CTRL.
+TestCase VectorDppFetchInactive(u32 wave_size, bool bound_ctrl) {
+  using O = ShaderOpcode;
+  constexpr u32 sentinel = 0xaaaaaaaau;
+  const u32 masks[] = {0x5f5ff5f5u, 0xf5f55f5fu};
+  TestCase test;
+  const char *names[2][2] = {
+      {"VectorDppFetchInactiveWave32", "VectorDppFetchInactiveWave64"},
+      {"VectorDppFetchInactiveBoundCtrlWave32", "VectorDppFetchInactiveBoundCtrlWave64"}};
+  test.name = names[bound_ctrl][wave_size == 64];
+  auto &code = test.code;
+  AppendVMovU32(&code, 1, 100);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(0), 1)); // v1 = 100 + lane.
+  code.push_back(EncodeSop1(0x04, 10, 126));
+  // row_shl, row_shr, row_ror, row_mirror, row_half_mirror, row_share and row_xmask.
+  for (const u32 control : {0x101u, 0x104u, 0x10fu, 0x111u, 0x114u, 0x11fu, 0x121u, 0x128u, 0x12fu,
+                            0x140u, 0x141u, 0x150u, 0x153u, 0x15fu, 0x161u, 0x164u, 0x16fu}) {
+    AppendVMovLiteral(&code, 2, sentinel);
+    AppendSMovLiteral(&code, 126, masks[0]);
+    if (wave_size == 64) AppendSMovLiteral(&code, 127, masks[1]);
+    code.push_back(EncodeVop1(0x01, 2, 250));
+    code.push_back(EncodeVop1Dpp(1, control) | 1u << 18 | (bound_ctrl ? 1u << 19 : 0u));
+    code.push_back(EncodeSop1(0x04, 126, 10));
+    AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, u32(test.expected.size()));
+    const u32 k = control & 15u;
+    const u32 family = control >> 4;
+    for (u32 lane = 0; lane < wave_size; ++lane) {
+      const u32 i = lane & 15u;
+      const bool vacated = family == 0x10u ? i + k >= 16u : family == 0x11u && i < k;
+      const u32 source = family == 0x10u    ? i + k
+                         : family == 0x11u  ? i - k
+                         : family == 0x12u  ? (i - k) & 15u
+                         : control == 0x140u ? 15u - i
+                         : control == 0x141u ? i ^ 7u
+                         : family == 0x15u  ? k
+                                            : i ^ k;
+      const bool active = (masks[lane / 32u] >> (lane % 32u)) & 1u;
+      test.expected.push_back(!active      ? sentinel
+                              : !vacated   ? 100u + (lane & ~15u) + source
+                              : bound_ctrl ? 0u
+                                           : sentinel);
+    }
+  }
+  AppendEnd(&code);
+  test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::S_MOV_B32, O::S_MOV_B64,
+                  O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  // The source may be a helper lane, so fetch-inactive stays a shuffle by lane.
+  test.forbidden_spirv = {"OpGroupNonUniformShuffleXor"};
+  test.compute_info.wave_size = wave_size;
+  test.compute_info.threads_num[0] = wave_size;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
   test.compute_info.thread_ids_num = 1;
   test.has_compute_info = true;
   return test;
@@ -54840,6 +54942,31 @@ GraphicsCase GraphicsSparseWaveReduction(const WaveReduction &op) {
   return test;
 }
 
+// Partly filled pixel waves: every lane holds 0.25 and takes the minimum with in-row reads under full
+// EXEC. A lane that did not launch, or that a shift vacates, must not contribute.
+GraphicsCase GraphicsSparseDppRowReads() {
+  GraphicsCase test;
+  test.name = "GraphicsSparseDppRowReads";
+  auto &code = test.fragment_code;
+  code = {EncodeVintrp(0x02, 13, 0, 0, 2), EncodeSop1(0x04, 24, 126), EncodeSop1(0x28, 106, 126)};
+  AppendSMovLiteral(&code, 26, UINT32_MAX);
+  AppendVop3(&code, 0x101, 13, 26, Vgpr(13), 24); // Lanes outside EXEC hold the identity.
+  for (const u32 control : {0x101u, 0x108u, 0x111u, 0x112u, 0x114u, 0x118u, 0x121u, 0x12fu, 0x140u,
+                            0x141u, 0x150u, 0x15fu, 0x164u}) {
+    code.push_back(EncodeVop2(0x13, 13, 250, 13));
+    code.push_back(EncodeVop2Dpp(13, control));
+  }
+  code.insert(code.end(), {EncodeSop1(0x04, 126, 106), EncodeExp0(0x00, 0xf),
+                           EncodeExp1(13, 13, 13, 13)});
+  AppendEnd(&code);
+  test.width = 5;
+  test.height = 3;
+  test.pixel_interpolator_settings = {0x00000400u};
+  test.expected_pixel.assign(5 * 3 * 4, 0x3e800000u);
+  test.opcodes = {ShaderOpcode::V_MIN_U32};
+  return test;
+}
+
 TestCase ComputeWave64Reduction(const WaveReduction &op, bool masked = false) {
   using O = ShaderOpcode;
   TestCase test;
@@ -56214,6 +56341,12 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(VectorDppRowShare(64));
   cases.push_back(VectorDppMirrorAndRotate(32));
   cases.push_back(VectorDppMirrorAndRotate(64));
+  for (const u32 wave_size : {32u, 64u}) {
+    for (const bool partial : {false, true})
+      cases.push_back(VectorDppRowShiftsAllAmounts(wave_size, partial));
+    for (const bool bound_ctrl : {false, true})
+      cases.push_back(VectorDppFetchInactive(wave_size, bound_ctrl));
+  }
   cases.push_back(VectorReadFirstLaneExecMasks(32));
   cases.push_back(VectorReadFirstLaneExecMasks(64));
   for (const auto &op : kWaveReductions) cases.push_back(ComputeWave64Reduction(op));
@@ -64420,6 +64553,36 @@ int main(int argc, char **argv) {
     for (bool array : {false, true}) RunCase(&vulkan, Vop1MoveRelWideWindow(array));
     RunCase(&vulkan, Vop1MoveRelWindowDescriptor());
     for (bool restore : {false, true}) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(restore));
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--dpp-row-only") == 0) {
+    // In-row DPP reads, built from fixed-mask shuffle-xors or from a shuffle by lane. Two emulated
+    // halves (wave64 on 32 lanes) always shuffle by lane.
+    VulkanHarness vulkan;
+    const auto run = [&](TestCase test) {
+      const bool row_xor =
+          g_host_dpp_row_xor && test.compute_info.wave_size <= vulkan.SubgroupSize();
+      (row_xor ? test.required_spirv : test.forbidden_spirv).push_back("OpGroupNonUniformShuffleXor");
+      RunCase(&vulkan, test);
+    };
+    for (const u32 wave_size : {32u, 64u}) {
+      for (const bool partial : {false, true}) run(VectorDppRowShiftsAllAmounts(wave_size, partial));
+      run(VectorDppRowShare(wave_size));
+      run(VectorDppMirrorAndRotate(wave_size));
+      for (const bool bound_ctrl : {false, true}) {
+        run(VectorDppInactiveSource(true, bound_ctrl, wave_size));
+        RunCase(&vulkan, VectorDppFetchInactive(wave_size, bound_ctrl));
+      }
+    }
+    run(VectorDppRowXmask());
+    const auto sparse = GraphicsSparseDppRowReads();
+    const auto pixel = CompileFragmentCase(sparse);
+    bool pixel_xor = false;
+    for (size_t offset = 5; offset < pixel.spirv.size(); offset += pixel.spirv[offset] >> 16u)
+      pixel_xor |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformShuffleXor;
+    Require(sparse.name, "SPIR-V emission", pixel_xor == g_host_dpp_row_xor,
+            "the in-row reads did not follow the switch");
+    RunGraphicsCase(&vulkan, sparse);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-select-forward-only") == 0) {

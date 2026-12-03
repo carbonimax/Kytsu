@@ -59,6 +59,10 @@ struct Profile {
 	// OpFConvert to f16 under RoundingModeRTE 16 gives the bits of EmitF32BitsToF16RteBits
 	// (v_cvt_f16_f32): AMD with shaderFloat16 and the 16/64-bit float controls it needs.
 	bool native_f16_rte = false;
+	// A DPP operand that reads within its row of 16 lanes is built from fixed-mask shuffle-xors (DPP
+	// row_xmask on AMD) instead of a shuffle by a computed lane, which the AMD driver lowers to a
+	// readlane loop over the distinct lanes in a wave64.
+	bool dpp_row_xor = false;
 };
 
 // Descriptor range of a storage binding of `range` bytes whose shader leaves loads and plain stores

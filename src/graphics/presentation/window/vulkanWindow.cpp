@@ -769,6 +769,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		features12.shaderFloat16 = VK_TRUE;
 	}
 	LOGF("Vulkan f16 conversion: %s\n", graphics.f16_rte_native ? "native" : "software");
+	// Profile::dpp_row_xor: on for AMD; KYTY_DPP_ROW_XOR=0 turns it off, any other value on.
+	const char* dpp_row_xor = std::getenv("KYTY_DPP_ROW_XOR");
+	graphics.dpp_row_xor    = dpp_row_xor != nullptr && dpp_row_xor[0] != '\0'
+	                              ? dpp_row_xor[0] != '0'
+	                              : properties2.properties.vendorID == 0x1002u;
+	LOGF("Vulkan in-row DPP reads: %s\n", graphics.dpp_row_xor ? "shuffle-xor" : "shuffle by lane");
 	graphics.subgroup_size                 = properties11.subgroupSize;
 	graphics.vertex_subgroups_supported    = static_cast<bool>(properties11.subgroupSupportedStages & vk::ShaderStageFlagBits::eVertex);
 	graphics.min_subgroup_size             = subgroup_size_control.minSubgroupSize;
