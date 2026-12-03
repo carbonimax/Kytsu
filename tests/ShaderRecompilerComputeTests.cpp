@@ -43675,6 +43675,8 @@ std::vector<TestCase> BufferLoadFormatD16XCases() {
   constexpr LoadCase inputs[] = {
       {"BufferLoadFormatD16XFloat16", F::k16Float, 0x7e63c000u, 0xabcdc000u},
       {"BufferLoadFormatD16XFloat32", F::k32Float, 0x3f000000u, 0xabcd3800u},
+      // 1024/2047, just above the 0x3800/0x3801 midpoint: nearest even, not toward zero.
+      {"BufferLoadFormatD16XFloat32RoundsToNearest", F::k32Float, 0x3f001002u, 0xabcd3801u},
       {"BufferLoadFormatD16XUint32", F::k32UInt, 0x1234fffeu, 0xabcdffffu},
       {"BufferLoadFormatD16XUintAtMax", F::k32UInt, 0x0000ffffu, 0xabcdffffu},
       {"BufferLoadFormatD16XUintMax32", F::k32UInt, 0xffffffffu, 0xabcdffffu},
@@ -48479,8 +48481,8 @@ template <bool d16, bool sparse> TestCase ImageLoadPackedUnorm() {
                       : std::vector<u32>{0x3f800000u, green, 0u, 0u};
   test.expected.resize(words);
   test.required_spirv = {"OpImageFetch %v4uint", "OpBitFieldUExtract", "OpConvertUToF"};
-  if constexpr (d16) test.required_spirv.emplace_back("PackHalf2x16");
   test.forbidden_spirv = {"OpTypeSampler", "OpImageGather"};
+  if constexpr (d16) test.forbidden_spirv.emplace_back(" PackHalf2x16 ");
   return test;
 }
 
@@ -49362,7 +49364,7 @@ TestCase ImageD16GatherPacksHalfPairs() {
                   O::S_ENDPGM};
   test.sampled_image_rgba = image;
   test.decoded_counts = {{"d16=1", 1}};
-  test.required_spirv = {"OpImageGather", "PackHalf2x16"};
+  test.required_spirv = {"OpImageGather"};
   return test;
 }
 
