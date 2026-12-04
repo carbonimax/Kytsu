@@ -1027,7 +1027,8 @@ struct PipelineCache::ProgramCache {
 		           .ray_query       = graphics.ray_query_enabled,
 		           .early_and_late_fragment_tests = graphics.early_and_late_fragment_tests_enabled,
 		           .native_f16_rte = graphics.f16_rte_native,
-		           .dpp_row_xor    = graphics.dpp_row_xor} {
+		           .dpp_row_xor    = graphics.dpp_row_xor,
+		           .exec_branches  = graphics.exec_branches} {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 	}
 	~ProgramCache() {

@@ -2364,6 +2364,8 @@ bool g_host_denorm_preserve_f32 = false;
 bool g_host_f16_native = false;
 // Profile::dpp_row_xor of every compiled case: the device gate, or KYTY_DPP_ROW_XOR.
 bool g_host_dpp_row_xor = false;
+// Profile::exec_branches of every compiled case: the device gate, or KYTY_EXEC_BRANCHES.
+bool g_host_exec_branches = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
 ShaderRecompiler::IR::ResourcePlan LoadedResourcePlan(const char *name,
@@ -2399,6 +2401,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   profile.denorm_preserve_f32 = g_host_denorm_preserve_f32;
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
+  profile.exec_branches = g_host_exec_branches;
   options.profile = &profile;
   options.dump_ir = true;
   options.emit_debug_info = true; // Checks find variables and functions by OpName.
@@ -2628,6 +2631,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   ShaderProfile profile = Maintenance8Profile;
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
+  profile.exec_branches = g_host_exec_branches;
   options.profile = &profile;
   options.dump_ir = false;
   options.input_info.pixel = &pixel_info;
@@ -28314,6 +28318,11 @@ private:
       g_host_dpp_row_xor = dpp_row_xor != nullptr && dpp_row_xor[0] != '\0'
                                ? dpp_row_xor[0] != '0'
                                : properties.properties.vendorID == 0x1002u;
+      // The production gate of the per-lane EXEC branches (vulkanWindow.cpp).
+      const char *exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
+      g_host_exec_branches = exec_branches != nullptr && exec_branches[0] != '\0'
+                                 ? exec_branches[0] != '0'
+                                 : properties.properties.vendorID == 0x1002u;
       // The production gate of the native f16 conversion (vulkanWindow.cpp), less shaderFloat16.
       const char *f16_native = std::getenv("KYTY_F16_NATIVE");
       f16_native_controls =
@@ -38964,6 +38973,250 @@ TestCase VectorExecRegionForwardsSelects() {
                   O::V_XOR_B32, O::V_MUL_U32_U24, O::S_MOV_B64, O::V_LSHLREV_B32,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   return test;
+}
+
+// Regions skipped by S_CBRANCH_EXECZ: with Profile::exec_branches the exact ones become per-lane
+// branches and lose their EXEC selects; the others keep them. Wave32, so that no host runs two
+// guest lanes per invocation (the pass then stays off). Results are the same in both modes.
+std::vector<TestCase> ExecBranchCases() {
+  using O = ShaderOpcode;
+  const bool branches = g_host_exec_branches;
+  // s_cbranch_execz over the code appended until EndSkip.
+  const auto begin_skip = [](std::vector<u32> *code) {
+    code->push_back(EncodeSopp(0x08, 0));
+    return code->size();
+  };
+  const auto end_skip = [](std::vector<u32> *code, size_t after) {
+    (*code)[after - 1] = EncodeSopp(0x08, static_cast<u32>(code->size() - after));
+  };
+  const auto prologue = [](std::vector<u32> *code) {
+    code->push_back(EncodeVop1(0x01, 20, Vgpr(0)));     // v20 = lane
+    AppendVMovU32(code, 3, 100);
+    code->push_back(EncodeVop2(0x25, 1, Vgpr(20), 3));  // v1 = lane + 100
+    AppendVMovU32(code, 2, 1000);
+  };
+  const auto finish = [](TestCase *test, u32 outputs) {
+    test->initial.assign(outputs * 32, 0x11111111u);
+    test->compute_info.wave_size = 32;
+    test->compute_info.threads_num[0] = 32;
+    test->compute_info.threads_num[1] = test->compute_info.threads_num[2] = 1;
+    test->compute_info.thread_ids_num = 1;
+    test->has_compute_info = true;
+  };
+  std::vector<TestCase> cases;
+  {
+    // Dependent writes under lane < 3, then a ballot after the merge.
+    TestCase test;
+    test.name = "ExecBranchRegion";
+    auto &code = test.code;
+    prologue(&code);
+    code.push_back(EncodeVopc(0xc4, InlineU32(3), 20));  // vcc = 3 > lane
+    code.push_back(EncodeSop1(0x3c, 8, 106));            // s_and_saveexec_b32 s8, vcc_lo
+    const auto skip = begin_skip(&code);
+    code.push_back(EncodeVop2(0x25, 1, Vgpr(1), 1));     // v1 = v1 + v1
+    code.push_back(EncodeVop2(0x1d, 2, Vgpr(1), 2));     // v2 = v1 ^ v2
+    code.push_back(EncodeVop2(0x25, 1, InlineU32(7), 2));
+    code.push_back(EncodeVop2(0x0b, 2, Vgpr(1), 1));     // v2 = u24(v1) * u24(v1)
+    end_skip(&code, skip);
+    code.push_back(EncodeSop1(0x03, 126, 8));            // s_mov_b32 exec_lo, s8
+    code.push_back(EncodeVopc(0xc4, InlineU32(5), 20));  // every lane votes again
+    AppendStoreVgprAtLaneDwordOffset(&code, 1, 20, 0);
+    AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 32);
+    AppendStoreSgprAtLaneDwordOffset(&code, 106, 20, 64);
+    AppendEnd(&code);
+    finish(&test, 3);
+    test.expected = test.initial;
+    for (u32 lane = 0; lane < 32; ++lane) {
+      u32 v1 = lane + 100, v2 = 1000;
+      if (lane < 3) {
+        v1 += v1;
+        v2 ^= v1;
+        v1 = v2 + 7;
+        v2 = (v1 & 0xffffffu) * (v1 & 0xffffffu);
+      }
+      test.expected[lane] = v1;
+      test.expected[32 + lane] = v2;
+      test.expected[64 + lane] = 0x1fu;
+    }
+    if (branches) test.ir_counts = {{" = SelectU32 ", 0}};
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B32,
+                    O::S_CBRANCH_EXECZ, O::V_XOR_B32, O::V_MUL_U32_U24, O::S_MOV_B32,
+                    O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  {
+    // lane < 10 encloses lane < 3; the outer region writes after the inner one.
+    TestCase test;
+    test.name = "ExecBranchNested";
+    auto &code = test.code;
+    prologue(&code);
+    AppendVMovU32(&code, 4, 10);
+    code.push_back(EncodeVopc(0xc4, Vgpr(4), 20));       // vcc = 10 > lane
+    code.push_back(EncodeSop1(0x3c, 8, 106));
+    const auto outer = begin_skip(&code);
+    code.push_back(EncodeVopc(0xc4, InlineU32(3), 20));
+    code.push_back(EncodeSop1(0x3c, 10, 106));           // s_and_saveexec_b32 s10, vcc_lo
+    const auto inner = begin_skip(&code);
+    code.push_back(EncodeVop2(0x1d, 2, Vgpr(1), 2));     // v2 = v1 ^ v2
+    end_skip(&code, inner);
+    code.push_back(EncodeSop1(0x03, 126, 10));
+    code.push_back(EncodeVop2(0x25, 1, Vgpr(1), 1));     // v1 = v1 + v1
+    end_skip(&code, outer);
+    code.push_back(EncodeSop1(0x03, 126, 8));
+    AppendStoreVgprAtLaneDwordOffset(&code, 1, 20, 0);
+    AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 32);
+    AppendEnd(&code);
+    finish(&test, 2);
+    test.expected = test.initial;
+    for (u32 lane = 0; lane < 32; ++lane) {
+      test.expected[lane] = lane < 10 ? 2 * (lane + 100) : lane + 100;
+      test.expected[32 + lane] = lane < 3 ? (lane + 100) ^ 1000u : 1000u;
+    }
+    if (branches) test.ir_counts = {{" = SelectU32 ", 0}};
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B32,
+                    O::S_CBRANCH_EXECZ, O::V_XOR_B32, O::S_MOV_B32, O::V_LSHLREV_B32,
+                    O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  {
+    // No lane is active: the region and its store are skipped.
+    TestCase test;
+    test.name = "ExecBranchEmptyMask";
+    auto &code = test.code;
+    prologue(&code);
+    code.push_back(EncodeVopc(0xc1, InlineU32(40), 20)); // vcc = 40 < lane: none
+    code.push_back(EncodeSop1(0x3c, 8, 106));
+    const auto skip = begin_skip(&code);
+    AppendVMovU32(&code, 1, 7);
+    AppendStoreVgprAtLaneDwordOffset(&code, 1, 20, 0);
+    end_skip(&code, skip);
+    code.push_back(EncodeSop1(0x03, 126, 8));
+    AppendStoreVgprAtLaneDwordOffset(&code, 1, 20, 32);
+    AppendEnd(&code);
+    finish(&test, 2);
+    test.expected = test.initial;
+    for (u32 lane = 0; lane < 32; ++lane) test.expected[32 + lane] = lane + 100;
+    if (branches) test.ir_counts = {{" = SelectU32 ", 0}};
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_LT_U32, O::S_AND_SAVEEXEC_B32,
+                    O::S_CBRANCH_EXECZ, O::S_MOV_B32, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD,
+                    O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  // The regions below are not exact as branches and must keep their selects in both modes.
+  {
+    // V_READFIRSTLANE_B32 reads the first active lane: a lane the branch would not run.
+    TestCase test;
+    test.name = "ExecBranchCrossLaneKeepsSelects";
+    auto &code = test.code;
+    prologue(&code);
+    code.push_back(EncodeVopc(0xc4, InlineU32(3), 20));
+    code.push_back(EncodeSop1(0x3c, 8, 106));
+    const auto skip = begin_skip(&code);
+    code.push_back(EncodeVop1(0x02, 20 + 1, Vgpr(1)));   // s21 = readfirstlane(v1)
+    code.push_back(EncodeVop2(0x25, 2, 21, 2));          // v2 = s21 + v2
+    end_skip(&code, skip);
+    code.push_back(EncodeSop1(0x03, 126, 8));
+    AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 0);
+    AppendEnd(&code);
+    finish(&test, 1);
+    test.expected = test.initial;
+    for (u32 lane = 0; lane < 32; ++lane) test.expected[lane] = lane < 3 ? 1100u : 1000u;
+    test.ir_counts = {{" = ReadFirstLane ", 1}, {" = SelectU32 ", 1}};
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B32,
+                    O::S_CBRANCH_EXECZ, O::V_READFIRSTLANE_B32, O::S_MOV_B32, O::V_LSHLREV_B32,
+                    O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  {
+    // SCC set inside the region is read after it: every lane of the wave sees it.
+    TestCase test;
+    test.name = "ExecBranchSccLeavesRegion";
+    auto &code = test.code;
+    prologue(&code);
+    code.push_back(EncodeVopc(0xc4, InlineU32(3), 20));
+    code.push_back(EncodeSop1(0x3c, 8, 106));            // SCC = 1
+    const auto skip = begin_skip(&code);
+    code.push_back(EncodeVop2(0x1d, 2, Vgpr(1), 2));
+    code.push_back(EncodeSopc(0x06, InlineU32(0), InlineU32(1))); // SCC = 0
+    end_skip(&code, skip);
+    code.push_back(EncodeSop1(0x03, 126, 8));
+    code.push_back(EncodeSop2(0x0a, 21, InlineU32(7), InlineU32(9))); // s21 = SCC ? 7 : 9
+    AppendStoreSgprAtLaneDwordOffset(&code, 21, 20, 0);
+    AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 32);
+    AppendEnd(&code);
+    finish(&test, 2);
+    test.expected = test.initial;
+    for (u32 lane = 0; lane < 32; ++lane) {
+      test.expected[lane] = 9;
+      test.expected[32 + lane] = lane < 3 ? (lane + 100) ^ 1000u : 1000u;
+    }
+    test.ir_counts = {{" = SelectU32 ", 2}};
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B32,
+                    O::S_CBRANCH_EXECZ, O::V_XOR_B32, O::S_CMP_EQ_U32, O::S_MOV_B32,
+                    O::S_CSELECT_B32, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  {
+    // A compare inside the region clears the VCC bits of the inactive lanes.
+    TestCase test;
+    test.name = "ExecBranchVccLeavesRegion";
+    auto &code = test.code;
+    prologue(&code);
+    code.push_back(EncodeVop2(0x1b, 21, InlineU32(1), Vgpr(20))); // v21 = lane & 1
+    code.push_back(EncodeVopc(0xc2, InlineU32(1), 21));           // vcc = odd lanes
+    AppendVop3(&code, 0xc4, 10, InlineU32(3), Vgpr(20));          // s10 = 3 > lane
+    code.push_back(EncodeSop1(0x3c, 8, 10));                      // s_and_saveexec_b32 s8, s10
+    const auto skip = begin_skip(&code);
+    code.push_back(EncodeVopc(0xc4, InlineU32(2), 20));           // vcc = 2 > lane
+    end_skip(&code, skip);
+    code.push_back(EncodeSop1(0x03, 126, 8));
+    AppendVMovU32(&code, 4, 1);
+    code.push_back(EncodeVop2(0x01, 3, InlineU32(0), 4));         // v3 = vcc ? 1 : 0
+    AppendStoreVgprAtLaneDwordOffset(&code, 3, 20, 0);
+    AppendEnd(&code);
+    finish(&test, 1);
+    test.expected = test.initial;
+    for (u32 lane = 0; lane < 32; ++lane) test.expected[lane] = lane < 2 ? 1u : 0u;
+    test.ir_counts = {{" = SelectU32 ", 1}};
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_AND_B32, O::V_CMP_EQ_U32,
+                    O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B32, O::S_CBRANCH_EXECZ, O::S_MOV_B32,
+                    O::V_CNDMASK_B32, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  {
+    // The region votes on a compare of a MOVREL register array element: the only lane that sets it
+    // (20) is one the branch would not run. Eight MOVRELs take the array (KYTY_MOVREL_ARRAY).
+    TestCase test;
+    test.name = "ExecBranchMoveRelVoteKeepsSelects";
+    auto &code = test.code;
+    prologue(&code);
+    code.push_back(EncodeVop1(0x01, 32, Vgpr(20)));               // v32 = lane
+    AppendVMovU32(&code, 47, 0);                                  // window v30-v47
+    code.push_back(EncodeSMovB32(124, InlineU32(2)));
+    for (int read = 0; read < 8; read++)
+      code.push_back(EncodeVop1(0x43, 5, Vgpr(30)));              // v5 = v[30 + 2]
+    code.push_back(EncodeVopc(0xc2, InlineU32(20), 5));           // vcc = lane 20
+    AppendVop3(&code, 0xc4, 10, InlineU32(3), Vgpr(20));          // s10 = 3 > lane
+    code.push_back(EncodeSop1(0x3c, 8, 10));                      // s_and_saveexec_b32 s8, s10
+    const auto skip = begin_skip(&code);
+    code.push_back(EncodeSopp(0x06, 1));                          // s_cbranch_vccz over the add
+    code.push_back(EncodeVop2(0x25, 2, InlineU32(7), 2));         // v2 = 7 + v2
+    end_skip(&code, skip);
+    code.push_back(EncodeSop1(0x03, 126, 8));
+    AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 0);
+    AppendEnd(&code);
+    finish(&test, 1);
+    test.expected = test.initial;
+    for (u32 lane = 0; lane < 32; ++lane) test.expected[lane] = lane < 3 ? 1007u : 1000u;
+    test.ir_counts = {{" = SelectU32 ", 1}};
+    const char *array = std::getenv("KYTY_MOVREL_ARRAY");
+    if (array == nullptr || std::strcmp(array, "0") != 0) test.required_spirv = {"vgpr_array"};
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::S_MOV_B32, O::V_MOVRELS_B32,
+                    O::V_CMP_EQ_U32, O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B32, O::S_CBRANCH_EXECZ,
+                    O::S_CBRANCH_VCCZ, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  return cases;
 }
 
 TestCase VectorF64WideningConversions() {
@@ -56411,6 +56664,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorRoundF64EdgesAndModifiers);
   AddCase(VectorFractF64CapturedChainRuntimeExec);
   AddCase(VectorExecRegionForwardsSelects);
+  for (auto &test : ExecBranchCases()) cases.push_back(std::move(test));
   AddCase(VectorF64ModesModifiersAndExec);
   AddCase(VectorF64WideningConversions);
   AddCase(VectorSinCosMaxFiniteSpecialCases);
@@ -64585,6 +64839,11 @@ int main(int argc, char **argv) {
     Require(sparse.name, "SPIR-V emission", pixel_xor == g_host_dpp_row_xor,
             "the in-row reads did not follow the switch");
     RunGraphicsCase(&vulkan, sparse);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--exec-branches-only") == 0) {
+    VulkanHarness vulkan;
+    for (const auto &test : ExecBranchCases()) RunCase(&vulkan, test);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-select-forward-only") == 0) {

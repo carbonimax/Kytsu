@@ -63,6 +63,10 @@ struct Profile {
 	// row_xmask on AMD) instead of a shuffle by a computed lane, which the AMD driver lowers to a
 	// readlane loop over the distinct lanes in a wave64.
 	bool dpp_row_xor = false;
+	// Guest regions skipped when EXEC is empty branch per lane (IR::BranchExecRegions). Votes after
+	// the region then need the lanes to reconverge at its merge block, which AMD does and the modules
+	// do not ask for (no maximal reconvergence).
+	bool exec_branches = false;
 };
 
 // Descriptor range of a storage binding of `range` bytes whose shader leaves loads and plain stores
