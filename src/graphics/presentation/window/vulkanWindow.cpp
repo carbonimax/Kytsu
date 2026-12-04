@@ -827,8 +827,9 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	graphics.r4g4b4a4_render_targets =
 	    (graphics.GetFormatProperties(vk::Format::eR4G4B4A4UnormPack16).optimalTilingFeatures &
 	     blended_target) == blended_target;
-	// The device clock ticks at timestampPeriod nanoseconds.
-	if (shader_clock_extension && shader_clock.shaderDeviceClock) {
+	// Prefer the device clock. For the subgroup fallback, use timestampPeriod as an estimate.
+	graphics.subgroup_clock = shader_clock_extension && !shader_clock.shaderDeviceClock && shader_clock.shaderSubgroupClock;
+	if (shader_clock_extension && (shader_clock.shaderDeviceClock || graphics.subgroup_clock)) {
 		graphics.device_clock_period_ps = static_cast<uint32_t>(
 		    std::lround(graphics.physical_device_properties.limits.timestampPeriod * 1000.0f));
 	}
