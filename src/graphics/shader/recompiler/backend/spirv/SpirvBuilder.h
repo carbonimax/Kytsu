@@ -86,8 +86,8 @@ public:
 	void        PatchDeferredPhi(DeferredPhi phi, size_t incoming, uint32_t value, uint32_t parent);
 
 	// True when a store, an atomic, a memory copy or a function call of the code emitted so far
-	// takes a pointer into one of `variables` (pointers derive only through access chains and
-	// copies: the module has no variable pointers).
+	// takes a pointer into one of `variables` or a pointer made from an address (pointers derive
+	// only through access chains and copies: the module has no variable pointers).
 	[[nodiscard]] bool MayWriteThrough(std::span<const uint32_t> variables) const;
 
 	[[nodiscard]] std::vector<uint32_t> Build() const;

@@ -207,6 +207,10 @@ bool Builder::MayWriteThrough(std::span<const uint32_t> variables) const {
 			case spv::OpCopyObject:
 				if (in(operand[2])) derived.insert(operand[1]);
 				break;
+			case spv::OpConvertUToPtr:
+				// An address may point into any guest buffer (indirect buffer atomics).
+				derived.insert(operand[1]);
+				break;
 			case spv::OpStore:
 			case spv::OpAtomicStore:
 			case spv::OpAtomicFlagClear:

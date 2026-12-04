@@ -48070,6 +48070,26 @@ TestCase NonWritableBufferCase(NonWritableCase kind) {
   return test;
 }
 
+// An atomic through a pointer made from an address (an indirect buffer atomic) may reach any guest
+// buffer: it keeps them writable; a load through it does not.
+void CheckNonWritableAddressWrite() {
+  ShaderRecompiler::Spirv::Builder b;
+  const auto u32_type = b.Type(spv::OpTypeInt, 32, 0);
+  const auto pointer_type =
+      b.Type(spv::OpTypePointer, spv::StorageClassPhysicalStorageBuffer, u32_type);
+  const std::array<u32, 1> buffers{b.AllocateId()};
+  const auto address = b.AllocateId(), pointer = b.AllocateId();
+  b.AddFunction(spv::OpConvertUToPtr, pointer_type, pointer, address);
+  b.AddFunction(spv::OpLoad, u32_type, b.AllocateId(), pointer);
+  Require("NonWritableAddressWrite", "load", !b.MayWriteThrough(buffers),
+          "a load through an address keeps the buffers writable");
+  b.AddFunction(spv::OpAtomicIAdd, u32_type, b.AllocateId(), pointer, b.AllocateId(),
+                b.AllocateId(), b.AllocateId());
+  Require("NonWritableAddressWrite", "atomic", b.MayWriteThrough(buffers),
+          "an atomic through an address leaves the buffers read-only");
+  std::printf("[compute] %-32s ok\n", "NonWritableAddressWrite");
+}
+
 TestCase ImageLoadVariants() {
   using O = ShaderOpcode;
 
@@ -64615,6 +64635,7 @@ int main(int argc, char **argv) {
     for (const auto kind :
          {NonWritableCase::ImageStore, NonWritableCase::BufferStore, NonWritableCase::GlcLoad})
       RunCase(&vulkan, NonWritableBufferCase(kind));
+    CheckNonWritableAddressWrite();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-row-only") == 0) {
