@@ -182,7 +182,7 @@ private:
 		    term.merge_block == nullptr) {
 			return false;
 		}
-		auto* condition = Def(header.condition);
+		auto* condition = Def(header.Condition());
 		bool  negate    = false;
 		if (condition != nullptr && condition->GetOpcode() == Op::LogicalNot) {
 			negate    = true;
