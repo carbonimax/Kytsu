@@ -94,6 +94,9 @@ public:
 	[[nodiscard]] bool     InvalidateCompletedWrite(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
+	// FindBuffer for a range shaders read through the BDA page table (faults, DMA bases): the
+	// buffer is kept by idle collection.
+	void                   FindBdaBuffer(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,

@@ -2746,6 +2746,15 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	return CreateBuffer(vaddr, size);
 }
 
+void BufferCache::FindBdaBuffer(uint64_t vaddr, uint64_t size) {
+	// shortcut: a buffer a bind created and only BDA reads afterwards can still be idle-collected
+	// once (one zero-read frame, one fault) before this marks it; track BDA reads on the GPU if a
+	// title shows it.
+	if (const auto id = FindBuffer(vaddr, size)) {
+		m_slot_buffers[id].bda_read = true;
+	}
+}
+
 BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {
 	static constexpr int      StreamLeapThreshold = 16;
 	static constexpr uint64_t StreamLeapSize      = CACHING_PAGESIZE * 128;
@@ -2987,6 +2996,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	for (auto it = overlap.first; it != overlap.last;) {
 		const auto old_id = (it++)->second;
 		buffer.leaped |= m_slot_buffers[old_id].leaped;
+		buffer.bda_read |= m_slot_buffers[old_id].bda_read;
 		JoinOverlap(id, old_id, !overlap.has_stream_leap);
 	}
 	Register(id);
@@ -3938,6 +3948,9 @@ void BufferCache::RunGarbageCollector() {
 	size_t                retire_count = 0;
 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
 		auto& buffer = m_slot_buffers[id];
+		if (!BufferCachePolicy::Collectable(pass, buffer.bda_read)) {
+			return false;
+		}
 		// The memory tracker cannot hold address 0.
 		if (buffer.CpuAddress() == 0) {
 			return false;

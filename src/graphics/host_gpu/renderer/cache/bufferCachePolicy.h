@@ -16,6 +16,7 @@ struct GcPass {
 	bool     run        = false;
 	bool     aggressive = false;
 	uint64_t age        = 0;
+	bool     idle       = false; // below the memory trigger
 	bool     operator==(const GcPass&) const = default;
 };
 
@@ -28,7 +29,13 @@ constexpr GcPass PlanGc(uint64_t used, uint64_t trigger, uint64_t critical, uint
 	if (!over_trigger && (idle_frames == 0 || tick <= idle_frames)) return {};
 	const bool aggressive = over_trigger && used >= critical;
 	const auto age = over_trigger ? std::min<uint64_t>(aggressive ? 80 : 160, tick) : idle_frames;
-	return {true, aggressive, age};
+	return {true, aggressive, age, !over_trigger};
+}
+
+// A buffer shaders reach through the BDA page table refreshes no LRU age: an idle pass would
+// clear its entry and the next shader lookup would read zero. Pressure passes still take it.
+constexpr bool Collectable(const GcPass& pass, bool bda_read) {
+	return !(pass.idle && bda_read);
 }
 
 // Ranges any thread queues and one consumer takes whole. Pending() reads a flag set under the lock

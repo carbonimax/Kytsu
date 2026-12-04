@@ -27,10 +27,16 @@ void TestPlanGc() {
 	Check(PlanGc(150, trigger, critical, 100, 0) == GcPass {true, false, 100}, "early frames: age capped by tick");
 	// Idle collection on: below the trigger, never aggressive, the idle age once that many frames ran.
 	Check(PlanGc(50, trigger, critical, 60, 60) == GcPass {}, "not before idle_frames ran");
-	Check(PlanGc(50, trigger, critical, 61, 60) == GcPass {true, false, 60}, "idle pass below trigger");
+	Check(PlanGc(50, trigger, critical, 61, 60) == GcPass {true, false, 60, true}, "idle pass below trigger");
 	Check(PlanGc(150, trigger, critical, 1000, 60) == GcPass {true, false, 160}, "over trigger keeps 160");
 	Check(PlanGc(250, trigger, critical, 1000, 60) == GcPass {true, true, 80}, "over critical keeps 80");
 	static_assert(PlanGc(50, trigger, critical, 61, 60).age == 60);
+	// Buffers read through the BDA page table: kept by idle passes, taken under pressure.
+	Check(!Collectable(PlanGc(50, trigger, critical, 61, 60), true), "idle pass keeps BDA-read buffer");
+	Check(Collectable(PlanGc(50, trigger, critical, 61, 60), false), "idle pass takes other buffers");
+	Check(Collectable(PlanGc(150, trigger, critical, 1000, 60), true), "pressure pass takes BDA-read buffer");
+	Check(Collectable(PlanGc(250, trigger, critical, 1000, 60), true), "critical pass takes BDA-read buffer");
+	Check(Collectable(PlanGc(150, trigger, critical, 1000, 0), true), "idle off: pressure unchanged");
 }
 
 void TestPendingRanges() {
