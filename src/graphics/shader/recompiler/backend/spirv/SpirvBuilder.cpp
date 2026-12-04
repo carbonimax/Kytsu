@@ -190,6 +190,64 @@ void Builder::PatchDeferredPhi(DeferredPhi phi, size_t incoming, uint32_t value,
 	m_unpatched_phi_incomings--;
 }
 
+bool Builder::MayWriteThrough(std::span<const uint32_t> variables) const {
+	std::set<uint32_t> derived(variables.begin(), variables.end());
+	derived.erase(0);
+	const auto in = [&](uint32_t id) { return derived.contains(id); };
+	for (size_t at = 0; at < m_functions.size();) {
+		const size_t count = m_functions[at] >> spv::WordCountShift;
+		const auto   op    = static_cast<spv::Op>(m_functions[at] & spv::OpCodeMask);
+		EXIT_IF(count == 0 || at + count > m_functions.size());
+		const uint32_t* operand = &m_functions[at + 1];
+		at += count;
+		switch (op) {
+			case spv::OpAccessChain:
+			case spv::OpInBoundsAccessChain:
+			case spv::OpPtrAccessChain:
+			case spv::OpCopyObject:
+				if (in(operand[2])) derived.insert(operand[1]);
+				break;
+			case spv::OpConvertUToPtr:
+				// An address may point into any guest buffer (indirect buffer atomics).
+				derived.insert(operand[1]);
+				break;
+			case spv::OpStore:
+			case spv::OpAtomicStore:
+			case spv::OpAtomicFlagClear:
+			case spv::OpCopyMemory:
+			case spv::OpCopyMemorySized:
+				if (in(operand[0])) return true;
+				break;
+			case spv::OpFunctionCall:
+				if (std::any_of(operand + 3, operand + count - 1, in)) return true;
+				break;
+			case spv::OpAtomicLoad:
+			case spv::OpAtomicExchange:
+			case spv::OpAtomicCompareExchange:
+			case spv::OpAtomicCompareExchangeWeak:
+			case spv::OpAtomicIIncrement:
+			case spv::OpAtomicIDecrement:
+			case spv::OpAtomicIAdd:
+			case spv::OpAtomicISub:
+			case spv::OpAtomicSMin:
+			case spv::OpAtomicUMin:
+			case spv::OpAtomicSMax:
+			case spv::OpAtomicUMax:
+			case spv::OpAtomicAnd:
+			case spv::OpAtomicOr:
+			case spv::OpAtomicXor:
+			case spv::OpAtomicFlagTestAndSet:
+			case spv::OpAtomicFMinEXT:
+			case spv::OpAtomicFMaxEXT:
+			case spv::OpAtomicFAddEXT:
+				if (in(operand[2])) return true;
+				break;
+			default: break;
+		}
+	}
+	return false;
+}
+
 std::vector<uint32_t> Builder::Build() const {
 	EXIT_IF(m_unpatched_phi_incomings != 0);
 

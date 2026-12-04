@@ -63,6 +63,10 @@ struct Profile {
 	// row_xmask on AMD) instead of a shuffle by a computed lane, which the AMD driver lowers to a
 	// readlane loop over the distinct lanes in a wave64.
 	bool dpp_row_xor = false;
+	// On unless KYTY_SPV_NONWRITABLE=0: the guest buffer arrays of a program that does not write them and
+	// has no GLC/DLC access are NonWritable, so the AMD driver loads uniform values (the guest's
+	// scalar loads) through the scalar cache instead of holding them in vector registers.
+	bool nonwritable_buffers = false;
 	// Guest regions skipped when EXEC is empty branch per lane (IR::BranchExecRegions). Votes after
 	// the region then need the lanes to reconverge at its merge block, which AMD does and the modules
 	// do not ask for (no maximal reconvergence).
