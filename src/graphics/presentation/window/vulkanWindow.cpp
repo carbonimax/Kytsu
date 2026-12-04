@@ -775,6 +775,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	                              ? dpp_row_xor[0] != '0'
 	                              : properties2.properties.vendorID == 0x1002u;
 	LOGF("Vulkan in-row DPP reads: %s\n", graphics.dpp_row_xor ? "shuffle-xor" : "shuffle by lane");
+	// Profile::exec_branches: on for AMD; KYTY_EXEC_BRANCHES=0 turns it off, any other value on.
+	const char* exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
+	graphics.exec_branches    = exec_branches != nullptr && exec_branches[0] != '\0'
+	                                ? exec_branches[0] != '0'
+	                                : properties2.properties.vendorID == 0x1002u;
+	LOGF("Vulkan EXEC regions: %s\n", graphics.exec_branches ? "per-lane branches" : "wave branches");
 	graphics.subgroup_size                 = properties11.subgroupSize;
 	graphics.vertex_subgroups_supported    = static_cast<bool>(properties11.subgroupSupportedStages & vk::ShaderStageFlagBits::eVertex);
 	graphics.min_subgroup_size             = subgroup_size_control.minSubgroupSize;

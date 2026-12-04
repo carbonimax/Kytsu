@@ -664,6 +664,12 @@ add_executable(stream_reuse_policy_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(stream_reuse_policy_tests PRIVATE ${inc_headers})
 
+add_executable(image_heap_policy_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ImageHeapPolicyTests.cpp"
+)
+target_link_libraries(image_heap_policy_tests common)
+target_include_directories(image_heap_policy_tests PRIVATE ${inc_headers})
+
 add_executable(async_pipeline_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/AsyncPipelinePolicyTests.cpp"
 )
@@ -1080,6 +1086,7 @@ if(BUILD_TESTING)
 	add_test(NAME aliased_color_pass_policy COMMAND $<TARGET_FILE:aliased_color_pass_policy_tests>)
 	add_test(NAME dispatch_chain_policy COMMAND $<TARGET_FILE:dispatch_chain_policy_tests>)
 	add_test(NAME stream_reuse_policy COMMAND $<TARGET_FILE:stream_reuse_policy_tests>)
+	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
 	add_test(NAME async_pipeline_policy COMMAND $<TARGET_FILE:async_pipeline_policy_tests>)
 	add_test(NAME tess_pretranslate_policy COMMAND $<TARGET_FILE:tess_pretranslate_policy_tests>)
 	add_test(NAME staging_memory_policy COMMAND $<TARGET_FILE:staging_memory_policy_tests>)
@@ -1129,6 +1136,8 @@ if(BUILD_TESTING)
 	add_test(NAME shader_recompiler_nonwritable_off COMMAND ${CMAKE_COMMAND} -E env KYTY_SPV_NONWRITABLE=0 $<TARGET_FILE:shader_recompiler_compute_tests> --nonwritable-only)
 	set_tests_properties(shader_recompiler_movrel_array PROPERTIES ENVIRONMENT KYTY_MOVREL_ARRAY=1)
 	add_test(NAME shader_recompiler_exec_select_forward COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --exec-select-forward-only)
+	add_test(NAME shader_recompiler_exec_branches COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_BRANCHES=1 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-branches-only)
+	add_test(NAME shader_recompiler_exec_branches_off COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_BRANCHES=0 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-branches-only)
 	add_test(NAME shader_recompiler_compare_select_fold COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compare-select-fold-only)
 	add_test(NAME shader_recompiler_mad_f32_spirv COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-f32-spirv-only)
 	add_test(NAME shader_recompiler_mad_f32_product COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-f32-product-only)
@@ -1311,6 +1320,7 @@ if(BUILD_TESTING)
 		aliased_color_pass_policy_tests
 		dispatch_chain_policy_tests
 		stream_reuse_policy_tests
+		image_heap_policy_tests
 		async_pipeline_policy_tests
 		tess_pretranslate_policy_tests
 		staging_memory_policy_tests

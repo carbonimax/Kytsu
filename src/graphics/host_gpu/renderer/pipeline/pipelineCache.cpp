@@ -1032,7 +1032,8 @@ struct PipelineCache::ProgramCache {
 			           // On unless KYTY_SPV_NONWRITABLE=0.
 			           const char* value = std::getenv("KYTY_SPV_NONWRITABLE");
 			           return value == nullptr || value[0] != '0';
-		           }()} {
+		           }(),
+		           .exec_branches  = graphics.exec_branches} {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 	}
 	~ProgramCache() {

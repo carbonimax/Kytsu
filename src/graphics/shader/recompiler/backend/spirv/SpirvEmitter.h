@@ -67,6 +67,10 @@ struct Profile {
 	// has no GLC/DLC access are NonWritable, so the AMD driver loads uniform values (the guest's
 	// scalar loads) through the scalar cache instead of holding them in vector registers.
 	bool nonwritable_buffers = false;
+	// Guest regions skipped when EXEC is empty branch per lane (IR::BranchExecRegions). Votes after
+	// the region then need the lanes to reconverge at its merge block, which AMD does and the modules
+	// do not ask for (no maximal reconvergence).
+	bool exec_branches = false;
 };
 
 // Descriptor range of a storage binding of `range` bytes whose shader leaves loads and plain stores
