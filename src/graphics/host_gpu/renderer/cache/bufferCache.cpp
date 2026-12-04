@@ -3844,6 +3844,9 @@ bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t
 }
 
 void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
+	if (ImageHeapPolicy::DccGateEnabled()) {
+		m_watched_metadata.Touch(vaddr, size);
+	}
 	for (auto& checked: m_checked_color_metadata) {
 		if (checked.Intersects(vaddr, size)) {
 			checked.Subtract(vaddr, size);
