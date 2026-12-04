@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -120,6 +121,12 @@ public:
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
 		CheckNotInUploadCallback();
+		// KYTY_RO_CLEAN_SKIP (default 1; 0 locks every region as before): read-only uploads skip
+		// the region lock where no page of the run is CPU-modified.
+		static const bool skip_clean = [] {
+			const char* value = std::getenv("KYTY_RO_CLEAN_SKIP");
+			return value == nullptr || value[0] != '0';
+		}();
 		const auto* previous_upload_owner = std::exchange(s_upload_owner, this);
 		{
 			// KYTY_PROTECT_COALESCE: read-only synchronizations may defer the re-protection
@@ -129,6 +136,9 @@ public:
 				capture.emplace();
 			}
 			Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+				if (!is_written && skip_clean && !manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
+					return;
+				}
 				manager->lock.lock();
 				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
 				if (!is_written) {
