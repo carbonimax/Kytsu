@@ -1275,6 +1275,11 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
 	add_test(NAME texture_cache_htile_clear
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
+	# Raw/BC alias write order, opt-in (read once): also runs the cache flow with the switch on.
+	add_test(NAME texture_cache_bc_alias_order
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --bc-alias-order-only)
+	set_tests_properties(texture_cache_bc_alias_order PROPERTIES
+		ENVIRONMENT KYTY_TEXCACHE_OVERLAP_INVALIDATE=1)
 	add_test(NAME buffer_cache_ranges
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
 

@@ -74,6 +74,20 @@ bool TcLockOrder() {
 	return enabled;
 }
 
+// KYTY_TEXCACHE_OVERLAP_INVALIDATE=1 (default 0): every GPU image write takes an order stamp, and a
+// raw/BC alias publishes the older of two GPU-written images first, so the newer bytes land last.
+bool OverlapWriteOrder() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_TEXCACHE_OVERLAP_INVALIDATE");
+		return value != nullptr && std::strtol(value, nullptr, 10) != 0;
+	}();
+	return enabled;
+}
+
+bool StampGpuWrites() {
+	return GpuCapture::StampWrites() || OverlapWriteOrder();
+}
+
 // KYTY_IMAGE_CHURN_OPT: 0 = off, 1 = on (default), 2 = on and verify against guest bytes.
 uint32_t ImageChurnOpt() {
 	static std::atomic<int64_t> mode_once {Common::OnceUnset};
@@ -735,7 +749,11 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	}
 	if (source.IsGpuModified()) {
 		DropGuestSiblings(destination);
-		destination.MarkGpuModified(GpuCapture::StampWrites());
+		destination.MarkGpuModified(StampGpuWrites());
+		if (OverlapWriteOrder()) {
+			// The copied bytes are as old as the source's write, not the copy.
+			destination.gpu_write_seq = source.gpu_write_seq;
+		}
 	}
 	destination.ClearBufferModified();
 }
@@ -784,8 +802,13 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	destination.CopyMip(source, mip, layer,
 	                    m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal));
 	if (source.IsGpuModified()) {
+		const auto older = destination.IsGpuModified() ? destination.gpu_write_seq : UINT64_MAX;
 		DropGuestSiblings(destination);
-		destination.MarkGpuModified(GpuCapture::StampWrites());
+		destination.MarkGpuModified(StampGpuWrites());
+		if (OverlapWriteOrder()) {
+			// The image now mixes two writes; it counts as old as the older one.
+			destination.gpu_write_seq = std::min(older, source.gpu_write_seq);
+		}
 	}
 }
 
@@ -949,11 +972,27 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
 	// guest bytes, including tail padding, before retiring the incompatible backing.
 	if (cached.SafeToDownload()) {
-		if (merged && merged->SafeToDownload() && !Publish(cache, *merged)) {
+		const bool merged_safe = merged != nullptr && merged->SafeToDownload();
+		// A cached image left inside a range the merged image wrote later holds stale bytes: those
+		// must not land over the newer ones (KYTY_TEXCACHE_OVERLAP_INVALIDATE).
+		const bool merged_last = merged_safe && OverlapWriteOrder() &&
+		                         merged->gpu_write_seq > cached.gpu_write_seq;
+		if (merged_last ? !cache.CanDownload(*merged)
+		                : merged_safe && !Publish(cache, *merged)) {
 			return;
 		}
 		if (!Publish(cache, cached)) {
 			return;
+		}
+		if (merged_last) {
+			(void)Publish(cache, *merged);
+			static std::atomic<uint64_t> reordered {0};
+			const auto n = reordered.fetch_add(1, std::memory_order_relaxed) + 1;
+			if ((n & (n - 1)) == 0) {
+				LOGF("TextureCache: KYTY_TEXCACHE_OVERLAP_INVALIDATE: %" PRIu64
+				     " newer images published after an older raw/BC alias\n",
+				     n);
+			}
 		}
 		if (merged) {
 			if (RefreshProf::Enabled()) [[unlikely]] {
@@ -2429,7 +2468,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 	DropGuestSiblings(image);
 	image.ClearBufferModified();
 	image.RefreshComplete();
-	image.MarkGpuModified(GpuCapture::StampWrites());
+	image.MarkGpuModified(StampGpuWrites());
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,

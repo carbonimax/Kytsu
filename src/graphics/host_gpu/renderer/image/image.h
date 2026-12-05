@@ -123,8 +123,9 @@ public:
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
-	// `stamp` (GpuCapture::StampWrites()): also record the order of this write among all images; off, the
-	// shared counter is never touched (the front and back CP threads would bounce its cache line).
+	// `stamp` (GpuCapture::StampWrites() or KYTY_TEXCACHE_OVERLAP_INVALIDATE): also record the order of
+	// this write among all images; off, the shared counter is never touched (the front and back CP
+	// threads would bounce its cache line).
 	void               MarkGpuModified(bool stamp) noexcept {
 		m_gpu_modified = true;
 		refresh_note.hash_valid      = false;
