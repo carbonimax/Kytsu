@@ -138,10 +138,6 @@ private:
 	// Values held outside the instructions (blocks, resource plan): instruction pointer <-> index.
 	template <typename Fn>
 	static void ForEachOuterValue(Program& program, Fn&& fn) {
-		for (auto& block: program.block_storage) {
-			fn(block->condition);
-			fn(block->indirect_target);
-		}
 		for (auto& source: program.descriptor_sources) {
 			for (auto& dword: source.dwords) {
 				fn(dword);
@@ -291,6 +287,7 @@ bool ProgramPacker::Pack(PackedProgram& out, Program& program) {
 	shell.value_storage.clear();
 	for (auto& block: shell.block_storage) {
 		block->Instructions().clear();
+		block->branch = nullptr;
 	}
 	stream.shrink_to_fit();
 	out.stream                   = std::move(stream);
@@ -336,6 +333,11 @@ Program ProgramPacker::Unpack(PackedProgram& packed) {
 		auto* owner = shell.block_storage[block].get();
 		for (uint64_t index = 0; index < counts[block]; index++) {
 			create(owner->Instructions(), owner);
+		}
+		// The block's branch instruction is recreated with the others.
+		for (auto& inst: owner->Instructions()) {
+			const auto opcode = inst.GetOpcode();
+			if (opcode == ValueOpcode::Reference || opcode == ValueOpcode::ReferenceU32) owner->branch = &inst;
 		}
 	}
 	for (uint64_t index = 0; index < counts.back(); index++) {
