@@ -612,6 +612,10 @@ struct ShaderInfo {
 	bool                            coherent_buffers              = false;
 	bool                            float64                       = false;
 	bool                            reads_queue_id                = false; // HW_ID2 QUEUE or ME.
+	// Guest scalar buffer loads (ReadConstBuffer on a bound buffer) that reach the emitter.
+	bool                            const_buffer_reads            = false;
+	// S_DCACHE_INV seen while translating: the program wants its scalar loads to see new writes.
+	bool                            scalar_cache_invalidate       = false;
 
 	bool operator==(const ShaderInfo& other) const = default;
 };

@@ -2366,6 +2366,8 @@ bool g_host_f16_native = false;
 bool g_host_dpp_row_xor = false;
 // Profile::exec_branches of every compiled case: the device gate, or KYTY_EXEC_BRANCHES.
 bool g_host_exec_branches = false;
+// Profile::const_read_alias of every compiled case: KYTY_CONST_READ_ALIAS=1 (off by default).
+bool g_host_const_read_alias = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
 ShaderRecompiler::IR::ResourcePlan LoadedResourcePlan(const char *name,
@@ -2402,6 +2404,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
   profile.exec_branches = g_host_exec_branches;
+  profile.const_read_alias = g_host_const_read_alias;
   options.profile = &profile;
   options.dump_ir = true;
   options.emit_debug_info = true; // Checks find variables and functions by OpName.
@@ -2632,6 +2635,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
   profile.exec_branches = g_host_exec_branches;
+  profile.const_read_alias = g_host_const_read_alias;
   options.profile = &profile;
   options.dump_ir = false;
   options.input_info.pixel = &pixel_info;
@@ -28319,6 +28323,8 @@ private:
                                ? dpp_row_xor[0] != '0'
                                : properties.properties.vendorID == 0x1002u;
       // The production gate of the per-lane EXEC branches (vulkanWindow.cpp).
+      const char *const_read_alias = std::getenv("KYTY_CONST_READ_ALIAS");
+      g_host_const_read_alias = const_read_alias != nullptr && const_read_alias[0] == '1';
       const char *exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
       g_host_exec_branches = exec_branches != nullptr && exec_branches[0] != '\0'
                                  ? exec_branches[0] != '0'
@@ -38973,6 +38979,45 @@ TestCase VectorExecRegionForwardsSelects() {
                   O::V_XOR_B32, O::V_MUL_U32_U24, O::S_MOV_B64, O::V_LSHLREV_B32,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   return test;
+}
+
+// Guest scalar loads in a program that also stores to the buffer: with Profile::const_read_alias
+// they read a NonWritable view of the binding; S_DCACHE_INV keeps them on the written view.
+// Results are the same in both modes.
+std::vector<TestCase> ConstReadAliasCases() {
+  using O = ShaderOpcode;
+  std::vector<TestCase> cases;
+  for (const bool invalidate : {false, true}) {
+    constexpr std::array inputs = {0x12345678u, 0x9abcdef0u, 0x0badf00du};
+    std::vector<u32> code;
+    if (invalidate) code.insert(code.end(), {EncodeSmem0(0x20, 0), EncodeSmem1(0)});
+    for (u32 i = 0; i < inputs.size(); i++) {
+      AppendSmemLoadOpcode(&code, 0x08, 16 + i, i * 4u);  // s_buffer_load_dword s[16+i], [i * 4]
+    }
+    code.push_back(EncodeSopp(0x0c, 0));
+    for (u32 i = 0; i < inputs.size(); i++) {
+      code.push_back(EncodeVop1(0x01, i, 16 + i));          // v_mov_b32 v[i], s[16+i]
+      AppendStoreVgpr(&code, i, 4 + i);
+    }
+    AppendEnd(&code);
+    TestCase test;
+    test.name = invalidate ? "ConstReadAliasDcacheInv" : "ConstReadAlias";
+    test.code = std::move(code);
+    test.initial.assign(8, 0x11111111u);
+    std::copy(inputs.begin(), inputs.end(), test.initial.begin());
+    test.expected = test.initial;
+    std::copy(inputs.begin(), inputs.end(), test.expected.begin() + 4);
+    test.opcodes = {O::S_BUFFER_LOAD_DWORD, O::S_WAITCNT, O::V_MOV_B32, O::BUFFER_STORE_DWORD,
+                    O::S_ENDPGM};
+    if (invalidate) test.opcodes.push_back(O::S_DCACHE_INV);
+    if (g_host_const_read_alias && !invalidate) {
+      test.required_spirv = {"buffers_const", "NonWritable", "Aliased"};
+    } else {
+      test.forbidden_spirv = {"buffers_const"};
+    }
+    cases.push_back(std::move(test));
+  }
+  return cases;
 }
 
 // Regions skipped by S_CBRANCH_EXECZ: with Profile::exec_branches the exact ones become per-lane
@@ -56665,6 +56710,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorFractF64CapturedChainRuntimeExec);
   AddCase(VectorExecRegionForwardsSelects);
   for (auto &test : ExecBranchCases()) cases.push_back(std::move(test));
+  for (auto &test : ConstReadAliasCases()) cases.push_back(std::move(test));
   AddCase(VectorF64ModesModifiersAndExec);
   AddCase(VectorF64WideningConversions);
   AddCase(VectorSinCosMaxFiniteSpecialCases);
@@ -64839,6 +64885,11 @@ int main(int argc, char **argv) {
     Require(sparse.name, "SPIR-V emission", pixel_xor == g_host_dpp_row_xor,
             "the in-row reads did not follow the switch");
     RunGraphicsCase(&vulkan, sparse);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--const-read-alias-only") == 0) {
+    VulkanHarness vulkan;
+    for (const auto &test : ConstReadAliasCases()) RunCase(&vulkan, test);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-branches-only") == 0) {
