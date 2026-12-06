@@ -77,6 +77,9 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	state.f16_native = profile.native_f16_rte && !program.info.float64;
 	DefineModule(state);
 	EmitProgram(state);
+	if (profile.nonwritable_buffers) {
+		DecorateReadOnlyBuffers(state);
+	}
 	if (state.f16_native_used) {
 		// The device's 16- and 64-bit modes may not be independent: declare both widths.
 		state.builder.RequireCapability(spv::CapabilityFloat16);
