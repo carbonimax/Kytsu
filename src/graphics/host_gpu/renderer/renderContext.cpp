@@ -4,11 +4,18 @@
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
+#include "graphics/host_gpu/renderer/unmapWaitPolicy.h"
 #include "graphics/presentation/videoOut.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -157,6 +164,109 @@ bool RenderContext::DescribeNearestMapping(uint64_t vaddr, uint64_t* begin,
 	return m_mapped_ranges.Nearest(vaddr, begin, end);
 }
 
+namespace {
+
+struct UnmapStats {
+	std::array<std::atomic<uint64_t>, static_cast<size_t>(UnmapWait::Reason::Count)> reasons {};
+	std::atomic<uint64_t> calls {0}, full {0}, wait_ns {0};
+	// Scoped waits: nothing used the range in flight, waited for a submitted tick, submitted first.
+	std::atomic<uint64_t> idle {0}, waited {0}, submitted {0};
+	// =2: checked unmaps, and the ones the full finish still changed (bytes, GPU-written state, a
+	// later write tick still running, a priority operation on the range).
+	std::atomic<uint64_t> verified {0}, miss_bytes {0}, miss_state {0}, miss_write {0}, miss_priority {0};
+};
+UnmapStats g_unmap_stats;
+
+} // namespace
+
+bool RenderContext::WaitUnmapRange(uint64_t vaddr, uint64_t size) {
+	auto& st = g_unmap_stats;
+	// A draw the CP pipeline's back thread is still recording may bind the range.
+	CpPipeline::Drain();
+	UnmapWait::State state;
+	state.texture      = m_texture_cache.IsRegionRegistered(vaddr, size);
+	state.image_heap   = m_image_heap.HasMemory(vaddr, size);
+	state.gpu_modified = m_buffer_cache.UnmapNeedsFinish(vaddr, size);
+	state.import       = m_buffer_cache.ImportActive();
+	state.priority     = m_command_scheduler.HasPendingPriorityOperations(vaddr, size);
+	state.current_tick = m_command_scheduler.CurrentTick();
+	state.use_tick     = std::max(m_buffer_cache.LatestUseTick(vaddr, size),
+	                              m_any_range_tick.load(std::memory_order_relaxed));
+	const auto decision = UnmapWait::Decide(state);
+	st.reasons[static_cast<size_t>(decision.reason)].fetch_add(1, std::memory_order_relaxed);
+	if (decision.reason != UnmapWait::Reason::Scoped) {
+		return false;
+	}
+	if (decision.wait_tick == 0 || m_command_scheduler.IsFree(decision.wait_tick)) {
+		st.idle.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		(decision.wait_tick == state.current_tick ? st.submitted : st.waited).fetch_add(1, std::memory_order_relaxed);
+		// The tick being recorded is submitted first.
+		m_command_scheduler.Wait(decision.wait_tick);
+	}
+	// Publications queued by that submission (eager readbacks of its writes) land before the unmap.
+	if (m_command_scheduler.HasPendingPriorityOperations(vaddr, size)) {
+		m_command_scheduler.WaitPriorityOperations(m_command_scheduler.CurrentTick() - 1);
+	}
+	// Completed deferred operations run as after a finish (fault scans register buffers they found).
+	m_command_scheduler.PopPendingOperations();
+	if (UnmapWait::Mode() != 2) {
+		return true;
+	}
+	// Verify: what the full finish still changes on the range was missed by the scoped wait.
+	st.verified.fetch_add(1, std::memory_order_relaxed);
+	static thread_local std::vector<uint8_t> before;
+	static thread_local std::vector<uint8_t> after;
+	const auto bytes = std::min<uint64_t>(size, 1u << 20);
+	before.resize(bytes);
+	after.resize(bytes);
+	const bool read           = Libs::LibKernel::Memory::TryReadBacking(vaddr, before.data(), bytes);
+	const bool gpu_modified   = m_buffer_cache.UnmapNeedsFinish(vaddr, size);
+	const auto write_tick     = m_buffer_cache.UnmapVerifyWriteTick(vaddr, size);
+	const bool write_running  = write_tick != 0 && write_tick != UINT64_MAX && !m_command_scheduler.IsFree(write_tick);
+	const bool priority       = m_command_scheduler.HasPendingPriorityOperations(vaddr, size);
+	const auto tick           = m_command_scheduler.CurrentTick();
+	m_command_scheduler.Finish();
+	m_command_scheduler.WaitPriorityOperations(tick);
+	if (read && Libs::LibKernel::Memory::TryReadBacking(vaddr, after.data(), bytes) && before != after) {
+		st.miss_bytes.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (gpu_modified || m_buffer_cache.UnmapNeedsFinish(vaddr, size)) {
+		st.miss_state.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (write_running) {
+		st.miss_write.fetch_add(1, std::memory_order_relaxed);
+	}
+	if (priority) {
+		st.miss_priority.fetch_add(1, std::memory_order_relaxed);
+	}
+	return true;
+}
+
+void RenderContext::ReportUnmapWait(double seconds, uint64_t frames) {
+	auto&      st   = g_unmap_stats;
+	const auto take = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
+	const auto calls = take(st.calls);
+	if (calls == 0 || seconds <= 0.0) {
+		return;
+	}
+	std::array<uint64_t, static_cast<size_t>(UnmapWait::Reason::Count)> r {};
+	for (size_t i = 0; i < r.size(); i++) {
+		r[i] = take(st.reasons[i]);
+	}
+	using R          = UnmapWait::Reason;
+	const auto at    = [&](R reason) { return r[static_cast<size_t>(reason)]; };
+	const auto wait  = static_cast<double>(take(st.wait_ns)) / 1e6;
+	std::printf("PERF unmapwait %.1fs: mode=%d frames=%" PRIu64 " calls=%" PRIu64 " wait=%.2fms(%.3fms/frame) full=%" PRIu64
+	            " scoped=%" PRIu64 "(idle=%" PRIu64 " waited=%" PRIu64 " submitted=%" PRIu64 ") fallback texture=%" PRIu64
+	            " heap=%" PRIu64 " import=%" PRIu64 " gpu=%" PRIu64 " priority=%" PRIu64 " untracked=%" PRIu64
+	            " verify checked=%" PRIu64 " miss bytes=%" PRIu64 " state=%" PRIu64 " write=%" PRIu64 " priority=%" PRIu64 "\n",
+	            seconds, UnmapWait::Mode(), frames, calls, wait, frames != 0 ? wait / static_cast<double>(frames) : 0.0,
+	            take(st.full), at(R::Scoped), take(st.idle), take(st.waited), take(st.submitted), at(R::Texture),
+	            at(R::ImageHeap), at(R::Import), at(R::GpuModified), at(R::Priority), at(R::Untracked), take(st.verified),
+	            take(st.miss_bytes), take(st.miss_state), take(st.miss_write), take(st.miss_priority));
+}
+
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	std::lock_guard lock(m_mapped_ranges_mutex);
 	m_mapped_ranges.Add(vaddr, size);
@@ -174,15 +284,25 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		// protect the old mapping, so they are applied before the range goes away. Guest commands
 		// already flush first; this also covers a command run inline on a GPU thread.
 		m_buffer_cache.FlushBatchedUploads();
+		auto& st = g_unmap_stats;
+		st.calls.fetch_add(1, std::memory_order_relaxed);
 		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
 		// access a range with no cached data, so they must finish before it is unmapped.
 		if (m_command_scheduler.Active() &&
 		    (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
 		     m_texture_cache.IsRegionRegistered(vaddr, size) ||
 		     m_command_scheduler.HasPendingPriorityOperations())) {
-			const auto tick = m_command_scheduler.CurrentTick();
-			m_command_scheduler.Finish();
-			m_command_scheduler.WaitPriorityOperations(tick);
+			const auto start = std::chrono::steady_clock::now();
+			if (UnmapWait::Mode() == 0 || !WaitUnmapRange(vaddr, size)) {
+				st.full.fetch_add(1, std::memory_order_relaxed);
+				const auto tick = m_command_scheduler.CurrentTick();
+				m_command_scheduler.Finish();
+				m_command_scheduler.WaitPriorityOperations(tick);
+			}
+			st.wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                                               std::chrono::steady_clock::now() - start)
+			                                               .count()),
+			                     std::memory_order_relaxed);
 		}
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 		// KYTY_MEM_IMPORT: imported buffers name physical pages the guest may map elsewhere now.
@@ -210,6 +330,7 @@ void RenderContext::PrepareBda() {
 	std::shared_lock lock(m_mapped_ranges_mutex);
 	m_buffer_cache.SynchronizeBda(m_mapped_ranges);
 	m_fault_process_pending = true;
+	m_any_range_tick.store(m_command_scheduler.CurrentTick(), std::memory_order_relaxed);
 }
 
 void RenderContext::RunGarbageCollector() {
@@ -217,6 +338,8 @@ void RenderContext::RunGarbageCollector() {
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
+		// The scan's completion registers buffers over the faulted ranges.
+		m_any_range_tick.store(m_command_scheduler.CurrentTick(), std::memory_order_relaxed);
 	}
 	m_image_heap.RunGarbageCollector();
 	m_texture_cache.ProcessDownloadImages();

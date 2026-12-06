@@ -664,6 +664,11 @@ add_executable(stream_reuse_policy_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(stream_reuse_policy_tests PRIVATE ${inc_headers})
 
+add_executable(unmap_wait_policy_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/UnmapWaitPolicyTests.cpp"
+)
+target_include_directories(unmap_wait_policy_tests PRIVATE ${inc_headers})
+
 add_executable(image_heap_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImageHeapPolicyTests.cpp"
 )
@@ -1086,6 +1091,7 @@ if(BUILD_TESTING)
 	add_test(NAME aliased_color_pass_policy COMMAND $<TARGET_FILE:aliased_color_pass_policy_tests>)
 	add_test(NAME dispatch_chain_policy COMMAND $<TARGET_FILE:dispatch_chain_policy_tests>)
 	add_test(NAME stream_reuse_policy COMMAND $<TARGET_FILE:stream_reuse_policy_tests>)
+	add_test(NAME unmap_wait_policy COMMAND $<TARGET_FILE:unmap_wait_policy_tests>)
 	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
 	add_test(NAME async_pipeline_policy COMMAND $<TARGET_FILE:async_pipeline_policy_tests>)
 	add_test(NAME tess_pretranslate_policy COMMAND $<TARGET_FILE:tess_pretranslate_policy_tests>)
@@ -1268,6 +1274,15 @@ if(BUILD_TESTING)
 	# The case checks page-granular fault publication; the default readback window publishes
 	# whole 256 KiB windows by design (BufferCache::ReadFaultMemory).
 	set_tests_properties(buffer_cache_dirty_gc PROPERTIES ENVIRONMENT KYTY_READBACK_WINDOW_KIB=0)
+	# KYTY_UNMAP_RANGE_WAIT: the same case with scoped unmap waits, and with their verification.
+	add_test(NAME buffer_cache_unmap_range_wait
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
+	set_tests_properties(buffer_cache_unmap_range_wait PROPERTIES
+		ENVIRONMENT "KYTY_READBACK_WINDOW_KIB=0;KYTY_UNMAP_RANGE_WAIT=1")
+	add_test(NAME buffer_cache_unmap_range_verify
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
+	set_tests_properties(buffer_cache_unmap_range_verify PROPERTIES
+		ENVIRONMENT "KYTY_READBACK_WINDOW_KIB=0;KYTY_UNMAP_RANGE_WAIT=2")
 	add_test(NAME color_render_target_1d
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
 
@@ -1318,6 +1333,7 @@ if(BUILD_TESTING)
 		aliased_color_pass_policy_tests
 		dispatch_chain_policy_tests
 		stream_reuse_policy_tests
+		unmap_wait_policy_tests
 		image_heap_policy_tests
 		async_pipeline_policy_tests
 		tess_pretranslate_policy_tests

@@ -18,6 +18,7 @@
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/unmapWaitPolicy.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
@@ -923,9 +924,11 @@ void BufferCache::EagerRecord() {
 			std::lock_guard lock(m_eager_mutex);
 			m_eager_publishes.push_back(entry);
 		}
+		const auto first = Common::AlignDown(buffer.CpuAddress(), TRACKER_PAGE_SIZE);
+		const auto last  = Common::AlignUp(buffer.CpuAddress() + buffer.Size(), TRACKER_PAGE_SIZE);
 		m_scheduler.DeferPriorityOperation([this, entry, publish = std::move(publish)]() mutable {
 			EagerPublishRun(*entry, publish);
-		});
+		}, first, last);
 	}
 }
 
@@ -1030,6 +1033,8 @@ uint64_t BufferCache::WritePublishTick(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::NoteBufferWrite(uint64_t vaddr, uint64_t size, bool cpu_upload) {
+	// Also writes recorded outside ObtainBuffer (buffer joins, command-processor writes).
+	NoteUse(vaddr, size);
 	if ((m_readback_queue == nullptr && !m_import) || size == 0) {
 		return;
 	}
@@ -1085,6 +1090,40 @@ uint64_t BufferCache::LatestWriteTick(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	return latest >= m_scheduler.CurrentTick() ? UINT64_MAX : latest;
+}
+
+void BufferCache::NoteUse(uint64_t vaddr, uint64_t size) {
+	if (UnmapWait::Mode() == 0 || size == 0) {
+		return;
+	}
+	// shortcut: the tick is the one being recorded at binding time; a submission between the binding and
+	// the command that uses it (a stream-ring wrap) moves the command one tick later. Reads of a cached
+	// buffer cannot see an unmap (the buffer outlives it, later uploads are queued behind), writes make
+	// the range GPU-modified, which keeps the full finish; exact ticks would need a note per recorded command.
+	const auto tick = m_scheduler.CurrentTick();
+	for (auto chunk = vaddr >> 16; chunk <= (vaddr + size - 1) >> 16; chunk++) {
+		if (decltype(m_use_ticks)::IsValidPage(chunk)) {
+			m_use_ticks[chunk] = tick;
+		}
+	}
+}
+
+uint64_t BufferCache::LatestUseTick(uint64_t vaddr, uint64_t size) {
+	uint64_t latest = 0;
+	for (auto chunk = vaddr >> 16; chunk <= (vaddr + size - 1) >> 16; chunk++) {
+		if (!decltype(m_use_ticks)::IsValidPage(chunk)) {
+			return UINT64_MAX;
+		}
+		if (const auto* tick = m_use_ticks.Find(chunk); tick != nullptr) {
+			latest = std::max(latest, *tick);
+		}
+	}
+	return latest;
+}
+
+bool BufferCache::UnmapNeedsFinish(uint64_t vaddr, uint64_t size) {
+	return m_import || m_memory_tracker.IsRegionGpuModified(vaddr, size) ||
+	       FindPendingPublish(vaddr, size) != nullptr;
 }
 
 // KYTY_SYNC_SIDE_READS=N (default 2): a synchronous read of GPU-written bytes by the GPU thread
@@ -1216,7 +1255,8 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		return false;
 	}
 	if constexpr (async) {
-		m_scheduler.DeferPriorityOperation(std::move(publish));
+		m_scheduler.DeferPriorityOperation(std::move(publish), Common::AlignDown(buffer.CpuAddress(), TRACKER_PAGE_SIZE),
+		                                   Common::AlignUp(buffer.CpuAddress() + buffer.Size(), TRACKER_PAGE_SIZE));
 	} else {
 		const auto tick = m_scheduler.CurrentTick();
 		{
@@ -1350,7 +1390,9 @@ BufferCache::DownloadCollected(Buffer& buffer, uint64_t vaddr, uint64_t size,
 			                  [&](const PendingPublish& pending) { return pending.done == done; });
 		    }
 		    done->Signal();
-	    });
+	    },
+	    Common::AlignDown(std::min(vaddr, buffer.CpuAddress()), TRACKER_PAGE_SIZE),
+	    Common::AlignUp(std::max(vaddr + size, buffer.CpuAddress() + buffer.Size()), TRACKER_PAGE_SIZE));
 	m_scheduler.Flush();
 	return done;
 }
@@ -3676,6 +3718,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
+	NoteUse(vaddr, size);
 	// Imported GPU-written bytes change under the GPU by design: not checked.
 	if (!is_written && LateRead::Enabled() &&
 	    (m_import ? buffer.IsImported() && !m_memory_tracker.IsRegionGpuModified(vaddr, size)
@@ -3719,6 +3762,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 		auto& buffer = m_slot_buffers[*owner];
 		if (buffer.IsInBounds(vaddr, size)) {
 			TouchBuffer(buffer);
+			NoteUse(vaddr, size);
 			(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
 			return {&buffer, buffer.Offset(vaddr)};
 		}

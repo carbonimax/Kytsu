@@ -36,6 +36,7 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/unmapWaitPolicy.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderStore.h"
@@ -5710,13 +5711,35 @@ public:
               cache.IsRegionRegistered(index_begin - 1, index_span + 2),
           "indexed lookup mishandled a half-open boundary, gap, or broad "
           "overlap");
+      // KYTY_UNMAP_RANGE_WAIT: once earlier work completed, a range nothing bound waits for nothing
+      // (=2 still finishes after the scoped wait, to verify it).
+      const int unmap_wait = Libs::Graphics::UnmapWait::Mode();
+      const uint64_t verify_finish = unmap_wait == 2 ? 1 : 0;
+      if (unmap_wait != 0) {
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+      }
       const auto clean_unmap_tick = scheduler.CurrentTick();
       resources.UnmapMemory(index_begin, index_page);
       Require(name, "clean cached buffer unmap drain",
-              scheduler.CurrentTick() == clean_unmap_tick + 1 &&
+              scheduler.CurrentTick() ==
+                      clean_unmap_tick + (unmap_wait == 0 ? 1 : verify_finish) &&
                   !resources.IsMapped(index_begin, index_page),
               "unmapping a clean cached buffer did not drain native work");
       resources.MapMemory(index_begin, index_page);
+      if (unmap_wait != 0) {
+        // A binding of the cached buffer in the command buffer being recorded (a small CPU-dirty read
+        // through ObtainBuffer would take the stream ring instead): the unmap submits it and waits for it.
+        (void)cache.ObtainBufferForImage(index_begin + 0x100, sizeof(uint32_t));
+        const auto bound_tick = scheduler.CurrentTick();
+        resources.UnmapMemory(index_begin, index_page);
+        Require(name, "scoped unmap of a bound range",
+                scheduler.CurrentTick() == bound_tick + 1 + verify_finish &&
+                    scheduler.IsFree(bound_tick) &&
+                    !resources.IsMapped(index_begin, index_page),
+                "unmapping a range bound by recorded work did not submit and wait for it");
+        resources.MapMemory(index_begin, index_page);
+      }
       const auto index_bridge =
           cache.FindBuffer(index_begin + index_page - 1, index_page + 2);
       Require(name, "registered-range merge",
