@@ -3073,6 +3073,12 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	if (m_reprotect_batch && !is_written) {
 		EnsureReprotectBatch();
 	}
+	// A read-only synchronization of a range with no CPU-modified page makes no copy and changes no
+	// tracker bit (ForEachUploadRange would only lock each region to find that out): most calls.
+	// Written ranges must still take GPU ownership; texel buffers still check the image below.
+	if (!is_written && !is_texel_buffer && !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+		return false;
+	}
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
 	vk::Buffer                  source;

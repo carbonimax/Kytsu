@@ -453,6 +453,50 @@ void TestCpuDirtyUpload() {
   Release(memory);
 }
 
+// BufferCache::SynchronizeBuffer skips a read-only range IsRegionCpuModified reports clean. The
+// probe must agree with the walk it replaces: a range is clean exactly when the walk would find no
+// page to upload, and the walk leaves every page of the range clean.
+void TestCleanProbeMatchesUploadWalk() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint64_t pages = 16;
+  auto *memory = Allocate(pages);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto walk = [&](uint64_t begin, uint64_t size) {
+    uint32_t ranges = 0;
+    tracker.ForEachUploadRange(
+        begin, size, false, [&](uint64_t, uint64_t) noexcept { ranges++; },
+        []() noexcept {});
+    return ranges;
+  };
+  Check(walk(address, pages * page_size) == 1, "a new region was not one dirty run");
+  uint32_t state = 12345;
+  const auto next = [&](uint32_t limit) {
+    state = state * 1664525u + 1013904223u;
+    return (state >> 8) % limit;
+  };
+  uint32_t dirty_rounds = 0;
+  for (uint32_t round = 0; round < 400; round++) {
+    if (next(3) != 0) {
+      const uint64_t page = next(pages);
+      tracker.MarkRegionAsCpuModified(address + page * page_size + next(page_size - 8), 1 + next(8));
+    }
+    const uint64_t first = next(pages);
+    const uint64_t begin = address + first * page_size + next(page_size - 1);
+    const uint64_t size = 1 + next((pages - first) * page_size - (begin - address - first * page_size));
+    const bool probe = tracker.IsRegionCpuModified(begin, size);
+    const auto ranges = walk(begin, size);
+    Check(probe == (ranges != 0), "the clean probe disagrees with the upload walk");
+    Check(!tracker.IsRegionCpuModified(begin, size), "the walk left a dirty page in its range");
+    Check(walk(begin, size) == 0, "a second walk found a dirty page");
+    dirty_rounds += probe ? 1u : 0u;
+  }
+  Check(dirty_rounds > 20 && dirty_rounds < 380, "the clean probe test never mixed both outcomes");
+  tracker.MarkRegionAsCpuModified(address, pages * page_size);
+  Release(memory);
+}
+
 // KYTY_BIND_MEMO: the CPU-dirty epoch of a range moves when one of its pages becomes CPU-modified,
 // and not for pages already CPU-modified or in another 64 KiB block.
 void TestCpuDirtyEpoch() {
@@ -1591,6 +1635,7 @@ int main(int argc, char **argv) {
   TestQueriesDoNotRequireMappedOwnership();
   TestConcurrentRegionPublication();
   TestCpuDirtyUpload();
+  TestCleanProbeMatchesUploadWalk();
   TestCpuDirtyEpoch();
   TestCpuDirtyHook();
   TestUploadWithoutDeferral();
