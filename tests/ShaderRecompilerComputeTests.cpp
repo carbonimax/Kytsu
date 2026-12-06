@@ -13,6 +13,8 @@
 #include "gpu_test_shaders/gpu_test_ms_depth_spv.h"
 #include "gpu_test_shaders/gpu_test_ray_query_spv.h"
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_prt_3d_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_prt_spv.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -234,7 +236,7 @@ struct BufferCacheTestAccess {
     return cache.SynchronizeBufferFromImage(buffer, address, size);
   }
 
-  static std::mutex &BdaSyncMutex(BufferCache &cache) { return cache.m_bda_sync_mutex; }
+  static std::mutex &BdaSyncMutex(BufferCache &cache) { return cache.m_bda_sync.Mutex(); }
 
   static BufferId PageOwner(const BufferCache &cache, uint64_t address) {
     const auto *owner = cache.m_page_table.Find(
@@ -1781,6 +1783,27 @@ size_t CountText(const std::string &text, const std::string &needle) {
   return count;
 }
 
+// Some drivers miscompile an OpSpecConstantOp OpSelect of vectors.
+void CheckTilerSpecConstantSelects() {
+  constexpr const char *name = "TilerSpecConstantSelects";
+  // PRT 3D includes the standard 64 KiB 3D swizzle.
+  const std::array<std::span<const u32>, 2> modules = {GPU_TILER_PRT_SPV, GPU_TILER_PRT_3D_SPV};
+  for (const auto module : modules) {
+    std::set<u32> vectors;
+    for (size_t word = 5; word < module.size(); word += module[word] >> 16u) {
+      const auto opcode = module[word] & 0xffffu;
+      if (opcode == spv::OpTypeVector) {
+        vectors.insert(module[word + 1]);
+      }
+      Require(name, "vector select",
+              opcode != spv::OpSpecConstantOp || module[word + 3] != spv::OpSelect ||
+                  !vectors.contains(module[word + 1]),
+              "a tiler shader selects between vectors of spec constants");
+    }
+  }
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckPixelParameterAliases() {
   constexpr const char *name = "PixelParameterAliases";
   ShaderPixelInputInfo pixel{};
@@ -2365,6 +2388,12 @@ bool g_host_denorm_preserve_f32 = false;
 bool g_host_f16_native = false;
 // Profile::dpp_row_xor of every compiled case: the device gate, or KYTY_DPP_ROW_XOR.
 bool g_host_dpp_row_xor = false;
+// Profile::nonwritable_buffers of every compiled case: on unless KYTY_SPV_NONWRITABLE=0, as in the
+// emulator.
+const bool g_host_nonwritable_buffers = [] {
+  const char *value = std::getenv("KYTY_SPV_NONWRITABLE");
+  return value == nullptr || value[0] != '0';
+}();
 // Profile::exec_branches of every compiled case: the device gate, or KYTY_EXEC_BRANCHES.
 bool g_host_exec_branches = false;
 
@@ -2402,6 +2431,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   profile.denorm_preserve_f32 = g_host_denorm_preserve_f32;
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
+  profile.nonwritable_buffers = g_host_nonwritable_buffers;
   profile.exec_branches = g_host_exec_branches;
   options.profile = &profile;
   options.dump_ir = true;
@@ -2632,6 +2662,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   ShaderProfile profile = Maintenance8Profile;
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
+  profile.nonwritable_buffers = g_host_nonwritable_buffers;
   profile.exec_branches = g_host_exec_branches;
   options.profile = &profile;
   options.dump_ir = false;
@@ -7234,6 +7265,7 @@ public:
     constexpr uint64_t read_only_meta = 0x0000000204201f00ull;
     constexpr uint64_t read_write_meta = 0x0000000204202000ull;
     constexpr uint64_t write_only_meta = 0x0000000204202100ull;
+    constexpr uint64_t mixed_meta = 0x0000000204202200ull;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -7245,6 +7277,7 @@ public:
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_only_meta);
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_write_meta);
     TextureCacheTestAccess::RegisterHtileMeta(texture_cache, write_only_meta);
+    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, mixed_meta);
 
     // An empty dispatch must not inspect even an unreadable shader address.
     shaders.SetCsShader({.data_addr = 1});
@@ -7260,9 +7293,11 @@ public:
             texture_cache.IsMeta(read_only_meta) &&
                 texture_cache.IsMeta(read_write_meta) &&
                 texture_cache.IsMeta(write_only_meta) &&
+                texture_cache.IsMeta(mixed_meta) &&
                 !texture_cache.IsMetaCleared(read_only_meta, 0) &&
                 !texture_cache.IsMetaCleared(read_write_meta, 0) &&
-                !texture_cache.IsMetaCleared(write_only_meta, 0),
+                !texture_cache.IsMetaCleared(write_only_meta, 0) &&
+                !texture_cache.IsMetaCleared(mixed_meta, 0),
             "test HTile entries were not registered in their initial state");
 
     const auto MakeInput = [](uint64_t address, bool read, bool written,
@@ -7339,6 +7374,43 @@ public:
                 !texture_cache.IsMeta(read_write_meta) &&
                 texture_cache.IsMeta(write_only_meta),
             "unmapping erased metadata outside its range or kept one inside");
+
+    // A game reuses a depth target's memory for counters, so a dispatch
+    // clearing them writes a plain buffer at a stale HTile base.
+    ShaderRecompiler::IR::CompiledShaderInfo mixed_program{};
+    ShaderRecompiler::IR::ResourceSnapshot mixed_snapshot;
+    (void)MakeInput(0x0000000204202300ull, false, true, mixed_program,
+                    mixed_snapshot);
+    const auto mixed_input =
+        MakeInput(mixed_meta, false, true, mixed_program, mixed_snapshot);
+    const bool mixed_consumed =
+        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+            executor, mixed_input, command);
+    Require(name, "plain writes preserved",
+            !mixed_consumed && !texture_cache.IsMetaCleared(mixed_meta, 0),
+            "a dispatch also writing plain memory was replaced by a clear");
+
+    // Image and address writes reach other memory as well.
+    ShaderRecompiler::IR::CompiledShaderInfo image_program{};
+    ShaderRecompiler::IR::ResourceSnapshot image_snapshot;
+    const auto image_input =
+        MakeInput(mixed_meta, false, true, image_program, image_snapshot);
+    image_program.info.images.push_back({.written = true});
+    ShaderRecompiler::IR::CompiledShaderInfo address_program{};
+    ShaderRecompiler::IR::ResourceSnapshot address_snapshot;
+    const auto address_input =
+        MakeInput(mixed_meta, false, true, address_program, address_snapshot);
+    address_program.has_address_writes = true;
+    const bool image_consumed =
+        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+            executor, image_input, command);
+    const bool address_consumed =
+        RenderExecutorTestAccess::TryConsumeComputeMetaClear(
+            executor, address_input, command);
+    Require(name, "image and address writes preserved",
+            !image_consumed && !address_consumed &&
+                !texture_cache.IsMetaCleared(mixed_meta, 0),
+            "a dispatch writing an image or address was replaced by a clear");
     scheduler.Finish();
     std::printf("[host]    %-32s ok\n", name);
   }
@@ -9173,6 +9245,85 @@ public:
                   ReadCachedTexel(name, context, prefix_id, {}, {1, 1, 1}, htile_layers - 1) ==
                       std::vector<u32>{std::bit_cast<u32>(0.25f)},
               "rebinding a depth prefix discarded the remaining storage layers");
+      Require(name, "HTile array clear pending", texture_cache.ClearMeta(base + 0x2a00000),
+              "the depth prefix did not register its HTile range");
+      const auto prefix_alias = texture_cache.FindImage(htile_storage);
+      Require(name, "HTile array storage alias layers",
+              prefix_alias != prefix_id &&
+                  ReadCachedTexel(name, context, prefix_alias) ==
+                      std::vector<u32>{std::bit_cast<u32>(0.25f)},
+              "a storage alias applied array clear bits outside the HTile surface");
+
+      // A game: a compute shader stores only some tiles of a depth target through an R32F alias
+      // after a consumed HTile clear; the tiles it skips read the depth clear value.
+      constexpr uint64_t cleared_htile_address = base + 0x2b01000;
+      RenderDepthInfo cleared_depth{};
+      cleared_depth.desc = MakeLinearDesc(
+          base + 0x2b00000, 2 * sizeof(float), vk::Format::eD32Sfloat,
+          Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {2, 1, 1}, 1,
+          sizeof(float), 1);
+      cleared_depth.desc.type = BindingType::DepthTarget;
+      cleared_depth.desc.info.metadata.kind = ImageMetadataKind::Htile;
+      cleared_depth.desc.info.metadata.range = {cleared_htile_address, 0x200};
+      cleared_depth.desc.info.htile_initial_clear = false;
+      cleared_depth.desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+      cleared_depth.desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      cleared_depth.depth_clear_value = 0.75f;
+      cleared_depth.image_id = texture_cache.FindImage(cleared_depth.desc);
+      vk::ClearValue stale_depth{};
+      stale_depth.depthStencil.depth = 0.5f;
+      TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), cleared_depth.image_id,
+                                         {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1},
+                                         stale_depth);
+      texture_cache.MarkGpuWritten(cleared_depth.image_id);
+      RenderExecutorTestAccess::BindRenderTarget(context.GetRenderExecutor(),
+                                                 cleared_depth.image_id);
+      RenderColorInfo no_colors[1]{};
+      (void)RenderExecutorTestAccess::AcquireRenderTargets(
+          context.GetRenderExecutor(), scheduler.Current(), no_colors, 0,
+          cleared_depth);
+      RenderExecutorTestAccess::ResetBindings(context.GetRenderExecutor());
+      Require(name, "HTile clear pending before storage",
+              texture_cache.ClearMeta(cleared_htile_address),
+              "the bound depth target did not register its HTile range");
+      auto cleared_storage = cleared_depth.desc;
+      cleared_storage.type = BindingType::Storage;
+      cleared_storage.info.pixel_format = vk::Format::eR32Sfloat;
+      cleared_storage.info.metadata = {};
+      cleared_storage.view_info.format = vk::Format::eR32Sfloat;
+      cleared_storage.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+      cleared_storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      const auto cleared_alias = texture_cache.FindImage(cleared_storage);
+      Require(name, "HTile clear before storage alias",
+              !texture_cache.IsMeta(cleared_htile_address) &&
+                  ReadCachedTexel(name, context, cleared_alias, {}, {2, 1, 1}) ==
+                      std::vector<u32>(2, std::bit_cast<u32>(0.75f)),
+              "a depth-to-storage conversion dropped the pending HTile clear");
+
+      constexpr uint64_t stencil_only_htile_address = base + 0x2b11000;
+      auto stencil_only = MakeLinearDesc(
+          base + 0x2b10000, 2, vk::Format::eS8Uint, Prospero::BufferFormat::k8UInt,
+          Prospero::ImageType::kColor2D, {2, 1, 1}, 1, 1, 1);
+      stencil_only.type = BindingType::DepthTarget;
+      stencil_only.info.stencil = stencil_only.info.data;
+      stencil_only.info.metadata.kind = ImageMetadataKind::Htile;
+      stencil_only.info.metadata.range = {stencil_only_htile_address, 0x200};
+      stencil_only.view_info.aspect = vk::ImageAspectFlagBits::eStencil;
+      stencil_only.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      const auto stencil_only_image = texture_cache.FindImage(stencil_only);
+      (void)texture_cache.FindDepthTarget(stencil_only_image, stencil_only);
+      auto stencil_storage = stencil_only;
+      stencil_storage.type = BindingType::Storage;
+      stencil_storage.info.pixel_format = vk::Format::eR8Uint;
+      stencil_storage.info.stencil = {};
+      stencil_storage.info.metadata = {};
+      stencil_storage.view_info.format = vk::Format::eR8Uint;
+      stencil_storage.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+      stencil_storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      Require(name, "stencil-only HTile storage alias",
+              texture_cache.IsMetaCleared(stencil_only_htile_address, 0) &&
+                  texture_cache.FindImage(stencil_storage) != stencil_only_image,
+              "a stencil-only HTile target did not convert to storage");
 
       auto layered_stencil_desc = MakeLinearDesc(
           base + 0x27d4000, 6 * 4 * sizeof(float),
@@ -12970,6 +13121,114 @@ public:
                 dirty_iterations);
 
     CheckSubmissionRelease();
+  }
+
+  // A CPU write beside an image untracks the tracker page it shares with the image's head or
+  // tail. A guest write to the image's bytes there refreshes the image when it is tracked again,
+  // also once both edges are untracked, and keeps the GC from writing the image back over them.
+  // The image's own readback is no such write.
+  void CheckImageEdgeWrites() {
+    constexpr const char *name = "ImageEdgeWrites";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000,
+                0, &direct_offset) == 0 &&
+                Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                              direct_offset, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "edge allocation failed");
+    std::memset(mapped, 0, allocation_size);
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &textures = context.GetTextureCache();
+      // 1024 texels from 0x800 on two tracker pages, which also hold bytes beside it.
+      auto desc = MakeLinearDesc(base + 0x800, 0x1000, vk::Format::eR32Uint,
+                                 Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+                                 {1024, 1, 1}, 1, 4, 1);
+      const auto id = textures.FindImage(desc);
+      (void)textures.FindTexture(id, desc);
+      // Fills the image on the GPU.
+      const auto gpu_write = [&](u32 texel) {
+        vk::ClearColorValue clear{};
+        clear.uint32[0] = texel;
+        TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+                                           vk::ClearValue{clear});
+      };
+      for (const bool head : {true, false}) {
+        const uint64_t beside = head ? base + 0x10 : base + 0x1ff0;
+        const uint64_t texel = head ? base + 0x800 : base + 0x17fc;
+        const vk::Offset3D offset = head ? vk::Offset3D{0, 0, 0} : vk::Offset3D{1023, 0, 0};
+        gpu_write(7u);
+        textures.InvalidateMemory(beside, sizeof(u32));
+        textures.UpdateImage(id);
+        Require(name, "untouched edge", ReadCachedTexel(name, context, id, offset) ==
+                                            std::vector<u32>{7u},
+                "a write beside the image replaced its GPU texels");
+        textures.InvalidateMemory(beside, sizeof(u32));
+        const u32 value = head ? 0x11111111u : 0x22222222u;
+        Libs::LibKernel::Memory::WriteBacking(texel, &value, sizeof(value));
+        textures.UpdateImage(id);
+        Require(name, "edge write", ReadCachedTexel(name, context, id, offset) ==
+                                        std::vector<u32>{value},
+                "the image missed a guest write to its untracked edge page");
+      }
+      gpu_write(7u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 paired = 0x44444444u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &paired, sizeof(paired));
+      textures.InvalidateMemory(base + 0x1ff0, sizeof(u32));
+      textures.UpdateImage(id);
+      Require(name, "edge write before the other edge",
+              ReadCachedTexel(name, context, id) == std::vector<u32>{paired},
+              "the image missed a guest write to an edge untracked before its other edge");
+      // A readback that lands after the head is untracked writes the image's older texels.
+      TextureCacheTestAccess::SetLinearReadback(textures, true);
+      gpu_write(7u);
+      TextureCacheTestAccess::TrackDownload(textures, id);
+      textures.ProcessDownloadImages();
+      gpu_write(9u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      textures.UpdateImage(id);
+      Require(name, "readback over an untracked edge",
+              ReadCachedTexel(name, context, id) == std::vector<u32>{9u},
+              "the image's own readback replaced its newer GPU texels");
+      TextureCacheTestAccess::SetLinearReadback(textures, false);
+      gpu_write(7u);
+      textures.InvalidateMemory(base + 0x10, sizeof(u32));
+      constexpr u32 reused = 0x33333333u;
+      Libs::LibKernel::Memory::WriteBacking(base + 0x800, &reused, sizeof(reused));
+      TextureCacheTestAccess::ConfigureGarbageCollection(textures, std::array{id}, 17, 0);
+      textures.RunGarbageCollector();
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      Require(name, "edge write before eviction",
+              !TextureCacheTestAccess::Contains(textures, id) &&
+                  std::memcmp(reinterpret_cast<const void *>(base + 0x800), &reused,
+                              sizeof(reused)) == 0,
+              "the GC wrote an image back over the guest's write to its untracked edge");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                   allocation_size) == 0,
+            "edge allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // A sampled sRGB texture views as sRGB, or as UNorm when a paired sampler skips degamma; an
@@ -37121,16 +37380,26 @@ constexpr MoveRelRuntimeCase MoveRelRuntimeCases[] = {
     {"Vop1MoveRelSourceRuntimeIndex261", 261, 0x50000000u},
 };
 
-TestCase Vop1MoveRelFirstLaneIndex(bool restore_lane_zero) {
+enum class FirstLaneIndex { Bounded, MaskedBounded, RetainsOld, Escapes };
+constexpr FirstLaneIndex first_lane_indexes[] = {FirstLaneIndex::Bounded, FirstLaneIndex::MaskedBounded,
+                                                 FirstLaneIndex::RetainsOld, FirstLaneIndex::Escapes};
+
+TestCase Vop1MoveRelFirstLaneIndex(FirstLaneIndex variant) {
   using O = ShaderOpcode;
+  constexpr std::array names = {"Vop1MoveRelFirstLaneBoundedIndex",
+                                "Vop1MoveRelFirstLaneMaskedBoundedIndex",
+                                "Vop1MoveRelFirstLaneRetainsOldIndex",
+                                "Vop1MoveRelFirstLaneEscapesIndex"};
+  const bool restore_lane_zero = variant == FirstLaneIndex::RetainsOld;
+  const bool escapes = variant == FirstLaneIndex::Escapes;
+  const bool masked = variant == FirstLaneIndex::MaskedBounded || escapes;
   TestCase test;
-  test.name = restore_lane_zero ? "Vop1MoveRelFirstLaneRetainsOldIndex"
-                                : "Vop1MoveRelFirstLaneBoundedIndex";
+  test.name = names[static_cast<size_t>(variant)];
   test.compute_info.wave_size = test.compute_info.threads_num[0] = 64;
   test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
   test.compute_info.thread_ids_num = 1;
   test.has_compute_info = true;
-  test.initial = {12, 4, 0, 0, 0, 0, 0, 0, 0};
+  test.initial = {escapes ? 0u : 12u, escapes ? 0u : 4u, 0, 0, 0, 0, 0, 0, 0};
   auto &code = test.code;
   for (u32 reg = 12; reg < 155; ++reg) AppendVMovU32(&code, reg, reg);
   code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 0));
@@ -37139,9 +37408,12 @@ TestCase Vop1MoveRelFirstLaneIndex(bool restore_lane_zero) {
   AppendVMovU32(&code, 4, 99);
   // Restoring lane zero after a masked multiply exposes its old index of 40.
   if (restore_lane_zero) code.push_back(EncodeSop1(0x04, 126, InlineU32(2)));
+  // Lanes loading zero skip the masked multiply and keep 40, but the waterfall over the
+  // saved EXEC never reads them.
+  if (masked) code.push_back(EncodeVopc(0xd5, InlineU32(0), 1));
   AppendVop3(&code, 0x148, 2, Vgpr(1), InlineU32(2), InlineU32(2));
   code.push_back(EncodeVop2(0x0b, 155, InlineU32(3), 2));
-  code.push_back(EncodeSop1(0x04, 6, InlineU32(3)));
+  code.push_back(EncodeSop1(0x04, 6, masked ? 126u : InlineU32(3)));
   code.push_back(EncodeSop1(0x04, 126, 6));
   // Each iteration consumes one lane. The relative write must preserve v155 for the next.
   const auto loop = code.size();
@@ -37151,15 +37423,19 @@ TestCase Vop1MoveRelFirstLaneIndex(bool restore_lane_zero) {
       EncodeSop1(0x04, 126, 6)});
   code.push_back(EncodeSopp(0x05, static_cast<int16_t>(loop - code.size() - 1u)));
   code.push_back(EncodeSop1(0x04, 126, InlineU32(7)));
+  // With every lane loading zero the waterfall runs once over empty EXEC, and its M0 of 40,
+  // read from lane zero, indexes under the restored EXEC.
+  if (escapes) code.push_back(EncodeVop1(0x43, 4, Vgpr(12)));
   const u32 lane_zero_reg = restore_lane_zero ? 52u : 21u;
   AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 0);
   AppendStoreVgprAtLaneDwordOffset(&code, lane_zero_reg, 0, 3);
   AppendStoreVgprAtLaneDwordOffset(&code, 15, 0, 6);
   AppendEnd(&code);
   test.expected = {lane_zero_reg, 15, 99, 55, lane_zero_reg, lane_zero_reg, 15, 55, 15};
+  if (escapes) test.expected = {52, 52, 52, 21, 21, 21, 15, 15, 15};
   // Two extracted bits times three can reach only v12 through v21 (two MOVRELs: no register
   // array, which would keep the whole window).
-  if (!restore_lane_zero) test.max_spirv_words = 2600;
+  if (!restore_lane_zero && !escapes) test.max_spirv_words = 2600;
   test.opcodes = {O::V_BFE_U32, O::V_MUL_U32_U24, O::V_READFIRSTLANE_B32,
                   O::V_MOVRELS_B32, O::V_MOVRELD_B32};
   return test;
@@ -48293,6 +48569,71 @@ void SetRgbaPixel(std::vector<u32> *image, u32 width, u32 x, u32 y, u32 r,
   (*image)[base + 3] = a;
 }
 
+// KYTY_SPV_NONWRITABLE: v0..v3 = s[40:43] = buffer[0..3] (a scalar load), then an image store of
+// v0..v3 at (1, 2) (the buffers stay read-only), a buffer store of v3 at buffer[0], or a GLC
+// buffer load (both keep the buffers writable).
+enum class NonWritableCase { ImageStore, BufferStore, GlcLoad };
+TestCase NonWritableBufferCase(NonWritableCase kind) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = kind == NonWritableCase::ImageStore    ? "NonWritableScalarLoadImageStore"
+              : kind == NonWritableCase::BufferStore ? "NonWritableKeepsWrittenBuffers"
+                                                     : "NonWritableKeepsCoherentBuffers";
+  test.initial = {0x3f800000u, 0x40000000u, 0x40400000u, 0x40800000u};
+  test.expected = test.initial;
+  // s[48:51] holds the buffer too; s[0:7] is the image when there is one.
+  test.code.push_back(EncodeSmem0(0x0a, 40, 24));
+  test.code.push_back(EncodeSmem1(0));
+  for (u32 i = 0; i < 4; i++) test.code.push_back(EncodeVop1(0x01, i, 40 + i));
+  test.opcodes = {O::S_BUFFER_LOAD_DWORDX4, O::V_MOV_B32};
+  if (kind == NonWritableCase::ImageStore) {
+    AppendVMovU32(&test.code, 20, 1);
+    AppendVMovU32(&test.code, 21, 2);
+    AppendVMovU32(&test.code, 22, 0);
+    test.code.push_back(EncodeMimg0(0x08, 0xf));
+    test.code.push_back(EncodeMimg1(0, 20));
+    test.opcodes.push_back(O::IMAGE_STORE);
+    test.storage_image_rgba = MakeRgbaImage(4, 4);
+    test.storage_image_r32ui = std::vector<u32>(16, 0);
+    test.expected_storage_image_rgba = MakeRgbaImage(4, 4);
+    SetRgbaPixel(&test.expected_storage_image_rgba, 4, 1, 2, test.initial[0], test.initial[1],
+                 test.initial[2], test.initial[3]);
+  } else if (kind == NonWritableCase::BufferStore) {
+    AppendStoreVgpr(&test.code, 3, 0);
+    test.opcodes.push_back(O::BUFFER_STORE_DWORD);
+    test.expected[0] = test.initial[3];
+  } else {
+    AppendVMovU32(&test.code, 30, 0);
+    AppendBufferLoadOpcode(&test.code, 0x0c, 4, 30, true);
+    test.opcodes.push_back(O::BUFFER_LOAD_DWORD);
+  }
+  AppendEnd(&test.code);
+  test.opcodes.push_back(O::S_ENDPGM);
+  const bool decorated = g_host_nonwritable_buffers && kind == NonWritableCase::ImageStore;
+  (decorated ? test.required_spirv : test.forbidden_spirv) = {"OpDecorate %buffers NonWritable"};
+  return test;
+}
+
+// An atomic through a pointer made from an address (an indirect buffer atomic) may reach any guest
+// buffer: it keeps them writable; a load through it does not.
+void CheckNonWritableAddressWrite() {
+  ShaderRecompiler::Spirv::Builder b;
+  const auto u32_type = b.Type(spv::OpTypeInt, 32, 0);
+  const auto pointer_type =
+      b.Type(spv::OpTypePointer, spv::StorageClassPhysicalStorageBuffer, u32_type);
+  const std::array<u32, 1> buffers{b.AllocateId()};
+  const auto address = b.AllocateId(), pointer = b.AllocateId();
+  b.AddFunction(spv::OpConvertUToPtr, pointer_type, pointer, address);
+  b.AddFunction(spv::OpLoad, u32_type, b.AllocateId(), pointer);
+  Require("NonWritableAddressWrite", "load", !b.MayWriteThrough(buffers),
+          "a load through an address keeps the buffers writable");
+  b.AddFunction(spv::OpAtomicIAdd, u32_type, b.AllocateId(), pointer, b.AllocateId(),
+                b.AllocateId(), b.AllocateId());
+  Require("NonWritableAddressWrite", "atomic", b.MayWriteThrough(buffers),
+          "an atomic through an address leaves the buffers read-only");
+  std::printf("[compute] %-32s ok\n", "NonWritableAddressWrite");
+}
+
 TestCase ImageLoadVariants() {
   using O = ShaderOpcode;
 
@@ -55520,6 +55861,21 @@ GraphicsCase GraphicsSmoothRawInputAlias() {
   return test;
 }
 
+GraphicsCase GraphicsSmoothConstantInput() {
+  auto test = GraphicsSmoothRawInputAlias();
+  test.name = "GraphicsSmoothConstantInput";
+  test.width = 64;
+  // Vertices at x=2 and y=4 give every pixel of the row other weights. An input
+  // equal at every vertex has zero P10 and P20, so it interpolates to P0 exactly.
+  test.vertices[6] = 0x40000000u;
+  test.vertices[13] = 0x40800000u;
+  for (const auto vertex : {3u, 9u, 15u}) {
+    test.vertices[vertex] = 0x3dcccccdu;
+  }
+  test.expected_pixel.assign(test.width * 4u, 0x3dcccccdu);
+  return test;
+}
+
 GraphicsCase GraphicsSmoothFlatInputAlias(bool flat_first, bool provoking_last = false) {
   auto test = GraphicsSmoothRawInputAlias();
   test.name = provoking_last
@@ -56649,7 +57005,7 @@ std::vector<TestCase> MakeCases() {
   for (const auto &c : MoveRelRuntimeCases)
     cases.push_back(Vop1MoveRelSourceRuntimeIndex(c.name, c.m0, c.expected));
   AddCase(Vop1MoveRelSourceWaterfall);
-  for (bool restore : {false, true}) cases.push_back(Vop1MoveRelFirstLaneIndex(restore));
+  for (const auto variant : first_lane_indexes) cases.push_back(Vop1MoveRelFirstLaneIndex(variant));
   AddCase(Vop1MoveRelDestination);
   AddCase(Vop1MoveRelDestinationSkipsLaneSpill);
   AddCase(VectorFloatSpecialOps);
@@ -57116,6 +57472,7 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsPackedHalfInputAlias(false),
       GraphicsPackedHalfInputAlias(true),
       GraphicsSmoothRawInputAlias(),
+      GraphicsSmoothConstantInput(),
       GraphicsSmoothFlatInputAlias(false),
       GraphicsSmoothFlatInputAlias(true),
       GraphicsSmoothFlatInputAlias(false, true),
@@ -64253,17 +64610,15 @@ void CheckPm4LodStatsBoundTextures(VulkanHarness &vulkan, bool enabled) {
   std::printf("[gpu]     %-32s ok (--lod-stats %s)\n", name, enabled ? "on" : "off");
 }
 
-void CheckPm4MemSemaphore(RenderContext &renderer) {
-  constexpr const char *name = "Pm4MemSemaphore";
+void CheckPm4MemSemaphore(RenderContext &renderer, const char *name, const char *nid, int queue,
+                          uint32_t end_marker) {
   Loader::SymbolDatabase symbols;
   Libs::InitAgcDriver_1(&symbols);
-  const auto *symbol = symbols.FindByNid("q4VuU-QsLOE", Loader::SymbolType::Func);
-  Require(name, "async export",
-          symbol != nullptr &&
-              symbol->vaddr == reinterpret_cast<uint64_t>(&Agc::AgcAcbMemSemaphore),
-          "async semaphore import did not resolve to the emitter");
+  const auto *symbol = symbols.FindByNid(nid, Loader::SymbolType::Func);
+  Require(name, "export", symbol != nullptr, "semaphore import did not resolve");
+  const auto emitter = reinterpret_cast<decltype(&Agc::AgcAcbMemSemaphore)>(symbol->vaddr);
 
-  CommandProcessor processor(renderer, 0x20);
+  CommandProcessor processor(renderer, queue);
   const auto execute = [&](std::span<const uint32_t> commands) {
     Pm4Execution execution;
     return processor.Process(execution, commands) == Pm4ProcessResult::Complete;
@@ -64275,22 +64630,22 @@ void CheckPm4MemSemaphore(RenderContext &renderer) {
   const auto high = static_cast<uint32_t>(address >> 32u);
   std::array<uint32_t, 11> packet{};
   auto *const end = packet.data() + packet.size();
-  CommandBufferLayout acb{packet.data(), end, packet.data(), end, nullptr, nullptr, 0};
+  CommandBufferLayout cb{packet.data(), end, packet.data(), end, nullptr, nullptr, 0};
   // A packet header in unwritten DWORDs shows the CP skips the signal's pad by its length.
   constexpr uint32_t poison = 0xc0023900u;
   const auto emit = [&](uint8_t signal_type, uint8_t op) {
     packet.fill(poison);
-    acb.cursor_up = packet.data();
-    return Agc::AgcAcbMemSemaphore(reinterpret_cast<Agc::CommandBuffer *>(&acb), &counter, 1,
-                                    signal_type, op) == packet.data() &&
-           acb.cursor_up == end;
+    cb.cursor_up = packet.data();
+    return emitter(reinterpret_cast<Agc::CommandBuffer *>(&cb), &counter, 1, signal_type, op) ==
+               packet.data() &&
+           cb.cursor_up == end;
   };
 
   Require(name, "wait stream",
           emit(0, 7) &&
               packet == decltype(packet){0xc0027900u, 0x342u, 0xc9020000u | (high & 0xffffu), low,
                                          0xc0023900u, low & ~0x7u, high, 0xe0010000u,
-                                         0xc0017900u, 0x342u, 0xc9000000u} &&
+                                         end_marker, 0x342u, 0xc9000000u} &&
               Agc::AgcIsInternalDataPacket(packet[0], packet.data() + 1) &&
               Agc::AgcIsInternalDataPacket(packet[8], packet.data() + 9),
           "semaphore wait differs from the native stream");
@@ -64319,6 +64674,44 @@ void CheckPm4MemSemaphore(RenderContext &renderer) {
           emit(1, 6) && packet[10] == 0xc0110000u && execute(packet) && counter == 1,
           "semaphore write signal did not set the counter to one");
   std::printf("[host]    %-32s ok\n", name);
+}
+
+void CheckPm4MemSemaphore(RenderContext &renderer) {
+  CheckPm4MemSemaphore(renderer, "Pm4MemSemaphore", "q4VuU-QsLOE", 0x20, 0xc0017900u);
+  CheckPm4MemSemaphore(renderer, "Pm4DcbMemSemaphore", "G0jrLdvEqDw", 0, 0xc0017904u);
+}
+
+void CheckPm4WorkloadBlocks(RenderContext &renderer) {
+  constexpr const char *name = "Pm4WorkloadBlocks";
+  Require(name, "register", Agc::AgcDriverRegisterWorkloadStream(2, "x") == 0,
+          "workload stream registration failed");
+  const std::array<uint32_t, 2> ids{1, 40};
+  for (const auto [queue, active, complete] :
+       {std::tuple{0, &Agc::AgcDcbSetWorkloadsActive, &Agc::AgcDcbSetWorkloadComplete},
+        std::tuple{0x20, &Agc::AgcAcbSetWorkloadsActive, &Agc::AgcAcbSetWorkloadComplete}}) {
+    std::array<uint32_t, 30> packet{};
+    auto *const end = packet.data() + packet.size();
+    CommandBufferLayout cb{packet.data(), end, packet.data(), end, nullptr, nullptr, 0};
+    auto *const buf = reinterpret_cast<Agc::CommandBuffer *>(&cb);
+    CommandProcessor processor(renderer, queue);
+    Pm4Execution execution;
+    Require(name, "blocks",
+            active(buf, 2, ids.data(), 2) == packet.data() &&
+                complete(buf, 2, 40) == packet.data() + 18 && cb.cursor_up == end &&
+                processor.Process(execution, packet) == Pm4ProcessResult::Complete,
+            "a workload block did not run to completion");
+  }
+  std::printf("[host]    %-32s ok\n", name);
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+  ExpectFatal("Pm4DcbUserDataNeedsR1", [&] {
+    CommandProcessor processor(renderer, 0);
+    Pm4Execution execution;
+    std::array<uint32_t, Pm4::WORKLOAD_ACTIVE_PACKET_DW> packet{
+        KYTY_PM4(4, Pm4::IT_SET_UCONFIG_REG, 0u), Pm4::SQ_THREAD_TRACE_USERDATA_2,
+        Pm4::USERDATA_TAG_WORKLOAD_ACTIVE};
+    (void)processor.Process(execution, packet);
+  });
+#endif
 }
 
 void CheckPm4WriteDataGds(VulkanHarness &vulkan) {
@@ -64831,7 +65224,15 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, Vop1MoveRelDestinationSkipsLaneSpill());
     for (bool array : {false, true}) RunCase(&vulkan, Vop1MoveRelWideWindow(array));
     RunCase(&vulkan, Vop1MoveRelWindowDescriptor());
-    for (bool restore : {false, true}) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(restore));
+    for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--nonwritable-only") == 0) {
+    VulkanHarness vulkan;
+    for (const auto kind :
+         {NonWritableCase::ImageStore, NonWritableCase::BufferStore, NonWritableCase::GlcLoad})
+      RunCase(&vulkan, NonWritableBufferCase(kind));
+    CheckNonWritableAddressWrite();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-row-only") == 0) {
@@ -65387,6 +65788,11 @@ int main(int argc, char **argv) {
     vulkan.CheckMsaaStorageClear();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--image-edge-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckImageEdgeWrites();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--depth-bits-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckDepthBitsCopy();
@@ -65687,6 +66093,7 @@ int main(int argc, char **argv) {
     RunGraphicsCase(&vulkan, GraphicsPackedHalfInputAlias(false));
     RunGraphicsCase(&vulkan, GraphicsPackedHalfInputAlias(true));
     RunGraphicsCase(&vulkan, GraphicsSmoothRawInputAlias());
+    RunGraphicsCase(&vulkan, GraphicsSmoothConstantInput());
     RunGraphicsCase(&vulkan, GraphicsSmoothFlatInputAlias(false));
     RunGraphicsCase(&vulkan, GraphicsSmoothFlatInputAlias(true));
     RunGraphicsCase(&vulkan, GraphicsSmoothFlatInputAlias(false, true));
@@ -65843,6 +66250,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--gpu-tiler-only") == 0) {
+    CheckTilerSpecConstantSelects();
     VulkanHarness vulkan;
     vulkan.CheckGpuTilerCpuParity();
     return 0;
@@ -66101,6 +66509,7 @@ int main(int argc, char **argv) {
     CheckPm4WaitResume(vulkan.RuntimeRenderer());
     CheckPm4LodStatsBoundTextures(vulkan, true);
     CheckPm4MemSemaphore(vulkan.RuntimeRenderer());
+    CheckPm4WorkloadBlocks(vulkan.RuntimeRenderer());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--pm4-draw-multi-only") == 0) {
@@ -66313,7 +66722,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--readlane-key-guard-only") == 0) {
     VulkanHarness vulkan;
-    for (bool restore : {false, true}) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(restore));
+    for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
     RunCase(&vulkan, VectorReadlaneSelectsTwoKeysWithinWave());
     return 0;
   }
@@ -66471,12 +66880,14 @@ int main(int argc, char **argv) {
   CheckPm4WaitResume(vulkan.RuntimeRenderer());
   CheckPm4LodStatsBoundTextures(vulkan, true);
   CheckPm4MemSemaphore(vulkan.RuntimeRenderer());
+  CheckPm4WorkloadBlocks(vulkan.RuntimeRenderer());
   CheckPm4WriteDataGds(vulkan);
   CheckPm4DmaDataAddress(vulkan.RuntimeRenderer());
   CheckPm4RewindResume(vulkan.RuntimeRenderer());
   CheckEmbeddedFetchVertexOffset();
   CheckEmbeddedFetchLaneSpill();
   CheckTessellationPrograms();
+  CheckTilerSpecConstantSelects();
   CheckPixelParameterAliases();
   CheckPixelFrontFaceModes();
   CheckRectListShaders();
@@ -66550,6 +66961,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
     vulkan.CheckDepthBitsCopy();
+    vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();
     vulkan.CheckMsaaStorageClear();
     vulkan.CheckRenderExecutorColorStandardTileDiscovery();
