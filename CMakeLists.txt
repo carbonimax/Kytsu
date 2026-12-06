@@ -668,6 +668,12 @@ add_executable(aliased_color_pass_policy_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(aliased_color_pass_policy_tests PRIVATE ${inc_headers})
 
+add_executable(buffer_cache_policy_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/BufferCachePolicyTests.cpp"
+)
+target_link_libraries(buffer_cache_policy_tests common)
+target_include_directories(buffer_cache_policy_tests PRIVATE ${inc_headers})
+
 add_executable(dispatch_chain_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DispatchChainPolicyTests.cpp"
 )
@@ -1131,6 +1137,7 @@ if(BUILD_TESTING)
 	                     ENVIRONMENT "KYTY_SRT_WALK_REUSE=0")
 	add_test(NAME srt_walk_reuse COMMAND ${CMAKE_COMMAND} -E env KYTY_SRT_WALK_REUSE=1 $<TARGET_FILE:resource_tracking_tests> --walk-reuse-only)
 	add_test(NAME aliased_color_pass_policy COMMAND $<TARGET_FILE:aliased_color_pass_policy_tests>)
+	add_test(NAME buffer_cache_policy COMMAND $<TARGET_FILE:buffer_cache_policy_tests>)
 	add_test(NAME dispatch_chain_policy COMMAND $<TARGET_FILE:dispatch_chain_policy_tests>)
 	add_test(NAME stream_reuse_policy COMMAND $<TARGET_FILE:stream_reuse_policy_tests>)
 	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
@@ -1175,6 +1182,8 @@ if(BUILD_TESTING)
 	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
+	# Its buffer-cache GC cases set the memory thresholds themselves (see buffer_cache_dirty_gc).
+	set_tests_properties(shader_recompiler_compute PROPERTIES ENVIRONMENT KYTY_BUFFER_IDLE_FRAMES=0)
 	add_test(NAME shader_recompiler_mad_f32 COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-f32-only)
 	add_test(NAME shader_recompiler_movrel COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --movrel-only)
 	add_test(NAME shader_recompiler_movrel_array COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --movrel-only)
@@ -1317,7 +1326,9 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
 	# The case checks page-granular fault publication; the default readback window publishes
 	# whole 256 KiB windows by design (BufferCache::ReadFaultMemory).
-	set_tests_properties(buffer_cache_dirty_gc PROPERTIES ENVIRONMENT KYTY_READBACK_WINDOW_KIB=0)
+	# Its residency checks set the memory thresholds themselves, so idle collection stays off.
+	set_tests_properties(buffer_cache_dirty_gc PROPERTIES ENVIRONMENT
+		"KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0")
 	add_test(NAME color_render_target_1d
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
 
@@ -1366,6 +1377,7 @@ if(BUILD_TESTING)
 		resource_tracking_tests
 		shader_optimization_tests
 		aliased_color_pass_policy_tests
+		buffer_cache_policy_tests
 		dispatch_chain_policy_tests
 		stream_reuse_policy_tests
 		image_heap_policy_tests
