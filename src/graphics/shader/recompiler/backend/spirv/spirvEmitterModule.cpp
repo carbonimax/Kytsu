@@ -181,12 +181,16 @@ uint32_t TypeU32ElementPointer(EmitterState& state, spv::StorageClass storage_cl
 
 namespace {
 
-// Profile::const_read_alias applies: guest scalar loads to read through a NonWritable view, no
-// coherent access and no S_DCACHE_INV (both want the loads to see writes).
+// Profile::const_read_alias applies: guest scalar loads in a program that writes guest buffers
+// through its bindings, no coherent access and no S_DCACHE_INV (both want the loads to see
+// writes), and no write through a device address (it may reach the memory the view reads).
 bool UsesConstReadAlias(const EmitterState& state) {
-	const auto& info = state.program.info;
-	return state.profile.const_read_alias && info.const_buffer_reads && !info.coherent_buffers &&
-	       !info.scalar_cache_invalidate;
+	const auto& info    = state.program.info;
+	const auto  written = [](const IR::BufferResource& buffer) { return buffer.written; };
+	return state.profile.const_read_alias && info.const_buffer_reads &&
+	       std::ranges::any_of(info.buffers, written) && !info.coherent_buffers &&
+	       !info.scalar_cache_invalidate && !info.indirect_buffer_writes &&
+	       !state.program.has_address_writes;
 }
 
 uint32_t PushConstantArrayType(EmitterState& state) {

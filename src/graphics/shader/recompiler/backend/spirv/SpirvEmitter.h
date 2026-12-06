@@ -70,7 +70,8 @@ struct Profile {
 	// KYTY_CONST_READ_ALIAS=1: a program that writes guest buffers reads its guest scalar loads through
 	// a NonWritable view of the same binding, so the AMD driver loads them through the scalar cache
 	// instead of vector registers. The guest's scalar loads do not see the program's own writes either
-	// (scalar data cache) unless it runs S_DCACHE_INV, which keeps the plain path.
+	// (scalar data cache) unless it runs S_DCACHE_INV, which keeps the plain path, as do coherent
+	// access and writes through a device address.
 	bool const_read_alias = false;
 };
 

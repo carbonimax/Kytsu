@@ -616,6 +616,8 @@ struct ShaderInfo {
 	bool                            const_buffer_reads            = false;
 	// S_DCACHE_INV seen while translating: the program wants its scalar loads to see new writes.
 	bool                            scalar_cache_invalidate       = false;
+	// A store or atomic through a GPU-selected descriptor (a device address): it may reach any bound buffer.
+	bool                            indirect_buffer_writes        = false;
 
 	bool operator==(const ShaderInfo& other) const = default;
 };

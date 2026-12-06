@@ -39020,6 +39020,33 @@ std::vector<TestCase> ConstReadAliasCases() {
   return cases;
 }
 
+// The program of ConstReadAliasCases, emitted again with Profile::const_read_alias: the view needs
+// a buffer the bindings write, and a write through a device address (an atomic on a GPU-selected
+// descriptor, or a FLAT/GLOBAL store) may reach the memory it reads, so either one drops it.
+void CheckConstReadAliasGate() {
+  enum class Gate { Writes, NoWrites, IndirectWrites, AddressWrites };
+  auto test = ConstReadAliasCases().front();
+  auto compiled = CompileCase(test);
+  ShaderProfile profile = *test.profile;
+  profile.const_read_alias = true;
+  auto compute = test.compute_info;
+  compute.host_subgroup_size = 64;
+  auto &program = compiled.program;
+  const auto buffers = program.info.buffers;
+  for (const auto gate : {Gate::Writes, Gate::NoWrites, Gate::IndirectWrites, Gate::AddressWrites}) {
+    program.info.buffers = buffers;
+    for (auto &buffer : program.info.buffers) buffer.written &= gate != Gate::NoWrites;
+    program.info.indirect_buffer_writes = gate == Gate::IndirectWrites;
+    program.has_address_writes = gate == Gate::AddressWrites;
+    const auto spirv = ShaderRecompiler::Spirv::EmitProgram(program, {.compute = &compute}, {}, profile, true);
+    test.required_spirv.clear();
+    test.forbidden_spirv.clear();
+    (gate == Gate::Writes ? test.required_spirv : test.forbidden_spirv) = {"buffers_const"};
+    CheckSpirvEmission(test, spirv);
+  }
+  std::printf("[compute] %-32s ok\n", "ConstReadAliasGate");
+}
+
 // Regions skipped by S_CBRANCH_EXECZ: with Profile::exec_branches the exact ones become per-lane
 // branches and lose their EXEC selects; the others keep them. Wave32, so that no host runs two
 // guest lanes per invocation (the pass then stays off). Results are the same in both modes.
@@ -64890,6 +64917,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--const-read-alias-only") == 0) {
     VulkanHarness vulkan;
     for (const auto &test : ConstReadAliasCases()) RunCase(&vulkan, test);
+    CheckConstReadAliasGate();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-branches-only") == 0) {
