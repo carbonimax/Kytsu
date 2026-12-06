@@ -41,9 +41,6 @@ public:
 	[[nodiscard]] uint32_t Definition() const { return definition; }
 	void SetDefinition(uint32_t value) const { definition = value; }
 
-	void               SsaSeal();
-	[[nodiscard]] bool IsSsaSealed() const;
-
 	iterator       begin();
 	const_iterator begin() const;
 	iterator       end();
@@ -68,17 +65,27 @@ public:
 	uint32_t   start_pc = 0;
 	uint32_t   end_pc   = 0;
 	Terminator terminator;
-	Value      condition;
-	Value      indirect_target;
+	// A conditional branch takes its condition, and an indirect branch its selector, from the
+	// argument of the block's Reference or ReferenceU32 instruction, which value replacement
+	// updates.
+	[[nodiscard]] Value Condition() const;
+	[[nodiscard]] Value IndirectTarget() const;
+	void                SetCondition(Value value);
+	void                SetIndirectTarget(Value value);
 
 	// Index of the block in the SSA rewrite's definition tables (owned by that pass).
 	uint32_t ssa_index = 0;
 
 private:
+	friend class ProgramPacker;
+
+	[[nodiscard]] Value BranchArg(ValueOpcode opcode) const;
+	void                SetBranch(ValueOpcode opcode, Value value);
+
 	InstructionList     instructions;
 	std::vector<Block*> predecessors;
 	std::vector<Block*> successors;
-	bool                ssa_sealed = false;
+	Inst*               branch     = nullptr;
 	mutable uint32_t    definition = 0;
 };
 

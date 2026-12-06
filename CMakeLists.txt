@@ -175,11 +175,13 @@ add_dependencies(kyty_git_version KytyGitVersion)
 if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0.0)
 	list(APPEND KYTY_IWYU
 		kyty_emulator
+		kyty_emulator_core
 		common
 		#launcher
 	)
 	list(APPEND KYTY_CLANG_TIDY
 		kyty_emulator
+		kyty_emulator_core
 		#common
 		launcher
 	)
@@ -521,10 +523,17 @@ list(APPEND check_headers
 	${KYTY_SOURCE_DIR}
 )
 
+# A test that passes the emulator sources compiles its own copy of them.
 function(add_kyty_full_emulator_test target source)
-	add_executable(${target} EXCLUDE_FROM_ALL ${source} ${kyty_emulator_src})
-	target_link_libraries(${target} ${kyty_emulator_link_libraries})
-	target_include_directories(${target} PRIVATE ${inc_headers})
+	add_executable(${target} EXCLUDE_FROM_ALL ${source} ${ARGN})
+	target_link_options(${target} PRIVATE ${KYTY_LD_OPTIONS})
+	if(ARGN)
+		configure_macos_guest_address_space(${target})
+		target_link_libraries(${target} ${kyty_emulator_link_libraries})
+		target_include_directories(${target} PRIVATE ${inc_headers})
+	else()
+		target_link_libraries(${target} kyty_emulator_core)
+	endif()
 	if (WIN32)
 		target_link_libraries(${target} iphlpapi dxgi)
 	endif()
@@ -532,20 +541,25 @@ function(add_kyty_full_emulator_test target source)
 		target_link_libraries(${target} onecore)
 		add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different "${KYTY_THIRD_PARTY_DIR}/winpthread/bin/libwinpthread-1.dll" $<TARGET_FILE_DIR:${target}>/libwinpthread-1.dll)
 	endif()
-	# The macOS x86_64 guest address space needs its .zerofill segments anchored
-	# by linker flags, or the kernel kills the binary on load (posix_spawn EIO).
-	configure_macos_guest_address_space(${target})
 endfunction()
 
+# The macOS x86_64 guest address space needs its .zerofill segments anchored
+# by linker flags, or the kernel kills the binary on load (posix_spawn EIO).
 function(configure_macos_guest_address_space target)
 	if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
 			(NOT CMAKE_OSX_ARCHITECTURES AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")))
 		target_sources(${target} PRIVATE "${KYTY_SOURCE_DIR}/kernel/macosGuestAddressSpace.cpp")
 		target_compile_definitions(${target} PRIVATE KYTY_LINKED_GUEST_ADDRESS_SPACE=1)
-		target_link_options(${target} PRIVATE
+		target_link_options(${target} PUBLIC
 			-Wl,-ld_classic,-no_pie,-no_fixup_chains,-no_huge,-pagezero_size,0x40000,-segaddr,SYSTEM_MANAGED,0x40000,-segaddr,SYSTEM_RESERVED,0x7ffffc000,-segaddr,USER_AREA,0x7000000000,-image_base,0x700000000000)
 	endif()
 endfunction()
+
+# kyty_emulator and its tests link one compiled copy of the emulator sources.
+add_library(kyty_emulator_core OBJECT ${kyty_emulator_src})
+target_link_libraries(kyty_emulator_core PUBLIC ${kyty_emulator_link_libraries})
+target_include_directories(kyty_emulator_core PUBLIC ${inc_headers})
+configure_macos_guest_address_space(kyty_emulator_core)
 
 add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")
 
@@ -751,6 +765,30 @@ add_executable(shader_optimization_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/Sha
 target_link_libraries(shader_optimization_tests fmt::fmt xbyak::xbyak)
 target_include_directories(shader_optimization_tests PRIVATE ${inc_headers})
 
+add_executable(movrel_pruning_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/MovRelPruningTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Block.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Type.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Value.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/MovRelPruning.cpp"
+)
+target_link_libraries(movrel_pruning_tests common kyty_test_gtest)
+target_include_directories(movrel_pruning_tests PRIVATE ${inc_headers})
+
+add_executable(shader_structurize_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ShaderStructurizeTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/cfg/ShaderCFG.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ExportOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ImageOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/MemoryOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ScalarAluOps.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/ShaderDecoder.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/frontend/decode/VectorAluOps.cpp"
+)
+target_link_libraries(shader_structurize_tests common kyty_test_gtest)
+target_include_directories(shader_structurize_tests PRIVATE ${inc_headers})
+
 add_executable(audio_out2_port_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/AudioOut2PortTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/libAudio2.cpp"
@@ -843,6 +881,14 @@ target_link_libraries(rtc_tests common kyty_test_gtest)
 target_include_directories(rtc_tests PRIVATE ${inc_headers})
 
 add_kyty_full_emulator_test(ajm_instance_tests "${KYTY_TESTS_DIR}/AjmInstanceTests.cpp")
+
+add_executable(voice_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/VoiceTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libVoice.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(voice_tests common kyty_test_gtest)
+target_include_directories(voice_tests PRIVATE ${inc_headers})
 
 add_executable(playgo_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/PlayGoTests.cpp"
@@ -956,7 +1002,8 @@ foreach(test_shader gpu_test_ms_depth gpu_test_ray_query)
 	target_sources(shader_recompiler_compute_tests PRIVATE "${test_shader_header}")
 endforeach()
 
-add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp")
+add_kyty_full_emulator_test(virtual_memory_allocation_tests "${KYTY_TESTS_DIR}/VirtualMemoryAllocationTests.cpp"
+	${kyty_emulator_src})
 add_executable(gpu_blit_shader_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/GpuBlitShaderTests.cpp"
 	"${gpu_blit_generated_dir}/gpu_mesh_indirect_spv.h")
@@ -1123,6 +1170,7 @@ if(BUILD_TESTING)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
 	add_test(NAME http2_abort_request COMMAND $<TARGET_FILE:http2_abort_request_tests>)
 	add_test(NAME rtc COMMAND $<TARGET_FILE:rtc_tests>)
+	add_test(NAME voice COMMAND $<TARGET_FILE:voice_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
@@ -1351,6 +1399,7 @@ if(BUILD_TESTING)
 		http_uri_parse_tests
 		http2_abort_request_tests
 		rtc_tests
+		voice_tests
 		playgo_tests
 		vr_tracker2_tests
 		psml_tests
@@ -1375,8 +1424,7 @@ if(APPLE AND (CMAKE_OSX_ARCHITECTURES STREQUAL "x86_64" OR
 	endif()
 endif()
 
-add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp" ${kyty_emulator_src})
-configure_macos_guest_address_space(kyty_emulator)
+add_executable(kyty_emulator "${KYTY_SOURCE_DIR}/main.cpp")
 
 set(KYTY_TROPHY_UNLOCK_SOUND "${CMAKE_CURRENT_SOURCE_DIR}/assets/sounds/trophy-unlock.wav")
 add_custom_target(kyty_trophy_sound
@@ -1409,7 +1457,7 @@ add_custom_target(kyty_fallback_fonts
 add_dependencies(kyty_emulator kyty_fallback_fonts)
 install(FILES ${KYTY_FALLBACK_FONTS} DESTINATION assets/fonts)
 
-target_link_libraries(kyty_emulator ${kyty_emulator_link_libraries})
+target_link_libraries(kyty_emulator kyty_emulator_core)
 if (WIN32)
 	target_link_libraries(kyty_emulator opengl32)
 	target_link_libraries(kyty_emulator iphlpapi)
@@ -1425,11 +1473,12 @@ if (CLANG AND NOT KYTY_CLANG_CL)
 endif()
 # dlopen/dlsym/dladdr for RenderDoc.
 target_link_libraries(kyty_emulator ${CMAKE_DL_LIBS})
-target_include_directories(kyty_emulator PRIVATE ${inc_headers})
 
 clang_tidy_check(kyty_emulator "" "${check_headers}" "${inc_headers}")
+clang_tidy_check(kyty_emulator_core "" "${check_headers}" "${inc_headers}")
 
 include_what_you_use(kyty_emulator "${inc_headers}")
+include_what_you_use(kyty_emulator_core "${inc_headers}")
 
 set(KYTY_EMULATOR_MAP_NAME "kyty_emulator_${KYTY_COMPILER_ID}_${KYTY_LINKER_ID}.map")
 
