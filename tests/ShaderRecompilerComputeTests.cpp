@@ -2364,6 +2364,12 @@ bool g_host_denorm_preserve_f32 = false;
 bool g_host_f16_native = false;
 // Profile::dpp_row_xor of every compiled case: the device gate, or KYTY_DPP_ROW_XOR.
 bool g_host_dpp_row_xor = false;
+// Profile::nonwritable_buffers of every compiled case: on unless KYTY_SPV_NONWRITABLE=0, as in the
+// emulator.
+const bool g_host_nonwritable_buffers = [] {
+  const char *value = std::getenv("KYTY_SPV_NONWRITABLE");
+  return value == nullptr || value[0] != '0';
+}();
 // Profile::exec_branches of every compiled case: the device gate, or KYTY_EXEC_BRANCHES.
 bool g_host_exec_branches = false;
 
@@ -2401,6 +2407,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   profile.denorm_preserve_f32 = g_host_denorm_preserve_f32;
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
+  profile.nonwritable_buffers = g_host_nonwritable_buffers;
   profile.exec_branches = g_host_exec_branches;
   options.profile = &profile;
   options.dump_ir = true;
@@ -2631,6 +2638,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   ShaderProfile profile = Maintenance8Profile;
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
+  profile.nonwritable_buffers = g_host_nonwritable_buffers;
   profile.exec_branches = g_host_exec_branches;
   options.profile = &profile;
   options.dump_ir = false;
@@ -48270,6 +48278,71 @@ void SetRgbaPixel(std::vector<u32> *image, u32 width, u32 x, u32 y, u32 r,
   (*image)[base + 3] = a;
 }
 
+// KYTY_SPV_NONWRITABLE: v0..v3 = s[40:43] = buffer[0..3] (a scalar load), then an image store of
+// v0..v3 at (1, 2) (the buffers stay read-only), a buffer store of v3 at buffer[0], or a GLC
+// buffer load (both keep the buffers writable).
+enum class NonWritableCase { ImageStore, BufferStore, GlcLoad };
+TestCase NonWritableBufferCase(NonWritableCase kind) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = kind == NonWritableCase::ImageStore    ? "NonWritableScalarLoadImageStore"
+              : kind == NonWritableCase::BufferStore ? "NonWritableKeepsWrittenBuffers"
+                                                     : "NonWritableKeepsCoherentBuffers";
+  test.initial = {0x3f800000u, 0x40000000u, 0x40400000u, 0x40800000u};
+  test.expected = test.initial;
+  // s[48:51] holds the buffer too; s[0:7] is the image when there is one.
+  test.code.push_back(EncodeSmem0(0x0a, 40, 24));
+  test.code.push_back(EncodeSmem1(0));
+  for (u32 i = 0; i < 4; i++) test.code.push_back(EncodeVop1(0x01, i, 40 + i));
+  test.opcodes = {O::S_BUFFER_LOAD_DWORDX4, O::V_MOV_B32};
+  if (kind == NonWritableCase::ImageStore) {
+    AppendVMovU32(&test.code, 20, 1);
+    AppendVMovU32(&test.code, 21, 2);
+    AppendVMovU32(&test.code, 22, 0);
+    test.code.push_back(EncodeMimg0(0x08, 0xf));
+    test.code.push_back(EncodeMimg1(0, 20));
+    test.opcodes.push_back(O::IMAGE_STORE);
+    test.storage_image_rgba = MakeRgbaImage(4, 4);
+    test.storage_image_r32ui = std::vector<u32>(16, 0);
+    test.expected_storage_image_rgba = MakeRgbaImage(4, 4);
+    SetRgbaPixel(&test.expected_storage_image_rgba, 4, 1, 2, test.initial[0], test.initial[1],
+                 test.initial[2], test.initial[3]);
+  } else if (kind == NonWritableCase::BufferStore) {
+    AppendStoreVgpr(&test.code, 3, 0);
+    test.opcodes.push_back(O::BUFFER_STORE_DWORD);
+    test.expected[0] = test.initial[3];
+  } else {
+    AppendVMovU32(&test.code, 30, 0);
+    AppendBufferLoadOpcode(&test.code, 0x0c, 4, 30, true);
+    test.opcodes.push_back(O::BUFFER_LOAD_DWORD);
+  }
+  AppendEnd(&test.code);
+  test.opcodes.push_back(O::S_ENDPGM);
+  const bool decorated = g_host_nonwritable_buffers && kind == NonWritableCase::ImageStore;
+  (decorated ? test.required_spirv : test.forbidden_spirv) = {"OpDecorate %buffers NonWritable"};
+  return test;
+}
+
+// An atomic through a pointer made from an address (an indirect buffer atomic) may reach any guest
+// buffer: it keeps them writable; a load through it does not.
+void CheckNonWritableAddressWrite() {
+  ShaderRecompiler::Spirv::Builder b;
+  const auto u32_type = b.Type(spv::OpTypeInt, 32, 0);
+  const auto pointer_type =
+      b.Type(spv::OpTypePointer, spv::StorageClassPhysicalStorageBuffer, u32_type);
+  const std::array<u32, 1> buffers{b.AllocateId()};
+  const auto address = b.AllocateId(), pointer = b.AllocateId();
+  b.AddFunction(spv::OpConvertUToPtr, pointer_type, pointer, address);
+  b.AddFunction(spv::OpLoad, u32_type, b.AllocateId(), pointer);
+  Require("NonWritableAddressWrite", "load", !b.MayWriteThrough(buffers),
+          "a load through an address keeps the buffers writable");
+  b.AddFunction(spv::OpAtomicIAdd, u32_type, b.AllocateId(), pointer, b.AllocateId(),
+                b.AllocateId(), b.AllocateId());
+  Require("NonWritableAddressWrite", "atomic", b.MayWriteThrough(buffers),
+          "an atomic through an address leaves the buffers read-only");
+  std::printf("[compute] %-32s ok\n", "NonWritableAddressWrite");
+}
+
 TestCase ImageLoadVariants() {
   using O = ShaderOpcode;
 
@@ -64809,6 +64882,14 @@ int main(int argc, char **argv) {
     for (bool array : {false, true}) RunCase(&vulkan, Vop1MoveRelWideWindow(array));
     RunCase(&vulkan, Vop1MoveRelWindowDescriptor());
     for (bool restore : {false, true}) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(restore));
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--nonwritable-only") == 0) {
+    VulkanHarness vulkan;
+    for (const auto kind :
+         {NonWritableCase::ImageStore, NonWritableCase::BufferStore, NonWritableCase::GlcLoad})
+      RunCase(&vulkan, NonWritableBufferCase(kind));
+    CheckNonWritableAddressWrite();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-row-only") == 0) {
