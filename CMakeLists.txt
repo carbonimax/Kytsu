@@ -690,6 +690,10 @@ add_executable(eager_pages_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/EagerPagesT
 target_link_libraries(eager_pages_tests fmt::fmt common)
 target_include_directories(eager_pages_tests PRIVATE ${inc_headers})
 
+add_executable(range_set_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RangeSetTests.cpp")
+target_link_libraries(range_set_tests fmt::fmt common)
+target_include_directories(range_set_tests PRIVATE ${inc_headers})
+
 add_executable(recorder_host_copy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/RecorderHostCopyTests.cpp"
 )
@@ -1060,6 +1064,7 @@ if(BUILD_TESTING)
 	add_test(NAME refresh_prof COMMAND $<TARGET_FILE:refresh_prof_tests>)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME eager_pages COMMAND $<TARGET_FILE:eager_pages_tests>)
+	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME texture_track_range COMMAND $<TARGET_FILE:texture_track_range_tests>)
 	add_test(NAME texture_track_range_mutant_no_clamp
@@ -1298,6 +1303,7 @@ if(BUILD_TESTING)
 		refresh_prof_tests
 		memory_tracker_tests
 		eager_pages_tests
+		range_set_tests
 		page_manager_tests
 		build_flags_tests
 		driver_cache_policy_tests
