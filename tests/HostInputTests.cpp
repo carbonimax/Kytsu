@@ -99,6 +99,11 @@ void SetTouchPad(int id, int finger, bool down, float x, float y, bool click) {
 	}
 }
 void SetRightStick(int, int, int) {}
+void ResetInputState() {
+	guest_buttons = 0;
+	guest_stick   = {128, 128};
+	guest_touch   = false;
+}
 void ToggleGyroEmulation(int) {}
 void CycleSetting(Setting) {}
 } // namespace Libs::Controller
@@ -234,6 +239,20 @@ void TestPadTouchPadClick() {
 	      "the mapped touchpad click was not released");
 }
 
+void TestRemapReleasesHeldInput() {
+	Inputs inputs;
+	physical_stick = {SDL_JOYSTICK_AXIS_MIN, SDL_JOYSTICK_AXIS_MAX};
+	HostInputPadTrigger(1, true, 255);
+	HostInputToggleGamepadTouchPad(1);
+	Check(HostInputGamepadDrawButton(1, true) && guest_touch, "gamepad drawing did not start");
+	HostInputRemapGamepad(1);
+	Check(guest_buttons == 0 && !guest_touch && guest_stick == std::array {0, 255} &&
+	          !HostInputGamepadAxis(1, true, 127),
+	      "remap did not release held input or restore the current stick");
+	HostInputPadTrigger(1, true, 255);
+	Check(guest_buttons == PAD_BUTTON_CROSS, "remap retained a previous trigger press");
+}
+
 // Runs one window loop iteration at time_ms and returns its event wait.
 Sint32 WaitAt(Uint64 time_ms) {
 	now = time_ms;
@@ -334,6 +353,7 @@ int main(int argc, char** argv) {
 	TestTriggerLifecycleReset();
 	TestDefaultKeyboardControls();
 	TestPadTouchPadClick();
+	TestRemapReleasesHeldInput();
 	TestDisabledMappingTabs();
 	Config::Shutdown();
 	return 0;

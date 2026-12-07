@@ -13,6 +13,7 @@
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ExecBranches.h"
 #include "graphics/shader/recompiler/ir/passes/LaunchedLaneFolding.h"
+#include "graphics/shader/recompiler/ir/passes/MovRelPruning.h"
 #include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -662,6 +663,7 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 			LOGF("%s launched-lane folding: tests=%" PRIu32 "\n", GetDumpLabel(options), folded);
 		}
 	}
+	IR::PruneMovRelCandidates(ir.blocks);
 	// Cleanup also exposes profitable folds by removing dead predicate consumers.
 	simplify();
 	if (decoded.has_swap_pc) {

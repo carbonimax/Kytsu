@@ -1028,6 +1028,11 @@ struct PipelineCache::ProgramCache {
 		           .early_and_late_fragment_tests = graphics.early_and_late_fragment_tests_enabled,
 		           .native_f16_rte = graphics.f16_rte_native,
 		           .dpp_row_xor    = graphics.dpp_row_xor,
+		           .nonwritable_buffers = [] {
+			           // On unless KYTY_SPV_NONWRITABLE=0.
+			           const char* value = std::getenv("KYTY_SPV_NONWRITABLE");
+			           return value == nullptr || value[0] != '0';
+		           }(),
 		           .exec_branches  = graphics.exec_branches,
 		           .const_read_alias = [] {
 			           // Off unless KYTY_CONST_READ_ALIAS=1.

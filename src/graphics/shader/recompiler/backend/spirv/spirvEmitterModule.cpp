@@ -751,6 +751,20 @@ void DefineOutputs(EmitterState& state) {
 
 } // namespace
 
+void DecorateReadOnlyBuffers(EmitterState& state) {
+	std::array<uint32_t, 4> variables {};
+	std::ranges::transform(state.storage_buffers, variables.begin(),
+	                       [](const BufferDefinition& buffer) { return buffer.variable; });
+	// The aliases share the memory: one written alias keeps all writable. Host images never share
+	// memory with these buffers, so image writes do not matter; a GLC/DLC load must reach memory.
+	if (state.program.info.coherent_buffers || state.builder.MayWriteThrough(variables)) return;
+	for (const auto variable: variables) {
+		if (variable != 0) {
+			state.builder.AddAnnotation(spv::OpDecorate, variable, spv::DecorationNonWritable);
+		}
+	}
+}
+
 void DefineModule(EmitterState& state) {
 	state.interface_variables.reserve(state.program.info.inputs.size() +
 	                                  state.program.info.outputs.size());
