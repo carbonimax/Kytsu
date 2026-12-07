@@ -46,7 +46,7 @@ enum class DrawOffsetSource : uint8_t {
 // Nonzero address: the GPU reads count Vulkan indirect draw records, stride bytes apart.
 // KYTY_MESH_INDIRECT_GPU=1: indirect mesh draws read their records from a task shader.
 bool MeshIndirectGpuEnabled();
-// KYTY_INDIRECT_DRAW_GPU=1: GPU-written records of patched-offset plain vertex draws are read on the GPU.
+// GPU-written records of patched-offset plain vertex draws are read on the GPU (KYTY_INDIRECT_DRAW_GPU=0: off).
 bool IndirectDrawGpuEnabled();
 
 struct DrawIndirectArgs {

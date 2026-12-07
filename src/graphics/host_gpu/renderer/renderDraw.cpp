@@ -477,14 +477,14 @@ bool MeshIndirectGpuEnabled() {
 	return enabled;
 }
 
-// KYTY_INDIRECT_DRAW_GPU=1: indirect draws of plain vertex shaders whose packet patches the base
-// vertex or first instance into user data read GPU-written records on the GPU (upstream a5b3673a)
-// instead of the CPU waiting for them (default off).
+// Indirect draws of plain vertex shaders whose packet patches the base vertex or first instance
+// into user data read GPU-written records on the GPU (upstream a5b3673a) instead of the CPU
+// waiting for them. Default on; KYTY_INDIRECT_DRAW_GPU=0 restores the CPU walk.
 bool IndirectDrawGpuEnabled() {
 	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
 	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
 		const char* value = std::getenv("KYTY_INDIRECT_DRAW_GPU");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+		return value == nullptr || std::strcmp(value, "0") != 0;
 	}));
 	return enabled;
 }
