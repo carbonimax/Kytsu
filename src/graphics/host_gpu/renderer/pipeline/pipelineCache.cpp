@@ -1034,7 +1034,12 @@ struct PipelineCache::ProgramCache {
 			           const char* value = std::getenv("KYTY_SPV_NONWRITABLE");
 			           return value == nullptr || value[0] != '0';
 		           }(),
-		           .exec_branches  = graphics.exec_branches} {
+		           .exec_branches  = graphics.exec_branches,
+		           .const_read_alias = [] {
+			           // Off unless KYTY_CONST_READ_ALIAS=1.
+			           const char* value = std::getenv("KYTY_CONST_READ_ALIAS");
+			           return value != nullptr && value[0] == '1';
+		           }()} {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 	}
 	~ProgramCache() {

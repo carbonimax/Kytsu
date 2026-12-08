@@ -60,8 +60,13 @@ public:
 	// Guest-memory completions use the priority queue; normal callbacks maintain GPU resources.
 	void                      DeferOperation(Common::UniqueFunction<void>&& operation);
 	void                      DeferRelease(Common::UniqueFunction<void>&& operation);
-	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation);
+	// [begin, end): the guest memory the operation may read or write (KYTY_UNMAP_RANGE_WAIT); the
+	// default is all of it, an empty range none.
+	void DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t begin = 0,
+	                            uint64_t end = UINT64_MAX);
 	[[nodiscard]] bool        HasPendingPriorityOperations();
+	// A queued or running priority operation may touch [vaddr, vaddr + size).
+	[[nodiscard]] bool        HasPendingPriorityOperations(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
@@ -124,7 +129,8 @@ private:
 
 	void BeginNext();
 	void PriorityOperationsThread(std::stop_token stop);
-	void QueueOperation(std::queue<PendingOperation>& queue, Common::UniqueFunction<void>&& operation);
+	void QueueOperation(std::queue<PendingOperation>& queue, Common::UniqueFunction<void>&& operation,
+	                    uint64_t begin = 0, uint64_t end = UINT64_MAX);
 	void PopReady(std::queue<PendingOperation>& queue, uint64_t retired_tick);
 	vk::Fence AcquireFence();
 	uint64_t RetireFences(uint64_t wait_tick);
@@ -143,6 +149,9 @@ private:
 	std::condition_variable      m_operation_available;
 	std::jthread                 m_priority_thread;
 	uint64_t                     m_priority_active_tick = 0; // 0 while none runs
+	// Guest ranges of m_priority_operations (same order) and of the running one.
+	std::deque<std::pair<uint64_t, uint64_t>> m_priority_ranges;
+	std::pair<uint64_t, uint64_t>             m_priority_active_range {0, 0};
 	OperationState               m_operation_state      = OperationState::Open;
 	const bool                   m_release_waits_for_fence;
 	bool                         m_record_main = false;
