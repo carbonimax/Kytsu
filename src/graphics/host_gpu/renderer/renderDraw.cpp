@@ -489,6 +489,17 @@ bool IndirectDrawGpuEnabled() {
 	return enabled;
 }
 
+// The same for the local shader of tessellated draws (patched HS user data); default on with
+// KYTY_INDIRECT_DRAW_GPU, KYTY_INDIRECT_DRAW_GPU_TESS=0 keeps their CPU walk.
+bool IndirectDrawGpuTessEnabled() {
+	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
+	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
+		const char* value = std::getenv("KYTY_INDIRECT_DRAW_GPU_TESS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}));
+	return enabled;
+}
+
 // KYTY_DRAW_WRITE_CHAIN=0 restores one pass and one pair of barriers per buffer-writing draw.
 static bool DrawWriteChaining() {
 	static const bool enabled = [] {
@@ -2250,19 +2261,30 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 // Vulkan offsets for a prepared draw, or nullopt when its indirect records need the CPU:
 // quad-list draws for counts, mesh draws without the task shader (KYTY_MESH_INDIRECT_GPU, payload
 // room), and vertex shaders whose user data the packet patches, unless their program loads those
-// slots from the records' bases (KYTY_INDIRECT_DRAW_GPU). Indirect records carry their own
-// offsets.
-static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        ucfg,
-                                                   const ShaderVertexInputInfo& vs,
-                                                   DrawOffsetSource             source,
-                                                   int32_t                      first_vertex,
-                                                   uint32_t                     first_instance,
-                                                   const DrawIndirectArgs&      indirect) {
+// slots from the records' bases (KYTY_INDIRECT_DRAW_GPU) and, for a tessellated draw's local
+// shader, the HS, which shares that user data but has no bases, reads neither slot. Indirect
+// records carry their own offsets.
+static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig& ucfg,
+                                                   const std::array<ShaderVertexInputInfo, 3>& stages,
+                                                   DrawOffsetSource        source,
+                                                   int32_t                 first_vertex,
+                                                   uint32_t                first_instance,
+                                                   const DrawIndirectArgs& indirect) {
+	const auto& vs = stages[0];
 	if (indirect.address != 0) {
 		const bool mesh = vs.stage.program->stage == ShaderType::Mesh;
+		const auto hs_reads = [&](uint8_t slot) {
+			// HS user SGPRs start at s8 of its user data (PrepareTessellationPrograms).
+			const auto& hs = *stages[1].stage.program;
+			return slot != ShaderIndirectOffsets::None &&
+			       std::ranges::find(hs.info.user_data_registers,
+			                         hs.user_data_base + 8u + slot) != hs.info.user_data_registers.end();
+		};
 		if (ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy ||
 		    ((mesh || indirect.offsets != ShaderIndirectOffsets {}) &&
-		     (!vs.indirect_draw || vs.indirect_offsets != indirect.offsets))) {
+		     (!vs.indirect_draw || vs.indirect_offsets != indirect.offsets)) ||
+		    (vs.indirect_draw && vs.stage.program->stage == ShaderType::Local &&
+		     (hs_reads(indirect.offsets.vertex) || hs_reads(indirect.offsets.instance)))) {
 			return std::nullopt;
 		}
 		return DrawEmitInfo {.indirect = indirect};
@@ -2393,7 +2415,7 @@ bool RenderExecutor::DrawIndexBody(CommandBuffer& buffer,
 
 	LogDrawStateIfNeeded(buffer, draw, state, args.index_type_and_size,
 	                     args.index_addr);
-	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
+	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info, args.offset_source,
 	                                  args.base_vertex, args.first_instance, args.indirect);
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
@@ -2494,7 +2516,7 @@ bool RenderExecutor::DrawAutoBody(CommandBuffer& buffer,
 	}
 
 	LogDrawStateIfNeeded(buffer, draw, state, 0, nullptr);
-	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
+	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info, args.offset_source,
 	                                  static_cast<int32_t>(args.first_vertex), args.first_instance,
 	                                  args.indirect);
 	if (emit) {

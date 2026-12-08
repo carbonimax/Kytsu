@@ -65002,6 +65002,47 @@ void CheckTessellationWaveSizes(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// KYTY_INDIRECT_DRAW_GPU on a tessellated draw: the packet patches the record's bases into HS
+// user data 12/13 (s20/s21 of the LS), so a local shader of GPU-read records loads both from
+// Vulkan's bases instead of user data, and its index VGPRs v2/v5 exclude them.
+void CheckTessellationIndirectBases() {
+  using namespace ShaderRecompiler;
+  constexpr const char *name = "TessellationIndirectBases";
+  // v2 += s20, v5 += s21, then the LDS store of CheckTessellationWaveSizes keeps both live.
+  const std::vector<u32> local{EncodeVop2(0x25, 2, 20, 2), EncodeVop2(0x25, 5, 21, 5),
+                               EncodeVop2(0x0b, 21, 255u, 3), 16u,
+                               EncodeDs0(0x0e, (3u << 8u) | 1u), EncodeDs1Ex(0, 5, 2, 21),
+                               EncodeSop1(0x20, 0, 6), 0xffffffffu};
+  const std::array<u32, 14> user_data{};
+  for (const bool indirect : {false, true}) {
+    ShaderVertexInputInfo vertex{};
+    vertex.logical_stage = ShaderType::Local;
+    vertex.tess = {.input_control_points = 3, .output_control_points = 3, .ls_stride = 16,
+                   .hs_stride = 16};
+    vertex.indirect_draw = indirect;
+    vertex.indirect_offsets = indirect ? ShaderIndirectOffsets{12, 13} : ShaderIndirectOffsets{};
+    CompileOptions options{.stage = ShaderType::Local};
+    options.user_data_base = 8;
+    options.user_data = user_data;
+    options.input_info.vertex = &vertex;
+    auto compiled = CompileProgram(TranslateProgram(local, options), options, {});
+    ValidateSpirv(name, compiled.spirv);
+    const auto &info = compiled.program.info;
+    const auto reads = [&](u32 reg) {
+      return std::ranges::find(info.user_data_registers, reg) != info.user_data_registers.end();
+    };
+    const auto input = [&](IR::StageInputKind kind) {
+      return std::ranges::any_of(info.inputs, [&](const auto &in) { return in.kind == kind; });
+    };
+    Require(name, indirect ? "GPU-read records" : "CPU-patched user data",
+            reads(20) != indirect && reads(21) != indirect &&
+                input(IR::StageInputKind::BaseVertex) == indirect &&
+                input(IR::StageInputKind::BaseInstance) == indirect,
+            "the local shader did not take its patched bases from Vulkan only for GPU records");
+  }
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 #include "HardwareTableTests.inc"
 
 } // namespace Libs::Graphics
@@ -65557,6 +65598,7 @@ int main(int argc, char **argv) {
     CheckTessellationPrograms();
     CheckEmbeddedFetchVertexOffset();
     CheckTessellationWaveSizes(vulkan);
+    CheckTessellationIndirectBases();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--cmpx-eq-u16-only") == 0) {
@@ -66933,6 +66975,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
+  CheckTessellationIndirectBases();
   vulkan.CheckOrderedDispatch();
   vulkan.CheckZeroStrideBufferBinding();
   RunStorageBoundsTests(vulkan);
