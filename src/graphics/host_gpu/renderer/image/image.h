@@ -216,6 +216,8 @@ public:
 		bool     operator==(const ColorClearCheck&) const = default;
 	} color_clear_check;
 	size_t           lru_id             = 0;
+	// The tick of this image's last LRU touch (LeastRecentlyUsedCache::TouchOnce).
+	uint64_t         lru_touch_tick     = std::numeric_limits<uint64_t>::max();
 	// KYTY_REFRESH_PROF / KYTY_REFRESH_SKIP_SAME (cache/refreshProf.h): dirty marks since the last
 	// upload (span image-relative), and the guest bytes' hash at the last guest-sourced upload while
 	// the native image still holds exactly those bytes.

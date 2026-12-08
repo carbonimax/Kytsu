@@ -281,7 +281,12 @@ private:
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
 	void                      FreeImage(ImageId id);
-	void                      TouchImage(Image& image);
+	// Inline: ~300 000 calls per frame in a level, nearly all within a tick that already touched the image.
+	void TouchImage(Image& image) {
+		if (image.registered) {
+			m_lru_cache.TouchOnce(image.lru_id, m_gc_tick, image.lru_touch_tick);
+		}
+	}
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
 	// Stops watching [address, track_addr_end): the watch keeps its prefix below address.

@@ -381,12 +381,6 @@ void TextureCache::FreeImage(ImageId id) {
 	DeleteImage(id);
 }
 
-void TextureCache::TouchImage(Image& image) {
-	if (image.registered) {
-		m_lru_cache.Touch(image.lru_id, m_gc_tick);
-	}
-}
-
 void TextureCache::MarkAsMaybeDirty(ImageId id, Image& image) {
 	if (RefreshProf::Enabled()) [[unlikely]] {
 		RefreshProf::NoteDirty(image, RefreshProf::Edge, 0, 0);
