@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/guestStacks.h"
 #include "graphics/shader/shaderPretranslate.h"
 #include "graphics/host_gpu/memTrackProf.h"
@@ -498,6 +499,7 @@ void MaybeReport() noexcept {
 	EopAtGpu::Report(seconds);
 	BufferCache::ReportImport(seconds);
 	BufferCache::ReportStreamReuse(seconds, n(Counter::Frames));
+	RenderContext::ReportUnmapWait(seconds, n(Counter::Frames));
 	RecorderHostCopy::Report(seconds, n(Counter::Frames));
 	CpSplitProf::Report(seconds);
 	CpPipeline::Report(seconds);

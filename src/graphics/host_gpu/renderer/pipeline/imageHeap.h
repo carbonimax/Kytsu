@@ -47,6 +47,8 @@ public:
 	// CPU write fault, on any thread.
 	void InvalidateMemory(uint64_t address, uint64_t size);
 	void UnmapMemory(uint64_t address, uint64_t size);
+	// A descriptor table read from the range is resident (UnmapMemory drops it).
+	[[nodiscard]] bool HasMemory(uint64_t address, uint64_t size);
 	// At a suspend point.
 	void RunGarbageCollector();
 

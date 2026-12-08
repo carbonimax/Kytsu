@@ -2898,7 +2898,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.erase(m_write_backs.begin());
 		}
-	});
+	}, range.address, range.End());
 	return true;
 }
 
