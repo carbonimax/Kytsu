@@ -77,6 +77,7 @@ constexpr std::array ShaderEnvironment {
     "KYTY_SPV_NONWRITABLE",
     "KYTY_EXEC_BRANCHES",         "KYTY_SHADER_OPT_LANES_64",        "KYTY_EXEC_SELECT_DEMAND",
     "KYTY_SHADER_OPT_LANE_SLOTS",
+    "KYTY_CONST_READ_ALIAS",
 };
 
 uint64_t FrameChecksum(Frame frame, std::span<const uint8_t> compressed) {

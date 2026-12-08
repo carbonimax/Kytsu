@@ -47,6 +47,17 @@ public:
 		}
 	}
 
+	// Touch(), unless `stamp` (kept by the caller next to its id) says the object was already touched at
+	// `tick`: a repeat within one tick then costs one compare, not an item lookup. Whatever the stamp
+	// holds, the order is what plain Touch() calls give, because Touch() ignores a tick it already has.
+	void TouchOnce(size_t id, Tick tick, Tick& stamp) {
+		if (stamp == tick) {
+			return;
+		}
+		stamp = tick;
+		Touch(id, tick);
+	}
+
 	void Free(size_t id) {
 		Detach(m_items[id]);
 		m_free.push_back(id);

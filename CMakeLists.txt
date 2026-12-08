@@ -668,6 +668,12 @@ add_executable(aliased_color_pass_policy_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(aliased_color_pass_policy_tests PRIVATE ${inc_headers})
 
+add_executable(buffer_cache_policy_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/BufferCachePolicyTests.cpp"
+)
+target_link_libraries(buffer_cache_policy_tests common)
+target_include_directories(buffer_cache_policy_tests PRIVATE ${inc_headers})
+
 add_executable(dispatch_chain_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/DispatchChainPolicyTests.cpp"
 )
@@ -677,6 +683,11 @@ add_executable(stream_reuse_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/StreamReusePolicyTests.cpp"
 )
 target_include_directories(stream_reuse_policy_tests PRIVATE ${inc_headers})
+
+add_executable(unmap_wait_policy_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/UnmapWaitPolicyTests.cpp"
+)
+target_include_directories(unmap_wait_policy_tests PRIVATE ${inc_headers})
 
 add_executable(image_heap_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImageHeapPolicyTests.cpp"
@@ -703,6 +714,10 @@ target_include_directories(staging_memory_policy_tests PRIVATE ${inc_headers})
 add_executable(eager_pages_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/EagerPagesTests.cpp")
 target_link_libraries(eager_pages_tests fmt::fmt common)
 target_include_directories(eager_pages_tests PRIVATE ${inc_headers})
+
+add_executable(range_set_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RangeSetTests.cpp")
+target_link_libraries(range_set_tests fmt::fmt common)
+target_include_directories(range_set_tests PRIVATE ${inc_headers})
 
 add_executable(recorder_host_copy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/RecorderHostCopyTests.cpp"
@@ -1107,6 +1122,7 @@ if(BUILD_TESTING)
 	add_test(NAME refresh_prof COMMAND $<TARGET_FILE:refresh_prof_tests>)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME eager_pages COMMAND $<TARGET_FILE:eager_pages_tests>)
+	add_test(NAME range_set COMMAND $<TARGET_FILE:range_set_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME texture_track_range COMMAND $<TARGET_FILE:texture_track_range_tests>)
 	add_test(NAME texture_track_range_mutant_no_clamp
@@ -1131,8 +1147,10 @@ if(BUILD_TESTING)
 	                     ENVIRONMENT "KYTY_SRT_WALK_REUSE=0")
 	add_test(NAME srt_walk_reuse COMMAND ${CMAKE_COMMAND} -E env KYTY_SRT_WALK_REUSE=1 $<TARGET_FILE:resource_tracking_tests> --walk-reuse-only)
 	add_test(NAME aliased_color_pass_policy COMMAND $<TARGET_FILE:aliased_color_pass_policy_tests>)
+	add_test(NAME buffer_cache_policy COMMAND $<TARGET_FILE:buffer_cache_policy_tests>)
 	add_test(NAME dispatch_chain_policy COMMAND $<TARGET_FILE:dispatch_chain_policy_tests>)
 	add_test(NAME stream_reuse_policy COMMAND $<TARGET_FILE:stream_reuse_policy_tests>)
+	add_test(NAME unmap_wait_policy COMMAND $<TARGET_FILE:unmap_wait_policy_tests>)
 	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
 	add_test(NAME async_pipeline_policy COMMAND $<TARGET_FILE:async_pipeline_policy_tests>)
 	add_test(NAME tess_pretranslate_policy COMMAND $<TARGET_FILE:tess_pretranslate_policy_tests>)
@@ -1175,6 +1193,8 @@ if(BUILD_TESTING)
 	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
+	# Its buffer-cache GC cases set the memory thresholds themselves (see buffer_cache_dirty_gc).
+	set_tests_properties(shader_recompiler_compute PROPERTIES ENVIRONMENT KYTY_BUFFER_IDLE_FRAMES=0)
 	add_test(NAME shader_recompiler_mad_f32 COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-f32-only)
 	add_test(NAME shader_recompiler_movrel COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --movrel-only)
 	add_test(NAME shader_recompiler_movrel_array COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --movrel-only)
@@ -1189,6 +1209,8 @@ if(BUILD_TESTING)
 	add_test(NAME shader_recompiler_exec_select_demand COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_SELECT_DEMAND=1 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-select-forward-only)
 	add_test(NAME shader_recompiler_lane_slots COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --lane-slots-only)
 	add_test(NAME shader_recompiler_lane_slots_on COMMAND ${CMAKE_COMMAND} -E env KYTY_SHADER_OPT_LANE_SLOTS=1 $<TARGET_FILE:shader_recompiler_compute_tests> --lane-slots-only)
+	add_test(NAME shader_recompiler_const_read_alias COMMAND ${CMAKE_COMMAND} -E env KYTY_CONST_READ_ALIAS=1 $<TARGET_FILE:shader_recompiler_compute_tests> --const-read-alias-only)
+	add_test(NAME shader_recompiler_const_read_alias_off COMMAND ${CMAKE_COMMAND} -E env KYTY_CONST_READ_ALIAS=0 $<TARGET_FILE:shader_recompiler_compute_tests> --const-read-alias-only)
 	add_test(NAME shader_recompiler_compare_select_fold COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compare-select-fold-only)
 	add_test(NAME shader_recompiler_mad_f32_spirv COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-f32-spirv-only)
 	add_test(NAME shader_recompiler_mad_f32_product COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-f32-product-only)
@@ -1320,7 +1342,18 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
 	# The case checks page-granular fault publication; the default readback window publishes
 	# whole 256 KiB windows by design (BufferCache::ReadFaultMemory).
-	set_tests_properties(buffer_cache_dirty_gc PROPERTIES ENVIRONMENT KYTY_READBACK_WINDOW_KIB=0)
+	# Its residency checks set the memory thresholds themselves, so idle collection stays off.
+	set_tests_properties(buffer_cache_dirty_gc PROPERTIES ENVIRONMENT
+		"KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0")
+	# KYTY_UNMAP_RANGE_WAIT: the same case with scoped unmap waits, and with their verification.
+	add_test(NAME buffer_cache_unmap_range_wait
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
+	set_tests_properties(buffer_cache_unmap_range_wait PROPERTIES
+		ENVIRONMENT "KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0;KYTY_UNMAP_RANGE_WAIT=1")
+	add_test(NAME buffer_cache_unmap_range_verify
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
+	set_tests_properties(buffer_cache_unmap_range_verify PROPERTIES
+		ENVIRONMENT "KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0;KYTY_UNMAP_RANGE_WAIT=2")
 	add_test(NAME color_render_target_1d
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
 
@@ -1328,6 +1361,11 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
 	add_test(NAME texture_cache_htile_clear
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
+	# Raw/BC alias write order, opt-in (read once): also runs the cache flow with the switch on.
+	add_test(NAME texture_cache_bc_alias_order
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --bc-alias-order-only)
+	set_tests_properties(texture_cache_bc_alias_order PROPERTIES
+		ENVIRONMENT KYTY_TEXCACHE_OVERLAP_INVALIDATE=1)
 	add_test(NAME buffer_cache_ranges
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
 
@@ -1351,6 +1389,7 @@ if(BUILD_TESTING)
 		refresh_prof_tests
 		memory_tracker_tests
 		eager_pages_tests
+		range_set_tests
 		page_manager_tests
 		build_flags_tests
 		driver_cache_policy_tests
@@ -1369,8 +1408,10 @@ if(BUILD_TESTING)
 		resource_tracking_tests
 		shader_optimization_tests
 		aliased_color_pass_policy_tests
+		buffer_cache_policy_tests
 		dispatch_chain_policy_tests
 		stream_reuse_policy_tests
+		unmap_wait_policy_tests
 		image_heap_policy_tests
 		async_pipeline_policy_tests
 		tess_pretranslate_policy_tests

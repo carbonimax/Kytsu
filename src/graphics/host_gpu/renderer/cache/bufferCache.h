@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/cache/bufferCachePolicy.h"
 #include "graphics/host_gpu/renderer/cache/streamReusePolicy.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeapPolicy.h"
 
@@ -94,6 +95,9 @@ public:
 	[[nodiscard]] bool     InvalidateCompletedWrite(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
+	// FindBuffer for a range shaders read through the BDA page table (faults, DMA bases): the
+	// buffer is kept by idle collection.
+	void                   FindBdaBuffer(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,
@@ -189,6 +193,9 @@ public:
 	// Synchronizes the queued BDA ranges that are mapped, with deferred uploads (see
 	// BeginDeferredUploads).
 	void               SynchronizeBda(const RangeSet& mapped);
+	// False when no range is queued, so SynchronizeBda would find nothing (KYTY_BDA_SYNC_FLAG=0:
+	// always true).
+	[[nodiscard]] bool HasPendingBdaSync() const noexcept;
 	void               SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size);
 	// Queue after the range's state change becomes visible, or a drain could consume it first.
 	void                   QueueBdaSync(uint64_t vaddr, uint64_t size);
@@ -216,6 +223,14 @@ public:
 	// memory that work reads the guest's bytes when it runs, so the write first waits for every
 	// earlier GPU access to those bytes (64 KiB granularity). No-op without imported memory.
 	void BeforeCpuWrite(uint64_t vaddr, uint64_t size);
+	// KYTY_UNMAP_RANGE_WAIT (GPU thread): latest tick whose work bound a cached buffer over the range
+	// (0: none; UINT64_MAX: the range is outside the tracked address space).
+	[[nodiscard]] uint64_t LatestUseTick(uint64_t vaddr, uint64_t size);
+	// KYTY_UNMAP_RANGE_WAIT (GPU thread): the range has GPU-written bytes, readbacks being published,
+	// or imported buffers, so an unmap must finish the queue.
+	[[nodiscard]] bool     UnmapNeedsFinish(uint64_t vaddr, uint64_t size);
+	// KYTY_UNMAP_RANGE_WAIT=2: LatestWriteTick (a second, independent tracker) for the verification.
+	[[nodiscard]] uint64_t UnmapVerifyWriteTick(uint64_t vaddr, uint64_t size) { return LatestWriteTick(vaddr, size); }
 	static void        ReportImport(double seconds);
 	// KYTY_STREAM_REUSE: one "PERF streamreuse" line (stream path outcomes since the last one).
 	static void        ReportStreamReuse(double seconds, uint64_t frames);
@@ -409,6 +424,9 @@ private:
 	uint64_t m_import_shader = 0; // listed compute shader binding now (KYTY_MEM_IMPORT_SHADERS)
 	// KYTY_MEM_IMPORT: latest tick that may read each 64 KiB of imported memory (BeforeCpuWrite).
 	MultiLevelPageTable<uint64_t, 16, 44, 16>         m_read_ticks;
+	// KYTY_UNMAP_RANGE_WAIT: latest tick that bound a cached buffer over each 64 KiB (reads and writes).
+	MultiLevelPageTable<uint64_t, 16, 44, 16>         m_use_ticks;
+	void                                              NoteUse(uint64_t vaddr, uint64_t size);
 	struct SideCopy {
 		uint64_t begin = 0, end = 0, tick = 0;
 	};
@@ -422,8 +440,7 @@ private:
 	std::vector<std::shared_ptr<EagerPublish>> m_eager_publishes;
 	uint64_t              m_side_completed = 0;
 	MemoryTracker                                     m_memory_tracker;
-	std::mutex                                        m_bda_sync_mutex;
-	RangeSet                                          m_bda_sync;
+	BufferCachePolicy::PendingRanges                  m_bda_sync;
 	StreamBuffer                                      m_staging_buffer;
 	struct BatchRange {
 		vk::Buffer buffer;

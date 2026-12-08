@@ -939,7 +939,7 @@ void Translator::IMAGE_BVH8(const Decoder::Instruction& inst) {
 void Translator::EmitMemory(const Decoder::Instruction& inst) {
 	switch (inst.opcode) {
 		// Translated scalar loads have no cache of their own to invalidate.
-		case Decoder::Opcode::S_DCACHE_INV: return;
+		case Decoder::Opcode::S_DCACHE_INV: program.info.scalar_cache_invalidate = true; return;
 		case Decoder::Opcode::BUFFER_GL0_INV:
 		case Decoder::Opcode::BUFFER_GL1_INV:
 			ir.Emit(IR::ValueOpcode::DataCacheInvalidate);

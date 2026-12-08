@@ -710,6 +710,13 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 	if (ForEachChanged([&](uint32_t index) { Mark(index, State::Buried); })) Repoint();
 }
 
+bool ImageHeap::HasMemory(uint64_t address, uint64_t size) {
+	std::scoped_lock lock {m_mutex};
+	return std::ranges::any_of(m_memories, [&](const std::unique_ptr<Memory>& memory) {
+		return address < memory->base + memory->size && memory->base < address + size;
+	});
+}
+
 void ImageHeap::RunGarbageCollector() {
 	std::scoped_lock lock {m_mutex};
 	std::erase_if(m_memories, [&](const std::unique_ptr<Memory>& memory) {

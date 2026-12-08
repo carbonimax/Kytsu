@@ -18,6 +18,7 @@
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "kernel/eventQueue.h"
 
+#include <atomic>
 #include <memory>
 #include <shared_mutex>
 #include <vector>
@@ -79,6 +80,8 @@ public:
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
 	void               PrepareBda();
 	void               RunGarbageCollector();
+	// KYTY_UNMAP_RANGE_WAIT: one "PERF unmapwait" line (unmap waits since the last one).
+	static void        ReportUnmapWait(double seconds, uint64_t frames);
 
 	void AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
 	void DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
@@ -92,6 +95,9 @@ private:
 
 	// Waits for the image write-backs over the range's pages; returns whether any overlapped.
 	bool WaitWriteBacks(uint64_t vaddr, uint64_t size);
+	// KYTY_UNMAP_RANGE_WAIT (GPU thread, UnmapMemory): waits for the work that used the range and
+	// returns true, or returns false when the caller must finish the queue.
+	bool WaitUnmapRange(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;
@@ -110,6 +116,9 @@ private:
 	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;
+	// KYTY_UNMAP_RANGE_WAIT: latest tick with work that may reach any guest range (device-address
+	// shader memory, ray queries, the fault scan).
+	std::atomic<uint64_t>     m_any_range_tick {0};
 
 	std::unique_ptr<RayTracing> m_ray_tracing;
 

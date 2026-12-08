@@ -181,6 +181,18 @@ uint32_t TypeU32ElementPointer(EmitterState& state, spv::StorageClass storage_cl
 
 namespace {
 
+// Profile::const_read_alias applies: guest scalar loads in a program that writes guest buffers
+// through its bindings, no coherent access and no S_DCACHE_INV (both want the loads to see
+// writes), and no write through a device address (it may reach the memory the view reads).
+bool UsesConstReadAlias(const EmitterState& state) {
+	const auto& info    = state.program.info;
+	const auto  written = [](const IR::BufferResource& buffer) { return buffer.written; };
+	return state.profile.const_read_alias && info.const_buffer_reads &&
+	       std::ranges::any_of(info.buffers, written) && !info.coherent_buffers &&
+	       !info.scalar_cache_invalidate && !info.indirect_buffer_writes &&
+	       !state.program.has_address_writes;
+}
+
 uint32_t PushConstantArrayType(EmitterState& state) {
 	const auto count = ConstantU32(state, IR::PushData::DwordCount);
 	return state.builder.DecoratedType(
@@ -318,6 +330,17 @@ void DefineDescriptors(EmitterState& state) {
 					// must participate in visibility for cache-bypassing polling loads.
 					if (info.coherent_buffers) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationCoherent);
+					}
+				}
+				if (UsesConstReadAlias(state)) {
+					// Profile::const_read_alias: the guest's scalar loads read this NonWritable view.
+					state.const_read_variable = Define(ArrayType(state.storage_buffers[2].type), "buffers_const");
+					state.builder.AddAnnotation(spv::OpDecorate, state.const_read_variable, spv::DecorationNonWritable);
+					state.builder.AddAnnotation(spv::OpDecorate, state.const_read_variable, spv::DecorationAliased);
+					for (const auto& buffer: state.storage_buffers) {
+						if (buffer.variable != 0 && !(info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics)) {
+							state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
+						}
 					}
 				}
 				break;

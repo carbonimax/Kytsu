@@ -18,6 +18,7 @@
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/unmapWaitPolicy.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
@@ -923,9 +924,11 @@ void BufferCache::EagerRecord() {
 			std::lock_guard lock(m_eager_mutex);
 			m_eager_publishes.push_back(entry);
 		}
+		const auto first = Common::AlignDown(buffer.CpuAddress(), TRACKER_PAGE_SIZE);
+		const auto last  = Common::AlignUp(buffer.CpuAddress() + buffer.Size(), TRACKER_PAGE_SIZE);
 		m_scheduler.DeferPriorityOperation([this, entry, publish = std::move(publish)]() mutable {
 			EagerPublishRun(*entry, publish);
-		});
+		}, first, last);
 	}
 }
 
@@ -1030,6 +1033,8 @@ uint64_t BufferCache::WritePublishTick(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::NoteBufferWrite(uint64_t vaddr, uint64_t size, bool cpu_upload) {
+	// Also writes recorded outside ObtainBuffer (buffer joins, command-processor writes).
+	NoteUse(vaddr, size);
 	if ((m_readback_queue == nullptr && !m_import) || size == 0) {
 		return;
 	}
@@ -1085,6 +1090,40 @@ uint64_t BufferCache::LatestWriteTick(uint64_t vaddr, uint64_t size) {
 		}
 	}
 	return latest >= m_scheduler.CurrentTick() ? UINT64_MAX : latest;
+}
+
+void BufferCache::NoteUse(uint64_t vaddr, uint64_t size) {
+	if (UnmapWait::Mode() == 0 || size == 0) {
+		return;
+	}
+	// shortcut: the tick is the one being recorded at binding time; a submission between the binding and
+	// the command that uses it (a stream-ring wrap) moves the command one tick later. Reads of a cached
+	// buffer cannot see an unmap (the buffer outlives it, later uploads are queued behind), writes make
+	// the range GPU-modified, which keeps the full finish; exact ticks would need a note per recorded command.
+	const auto tick = m_scheduler.CurrentTick();
+	for (auto chunk = vaddr >> 16; chunk <= (vaddr + size - 1) >> 16; chunk++) {
+		if (decltype(m_use_ticks)::IsValidPage(chunk)) {
+			m_use_ticks[chunk] = tick;
+		}
+	}
+}
+
+uint64_t BufferCache::LatestUseTick(uint64_t vaddr, uint64_t size) {
+	uint64_t latest = 0;
+	for (auto chunk = vaddr >> 16; chunk <= (vaddr + size - 1) >> 16; chunk++) {
+		if (!decltype(m_use_ticks)::IsValidPage(chunk)) {
+			return UINT64_MAX;
+		}
+		if (const auto* tick = m_use_ticks.Find(chunk); tick != nullptr) {
+			latest = std::max(latest, *tick);
+		}
+	}
+	return latest;
+}
+
+bool BufferCache::UnmapNeedsFinish(uint64_t vaddr, uint64_t size) {
+	return m_import || m_memory_tracker.IsRegionGpuModified(vaddr, size) ||
+	       FindPendingPublish(vaddr, size) != nullptr;
 }
 
 // KYTY_SYNC_SIDE_READS=N (default 2): a synchronous read of GPU-written bytes by the GPU thread
@@ -1216,7 +1255,8 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		return false;
 	}
 	if constexpr (async) {
-		m_scheduler.DeferPriorityOperation(std::move(publish));
+		m_scheduler.DeferPriorityOperation(std::move(publish), Common::AlignDown(buffer.CpuAddress(), TRACKER_PAGE_SIZE),
+		                                   Common::AlignUp(buffer.CpuAddress() + buffer.Size(), TRACKER_PAGE_SIZE));
 	} else {
 		const auto tick = m_scheduler.CurrentTick();
 		{
@@ -1350,7 +1390,9 @@ BufferCache::DownloadCollected(Buffer& buffer, uint64_t vaddr, uint64_t size,
 			                  [&](const PendingPublish& pending) { return pending.done == done; });
 		    }
 		    done->Signal();
-	    });
+	    },
+	    Common::AlignDown(std::min(vaddr, buffer.CpuAddress()), TRACKER_PAGE_SIZE),
+	    Common::AlignUp(std::max(vaddr + size, buffer.CpuAddress() + buffer.Size()), TRACKER_PAGE_SIZE));
 	m_scheduler.Flush();
 	return done;
 }
@@ -2746,6 +2788,15 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	return CreateBuffer(vaddr, size);
 }
 
+void BufferCache::FindBdaBuffer(uint64_t vaddr, uint64_t size) {
+	// shortcut: a buffer a bind created and only BDA reads afterwards can still be idle-collected
+	// once (one zero-read frame, one fault) before this marks it; track BDA reads on the GPU if a
+	// title shows it.
+	if (const auto id = FindBuffer(vaddr, size)) {
+		m_slot_buffers[id].bda_read = true;
+	}
+}
+
 BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {
 	static constexpr int      StreamLeapThreshold = 16;
 	static constexpr uint64_t StreamLeapSize      = CACHING_PAGESIZE * 128;
@@ -2987,6 +3038,7 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	for (auto it = overlap.first; it != overlap.last;) {
 		const auto old_id = (it++)->second;
 		buffer.leaped |= m_slot_buffers[old_id].leaped;
+		buffer.bda_read |= m_slot_buffers[old_id].bda_read;
 		JoinOverlap(id, old_id, !overlap.has_stream_leap);
 	}
 	Register(id);
@@ -3072,6 +3124,12 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	}
 	if (m_reprotect_batch && !is_written) {
 		EnsureReprotectBatch();
+	}
+	// A read-only synchronization of a range with no CPU-modified page makes no copy and changes no
+	// tracker bit (ForEachUploadRange would only lock each region to find that out): most calls.
+	// Written ranges must still take GPU ownership; texel buffers still check the image below.
+	if (!is_written && !is_texel_buffer && !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+		return false;
 	}
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
@@ -3676,6 +3734,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
+	NoteUse(vaddr, size);
 	// Imported GPU-written bytes change under the GPU by design: not checked.
 	if (!is_written && LateRead::Enabled() &&
 	    (m_import ? buffer.IsImported() && !m_memory_tracker.IsRegionGpuModified(vaddr, size)
@@ -3719,6 +3778,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 		auto& buffer = m_slot_buffers[*owner];
 		if (buffer.IsInBounds(vaddr, size)) {
 			TouchBuffer(buffer);
+			NoteUse(vaddr, size);
 			(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
 			return {&buffer, buffer.Offset(vaddr)};
 		}
@@ -3910,23 +3970,40 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
 
+// KYTY_BUFFER_IDLE_FRAMES (default 60; 0 = only under memory pressure): buffers no draw or
+// dispatch touched for this many frames are collected even below the memory trigger. Each
+// registered buffer keeps its pages write-watched and in the BDA page table, so stale ones over
+// memory the guest rewrites cost faults and synchronizations for data nothing reads.
+static uint64_t BufferIdleFrames() {
+	static const uint64_t frames = [] {
+		const char* value = std::getenv("KYTY_BUFFER_IDLE_FRAMES");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) : uint64_t {60};
+	}();
+	return frames;
+}
+
 void BufferCache::RunGarbageCollector() {
 	const auto tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
-	if (m_total_used_memory < m_trigger_gc_memory) {
+	const auto pass = BufferCachePolicy::PlanGc(m_total_used_memory, m_trigger_gc_memory,
+	                                            m_critical_gc_memory, tick, BufferIdleFrames());
+	if (!pass.run) {
 		return;
 	}
 
-	const bool     aggressive = m_total_used_memory >= m_critical_gc_memory;
-	const uint64_t age        = std::min<uint64_t>(aggressive ? 80 : 160, tick);
+	const bool     aggressive = pass.aggressive;
+	const uint64_t age        = pass.age;
 	const size_t   limit      = aggressive ? 64 : 32;
 
 	std::vector<BufferId> dirty_buffers;
 	size_t                retire_count = 0;
 	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
 		auto& buffer = m_slot_buffers[id];
+		if (!BufferCachePolicy::Collectable(pass, buffer.bda_read)) {
+			return false;
+		}
 		// The memory tracker cannot hold address 0.
 		if (buffer.CpuAddress() == 0) {
 			return false;
@@ -3970,7 +4047,23 @@ void BufferCache::ProcessFaultBuffer() {
 	m_fault_manager.ProcessFaultBuffer();
 }
 
+// KYTY_BDA_SYNC_FLAG (default 1; 0 always takes the queue lock as before).
+static bool BdaSyncFlag() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BDA_SYNC_FLAG");
+		return value == nullptr || value[0] != '0';
+	}();
+	return enabled;
+}
+
+bool BufferCache::HasPendingBdaSync() const noexcept {
+	return !BdaSyncFlag() || m_bda_sync.Pending();
+}
+
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
+	if (!HasPendingBdaSync()) {
+		return;
+	}
 	// Take before walking: writes queued during synchronization remain pending.
 	const auto pending = TakeBdaSync();
 	const bool deferred = BeginDeferredUploads();
@@ -3987,13 +4080,11 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
-	std::lock_guard lock(m_bda_sync_mutex);
 	m_bda_sync.Add(begin, end - begin);
 }
 
 RangeSet BufferCache::TakeBdaSync() {
-	std::lock_guard lock(m_bda_sync_mutex);
-	return std::exchange(m_bda_sync, {});
+	return m_bda_sync.Take();
 }
 
 void BufferCache::SynchronizeBuffersInRange(uint64_t vaddr, uint64_t size) {

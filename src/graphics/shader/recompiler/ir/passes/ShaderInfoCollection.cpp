@@ -312,6 +312,8 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 					return Fail("buffer operation has invalid resource metadata");
 				}
 				info.buffers[memory.resource].live = true;
+				// Guest scalar loads (S_BUFFER_LOAD), of either buffer kind.
+				info.const_buffer_reads |= op == ValueOpcode::ReadConstBuffer;
 				for (const auto child: info.buffers[memory.resource].indirect_resources) {
 					if (child >= info.buffers.size()) {
 						return Fail("indirect buffer operation has invalid resource metadata");
@@ -338,6 +340,7 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 		if (buffer_access != BufferAccess::None) {
 			if (kind == ResourceKind::IndirectBuffer) {
 				info.uses_dma = true;
+				info.indirect_buffer_writes |= buffer_access != BufferAccess::Read;
 				info.subgroup_local_invocation_id |= op != ValueOpcode::ReadConstBuffer;
 			}
 			if (kind == ResourceKind::Buffer) {
@@ -600,7 +603,8 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info,
 	    info.subgroup_shuffle = info.subgroup_arithmetic = info.helper_invocation =
 	    info.subgroup_local_invocation_id = info.compute_derivatives = info.image_gather_extended =
 	    info.function_lds = info.function_scratch = info.pixel_valid_mask = info.buffer_int64_atomics =
-	    info.buffer_u8 = info.buffer_u16 = info.shared_int64_atomics = info.coherent_buffers = info.float64 = false;
+	    info.buffer_u8 = info.buffer_u16 = info.shared_int64_atomics = info.coherent_buffers = info.float64 =
+	    info.const_buffer_reads = info.indirect_buffer_writes = false;
 	InputUsage inputs;
 	uint32_t merged_exports = 0;
 	for (const auto* block: program.blocks) {
