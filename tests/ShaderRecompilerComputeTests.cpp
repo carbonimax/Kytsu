@@ -12587,6 +12587,151 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  // KYTY_TEXCACHE_OVERLAP_INVALIDATE: a texture is decoded through a raw 128-bit storage image
+  // over memory where the cache still holds an older, smaller raw image. Sampling the BC7 view
+  // must keep the newer bytes over that range, and a raw piece written after the full decode
+  // must still win over it, also when another level of the full image is written after it.
+  void CheckBcAliasWriteOrder() {
+    constexpr const char *name = "BcAliasWriteOrder";
+    const char *mode = std::getenv("KYTY_TEXCACHE_OVERLAP_INVALIDATE");
+    if (mode == nullptr || std::strtol(mode, nullptr, 10) == 0) {
+      std::printf("[host]    %-32s skipped (KYTY_TEXCACHE_OVERLAP_INVALIDATE off)\n", name);
+      return;
+    }
+    constexpr uintptr_t base = 0x0000000204000000ull;
+    constexpr uint64_t allocation_size = 0xc00000;
+    constexpr uint64_t allocation_alignment = 0x200000;
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "fixed direct-memory mapping failed");
+    std::memset(mapped, 0xff, allocation_size);
+    {
+      auto &resources = context;
+      LibKernel::Memory::InstallGpuResources(&resources);
+      auto &texture_cache = resources.GetTextureCache();
+      resources.MapMemory(base, allocation_size);
+      // 2048x1024 BC7 (512x256 blocks, 8 KiB per block row): the piece starts at block row 128,
+      // in the next 1 MiB page, so the full raw image is resolved first.
+      constexpr uint32_t blocks_wide = 512, blocks_high = 256, piece_rows = 16;
+      constexpr uint64_t piece_offset = 0x100000;
+      constexpr uint32_t full_value = 0x600d600du, piece_value = 0x0bad0badu;
+      // 0: piece older; 1: piece newer; 2: piece newer, then level 1 of the full image rewritten.
+      for (const uint32_t mode : {0u, 1u, 2u}) {
+        const bool piece_newer = mode != 0;
+        const uint32_t levels = mode == 2 ? 2u : 1u;
+        const uint64_t address = base + mode * 0x400000ull;
+        const auto raw_desc = [&](uint64_t at, uint32_t rows, uint32_t mips) {
+          auto raw = MakeLinearDesc(at, 0, vk::Format::eR32G32B32A32Uint,
+              Prospero::BufferFormat::k32_32_32_32UInt, Prospero::ImageType::kColor2D,
+              {blocks_wide, rows, 1}, 1, 16, 1);
+          raw.type = BindingType::Storage;
+          raw.info.resources.levels = mips;
+          raw.info.UpdateSize();
+          raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+          return raw;
+        };
+        // PS5 mip chains are stored smallest level first: the piece goes into level 0.
+        const uint64_t piece_at =
+            address + raw_desc(address, blocks_high, levels).info.mip_layout[0].offset + piece_offset;
+        const auto write_raw = [&](uint64_t at, uint32_t rows, uint32_t mips, uint32_t value) {
+          auto raw = raw_desc(at, rows, mips);
+          const auto producer = texture_cache.FindImage(raw);
+          (void)texture_cache.FindTexture(producer, raw);
+          vk::ClearValue clear{};
+          std::fill_n(clear.color.uint32.data(), 4, value);
+          TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), producer,
+              {vk::ImageAspectFlagBits::eColor, 0, mips, 0, 1}, clear);
+          return producer;
+        };
+        if (piece_newer) {
+          const auto full = write_raw(address, blocks_high, levels, full_value);
+          write_raw(piece_at, piece_rows, 1, piece_value);
+          if (mode == 2) {
+            // A write to level 1 only: the full image's level-0 bytes under the piece stay older.
+            vk::ClearValue clear{};
+            std::fill_n(clear.color.uint32.data(), 4, full_value);
+            TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), full,
+                {vk::ImageAspectFlagBits::eColor, 1, 1, 0, 1}, clear);
+          }
+        } else {
+          write_raw(piece_at, piece_rows, 1, piece_value);
+          write_raw(address, blocks_high, 1, full_value);
+        }
+        auto bc = MakeLinearDesc(address, 0, vk::Format::eBc7UnormBlock,
+            Prospero::BufferFormat::kBc7UNorm, Prospero::ImageType::kColor2D,
+            {blocks_wide * 4, blocks_high * 4, 1}, 1, 16, 1);
+        bc.info.resources.levels = levels;
+        bc.view_info.level_count = levels;
+        bc.info.UpdateSize();
+        const auto consumer = texture_cache.FindImage(bc);
+        (void)texture_cache.FindTexture(consumer, bc);
+        const auto &image = texture_cache.GetImage(consumer);
+        const uint32_t texels = image.info.IsBlock() ? 4u : 1u;
+        std::vector<vk::BufferImageCopy> probes(2);
+        for (uint32_t i = 0; i < 2; ++i) {
+          probes[i].bufferOffset = i * 16;
+          probes[i].imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+          probes[i].imageOffset =
+              vk::Offset3D{0, static_cast<int32_t>((i == 0 ? 0u : 128u) * texels), 0};
+          probes[i].imageExtent = vk::Extent3D{texels, texels, 1};
+        }
+        auto readback = CreateHostBuffer(name, 32, vk::BufferUsageFlagBits::eTransferDst,
+                                         std::vector<uint32_t>(8));
+        texture_cache.GetImage(consumer).Download(probes, readback.buffer, 0, readback.size);
+        vk::BufferMemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = readback.buffer;
+        barrier.size = readback.size;
+        scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+            vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
+        scheduler.Finish();
+        const auto words = ReadBuffer(name, readback, 8);
+        DestroyBuffer(&readback);
+        const auto piece_expected = piece_newer ? piece_value : full_value;
+        std::printf("[host]    %-32s mode %u level-0 words %08x %08x\n", name, mode, words[0], words[4]);
+        Require(name, piece_newer ? "newer raw piece kept" : "older raw piece dropped",
+                std::count(words.begin(), words.begin() + 4, full_value) == 4 &&
+                    std::count(words.begin() + 4, words.end(), piece_expected) == 4,
+                mode == 2 ? "a write to another level let old bytes over a newer raw piece"
+                : piece_newer ? "a raw piece written after the full decode was lost"
+                              : "an older raw piece overwrote the newer full decode");
+      }
+      resources.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "direct-memory mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) ==
+                0,
+            "direct-memory allocation release failed");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   void CheckBgra16Readback() {
     constexpr const char *name = "Bgra16Readback";
     constexpr uintptr_t base = 0x0000000204000000ull;
@@ -66741,6 +66886,12 @@ int main(int argc, char **argv) {
     vulkan.CheckBdaSyncUploads();
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--bc-alias-order-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckBcAliasWriteOrder();
+    vulkan.CheckUnifiedTextureCacheFlow();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-range-only") == 0) {

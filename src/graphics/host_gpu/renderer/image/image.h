@@ -123,8 +123,9 @@ public:
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
-	// `stamp` (GpuCapture::StampWrites()): also record the order of this write among all images; off, the
-	// shared counter is never touched (the front and back CP threads would bounce its cache line).
+	// `stamp` (GpuCapture::StampWrites() or KYTY_TEXCACHE_OVERLAP_INVALIDATE): also record the order of
+	// this write among all images; off, the shared counter is never touched (the front and back CP
+	// threads would bounce its cache line).
 	void               MarkGpuModified(bool stamp) noexcept {
 		m_gpu_modified = true;
 		refresh_note.hash_valid      = false;
@@ -134,6 +135,17 @@ public:
 			// would only tie two images in the publish order.
 			gpu_write_seq = gpu_writes.load(std::memory_order_relaxed) + 1u;
 			gpu_writes.store(gpu_write_seq, std::memory_order_relaxed);
+		}
+	}
+	// KYTY_TEXCACHE_OVERLAP_INVALIDATE: after a MarkGpuModified, levels [base, base + count) take its order
+	// when the write covered all their layers; levels still holding guest bytes go back to 0 (oldest).
+	void StampLevels(bool was_gpu_modified, uint32_t base, uint32_t count, bool all_layers) noexcept {
+		for (uint32_t level = 0; level < level_write_seq.size(); ++level) {
+			if (level >= base && level - base < count && all_layers) {
+				level_write_seq[level] = gpu_write_seq;
+			} else if (!was_gpu_modified) {
+				level_write_seq[level] = 0;
+			}
 		}
 	}
 	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
@@ -204,6 +216,10 @@ public:
 	uint64_t         tick_accessed_last = 0;
 	// Order of the last MarkGpuModified among all images: overlapping images are written back oldest first.
 	uint64_t         gpu_write_seq      = 0;
+	// Per level: order of the last GPU write that covered every layer of it (0: none, or guest bytes).
+	// shortcut: a write over part of a level (scissor, partial dispatch) counts as all of it; track
+	// rectangles if a stale block shows again.
+	std::array<uint64_t, 16> level_write_seq {};
 	// TextureCache::MaterializeColorClear's last check that found none of `keys` left in these
 	// metadata runs. It holds while BufferCache::ColorMetadataEpoch() keeps the recorded value.
 	struct ColorClearCheck {
