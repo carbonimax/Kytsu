@@ -48,6 +48,7 @@ enum class DrawOffsetSource : uint8_t {
 bool MeshIndirectGpuEnabled();
 // GPU-written records of patched-offset plain vertex draws are read on the GPU (KYTY_INDIRECT_DRAW_GPU=0: off).
 bool IndirectDrawGpuEnabled();
+bool DispatchThreadsGpuEnabled();
 
 struct DrawIndirectArgs {
 	uint64_t              address = 0;
@@ -317,7 +318,9 @@ public:
 
 	void DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y,
 	                    uint32_t thread_group_z, uint32_t mode, bool async_compute);
-	void DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
+	// False only for thread-count arguments (KYTY_DISPATCH_THREADS_GPU) of a program that needs the
+	// counts on the CPU: nothing was recorded, the caller dispatches directly.
+	bool DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
 	                      bool async_compute);
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
@@ -403,6 +406,10 @@ private:
 	                                        CommandBuffer& command, uint32_t group_x,
 	                                        uint32_t group_y, uint32_t group_z, uint32_t mode);
 	void                      CreatePssrPipelines();
+	void                      CreateDispatchThreadsPipeline();
+	void RecordDispatchGroups(vk::CommandBuffer vk_buffer, const ShaderComputeInputInfo& input,
+	                          const PreparedBindings& bindings, vk::DescriptorBufferInfo threads,
+	                          vk::DescriptorBufferInfo groups);
 	// Writes the request's motion vectors with their offset applied to m_pssr_motion and points
 	// motion at it; false when the image can't be made.
 	[[nodiscard]] bool        FixMotion(vk::CommandBuffer command, const Pssr::Request& request,
@@ -444,6 +451,9 @@ private:
 	vk::Pipeline                          m_pssr_motion_pipeline   = nullptr;
 	VulkanImage*                          m_pssr_motion            = nullptr; // owned
 	vk::ImageView                         m_pssr_motion_view       = nullptr;
+	vk::DescriptorSetLayout               m_threads_descriptor_layout = nullptr;
+	vk::PipelineLayout                    m_threads_pipeline_layout   = nullptr;
+	vk::Pipeline                          m_threads_pipeline          = nullptr;
 	vk::QueryPool                         m_pssr_queries           = nullptr; // KYTY_PSSR_PROF
 	uint32_t                              m_pssr_query             = 0;
 	std::vector<UpscalerContext>          m_upscaler_contexts;

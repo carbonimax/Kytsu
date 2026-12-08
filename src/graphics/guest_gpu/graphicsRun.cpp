@@ -1695,6 +1695,19 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	GpuCapture::Touch(args_addr, sizeof(vk::DispatchIndirectCommand));
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+		// With KYTY_DISPATCH_THREADS_GPU, thread counts the GPU wrote become group counts on the GPU
+		// instead of the CPU waiting for them. The executor refuses programs that need the counts
+		// on the CPU.
+		m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+		if (DispatchThreadsGpuEnabled() &&
+		    Libs::LibKernel::Memory::IsGpuDirtyBufferRange(args_addr,
+		                                                   sizeof(vk::DispatchIndirectCommand)) &&
+		    m_renderer.GetTextureCache().WriteBackTick(args_addr,
+		                                               sizeof(vk::DispatchIndirectCommand)) == 0 &&
+		    m_renderer.GetRenderExecutor().DispatchIndirect(CurrentBuffer(), args_addr, mode,
+		                                                    IsAsyncComputeQueue())) {
+			return;
+		}
 		// Snapshot all dimensions: the 12 bytes can cross a page boundary. ReadGuestMemory reads
 		// GPU-written bytes through the backing, and a pending image write-back by a faulting read.
 		vk::DispatchIndirectCommand args {};

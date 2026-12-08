@@ -1,0 +1,41 @@
+#version 450
+
+// KYTY_DISPATCH_THREADS_GPU: the group counts of an indirect dispatch whose arguments are thread
+// counts, from arguments the GPU wrote. Also copies the thread counts into the program's shader
+// data, where its EXEC mask reads them.
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer Threads {
+    uint threads[];
+};
+layout(std430, binding = 1) writeonly buffer Groups {
+    uint groups[];
+};
+layout(std430, binding = 2) writeonly buffer ShaderData {
+    uint shader_data[];
+};
+
+layout(push_constant) uniform Parameters {
+    uint group_size_x; // each at least 1
+    uint group_size_y;
+    uint group_size_z;
+    uint threads_dword;
+    uint shader_data_dword; // ~0u: the program does not read the thread counts
+} parameters;
+
+void main() {
+    const uvec3 size = uvec3(parameters.group_size_x, parameters.group_size_y,
+                             parameters.group_size_z);
+    const uint at = parameters.threads_dword;
+    const uvec3 count = uvec3(threads[at], threads[at + 1u], threads[at + 2u]);
+    // Rounds up without overflow; an axis of 0 threads gives 0 groups, so nothing runs.
+    const uvec3 group_count = count / size + uvec3(notEqual(count % size, uvec3(0u)));
+    groups[0] = group_count.x;
+    groups[1] = group_count.y;
+    groups[2] = group_count.z;
+    if (parameters.shader_data_dword != ~0u) {
+        shader_data[parameters.shader_data_dword] = count.x;
+        shader_data[parameters.shader_data_dword + 1u] = count.y;
+        shader_data[parameters.shader_data_dword + 2u] = count.z;
+    }
+}
