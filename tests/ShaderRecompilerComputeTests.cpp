@@ -55604,6 +55604,47 @@ GraphicsCase GraphicsDppQuadPermHelperReads() {
   return test;
 }
 
+// quad_perm DPP without BOUND_CTRL under an EXEC computed per lane: the source lane's EXEC bit, helper
+// lanes included, decides the write. x: EXEC leaves quad lane 3 out; lanes 0 and 1 take 1 from a
+// horizontal read, lane 2 (source off) and lane 3 keep 5, and XOR with (lane & 2) << 1 makes every
+// pixel 1. y: EXEC holds every lane; a diagonal read gives 3. The 5x3 target leaves helper sources in
+// column 4 and row 2.
+GraphicsCase GraphicsDppQuadPermExecReads() {
+  GraphicsCase test;
+  test.name = "GraphicsDppQuadPermExecReads";
+  auto &code = test.fragment_code;
+  code = {EncodeSop1(0x04, 24, 126), EncodeSop1(0x0a, 126, 126)}; // save EXEC, s_wqm_b64 EXEC
+  AppendVMovLiteral(&code, 2, UINT32_MAX);
+  code.push_back(EncodeVop1(0x01, 4, InlineU32(0)));
+  code.push_back(EncodeVop2(0x23, 5, Vgpr(2), 4));        // v_mbcnt_lo_u32_b32
+  code.push_back(EncodeVop2(0x24, 13, Vgpr(2), 5));       // v_mbcnt_hi_u32_b32: lane id
+  code.push_back(EncodeVop2(0x1b, 21, InlineU32(3), 13)); // quad lane
+  code.push_back(EncodeSop1(0x04, 28, 126));
+  for (const auto &[dst, off, control] : {std::tuple{19u, 3u, 0xb1u}, std::tuple{20u, 4u, 0x1bu}}) {
+    code.push_back(EncodeVop1(0x01, dst, InlineU32(5)));
+    code.push_back(EncodeVopc(0xc5, InlineU32(off), 21)); // v_cmp_ne_u32 vcc, off, quad lane
+    code.push_back(EncodeSop1(0x04, 126, 106));           // EXEC = VCC
+    code.push_back(EncodeVop2(0x1d, dst, 250, 13));       // v_xor_b32 dst, quad_perm(v13), v13
+    code.push_back(EncodeVop2Dpp(13, control));
+    code.push_back(EncodeSop1(0x04, 126, 28));
+  }
+  code.push_back(EncodeVop2(0x1b, 22, InlineU32(2), 13));
+  code.push_back(EncodeVop2(0x1a, 22, InlineU32(1), 22)); // v_lshlrev_b32
+  code.push_back(EncodeVop2(0x1d, 19, Vgpr(19), 22));
+  code.push_back(EncodeVop1(0x06, 19, Vgpr(19)));
+  code.push_back(EncodeVop1(0x06, 20, Vgpr(20)));
+  code.insert(code.end(), {EncodeSop1(0x04, 126, 24), EncodeExp0(0x00, 0xf),
+                           EncodeExp1(19, 20, 19, 20)});
+  AppendEnd(&code);
+  test.width = 5;
+  test.height = 3;
+  for (u32 i = 0; i < 5 * 3; i++)
+    test.expected_pixel.insert(test.expected_pixel.end(),
+                               {0x3f800000u, 0x40400000u, 0x3f800000u, 0x40400000u});
+  test.opcodes = {ShaderOpcode::V_XOR_B32, ShaderOpcode::V_CMP_NE_U32};
+  return test;
+}
+
 TestCase ComputeWave64Reduction(const WaveReduction &op, bool masked = false) {
   using O = ShaderOpcode;
   TestCase test;
@@ -65285,16 +65326,23 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--dpp-quad-only") == 0) {
     // Pixel quad_perm reads through quad swaps (KYTY_DPP_QUAD_OPS=1) keep the helper lanes. Off, the
-    // module must not use quad swaps; the case is only compiled, as its helper reads are wrong.
+    // module must not use quad swaps; the cases are only compiled, as their helper reads are wrong.
+    // On, no ballot is left: a driver may leave helper lanes out of it.
     VulkanHarness vulkan;
-    const auto quad = GraphicsDppQuadPermHelperReads();
-    const auto pixel = CompileFragmentCase(quad);
-    bool swaps = false;
-    for (size_t offset = 5; offset < pixel.spirv.size(); offset += pixel.spirv[offset] >> 16u)
-      swaps |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformQuadSwap;
-    Require(quad.name, "SPIR-V emission", swaps == g_host_dpp_quad_ops,
-            "the quad_perm reads did not follow the switch");
-    if (g_host_dpp_quad_ops) RunGraphicsCase(&vulkan, quad);
+    for (const auto &quad : {GraphicsDppQuadPermHelperReads(), GraphicsDppQuadPermExecReads()}) {
+      const auto pixel = CompileFragmentCase(quad);
+      bool swaps = false;
+      bool ballots = false;
+      for (size_t offset = 5; offset < pixel.spirv.size(); offset += pixel.spirv[offset] >> 16u) {
+        swaps |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformQuadSwap;
+        ballots |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformBallot;
+      }
+      Require(quad.name, "SPIR-V emission", swaps == g_host_dpp_quad_ops,
+              "the quad_perm reads did not follow the switch");
+      Require(quad.name, "SPIR-V emission", !g_host_dpp_quad_ops || !ballots,
+              "a quad_perm EXEC check still uses a ballot");
+      if (g_host_dpp_quad_ops) RunGraphicsCase(&vulkan, quad);
+    }
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-branches-only") == 0) {
