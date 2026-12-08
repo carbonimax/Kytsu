@@ -2387,7 +2387,7 @@ bool g_host_denorm_preserve_f32 = false;
 bool g_host_f16_native = false;
 // Profile::dpp_row_xor of every compiled case: the device gate, or KYTY_DPP_ROW_XOR.
 bool g_host_dpp_row_xor = false;
-// Profile::dpp_quad_ops of every compiled case: KYTY_DPP_QUAD_OPS=1.
+// Profile::dpp_quad_ops of every compiled case: on unless KYTY_DPP_QUAD_OPS=0.
 // shortcut: the env alone, not the device's fragment quad bit; every device that runs this suite has it.
 bool g_host_dpp_quad_ops = false;
 // Profile::nonwritable_buffers of every compiled case: on unless KYTY_SPV_NONWRITABLE=0, as in the
@@ -28583,7 +28583,7 @@ private:
                                ? dpp_row_xor[0] != '0'
                                : properties.properties.vendorID == 0x1002u;
       const char *dpp_quad_ops = std::getenv("KYTY_DPP_QUAD_OPS");
-      g_host_dpp_quad_ops = dpp_quad_ops != nullptr && dpp_quad_ops[0] == '1';
+      g_host_dpp_quad_ops = dpp_quad_ops == nullptr || dpp_quad_ops[0] != '0';
       // The production gate of the per-lane EXEC branches (vulkanWindow.cpp).
       const char *exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
       g_host_exec_branches = exec_branches != nullptr && exec_branches[0] != '\0'
