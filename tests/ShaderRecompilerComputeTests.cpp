@@ -55571,8 +55571,8 @@ GraphicsCase GraphicsSparseDppRowReads() {
 }
 
 // quad_perm reads in whole quad mode: each lane XORs its lane id with the one it reads across the quad
-// (horizontal 1, vertical 2, diagonal 3), and [1,1,3,3] (a derivative pattern, two directions) must read
-// lane | 1. The 5x3 target leaves quads in column 4 and row 2 with helper lanes, which a covered lane
+// (horizontal 1, vertical 2, diagonal 3), [1,1,3,3] (a derivative pattern, two directions) must read
+// lane | 1 and [2,2,2,2] (a coarse derivative) lane & ~3 | 2. The 5x3 target leaves quads in column 4 and row 2 with helper lanes, which a covered lane
 // must read as the guest does.
 GraphicsCase GraphicsDppQuadPermHelperReads() {
   GraphicsCase test;
@@ -55591,6 +55591,12 @@ GraphicsCase GraphicsDppQuadPermHelperReads() {
   code.push_back(EncodeVop2(0x1c, 18, InlineU32(1), 13)); // v_or_b32 v18, 1, v13
   code.push_back(EncodeVop2(0x1d, 17, 250, 18));          // v17 = quad_perm[1,1,3,3](v13) ^ v18
   code.push_back(EncodeVop2Dpp(13, 0xf5));
+  code.push_back(EncodeVop2(0x1b, 19, InlineU32(3), 13)); // [2,2,2,2] (a broadcast) must read lane & ~3 | 2
+  code.push_back(EncodeVop2(0x1d, 19, Vgpr(19), 13));
+  code.push_back(EncodeVop2(0x1c, 19, InlineU32(2), 19));
+  code.push_back(EncodeVop2(0x1d, 20, 250, 19)); // v20 = quad_perm[2,2,2,2](v13) ^ v19
+  code.push_back(EncodeVop2Dpp(13, 0xaa));
+  code.push_back(EncodeVop2(0x1c, 17, Vgpr(20), 17));
   code.push_back(EncodeVop1(0x06, 17, Vgpr(17)));
   code.insert(code.end(), {EncodeSop1(0x04, 126, 24), EncodeExp0(0x00, 0xf),
                            EncodeExp1(14, 15, 16, 17)});
@@ -65332,13 +65338,19 @@ int main(int argc, char **argv) {
     for (const auto &quad : {GraphicsDppQuadPermHelperReads(), GraphicsDppQuadPermExecReads()}) {
       const auto pixel = CompileFragmentCase(quad);
       bool swaps = false;
+      bool broadcasts = false;
       bool ballots = false;
       for (size_t offset = 5; offset < pixel.spirv.size(); offset += pixel.spirv[offset] >> 16u) {
         swaps |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformQuadSwap;
+        broadcasts |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformQuadBroadcast;
         ballots |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformBallot;
       }
       Require(quad.name, "SPIR-V emission", swaps == g_host_dpp_quad_ops,
               "the quad_perm reads did not follow the switch");
+      Require(quad.name, "SPIR-V emission",
+              broadcasts == (g_host_dpp_quad_ops &&
+                             std::strcmp(quad.name, "GraphicsDppQuadPermHelperReads") == 0),
+              "the multi-lane quad_perm reads did not use quad broadcasts");
       Require(quad.name, "SPIR-V emission", !g_host_dpp_quad_ops || !ballots,
               "a quad_perm EXEC check still uses a ballot");
       if (g_host_dpp_quad_ops) RunGraphicsCase(&vulkan, quad);
