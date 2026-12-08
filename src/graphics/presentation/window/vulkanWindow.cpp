@@ -775,6 +775,13 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	                              ? dpp_row_xor[0] != '0'
 	                              : properties2.properties.vendorID == 0x1002u;
 	LOGF("Vulkan in-row DPP reads: %s\n", graphics.dpp_row_xor ? "shuffle-xor" : "shuffle by lane");
+	// Profile::dpp_quad_ops: off unless KYTY_DPP_QUAD_OPS=1 and fragment quad operations exist.
+	const char* dpp_quad_ops = std::getenv("KYTY_DPP_QUAD_OPS");
+	graphics.dpp_quad_ops =
+	    dpp_quad_ops != nullptr && dpp_quad_ops[0] == '1' &&
+	    (properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eQuad) &&
+	    (properties11.subgroupSupportedStages & vk::ShaderStageFlagBits::eFragment);
+	LOGF("Vulkan pixel quad_perm DPP reads: %s\n", graphics.dpp_quad_ops ? "quad swaps" : "shuffle");
 	// Profile::exec_branches: on for AMD; KYTY_EXEC_BRANCHES=0 turns it off, any other value on.
 	const char* exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
 	graphics.exec_branches    = exec_branches != nullptr && exec_branches[0] != '\0'

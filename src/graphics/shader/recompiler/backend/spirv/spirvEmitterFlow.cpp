@@ -912,10 +912,49 @@ static uint32_t EmitDppRowXorShuffle(ValueEmitContext& ctx, const IR::Inst& inst
 	return result;
 }
 
+// quad_perm read through quad swaps, in which Vulkan keeps the helper lanes of a fragment quad: a
+// shuffle may read garbage from a helper, which breaks the manual derivatives a pixel shader takes
+// with quad_perm (dark texels along triangle edges).
+static uint32_t EmitDppQuadPermRead(EmitterState& state, uint32_t control, uint32_t value) {
+	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+	const auto quad   = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitSubgroupLocalInvocationId(state),
+	                                  ConstantU32(state, 3));
+	const auto source = EmitBinaryU32(
+	    state, spv::OpBitwiseAnd,
+	    EmitBinaryU32(state, spv::OpShiftRightLogical, ConstantU32(state, control),
+	                  EmitBinaryU32(state, spv::OpShiftLeftLogical, quad, ConstantU32(state, 1))),
+	    ConstantU32(state, 3));
+	// Quad lane ^ source lane: 1 horizontal, 2 vertical, 3 diagonal swap (directions 0, 1, 2).
+	const auto swap   = EmitBinaryU32(state, spv::OpBitwiseXor, quad, source);
+	uint32_t   result = value;
+	for (uint32_t direction = 0; direction < 3; direction++) {
+		const auto swapped = EmitNative<spv::OpGroupNonUniformQuadSwap, IR::Type::U32>(
+		    state, ConstantU32(state, spv::ScopeSubgroup), value, ConstantU32(state, direction));
+		result = Select(state, TypeU32(state),
+		                Binary(state, spv::OpIEqual, TypeBool(state), swap,
+		                       ConstantU32(state, direction + 1)),
+		                swapped, result);
+	}
+	return result;
+}
+
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state    = ctx.state;
 	const auto flags    = inst.Flags<IR::DppMoveFlags>();
 	const auto target   = EmitDppTargetLane(state, flags);
+	if (state.profile.dpp_quad_ops && state.program.stage == ShaderType::Pixel && !flags.dpp8 &&
+	    flags.control <= 0xffu && ctx.other_half == nullptr) {
+		const auto value = EmitDppQuadPermRead(state, flags.control, ctx.Arg(inst, 0));
+		const auto exec  = inst.Arg(1);
+		if (flags.fetch_inactive || (exec.IsImmediate() && exec.U1())) return value;
+		// The source lane's own EXEC bit, read the same way (a ballot leaves helpers out).
+		const auto bit = EmitDppQuadPermRead(
+		    state, flags.control,
+		    Select(state, TypeU32(state), ctx.Arg(inst, 1), ConstantU32(state, 1), ConstantU32(state, 0)));
+		return Select(state, TypeU32(state),
+		              Binary(state, spv::OpINotEqual, TypeBool(state), bit, ConstantU32(state, 0)), value,
+		              ConstantU32(state, 0));
+	}
 	// Two emulated halves keep the shuffle by lane (each half's value lives in another operand), and so
 	// does fetch-inactive: its source may be a helper lane, which a driver may leave out of the xor.
 	const auto row = state.profile.dpp_row_xor && ctx.other_half == nullptr && !flags.fetch_inactive

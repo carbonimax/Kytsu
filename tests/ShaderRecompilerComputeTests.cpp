@@ -2387,6 +2387,9 @@ bool g_host_denorm_preserve_f32 = false;
 bool g_host_f16_native = false;
 // Profile::dpp_row_xor of every compiled case: the device gate, or KYTY_DPP_ROW_XOR.
 bool g_host_dpp_row_xor = false;
+// Profile::dpp_quad_ops of every compiled case: KYTY_DPP_QUAD_OPS=1.
+// shortcut: the env alone, not the device's fragment quad bit; every device that runs this suite has it.
+bool g_host_dpp_quad_ops = false;
 // Profile::nonwritable_buffers of every compiled case: on unless KYTY_SPV_NONWRITABLE=0, as in the
 // emulator.
 const bool g_host_nonwritable_buffers = [] {
@@ -2430,6 +2433,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   profile.denorm_preserve_f32 = g_host_denorm_preserve_f32;
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
+  profile.dpp_quad_ops = g_host_dpp_quad_ops;
   profile.nonwritable_buffers = g_host_nonwritable_buffers;
   profile.exec_branches = g_host_exec_branches;
   options.profile = &profile;
@@ -2661,6 +2665,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   ShaderProfile profile = Maintenance8Profile;
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
+  profile.dpp_quad_ops = g_host_dpp_quad_ops;
   profile.nonwritable_buffers = g_host_nonwritable_buffers;
   profile.exec_branches = g_host_exec_branches;
   options.profile = &profile;
@@ -28577,6 +28582,8 @@ private:
       g_host_dpp_row_xor = dpp_row_xor != nullptr && dpp_row_xor[0] != '\0'
                                ? dpp_row_xor[0] != '0'
                                : properties.properties.vendorID == 0x1002u;
+      const char *dpp_quad_ops = std::getenv("KYTY_DPP_QUAD_OPS");
+      g_host_dpp_quad_ops = dpp_quad_ops != nullptr && dpp_quad_ops[0] == '1';
       // The production gate of the per-lane EXEC branches (vulkanWindow.cpp).
       const char *exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
       g_host_exec_branches = exec_branches != nullptr && exec_branches[0] != '\0'
@@ -55563,6 +55570,35 @@ GraphicsCase GraphicsSparseDppRowReads() {
   return test;
 }
 
+// quad_perm reads in whole quad mode: each lane XORs its lane id with the one it reads across the quad
+// (horizontal 1, vertical 2, diagonal 3). The 5x3 target leaves quads in column 4 and row 2 with
+// helper lanes, which a covered lane must read as the guest does.
+GraphicsCase GraphicsDppQuadPermHelperReads() {
+  GraphicsCase test;
+  test.name = "GraphicsDppQuadPermHelperReads";
+  auto &code = test.fragment_code;
+  code = {EncodeSop1(0x04, 24, 126), EncodeSop1(0x0a, 126, 126)}; // save EXEC, s_wqm_b64 EXEC
+  AppendVMovLiteral(&code, 2, UINT32_MAX);
+  code.push_back(EncodeVop1(0x01, 4, InlineU32(0)));
+  code.push_back(EncodeVop2(0x23, 5, Vgpr(2), 4));  // v_mbcnt_lo_u32_b32
+  code.push_back(EncodeVop2(0x24, 13, Vgpr(2), 5)); // v_mbcnt_hi_u32_b32: lane id
+  for (const auto &[dst, control] : {std::pair{14u, 0xb1u}, std::pair{15u, 0x4eu}, std::pair{16u, 0x1bu}}) {
+    code.push_back(EncodeVop2(0x1d, dst, 250, 13)); // v_xor_b32 dst, quad_perm(v13), v13
+    code.push_back(EncodeVop2Dpp(13, control));
+    code.push_back(EncodeVop1(0x06, dst, Vgpr(dst))); // v_cvt_f32_u32
+  }
+  code.insert(code.end(), {EncodeSop1(0x04, 126, 24), EncodeExp0(0x00, 0xf),
+                           EncodeExp1(14, 15, 16, 14)});
+  AppendEnd(&code);
+  test.width = 5;
+  test.height = 3;
+  for (u32 i = 0; i < 5 * 3; i++)
+    test.expected_pixel.insert(test.expected_pixel.end(),
+                               {0x3f800000u, 0x40000000u, 0x40400000u, 0x3f800000u});
+  test.opcodes = {ShaderOpcode::V_XOR_B32};
+  return test;
+}
+
 TestCase ComputeWave64Reduction(const WaveReduction &op, bool masked = false) {
   using O = ShaderOpcode;
   TestCase test;
@@ -65240,6 +65276,20 @@ int main(int argc, char **argv) {
     Require(sparse.name, "SPIR-V emission", pixel_xor == g_host_dpp_row_xor,
             "the in-row reads did not follow the switch");
     RunGraphicsCase(&vulkan, sparse);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--dpp-quad-only") == 0) {
+    // Pixel quad_perm reads through quad swaps (KYTY_DPP_QUAD_OPS=1) keep the helper lanes. Off, the
+    // module must not use quad swaps; the case is only compiled, as its helper reads are wrong.
+    VulkanHarness vulkan;
+    const auto quad = GraphicsDppQuadPermHelperReads();
+    const auto pixel = CompileFragmentCase(quad);
+    bool swaps = false;
+    for (size_t offset = 5; offset < pixel.spirv.size(); offset += pixel.spirv[offset] >> 16u)
+      swaps |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformQuadSwap;
+    Require(quad.name, "SPIR-V emission", swaps == g_host_dpp_quad_ops,
+            "the quad_perm reads did not follow the switch");
+    if (g_host_dpp_quad_ops) RunGraphicsCase(&vulkan, quad);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-branches-only") == 0) {

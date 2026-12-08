@@ -49,6 +49,7 @@ struct GraphicContext {
 	bool                               denorm_preserve_f32                   = false;
 	bool                               f16_rte_native                        = false;
 	bool                               dpp_row_xor                           = false;
+	bool                               dpp_quad_ops                          = false;
 	bool                               exec_branches                         = false;
 	// Stencil image -> image copies into attachment images are lost (ResolveStencilCopyViaBuffer).
 	bool                               stencil_copy_via_buffer               = false;
