@@ -5761,14 +5761,105 @@ public:
       if (unmap_wait != 0) {
         // A binding of the cached buffer in the command buffer being recorded (a small CPU-dirty read
         // through ObtainBuffer would take the stream ring instead): the unmap submits it and waits for it.
-        (void)cache.ObtainBufferForImage(index_begin + 0x100, sizeof(uint32_t));
-        const auto bound_tick = scheduler.CurrentTick();
+        // Twice: the same binding in the next command buffer is noted again (no stale skip).
+        for (int pass = 0; pass < 2; pass++) {
+          (void)cache.ObtainBufferForImage(index_begin + 0x100, sizeof(uint32_t));
+          const auto bound_tick = scheduler.CurrentTick();
+          resources.UnmapMemory(index_begin, index_page);
+          Require(name, "scoped unmap of a bound range",
+                  scheduler.CurrentTick() == bound_tick + 1 + verify_finish &&
+                      scheduler.IsFree(bound_tick) &&
+                      !resources.IsMapped(index_begin, index_page),
+                  "unmapping a range bound by recorded work did not submit and wait for it");
+          resources.MapMemory(index_begin, index_page);
+        }
+
+        // Priority-operation ranges: the running operation and a queued one are both seen, a range
+        // next to them is not.
+        const uint64_t run_begin = index_begin + 0x100;
+        const uint64_t queued_begin = index_begin + 2 * index_page;
+        std::atomic<bool> op_running{false};
+        std::atomic<bool> op_release{false};
+        scheduler.DeferPriorityOperation(
+            [&] {
+              op_running = true;
+              while (!op_release) {
+                std::this_thread::yield();
+              }
+            },
+            run_begin, run_begin + 4);
+        scheduler.Flush();
+        while (!op_running) {
+          std::this_thread::yield();
+        }
+        scheduler.DeferPriorityOperation([] {}, queued_begin, queued_begin + 4);
+        const bool active_seen =
+            scheduler.HasPendingPriorityOperations(run_begin + 3, 1) &&
+            scheduler.HasPendingPriorityOperations(index_begin, index_page);
+        const bool queued_seen =
+            scheduler.HasPendingPriorityOperations(queued_begin, 1) &&
+            scheduler.HasPendingPriorityOperations(queued_begin - 1, 2);
+        const bool others_unseen =
+            !scheduler.HasPendingPriorityOperations(run_begin + 4, queued_begin - run_begin - 4) &&
+            !scheduler.HasPendingPriorityOperations(run_begin - 1, 1) &&
+            !scheduler.HasPendingPriorityOperations(queued_begin + 4, index_page) &&
+            !scheduler.HasPendingPriorityOperations(run_begin, 0);
+        op_release = true;
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        // An operation without guest range (flips, interrupts) matches nothing.
+        scheduler.DeferPriorityOperation([] {}, 0, 0);
+        const bool empty_unseen = scheduler.HasPendingPriorityOperations() &&
+                                  !scheduler.HasPendingPriorityOperations(0, UINT64_MAX);
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        Require(name, "priority operation ranges",
+                active_seen && queued_seen && others_unseen && empty_unseen &&
+                    !scheduler.HasPendingPriorityOperations(index_begin, index_span),
+                "running or queued priority-operation ranges were missed, or unrelated ones matched");
+
+        // An unmap next to a pending ranged operation does not wait for it; an unmap over it finishes.
+        std::atomic<bool> next_ran{false};
+        std::atomic<bool> over_ran{false};
+        scheduler.DeferPriorityOperation([&] { next_ran = true; }, index_begin + index_page,
+                                         index_begin + index_page + 4);
+        const auto next_tick = scheduler.CurrentTick();
         resources.UnmapMemory(index_begin, index_page);
-        Require(name, "scoped unmap of a bound range",
-                scheduler.CurrentTick() == bound_tick + 1 + verify_finish &&
-                    scheduler.IsFree(bound_tick) &&
+        Require(name, "unmap next to a deferred range",
+                scheduler.CurrentTick() == next_tick + verify_finish &&
+                    (verify_finish != 0 || (!next_ran &&
+                        scheduler.HasPendingPriorityOperations(index_begin + index_page, 4))) &&
                     !resources.IsMapped(index_begin, index_page),
-                "unmapping a range bound by recorded work did not submit and wait for it");
+                "unmapping next to a pending ranged operation waited for it");
+        resources.MapMemory(index_begin, index_page);
+        scheduler.DeferPriorityOperation([&] { over_ran = true; }, run_begin, run_begin + 4);
+        const auto over_tick = scheduler.CurrentTick();
+        resources.UnmapMemory(index_begin, index_page);
+        Require(name, "unmap over a deferred range",
+                scheduler.CurrentTick() == over_tick + 1 && over_ran && next_ran &&
+                    !scheduler.HasPendingPriorityOperations() &&
+                    !resources.IsMapped(index_begin, index_page),
+                "unmapping over a pending ranged operation did not finish it first");
+        resources.MapMemory(index_begin, index_page);
+
+        // Device-address work (PrepareBda) may reach any range: a cached range nothing bound since
+        // then still waits for that tick.
+        // Earlier synchronizations queued by the fixture run first, so the measured one submits nothing.
+        (void)cache.FindBuffer(index_begin + 0x100, sizeof(uint32_t));
+        for (int sync = 0; sync < 4 && (sync == 0 || cache.HasPendingBdaSync()); sync++) {
+          resources.PrepareBda();
+          scheduler.Finish();
+          scheduler.DrainPriorityOperations();
+        }
+        const bool bda_registered =
+            cache.IsRegionRegistered(index_begin, index_page) && !cache.HasPendingBdaSync();
+        const auto bda_tick = scheduler.CurrentTick();
+        resources.PrepareBda();
+        resources.UnmapMemory(index_begin, index_page);
+        Require(name, "unmap after device-address work",
+                bda_registered && scheduler.CurrentTick() == bda_tick + 1 + verify_finish &&
+                    scheduler.IsFree(bda_tick) && !resources.IsMapped(index_begin, index_page),
+                "unmapping after device-address work did not wait for it");
         resources.MapMemory(index_begin, index_page);
       }
       const auto index_bridge =

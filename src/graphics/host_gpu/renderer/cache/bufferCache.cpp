@@ -1100,8 +1100,20 @@ void BufferCache::NoteUse(uint64_t vaddr, uint64_t size) {
 	// the command that uses it (a stream-ring wrap) moves the command one tick later. Reads of a cached
 	// buffer cannot see an unmap (the buffer outlives it, later uploads are queued behind), writes make
 	// the range GPU-modified, which keeps the full finish; exact ticks would need a note per recorded command.
-	const auto tick = m_scheduler.CurrentTick();
-	for (auto chunk = vaddr >> 16; chunk <= (vaddr + size - 1) >> 16; chunk++) {
+	// Memoised binds (descriptors.cpp, kept binding) and stream-ring reads skip this note: they keep an
+	// older tick, which is safe for the same reason (reads of a buffer copy or of the ring).
+	// Rule for new code: any deferred guest write at command retirement must mark GpuModified or post a
+	// ranged priority operation, else the scoped unmap wait does not see it.
+	const auto tick  = m_scheduler.CurrentTick();
+	const auto first = vaddr >> 16;
+	const auto last  = (vaddr + size - 1) >> 16;
+	if (tick == m_use_tick && first >= m_use_first && last <= m_use_last) {
+		return;
+	}
+	m_use_first = first;
+	m_use_last  = last;
+	m_use_tick  = tick;
+	for (auto chunk = first; chunk <= last; chunk++) {
 		if (decltype(m_use_ticks)::IsValidPage(chunk)) {
 			m_use_ticks[chunk] = tick;
 		}
