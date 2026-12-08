@@ -916,24 +916,31 @@ static uint32_t EmitDppRowXorShuffle(ValueEmitContext& ctx, const IR::Inst& inst
 // shuffle may read garbage from a helper, which breaks the manual derivatives a pixel shader takes
 // with quad_perm (dark texels along triangle edges).
 static uint32_t EmitDppQuadPermRead(EmitterState& state, uint32_t control, uint32_t value) {
+	// Quad lane ^ source lane: 1 horizontal, 2 vertical, 3 diagonal swap (directions 0, 1, 2), and the
+	// quad lanes (bits) that take each; a derivative pattern needs one swap.
+	std::array<uint32_t, 4> lanes {};
+	for (uint32_t quad = 0; quad < 4; quad++) lanes[quad ^ ((control >> (2 * quad)) & 3u)] |= 1u << quad;
+	if (lanes[0] == 0xfu) return value;
 	state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+	const auto swap = [&](uint32_t mask) {
+		return EmitNative<spv::OpGroupNonUniformQuadSwap, IR::Type::U32>(
+		    state, ConstantU32(state, spv::ScopeSubgroup), value, ConstantU32(state, mask - 1));
+	};
+	for (uint32_t mask = 1; mask < 4; mask++) {
+		if (lanes[mask] == 0xfu) return swap(mask);
+	}
 	const auto quad   = EmitBinaryU32(state, spv::OpBitwiseAnd, EmitSubgroupLocalInvocationId(state),
 	                                  ConstantU32(state, 3));
-	const auto source = EmitBinaryU32(
-	    state, spv::OpBitwiseAnd,
-	    EmitBinaryU32(state, spv::OpShiftRightLogical, ConstantU32(state, control),
-	                  EmitBinaryU32(state, spv::OpShiftLeftLogical, quad, ConstantU32(state, 1))),
-	    ConstantU32(state, 3));
-	// Quad lane ^ source lane: 1 horizontal, 2 vertical, 3 diagonal swap (directions 0, 1, 2).
-	const auto swap   = EmitBinaryU32(state, spv::OpBitwiseXor, quad, source);
 	uint32_t   result = value;
-	for (uint32_t direction = 0; direction < 3; direction++) {
-		const auto swapped = EmitNative<spv::OpGroupNonUniformQuadSwap, IR::Type::U32>(
-		    state, ConstantU32(state, spv::ScopeSubgroup), value, ConstantU32(state, direction));
+	for (uint32_t mask = 1; mask < 4; mask++) {
+		if (lanes[mask] == 0) continue;
+		const auto bit = EmitBinaryU32(
+		    state, spv::OpBitwiseAnd,
+		    EmitBinaryU32(state, spv::OpShiftRightLogical, ConstantU32(state, lanes[mask]), quad),
+		    ConstantU32(state, 1));
 		result = Select(state, TypeU32(state),
-		                Binary(state, spv::OpIEqual, TypeBool(state), swap,
-		                       ConstantU32(state, direction + 1)),
-		                swapped, result);
+		                Binary(state, spv::OpINotEqual, TypeBool(state), bit, ConstantU32(state, 0)),
+		                swap(mask), result);
 	}
 	return result;
 }

@@ -55571,8 +55571,9 @@ GraphicsCase GraphicsSparseDppRowReads() {
 }
 
 // quad_perm reads in whole quad mode: each lane XORs its lane id with the one it reads across the quad
-// (horizontal 1, vertical 2, diagonal 3). The 5x3 target leaves quads in column 4 and row 2 with
-// helper lanes, which a covered lane must read as the guest does.
+// (horizontal 1, vertical 2, diagonal 3), and [1,1,3,3] (a derivative pattern, two directions) must read
+// lane | 1. The 5x3 target leaves quads in column 4 and row 2 with helper lanes, which a covered lane
+// must read as the guest does.
 GraphicsCase GraphicsDppQuadPermHelperReads() {
   GraphicsCase test;
   test.name = "GraphicsDppQuadPermHelperReads";
@@ -55587,15 +55588,19 @@ GraphicsCase GraphicsDppQuadPermHelperReads() {
     code.push_back(EncodeVop2Dpp(13, control));
     code.push_back(EncodeVop1(0x06, dst, Vgpr(dst))); // v_cvt_f32_u32
   }
+  code.push_back(EncodeVop2(0x1c, 18, InlineU32(1), 13)); // v_or_b32 v18, 1, v13
+  code.push_back(EncodeVop2(0x1d, 17, 250, 18));          // v17 = quad_perm[1,1,3,3](v13) ^ v18
+  code.push_back(EncodeVop2Dpp(13, 0xf5));
+  code.push_back(EncodeVop1(0x06, 17, Vgpr(17)));
   code.insert(code.end(), {EncodeSop1(0x04, 126, 24), EncodeExp0(0x00, 0xf),
-                           EncodeExp1(14, 15, 16, 14)});
+                           EncodeExp1(14, 15, 16, 17)});
   AppendEnd(&code);
   test.width = 5;
   test.height = 3;
   for (u32 i = 0; i < 5 * 3; i++)
     test.expected_pixel.insert(test.expected_pixel.end(),
-                               {0x3f800000u, 0x40000000u, 0x40400000u, 0x3f800000u});
-  test.opcodes = {ShaderOpcode::V_XOR_B32};
+                               {0x3f800000u, 0x40000000u, 0x40400000u, 0x00000000u});
+  test.opcodes = {ShaderOpcode::V_XOR_B32, ShaderOpcode::V_OR_B32};
   return test;
 }
 
