@@ -2402,10 +2402,10 @@ const bool g_host_nonwritable_buffers = [] {
   const char *value = std::getenv("KYTY_SPV_NONWRITABLE");
   return value == nullptr || value[0] != '0';
 }();
-// The emitter's KYTY_FLAT_PAGE_ONCE (off unless 1).
+// The emitter's KYTY_FLAT_PAGE_ONCE (on unless 0).
 const bool g_flat_page_once = [] {
   const char *value = std::getenv("KYTY_FLAT_PAGE_ONCE");
-  return value != nullptr && value[0] == '1';
+  return value == nullptr || value[0] != '0';
 }();
 // Profile::exec_branches of every compiled case: the device gate, or KYTY_EXEC_BRANCHES.
 bool g_host_exec_branches = false;
@@ -46373,8 +46373,8 @@ TestCase GlobalLoadFaultsKeepEveryPageOfAWord() {
 // FLAT/GLOBAL loads of 2 to 4 dwords at a run-time address, in one page or across a page end.
 // Guest page 0 of the window is backed at byte backing[0] of the buffer and page 1 at backing[1],
 // which does not follow page 0: a word read through the wrong page's lookup reads the 0xee filler.
-// An unbacked page reads zero and records its fault. With KYTY_FLAT_PAGE_ONCE=1 a load looks up
-// its first page once, and the next page once when its words run into it; otherwise each dword
+// An unbacked page reads zero and records its fault. By default a load looks up its first page
+// once, and the next page once when its words run into it; with KYTY_FLAT_PAGE_ONCE=0 each dword
 // looks up its word and, unaligned, the next one.
 enum class FlatPages { SamePage, Crossing, FirstPageOnly, SecondPageOnly, EndsAtPageEnd };
 

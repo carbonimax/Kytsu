@@ -266,12 +266,12 @@ uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint3
 	});
 }
 
-// KYTY_FLAT_PAGE_ONCE=1: the dwords of one FLAT/GLOBAL load share their page lookups (see
-// LoadBdaGroup). Unset or 0: one lookup per dword, two when it is unaligned.
+// On unless KYTY_FLAT_PAGE_ONCE=0: the dwords of one FLAT/GLOBAL load share their page lookups
+// (see LoadBdaGroup). Off: one lookup per dword, two when it is unaligned.
 bool FlatPageOnce() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_FLAT_PAGE_ONCE");
-		return value != nullptr && value[0] == '1';
+		return value == nullptr || value[0] != '0';
 	}();
 	return enabled;
 }
