@@ -521,6 +521,9 @@ struct TextureCacheTestAccess {
   static void SetLinearReadback(TextureCache &cache, bool enabled) {
     cache.m_readback_linear_images = enabled;
   }
+  static void SetTiledReadback(TextureCache &cache, bool enabled) {
+    cache.m_readback_tiled_images = enabled;
+  }
 
   static void SetStorageReadback(TextureCache &cache, bool enabled) {
     cache.m_readback_storage_images = enabled;
@@ -5035,7 +5038,7 @@ public:
     // first shader write, or the first after a CPU write, back to guest
     // memory, and guest accesses wait for the copy; a plain rewrite or a
     // rewrite after a CPU write beside the image is not copied. Without it, a
-    // GL2 writeback copies nothing and a download blocks no access.
+    // GL2 writeback copies only linear images.
     {
       // The fork keeps its RELEASE_MEM label test elsewhere: this block names its own label.
       constexpr uint64_t label_value = 0x0123456789abcdefull;
@@ -5123,6 +5126,21 @@ public:
                 !TextureCacheTestAccess::PendingDownload(texture_cache,
                                                          off_image),
                 "storage readback off queued an image");
+        // A tiled image queued for the suspend point only (small tiled
+        // readback) stays queued at a GL2 writeback, and its download there
+        // blocks no access.
+        TextureCacheTestAccess::SetTiledReadback(texture_cache, true);
+        const auto tiled_image = shader_write(storage_off_address);
+        const bool tiled_left =
+            release(1u << 9u, storage_off_address, stale) &&
+            TextureCacheTestAccess::PendingDownload(texture_cache, tiled_image);
+        texture_cache.ProcessDownloadImages();
+        TextureCacheTestAccess::SetTiledReadback(texture_cache, false);
+        Require("GpuCommandLane", "tiled readback without storage readback",
+                tiled_left &&
+                    !TextureCacheTestAccess::WriteBacksPending(texture_cache),
+                "without storage readback, a GL2 release copied a tiled image "
+                "back or its download blocked guest accesses");
         TextureCacheTestAccess::SetStorageReadback(texture_cache, true);
         (void)shader_write(storage_address);
         Require("GpuCommandLane", "storage readback without GL2 writeback",
@@ -5177,24 +5195,20 @@ public:
         Require("GpuCommandLane", "storage readback past the download ring",
                 release(1u << 9u, large_address, written),
                 "an image larger than the download ring was not read back");
-        // Without storage readback, an image enrolled for linear readback is
-        // copied back at the suspend point only, without trapping its pages.
+        // Without storage readback, a GL2 writeback still copies a linear
+        // image's first shader write back: the CPU reads guest-linear images
+        // as plain memory (a render target copied out for a JPEG encoder).
         TextureCacheTestAccess::SetStorageReadback(texture_cache, false);
-        TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
         constexpr uint64_t enrolled_address = fault_base + 0x38000;
-        const auto enrolled = shader_write(enrolled_address, {8, 8, 1}, linear);
-        const bool left =
-            release(1u << 9u, enrolled_address, stale) &&
-            TextureCacheTestAccess::PendingDownload(texture_cache, enrolled);
-        texture_cache.ProcessDownloadImages();
-        Require("GpuCommandLane", "linear readback without storage readback",
-                left &&
-                    !TextureCacheTestAccess::WriteBacksPending(texture_cache),
-                "without storage readback, a GL2 release copied an image back "
-                "or a download blocked guest accesses");
+        (void)shader_write(enrolled_address, {8, 8, 1}, linear);
+        Require("GpuCommandLane", "linear storage write without storage readback",
+                release(1u << 9u, enrolled_address, written),
+                "without storage readback, a GL2 writeback did not copy a "
+                "linear image's first shader write back");
         // With storage readback too, linear readback still queues a rewrite,
         // and a GL2 writeback copies it back.
         TextureCacheTestAccess::SetStorageReadback(texture_cache, true);
+        TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
         const bool requeued = TextureCacheTestAccess::PendingDownload(
             texture_cache, shader_write(enrolled_address, {8, 8, 1}, linear));
         TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
