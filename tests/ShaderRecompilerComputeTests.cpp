@@ -2388,6 +2388,9 @@ bool g_host_denorm_preserve_f32 = false;
 bool g_host_f16_native = false;
 // Profile::dpp_row_xor of every compiled case: the device gate, or KYTY_DPP_ROW_XOR.
 bool g_host_dpp_row_xor = false;
+// Profile::dpp_quad_ops of every compiled case: on unless KYTY_DPP_QUAD_OPS=0.
+// shortcut: the env alone, not the device's fragment quad bit; every device that runs this suite has it.
+bool g_host_dpp_quad_ops = false;
 // Profile::nonwritable_buffers of every compiled case: on unless KYTY_SPV_NONWRITABLE=0, as in the
 // emulator.
 const bool g_host_nonwritable_buffers = [] {
@@ -2433,6 +2436,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   profile.denorm_preserve_f32 = g_host_denorm_preserve_f32;
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
+  profile.dpp_quad_ops = g_host_dpp_quad_ops;
   profile.nonwritable_buffers = g_host_nonwritable_buffers;
   profile.exec_branches = g_host_exec_branches;
   profile.const_read_alias = g_host_const_read_alias;
@@ -2665,6 +2669,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   ShaderProfile profile = Maintenance8Profile;
   profile.native_f16_rte = g_host_f16_native;
   profile.dpp_row_xor = g_host_dpp_row_xor;
+  profile.dpp_quad_ops = g_host_dpp_quad_ops;
   profile.nonwritable_buffers = g_host_nonwritable_buffers;
   profile.exec_branches = g_host_exec_branches;
   profile.const_read_alias = g_host_const_read_alias;
@@ -28768,6 +28773,8 @@ private:
       g_host_dpp_row_xor = dpp_row_xor != nullptr && dpp_row_xor[0] != '\0'
                                ? dpp_row_xor[0] != '0'
                                : properties.properties.vendorID == 0x1002u;
+      const char *dpp_quad_ops = std::getenv("KYTY_DPP_QUAD_OPS");
+      g_host_dpp_quad_ops = dpp_quad_ops == nullptr || dpp_quad_ops[0] != '0';
       // The production gate of the per-lane EXEC branches (vulkanWindow.cpp).
       const char *const_read_alias = std::getenv("KYTY_CONST_READ_ALIAS");
       g_host_const_read_alias = const_read_alias != nullptr && const_read_alias[0] == '1';
@@ -55824,6 +55831,87 @@ GraphicsCase GraphicsSparseDppRowReads() {
   return test;
 }
 
+// quad_perm reads in whole quad mode: each lane XORs its lane id with the one it reads across the quad
+// (horizontal 1, vertical 2, diagonal 3), [1,1,3,3] (a derivative pattern, two directions) must read
+// lane | 1 and [2,2,2,2] (a coarse derivative) lane & ~3 | 2. The 5x3 target leaves quads in column 4 and row 2 with helper lanes, which a covered lane
+// must read as the guest does.
+GraphicsCase GraphicsDppQuadPermHelperReads() {
+  GraphicsCase test;
+  test.name = "GraphicsDppQuadPermHelperReads";
+  auto &code = test.fragment_code;
+  code = {EncodeSop1(0x04, 24, 126), EncodeSop1(0x0a, 126, 126)}; // save EXEC, s_wqm_b64 EXEC
+  AppendVMovLiteral(&code, 2, UINT32_MAX);
+  code.push_back(EncodeVop1(0x01, 4, InlineU32(0)));
+  code.push_back(EncodeVop2(0x23, 5, Vgpr(2), 4));  // v_mbcnt_lo_u32_b32
+  code.push_back(EncodeVop2(0x24, 13, Vgpr(2), 5)); // v_mbcnt_hi_u32_b32: lane id
+  for (const auto &[dst, control] : {std::pair{14u, 0xb1u}, std::pair{15u, 0x4eu}, std::pair{16u, 0x1bu}}) {
+    code.push_back(EncodeVop2(0x1d, dst, 250, 13)); // v_xor_b32 dst, quad_perm(v13), v13
+    code.push_back(EncodeVop2Dpp(13, control));
+    code.push_back(EncodeVop1(0x06, dst, Vgpr(dst))); // v_cvt_f32_u32
+  }
+  code.push_back(EncodeVop2(0x1c, 18, InlineU32(1), 13)); // v_or_b32 v18, 1, v13
+  code.push_back(EncodeVop2(0x1d, 17, 250, 18));          // v17 = quad_perm[1,1,3,3](v13) ^ v18
+  code.push_back(EncodeVop2Dpp(13, 0xf5));
+  code.push_back(EncodeVop2(0x1b, 19, InlineU32(3), 13)); // [2,2,2,2] (a broadcast) must read lane & ~3 | 2
+  code.push_back(EncodeVop2(0x1d, 19, Vgpr(19), 13));
+  code.push_back(EncodeVop2(0x1c, 19, InlineU32(2), 19));
+  code.push_back(EncodeVop2(0x1d, 20, 250, 19)); // v20 = quad_perm[2,2,2,2](v13) ^ v19
+  code.push_back(EncodeVop2Dpp(13, 0xaa));
+  code.push_back(EncodeVop2(0x1c, 17, Vgpr(20), 17));
+  code.push_back(EncodeVop1(0x06, 17, Vgpr(17)));
+  code.insert(code.end(), {EncodeSop1(0x04, 126, 24), EncodeExp0(0x00, 0xf),
+                           EncodeExp1(14, 15, 16, 17)});
+  AppendEnd(&code);
+  test.width = 5;
+  test.height = 3;
+  for (u32 i = 0; i < 5 * 3; i++)
+    test.expected_pixel.insert(test.expected_pixel.end(),
+                               {0x3f800000u, 0x40000000u, 0x40400000u, 0x00000000u});
+  test.opcodes = {ShaderOpcode::V_XOR_B32, ShaderOpcode::V_OR_B32};
+  return test;
+}
+
+// quad_perm DPP without BOUND_CTRL under an EXEC computed per lane: the source lane's EXEC bit, helper
+// lanes included, decides the write. x: EXEC leaves quad lane 3 out; lanes 0 and 1 take 1 from a
+// horizontal read, lane 2 (source off) and lane 3 keep 5, and XOR with (lane & 2) << 1 makes every
+// pixel 1. y: EXEC holds every lane; a diagonal read gives 3. The 5x3 target leaves helper sources in
+// column 4 and row 2.
+GraphicsCase GraphicsDppQuadPermExecReads() {
+  GraphicsCase test;
+  test.name = "GraphicsDppQuadPermExecReads";
+  auto &code = test.fragment_code;
+  code = {EncodeSop1(0x04, 24, 126), EncodeSop1(0x0a, 126, 126)}; // save EXEC, s_wqm_b64 EXEC
+  AppendVMovLiteral(&code, 2, UINT32_MAX);
+  code.push_back(EncodeVop1(0x01, 4, InlineU32(0)));
+  code.push_back(EncodeVop2(0x23, 5, Vgpr(2), 4));        // v_mbcnt_lo_u32_b32
+  code.push_back(EncodeVop2(0x24, 13, Vgpr(2), 5));       // v_mbcnt_hi_u32_b32: lane id
+  code.push_back(EncodeVop2(0x1b, 21, InlineU32(3), 13)); // quad lane
+  code.push_back(EncodeSop1(0x04, 28, 126));
+  for (const auto &[dst, off, control] : {std::tuple{19u, 3u, 0xb1u}, std::tuple{20u, 4u, 0x1bu}}) {
+    code.push_back(EncodeVop1(0x01, dst, InlineU32(5)));
+    code.push_back(EncodeVopc(0xc5, InlineU32(off), 21)); // v_cmp_ne_u32 vcc, off, quad lane
+    code.push_back(EncodeSop1(0x04, 126, 106));           // EXEC = VCC
+    code.push_back(EncodeVop2(0x1d, dst, 250, 13));       // v_xor_b32 dst, quad_perm(v13), v13
+    code.push_back(EncodeVop2Dpp(13, control));
+    code.push_back(EncodeSop1(0x04, 126, 28));
+  }
+  code.push_back(EncodeVop2(0x1b, 22, InlineU32(2), 13));
+  code.push_back(EncodeVop2(0x1a, 22, InlineU32(1), 22)); // v_lshlrev_b32
+  code.push_back(EncodeVop2(0x1d, 19, Vgpr(19), 22));
+  code.push_back(EncodeVop1(0x06, 19, Vgpr(19)));
+  code.push_back(EncodeVop1(0x06, 20, Vgpr(20)));
+  code.insert(code.end(), {EncodeSop1(0x04, 126, 24), EncodeExp0(0x00, 0xf),
+                           EncodeExp1(19, 20, 19, 20)});
+  AppendEnd(&code);
+  test.width = 5;
+  test.height = 3;
+  for (u32 i = 0; i < 5 * 3; i++)
+    test.expected_pixel.insert(test.expected_pixel.end(),
+                               {0x3f800000u, 0x40400000u, 0x3f800000u, 0x40400000u});
+  test.opcodes = {ShaderOpcode::V_XOR_B32, ShaderOpcode::V_CMP_NE_U32};
+  return test;
+}
+
 TestCase ComputeWave64Reduction(const WaveReduction &op, bool masked = false) {
   using O = ShaderOpcode;
   TestCase test;
@@ -65502,6 +65590,33 @@ int main(int argc, char **argv) {
     Require(sparse.name, "SPIR-V emission", pixel_xor == g_host_dpp_row_xor,
             "the in-row reads did not follow the switch");
     RunGraphicsCase(&vulkan, sparse);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--dpp-quad-only") == 0) {
+    // Pixel quad_perm reads through quad swaps (KYTY_DPP_QUAD_OPS=1) keep the helper lanes. Off, the
+    // module must not use quad swaps; the cases are only compiled, as their helper reads are wrong.
+    // On, no ballot is left: a driver may leave helper lanes out of it.
+    VulkanHarness vulkan;
+    for (const auto &quad : {GraphicsDppQuadPermHelperReads(), GraphicsDppQuadPermExecReads()}) {
+      const auto pixel = CompileFragmentCase(quad);
+      bool swaps = false;
+      bool broadcasts = false;
+      bool ballots = false;
+      for (size_t offset = 5; offset < pixel.spirv.size(); offset += pixel.spirv[offset] >> 16u) {
+        swaps |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformQuadSwap;
+        broadcasts |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformQuadBroadcast;
+        ballots |= (pixel.spirv[offset] & 0xffffu) == spv::OpGroupNonUniformBallot;
+      }
+      Require(quad.name, "SPIR-V emission", swaps == g_host_dpp_quad_ops,
+              "the quad_perm reads did not follow the switch");
+      Require(quad.name, "SPIR-V emission",
+              broadcasts == (g_host_dpp_quad_ops &&
+                             std::strcmp(quad.name, "GraphicsDppQuadPermHelperReads") == 0),
+              "the multi-lane quad_perm reads did not use quad broadcasts");
+      Require(quad.name, "SPIR-V emission", !g_host_dpp_quad_ops || !ballots,
+              "a quad_perm EXEC check still uses a ballot");
+      if (g_host_dpp_quad_ops) RunGraphicsCase(&vulkan, quad);
+    }
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--const-read-alias-only") == 0) {
