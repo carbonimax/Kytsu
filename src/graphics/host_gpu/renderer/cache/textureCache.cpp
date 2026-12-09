@@ -75,6 +75,24 @@ bool TcLockOrder() {
 	return enabled;
 }
 
+// KYTY_TEXCACHE_OVERLAP_INVALIDATE=1 (default 0): every GPU image write takes an order stamp, and a
+// raw/BC alias publishes the older of two GPU-written images first, so the newer bytes land last.
+bool OverlapWriteOrder() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_TEXCACHE_OVERLAP_INVALIDATE");
+		return value != nullptr && std::strtol(value, nullptr, 10) != 0;
+	}();
+	return enabled;
+}
+
+bool StampGpuWrites() {
+	return GpuCapture::StampWrites() || OverlapWriteOrder();
+}
+
+bool AllLayers(const Image& image, uint32_t base_layer, uint32_t layer_count) {
+	return image.info.IsVolume() || (base_layer == 0 && layer_count >= image.info.resources.layers);
+}
+
 // KYTY_IMAGE_CHURN_OPT: 0 = off, 1 = on (default), 2 = on and verify against guest bytes.
 uint32_t ImageChurnOpt() {
 	static std::atomic<int64_t> mode_once {Common::OnceUnset};
@@ -379,12 +397,6 @@ void TextureCache::DeleteImage(ImageId id) {
 void TextureCache::FreeImage(ImageId id) {
 	m_slot_images[id].ClearGpuModified();
 	DeleteImage(id);
-}
-
-void TextureCache::TouchImage(Image& image) {
-	if (image.registered) {
-		m_lru_cache.Touch(image.lru_id, m_gc_tick);
-	}
 }
 
 void TextureCache::MarkAsMaybeDirty(ImageId id, Image& image) {
@@ -739,8 +751,21 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.CopyImageWithBuffer(source, copy_buffer, m_tiler);
 	}
 	if (source.IsGpuModified()) {
+		const bool was_gpu_modified = destination.IsGpuModified();
 		DropGuestSiblings(destination);
-		destination.MarkGpuModified(GpuCapture::StampWrites());
+		destination.MarkGpuModified(StampGpuWrites());
+		if (OverlapWriteOrder()) {
+			// The copied bytes are as old as the source's write, not the copy.
+			destination.gpu_write_seq = source.gpu_write_seq;
+			const auto levels = std::min(source.backing.mip_levels, destination.backing.mip_levels);
+			for (uint32_t level = 0; level < destination.level_write_seq.size(); ++level) {
+				if (level < levels) {
+					destination.level_write_seq[level] = source.level_write_seq[level];
+				} else if (!was_gpu_modified) {
+					destination.level_write_seq[level] = 0;
+				}
+			}
+		}
 	}
 	destination.ClearBufferModified();
 }
@@ -789,8 +814,18 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	destination.CopyMip(source, mip, layer,
 	                    m_buffer_cache.GetUtilityBuffer(MemoryUsage::DeviceLocal));
 	if (source.IsGpuModified()) {
+		const auto older = destination.IsGpuModified() ? destination.gpu_write_seq : UINT64_MAX;
 		DropGuestSiblings(destination);
-		destination.MarkGpuModified(GpuCapture::StampWrites());
+		destination.MarkGpuModified(StampGpuWrites());
+		if (OverlapWriteOrder()) {
+			// The image now mixes two writes; it counts as old as the older one.
+			destination.gpu_write_seq = std::min(older, source.gpu_write_seq);
+			// One layer of `mip` now holds the source's level 0; levels still holding guest bytes stay 0.
+			const auto mip_order = destination.level_write_seq[mip];
+			destination.StampLevels(older != UINT64_MAX, 0, 0, true);
+			destination.level_write_seq[mip] =
+			    older != UINT64_MAX ? std::min(mip_order, source.level_write_seq[0]) : 0;
+		}
 	}
 }
 
@@ -964,17 +999,55 @@ bool Publish(TextureCache& cache, Image& image) {
 	return true;
 }
 
+// Every level of `merged` under `cached`'s bytes was written whole after `cached` was: a later write
+// to another level of `merged` does not make its old bytes there newer.
+bool NewerOver(const Image& merged, const Image& cached) {
+	if (!merged.Overlaps(cached.info.data.address, cached.info.data.size)) {
+		return false;
+	}
+	const auto base  = merged.info.data.address;
+	const auto begin = std::max(base, cached.info.data.address) - base;
+	const auto end   = std::min(merged.info.data.End(), cached.info.data.End()) - base;
+	bool       under = false;
+	for (uint32_t level = 0; level < std::min<size_t>(merged.info.resources.levels, merged.level_write_seq.size());
+	     ++level) {
+		const auto& mip = merged.info.mip_layout[level];
+		if (mip.offset < end && begin < mip.offset + mip.size) {
+			if (merged.level_write_seq[level] <= cached.gpu_write_seq) {
+				return false;
+			}
+			under = true;
+		}
+	}
+	return under;
+}
+
 void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 	auto& cached = cache.m_slot_images[cached_id];
 	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
 	// guest bytes, including tail padding, before retiring the incompatible backing.
 	if (cached.SafeToDownload()) {
-		if (merged && merged->SafeToDownload() && !Publish(cache, *merged)) {
+		const bool merged_safe = merged != nullptr && merged->SafeToDownload();
+		// A cached image left inside a range the merged image wrote later holds stale bytes: those
+		// must not land over the newer ones (KYTY_TEXCACHE_OVERLAP_INVALIDATE).
+		const bool merged_last = merged_safe && OverlapWriteOrder() && NewerOver(*merged, cached);
+		if (merged_last ? !cache.CanDownload(*merged)
+		                : merged_safe && !Publish(cache, *merged)) {
 			return;
 		}
 		if (!Publish(cache, cached)) {
 			return;
+		}
+		if (merged_last) {
+			(void)Publish(cache, *merged);
+			static std::atomic<uint64_t> reordered {0};
+			const auto n = reordered.fetch_add(1, std::memory_order_relaxed) + 1;
+			if ((n & (n - 1)) == 0) {
+				LOGF("TextureCache: KYTY_TEXCACHE_OVERLAP_INVALIDATE: %" PRIu64
+				     " newer images published after an older raw/BC alias\n",
+				     n);
+			}
 		}
 		if (merged) {
 			if (RefreshProf::Enabled()) [[unlikely]] {
@@ -1495,7 +1568,8 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 					}
 				}
 				command.endRendering();
-				CommitGpuWrite(image);
+				// Predicated per key: not known to cover the whole level.
+				CommitGpuWrite(image, view.base_level, 1, false);
 				result.path = ColorClearResult::GpuClear;
 				return result;
 			}
@@ -2252,7 +2326,8 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	switch (desc.type) {
 		case BindingType::Texture: break;
 		case BindingType::Storage:
-			CommitGpuWrite(image);
+			CommitGpuWrite(image, desc.view_info.base_level, desc.view_info.level_count,
+			               AllLayers(image, desc.view_info.base_layer, desc.view_info.layer_count));
 			TrackImageDownload(id, image);
 			if (first_write) {
 				m_download_images.insert(id);
@@ -2276,7 +2351,8 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	TouchImage(image);
 	image.usage.render_target = true;
 	RefreshImage(id);
-	CommitGpuWrite(image);
+	CommitGpuWrite(image, desc.view_info.base_level, desc.view_info.level_count,
+	               AllLayers(image, desc.view_info.base_layer, desc.view_info.layer_count));
 	TrackImageDownload(id, image);
 	return image.FindView(desc.view_info);
 }
@@ -2443,14 +2519,19 @@ void TextureCache::VerifyGuestMirror(Image& image, const char* where) {
 	});
 }
 
-void TextureCache::CommitGpuWrite(Image& image) {
+void TextureCache::CommitGpuWrite(Image& image, uint32_t base_level, uint32_t level_count,
+                                  bool all_layers) {
 	if (!image.depth_id && image.backing.image == nullptr) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
+	const bool was_gpu_modified = image.IsGpuModified();
 	DropGuestSiblings(image);
 	image.ClearBufferModified();
 	image.RefreshComplete();
-	image.MarkGpuModified(GpuCapture::StampWrites());
+	image.MarkGpuModified(StampGpuWrites());
+	if (OverlapWriteOrder()) {
+		image.StampLevels(was_gpu_modified, base_level, level_count, all_layers);
+	}
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
@@ -2586,7 +2667,8 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		BeginColorRendering(image, format, range.baseMipLevel, range.baseArrayLayer,
 		                    range.layerCount, &clear, command.Handle());
 		command.Handle().endRendering();
-		CommitGpuWrite(image);
+		CommitGpuWrite(image, range.baseMipLevel, range.levelCount,
+		               AllLayers(image, range.baseArrayLayer, range.layerCount));
 		return;
 	}
 	// A depth/stencil clear as a rendering load op leaves the image in the attachment layout:
@@ -2628,7 +2710,8 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		rendering.pStencilAttachment = (aspects & vk::ImageAspectFlagBits::eStencil) ? &attachments[1] : nullptr;
 		command.Handle().beginRendering(&rendering);
 		command.Handle().endRendering();
-		CommitGpuWrite(image);
+		CommitGpuWrite(image, range.baseMipLevel, range.levelCount,
+		               AllLayers(image, range.baseArrayLayer, range.layerCount));
 		return;
 	}
 	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
@@ -2646,7 +2729,8 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		                                        vk::ImageLayout::eTransferDstOptimal,
 		                                        &clear.depthStencil, 1, &native_range);
 	}
-	CommitGpuWrite(image);
+	CommitGpuWrite(image, range.baseMipLevel, range.levelCount,
+	               AllLayers(image, range.baseArrayLayer, range.layerCount));
 }
 
 vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, uint32_t level,
@@ -2898,7 +2982,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.erase(m_write_backs.begin());
 		}
-	});
+	}, range.address, range.End());
 	return true;
 }
 

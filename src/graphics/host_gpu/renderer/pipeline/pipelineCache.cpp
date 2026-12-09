@@ -1038,6 +1038,11 @@ struct PipelineCache::ProgramCache {
 			           // Off unless KYTY_PS_ATOMIC_BARRIER=1.
 			           const char* value = std::getenv("KYTY_PS_ATOMIC_BARRIER");
 			           return value != nullptr && value[0] != '\0' && value[0] != '0';
+		           }(),
+		           .const_read_alias = [] {
+			           // Off unless KYTY_CONST_READ_ALIAS=1.
+			           const char* value = std::getenv("KYTY_CONST_READ_ALIAS");
+			           return value != nullptr && value[0] == '1';
 		           }()} {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 	}

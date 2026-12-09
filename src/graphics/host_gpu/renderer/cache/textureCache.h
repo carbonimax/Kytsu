@@ -281,7 +281,12 @@ private:
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
 	void                      FreeImage(ImageId id);
-	void                      TouchImage(Image& image);
+	// Inline: ~300 000 calls per frame in a level, nearly all within a tick that already touched the image.
+	void TouchImage(Image& image) {
+		if (image.registered) {
+			m_lru_cache.TouchOnce(image.lru_id, m_gc_tick, image.lru_touch_tick);
+		}
+	}
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
 	// Stops watching [address, track_addr_end): the watch keeps its prefix below address.
@@ -350,7 +355,9 @@ private:
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
 	// The stencil aspect of a stencil association (`depth_id`), in its guest plane layout.
 	void DownloadStencil(Image& plane, Buffer& destination, uint64_t destination_offset);
-	void CommitGpuWrite(Image& image);
+	// The levels and layers written order raw/BC alias publishes (KYTY_TEXCACHE_OVERLAP_INVALIDATE).
+	void CommitGpuWrite(Image& image, uint32_t base_level = 0, uint32_t level_count = UINT32_MAX,
+	                    bool all_layers = true);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear);

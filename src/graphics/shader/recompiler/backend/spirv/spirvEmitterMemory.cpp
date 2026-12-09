@@ -1852,7 +1852,17 @@ void EmitReadConstBuffer(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (!offset.IsImmediate() && mem.offset >= 4u) {
 		index = Binary(state, spv::OpIAdd, TypeU32(state), index, ConstantU32(state, mem.offset >> 2u));
 	}
-	const auto access    = PrepareMemoryResourceAccess(state, mem);
+	auto access = PrepareMemoryResourceAccess(state, mem);
+	if (state.const_read_variable != 0) {
+		// Same descriptor, read through the NonWritable view (Profile::const_read_alias).
+		access.object_pointer = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpAccessChain,
+		                          TypePointer(state, spv::StorageClassStorageBuffer, state.storage_buffers[2].type),
+		                          access.object_pointer, state.const_read_variable, access.descriptor_index);
+		if (access.non_uniform) {
+			state.builder.AddAnnotation(spv::OpDecorate, access.object_pointer, spv::DecorationNonUniform);
+		}
+	}
 	// Scalar buffer addressing aligns the base and each offset independently.
 	auto element = Binary(
 	    state, spv::OpIAdd, TypeU32(state), index,

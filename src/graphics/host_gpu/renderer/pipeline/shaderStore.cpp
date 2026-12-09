@@ -76,6 +76,7 @@ constexpr std::array ShaderEnvironment {
     "KYTY_DEPTH_COMPARE_COLOR",   "KYTY_F16_NATIVE",                 "KYTY_DPP_ROW_XOR",
     "KYTY_SPV_NONWRITABLE",
     "KYTY_EXEC_BRANCHES",          "KYTY_PS_ATOMIC_BARRIER",
+    "KYTY_CONST_READ_ALIAS",
 };
 
 uint64_t FrameChecksum(Frame frame, std::span<const uint8_t> compressed) {
