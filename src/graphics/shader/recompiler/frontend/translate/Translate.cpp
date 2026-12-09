@@ -1584,10 +1584,29 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                      IR::U32(IR::Value(options.wave_size << 12u)));
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3),
 			                      entry_ir.BitwiseOr(active_lane_count(), IR::U32(IR::Value(1u << 28u))));
+			// GPU-read indirect records (KYTY_INDIRECT_DRAW_GPU, upstream a5b3673a): Vulkan adds the
+			// record's bases to the indices; the hardware passes them only in the user SGPRs the
+			// packet patches.
+			const bool  indirect = options.input_info.vertex->indirect_draw;
+			const auto& offsets  = options.input_info.vertex->indirect_offsets;
+			const auto  index    = [&](uint8_t slot, IR::StageInputKind kind,
+                                   IR::StageInputKind base_kind) {
+				if (!indirect) {
+					return builtin(kind);
+				}
+				const auto base = builtin(base_kind);
+				if (slot < options.user_data_count) {
+					entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(options.user_data_base + slot),
+					                      base);
+				}
+				return entry_ir.ISub(builtin(kind), base);
+			};
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
-			                      builtin(IR::StageInputKind::VertexIndex));
+			                      index(offsets.vertex, IR::StageInputKind::VertexIndex,
+			                            IR::StageInputKind::BaseVertex));
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(8),
-			                      builtin(IR::StageInputKind::InstanceIndex));
+			                      index(offsets.instance, IR::StageInputKind::InstanceIndex,
+			                            IR::StageInputKind::BaseInstance));
 		}
 	}
 	for (const auto& cfg_block: cfg.blocks) {

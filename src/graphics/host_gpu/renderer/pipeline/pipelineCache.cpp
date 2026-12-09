@@ -1860,6 +1860,12 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			vertex_info[0].indirect_offsets = state.indirect_offsets;
 			vertex_info[0].indirect_draw    = true;
 		}
+	} else if (!tess_active && vertex_info[0].logical_stage == ShaderType::Vertex &&
+	           state.indirect_offsets != ShaderIndirectOffsets {} && m_graphics.draw_parameters_enabled) {
+		// KYTY_INDIRECT_DRAW_GPU: the vertex shader loads the patched user-data slots from
+		// Vulkan's bases (upstream a5b3673a).
+		vertex_info[0].indirect_offsets = state.indirect_offsets;
+		vertex_info[0].indirect_draw    = true;
 	}
 	ShaderParams pixel_params;
 	if (pixel_active) {

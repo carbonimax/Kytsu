@@ -25789,11 +25789,12 @@ public:
         for (u32 i = 0; i < 4; i++) {
           shaders.SetGsUserSgpr(i, static_cast<u32>(tables[i / 2] >> (i % 2 * 32)));
         }
-        const auto check = [&](const char *step, uint64_t vertex_shader, bool indexed, u32 first) {
+        const auto check = [&](const char *step, uint64_t vertex_shader, bool indexed, u32 first,
+                               ShaderIndirectOffsets offsets = {}) {
           shaders.SetEsShaderBase(vertex_shader);
           TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
-          const DrawIndirectArgs records{args_address + first * stride, 2, stride};
+          const DrawIndirectArgs records{args_address + first * stride, 2, stride, offsets};
           const bool drawn = indexed
               ? RenderExecutorTestAccess::DrawIndex(executor, scheduler.Current(),
                     {.index_count = 3, .index_addr = reinterpret_cast<const void *>(index_address),
@@ -25825,6 +25826,22 @@ public:
         }
         check("indexed native fetch", vertex_address, true, 2);
         check("auto native fetch", vertex_address, false, 6);
+        // KYTY_INDIRECT_DRAW_GPU (upstream a5b3673a): patched user SGPRs 0/1 read the records'
+        // base vertex 7 and first instance 5, not the table pointers they hold, and the index
+        // VGPRs exclude both bases.
+        if (!m_draw_parameters_enabled) {
+          std::printf("GpuIndirectDraw patched offsets: skipped, no shaderDrawParameters\n");
+          m_skipped_cases++;
+        } else {
+          check("indexed patched offsets", indirect_vs, true, 0, {0, 1});
+          check("auto patched offsets", indirect_vs, false, 4, {0, 1});
+          // Slots 4/5 lie past USER_SGPR, so the tables survive; rewritten fetches keep Vulkan's
+          // vertex offset.
+          check("indexed patched embedded fetch", fetch_vs, true, 0, {4, 5});
+          // Patching one offset still leaves both bases out of the index VGPRs.
+          check("auto instance-only patch", vertex_address, false, 5,
+                {ShaderIndirectOffsets::None, 1});
+        }
       }
 
       // Mesh (NGG) indirect draws take their records from the GPU copy; the CPU backing holds
@@ -28479,6 +28496,7 @@ private:
   bool m_has_device_clock = false, m_has_barycentric = false, m_has_derivative_quads = false;
   u32 m_capability_skipped = 0;
   bool m_conditional_rendering_enabled = false; // Full mode, when the device supports it.
+  bool m_draw_parameters_enabled = false;
   // Full rasterization mode with VK_EXT_mesh_shader mesh and task shaders.
   bool m_mesh_task_enabled = false;
   bool m_ray_query_enabled = false;
@@ -28537,6 +28555,7 @@ private:
     m_runtime_context.image_view_min_lod_enabled = m_image_view_min_lod_enabled;
     m_runtime_context.shader_resource_min_lod_enabled = m_resource_min_lod_enabled;
     m_runtime_context.conditional_rendering_enabled = m_conditional_rendering_enabled;
+    m_runtime_context.draw_parameters_enabled = m_draw_parameters_enabled;
     if (m_mesh_task_enabled) {
       vk::PhysicalDeviceProperties2 mesh_properties{};
       mesh_properties.pNext = &m_runtime_context.mesh_shader_properties;
@@ -29005,6 +29024,8 @@ private:
     device_info.queueCreateInfoCount = 1;
     device_info.pQueueCreateInfos = &queue_info;
     auto device_features11 = WindowContext::RequiredVulkan11Features();
+    m_draw_parameters_enabled = available_features11.shaderDrawParameters == VK_TRUE;
+    device_features11.shaderDrawParameters = available_features11.shaderDrawParameters;
     auto device_features12 = WindowContext::RequiredVulkan12Features();
     device_features12.shaderSharedInt64Atomics = want_shared_int64_atomics;
     m_sampler_filter_minmax = full && available_features12.samplerFilterMinmax;

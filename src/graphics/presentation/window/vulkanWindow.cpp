@@ -555,6 +555,9 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR supported_workgroup_layout {};
 	vk::PhysicalDeviceVulkan12Features supported_features12 {};
 	supported_features12.pNext = workgroup_layout_extension ? &supported_workgroup_layout : nullptr;
+	vk::PhysicalDeviceVulkan11Features supported_features11 {};
+	supported_features11.pNext = supported_features12.pNext;
+	supported_features12.pNext = &supported_features11;
 	vk::PhysicalDeviceVulkan13Features supported_features13 {};
 	supported_features13.pNext = &supported_features12;
 
@@ -702,6 +705,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	                                             : static_cast<void*>(&depth_clip_control);
 	features12.samplerFilterMinmax = supported_features12.samplerFilterMinmax;
 	auto features11 = WindowContext::RequiredVulkan11Features();
+	// Vertex shaders of GPU-read patched-offset indirect draws read gl_BaseVertex/gl_BaseInstance
+	// (KYTY_INDIRECT_DRAW_GPU); without it, the CPU reads the records.
+	features11.shaderDrawParameters    = supported_features11.shaderDrawParameters;
+	graphics.draw_parameters_enabled   = supported_features11.shaderDrawParameters == VK_TRUE;
 	features11.pNext = features12.pNext;
 	features12.pNext = &features11;
 	if (!features12.shaderSharedInt64Atomics || !workgroup_layout.workgroupMemoryExplicitLayout) {
