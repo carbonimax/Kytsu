@@ -2395,11 +2395,11 @@ const bool g_host_nonwritable_buffers = [] {
 }();
 // Profile::exec_branches of every compiled case: the device gate, or KYTY_EXEC_BRANCHES.
 bool g_host_exec_branches = false;
-// Profile::single_wave_atomic_barrier of every compiled case: on unless KYTY_PS_ATOMIC_BARRIER=0, as
+// Profile::single_wave_atomic_barrier of every compiled case: off unless KYTY_PS_ATOMIC_BARRIER=1, as
 // in the emulator.
 const bool g_host_single_wave_atomic_barrier = [] {
   const char *value = std::getenv("KYTY_PS_ATOMIC_BARRIER");
-  return value == nullptr || value[0] != '0';
+  return value != nullptr && value[0] != '\0' && value[0] != '0';
 }();
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
@@ -55039,9 +55039,11 @@ TestCase ImageAtomicCompareSwapGlcAndExec() {
   test.storage_image_r32ui[6] = 0xdeadbeefu;
   test.expected_storage_image_r32ui = test.storage_image_r32ui;
   test.expected_storage_image_r32ui[6] = 0xabcdef01u;
-  // Device scope, AcquireRelease | ImageMemory (0x808).
-  test.required_spirv = {"OpAtomicCompareExchange", "OpImageTexelPointer",
-                         "OpMemoryBarrier %uint_1 %uint_2056"};
+  test.required_spirv = {"OpAtomicCompareExchange", "OpImageTexelPointer"};
+  // Device scope, AcquireRelease | ImageMemory (0x808), unless the fence is left out.
+  (g_host_single_wave_atomic_barrier ? test.required_spirv : test.forbidden_spirv)
+      .push_back(g_host_single_wave_atomic_barrier ? "OpMemoryBarrier %uint_1 %uint_2056"
+                                                   : "OpMemoryBarrier");
   return test;
 }
 

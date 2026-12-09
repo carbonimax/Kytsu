@@ -1035,8 +1035,9 @@ struct PipelineCache::ProgramCache {
 		           }(),
 		           .exec_branches  = graphics.exec_branches,
 		           .single_wave_atomic_barrier = [] {
+			           // Off unless KYTY_PS_ATOMIC_BARRIER=1.
 			           const char* value = std::getenv("KYTY_PS_ATOMIC_BARRIER");
-			           return value == nullptr || value[0] != '0';
+			           return value != nullptr && value[0] != '\0' && value[0] != '0';
 		           }()} {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 	}
