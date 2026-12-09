@@ -1035,6 +1035,11 @@ struct PipelineCache::ProgramCache {
 			           return value == nullptr || value[0] != '0';
 		           }(),
 		           .exec_branches  = graphics.exec_branches,
+		           .single_wave_atomic_barrier = [] {
+			           // Off unless KYTY_PS_ATOMIC_BARRIER=1.
+			           const char* value = std::getenv("KYTY_PS_ATOMIC_BARRIER");
+			           return value != nullptr && value[0] != '\0' && value[0] != '0';
+		           }(),
 		           .const_read_alias = [] {
 			           // Off unless KYTY_CONST_READ_ALIAS=1.
 			           const char* value = std::getenv("KYTY_CONST_READ_ALIAS");

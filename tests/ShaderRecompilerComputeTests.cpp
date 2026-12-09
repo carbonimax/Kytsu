@@ -2399,6 +2399,12 @@ const bool g_host_nonwritable_buffers = [] {
 }();
 // Profile::exec_branches of every compiled case: the device gate, or KYTY_EXEC_BRANCHES.
 bool g_host_exec_branches = false;
+// Profile::single_wave_atomic_barrier of every compiled case: off unless KYTY_PS_ATOMIC_BARRIER=1, as
+// in the emulator.
+const bool g_host_single_wave_atomic_barrier = [] {
+  const char *value = std::getenv("KYTY_PS_ATOMIC_BARRIER");
+  return value != nullptr && value[0] != '\0' && value[0] != '0';
+}();
 // Profile::const_read_alias of every compiled case: KYTY_CONST_READ_ALIAS=1 (off by default).
 bool g_host_const_read_alias = false;
 
@@ -2439,6 +2445,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   profile.dpp_quad_ops = g_host_dpp_quad_ops;
   profile.nonwritable_buffers = g_host_nonwritable_buffers;
   profile.exec_branches = g_host_exec_branches;
+  profile.single_wave_atomic_barrier = g_host_single_wave_atomic_barrier;
   profile.const_read_alias = g_host_const_read_alias;
   options.profile = &profile;
   options.dump_ir = true;
@@ -2672,6 +2679,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   profile.dpp_quad_ops = g_host_dpp_quad_ops;
   profile.nonwritable_buffers = g_host_nonwritable_buffers;
   profile.exec_branches = g_host_exec_branches;
+  profile.single_wave_atomic_barrier = g_host_single_wave_atomic_barrier;
   profile.const_read_alias = g_host_const_read_alias;
   options.profile = &profile;
   options.dump_ir = false;
@@ -55299,9 +55307,11 @@ TestCase ImageAtomicCompareSwapGlcAndExec() {
   test.storage_image_r32ui[6] = 0xdeadbeefu;
   test.expected_storage_image_r32ui = test.storage_image_r32ui;
   test.expected_storage_image_r32ui[6] = 0xabcdef01u;
-  // Device scope, AcquireRelease | ImageMemory (0x808).
-  test.required_spirv = {"OpAtomicCompareExchange", "OpImageTexelPointer",
-                         "OpMemoryBarrier %uint_1 %uint_2056"};
+  test.required_spirv = {"OpAtomicCompareExchange", "OpImageTexelPointer"};
+  // Device scope, AcquireRelease | ImageMemory (0x808), unless the fence is left out.
+  (g_host_single_wave_atomic_barrier ? test.required_spirv : test.forbidden_spirv)
+      .push_back(g_host_single_wave_atomic_barrier ? "OpMemoryBarrier %uint_1 %uint_2056"
+                                                   : "OpMemoryBarrier");
   return test;
 }
 
@@ -65333,6 +65343,52 @@ void CheckTessellationWaveSizes(VulkanHarness &vulkan) {
 
 #include "HardwareTableTests.inc"
 
+// A buffer atomic without a returned value (GLC=0), then a load of the same dword, in a single-wave
+// workgroup: program order gives the load the atomic's result with or without the trailing fence.
+TestCase BufferAtomicThenLoadSameDword() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  AppendVMovU32(&code, 20, 0);
+  AppendVMovU32(&code, 0, 5);
+  AppendBufferStoreOpcode(&code, 0x32, 0, 20);
+  AppendBufferLoadDword(&code, 1, 20);
+  AppendStoreVgpr(&code, 1, 1);
+  AppendEnd(&code);
+  TestCase test{"BufferAtomicThenLoadSameDword", code, {10, 0}, {15, 15},
+                {O::V_MOV_B32, O::BUFFER_ATOMIC_ADD, O::BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD,
+                 O::S_ENDPGM}};
+  (g_host_single_wave_atomic_barrier ? test.required_spirv : test.forbidden_spirv)
+      .push_back("OpMemoryBarrier");
+  return test;
+}
+
+// The same in a pixel shader, on GDS: DS_MAX_U32 (helper lanes may repeat it), then DS_READ_B32 of
+// the same dword, exported as a float.
+GraphicsCase GraphicsGdsAtomicThenReadSameDword() {
+  using O = ShaderOpcode;
+  std::vector<u32> code;
+  AppendSMovLiteral(&code, 124, 16); // M0 = GDS base 0, size 16.
+  AppendVMovU32(&code, 1, 0);
+  AppendVMovU32(&code, 2, 7);
+  code.push_back(EncodeDs0(0x08, 0, true));
+  code.push_back(EncodeDs1(0, 2, 1));
+  code.push_back(EncodeDs0(0x36, 0, true));
+  code.push_back(EncodeDs1(3, 0, 1));
+  code.push_back(EncodeVop1(0x06, 4, Vgpr(3)));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 4, 4, 4));
+  AppendEnd(&code);
+  GraphicsCase test;
+  test.name = "GraphicsGdsAtomicThenReadSameDword";
+  test.fragment_code = std::move(code);
+  test.expected_pixel = {0x40e00000u, 0x40e00000u, 0x40e00000u, 0x40e00000u};
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::DS_MAX_U32, O::DS_READ_B32, O::V_CVT_F32_U32,
+                  O::EXP, O::S_ENDPGM};
+  test.gds_initial = {3, 0, 0, 0};
+  test.expected_gds = {7};
+  return test;
+}
+
 } // namespace Libs::Graphics
 
 int main(int argc, char **argv) {
@@ -65552,6 +65608,21 @@ int main(int argc, char **argv) {
     for (bool array : {false, true}) RunCase(&vulkan, Vop1MoveRelWideWindow(array));
     RunCase(&vulkan, Vop1MoveRelWindowDescriptor());
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--atomic-barrier-only") == 0) {
+    // Profile::single_wave_atomic_barrier: the fence after atomics follows the switch, and an atomic
+    // then a read of the same dword gives the atomic's result either way.
+    VulkanHarness vulkan;
+    RunCase(&vulkan, BufferAtomicThenLoadSameDword());
+    const auto pixel_case = GraphicsGdsAtomicThenReadSameDword();
+    const auto pixel = CompileFragmentCase(pixel_case);
+    bool fence = false;
+    for (size_t offset = 5; offset < pixel.spirv.size(); offset += pixel.spirv[offset] >> 16u)
+      fence |= (pixel.spirv[offset] & 0xffffu) == spv::OpMemoryBarrier;
+    Require(pixel_case.name, "SPIR-V emission", fence == g_host_single_wave_atomic_barrier,
+            "the fence after the atomic did not follow the switch");
+    RunGraphicsCase(&vulkan, pixel_case);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--nonwritable-only") == 0) {

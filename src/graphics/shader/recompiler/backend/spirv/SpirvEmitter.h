@@ -73,6 +73,11 @@ struct Profile {
 	// the region then need the lanes to reconverge at its merge block, which AMD does and the modules
 	// do not ask for (no maximal reconvergence).
 	bool exec_branches = false;
+	// A Device AcquireRelease fence follows each atomic in pixel shaders and single-wave workgroups,
+	// as before multi-wave workgroups dropped it. The AMD driver turns it into waits and L0/L1
+	// invalidations; RDNA atomics carry no fence of their own. The emulator leaves it out unless
+	// KYTY_PS_ATOMIC_BARRIER=1.
+	bool single_wave_atomic_barrier = true;
 	// KYTY_CONST_READ_ALIAS=1: a program that writes guest buffers reads its guest scalar loads through
 	// a NonWritable view of the same binding, so the AMD driver loads them through the scalar cache
 	// instead of vector registers. The guest's scalar loads do not see the program's own writes either
