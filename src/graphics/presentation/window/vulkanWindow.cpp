@@ -555,6 +555,9 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR supported_workgroup_layout {};
 	vk::PhysicalDeviceVulkan12Features supported_features12 {};
 	supported_features12.pNext = workgroup_layout_extension ? &supported_workgroup_layout : nullptr;
+	vk::PhysicalDeviceVulkan11Features supported_features11 {};
+	supported_features11.pNext = supported_features12.pNext;
+	supported_features12.pNext = &supported_features11;
 	vk::PhysicalDeviceVulkan13Features supported_features13 {};
 	supported_features13.pNext = &supported_features12;
 
@@ -702,6 +705,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	                                             : static_cast<void*>(&depth_clip_control);
 	features12.samplerFilterMinmax = supported_features12.samplerFilterMinmax;
 	auto features11 = WindowContext::RequiredVulkan11Features();
+	// Vertex shaders of GPU-read patched-offset indirect draws read gl_BaseVertex/gl_BaseInstance
+	// (KYTY_INDIRECT_DRAW_GPU); without it, the CPU reads the records.
+	features11.shaderDrawParameters    = supported_features11.shaderDrawParameters;
+	graphics.draw_parameters_enabled   = supported_features11.shaderDrawParameters == VK_TRUE;
 	features11.pNext = features12.pNext;
 	features12.pNext = &features11;
 	if (!features12.shaderSharedInt64Atomics || !workgroup_layout.workgroupMemoryExplicitLayout) {
@@ -775,6 +782,13 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	                              ? dpp_row_xor[0] != '0'
 	                              : properties2.properties.vendorID == 0x1002u;
 	LOGF("Vulkan in-row DPP reads: %s\n", graphics.dpp_row_xor ? "shuffle-xor" : "shuffle by lane");
+	// Profile::dpp_quad_ops: on when fragment quad operations exist; KYTY_DPP_QUAD_OPS=0 turns it off.
+	const char* dpp_quad_ops = std::getenv("KYTY_DPP_QUAD_OPS");
+	graphics.dpp_quad_ops =
+	    (dpp_quad_ops == nullptr || dpp_quad_ops[0] != '0') &&
+	    (properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eQuad) &&
+	    (properties11.subgroupSupportedStages & vk::ShaderStageFlagBits::eFragment);
+	LOGF("Vulkan pixel quad_perm DPP reads: %s\n", graphics.dpp_quad_ops ? "quad operations" : "shuffle");
 	// Profile::exec_branches: on for AMD; KYTY_EXEC_BRANCHES=0 turns it off, any other value on.
 	const char* exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
 	graphics.exec_branches    = exec_branches != nullptr && exec_branches[0] != '\0'

@@ -2307,7 +2307,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	// in the buffer cache over the whole image is not a CPU write. Read before RefreshImage
 	// uploads the CPU write.
 	const bool first_write =
-	    m_readback_storage_images && (!image.IsGpuModified() || image.IsDefinitelyCpuDirty()) &&
+	    WritesBackStorage(image.info) && (!image.IsGpuModified() || image.IsDefinitelyCpuDirty()) &&
 	    !m_buffer_cache.HasOnlyGpuDirtyBytes(image.info.data.address, image.info.data.size);
 	if (RefreshProf::Enabled()) [[unlikely]] {
 		RefreshProf::NoteView(desc.view_info.base_level, desc.view_info.level_count,
@@ -2920,7 +2920,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	return true;
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture) {
+bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture, bool trap) {
 	auto& image = m_slot_images[id];
 	if (image.depth_id ? !capture || !CanDownloadStencil(image) : !CanDownload(image, capture)) {
 		return false;
@@ -2960,16 +2960,16 @@ bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture
 	m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 	                                               vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 	                                               1, &barrier, 0, nullptr);
-	// With storage readback, guest accesses to its pages wait until the stored data lands.
-	if (m_readback_storage_images) {
+	// When shader writes are written back, guest accesses to its pages wait until the data lands.
+	const bool trapped = trap || m_readback_storage_images;
+	if (trapped) {
 		{
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.push_back({range, m_scheduler.CurrentTick()});
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
-	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    trapped = m_readback_storage_images] {
+	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range, trapped] {
 		download.buffer->Invalidate(download.offset, range.size);
 		if (!LibKernel::Memory::TryWriteBacking(range.address, download.mapped, range.size)) {
 			LOGF("TextureCache: skipped GPU download write without host backing "
@@ -2987,9 +2987,6 @@ bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture
 }
 
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
-	if (!m_readback_storage_images) {
-		return 0;
-	}
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	uint64_t   tick  = 0;
@@ -3419,18 +3416,23 @@ void TextureCache::ProcessDownloadImages() {
 }
 
 bool TextureCache::WriteBackImages() {
-	return m_readback_storage_images && DownloadQueuedImages();
+	return DownloadQueuedImages(!m_readback_storage_images);
 }
 
-bool TextureCache::DownloadQueuedImages() {
+bool TextureCache::DownloadQueuedImages(bool written_back_only) {
 	std::scoped_lock lock {m_lock};
 	bool             downloaded = false;
-	for (const auto id: m_download_images) {
-		if (m_slot_images[id].IsGpuModified()) {
-			downloaded |= DownloadImageMemory(id);
+	// Images queued for the suspend point only (tiled readback) stay queued.
+	std::erase_if(m_download_images, [&](ImageId id) {
+		auto& image = m_slot_images[id];
+		if (written_back_only && !WritesBackStorage(image.info)) {
+			return false;
 		}
-	}
-	m_download_images.clear();
+		if (image.IsGpuModified()) {
+			downloaded |= DownloadImageMemory(id, nullptr, false, written_back_only);
+		}
+		return true;
+	});
 	return downloaded;
 }
 

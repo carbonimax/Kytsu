@@ -1621,9 +1621,26 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	const bool       patched = registers.vertex_offset != Pm4::SH_NOP ||
 	                     registers.instance_offset != Pm4::SH_NOP ||
 	                     registers.index_offset != Pm4::SH_NOP || registers.draw_index != Pm4::SH_NOP;
+	// With KYTY_INDIRECT_DRAW_GPU, a plain vertex shader loads the patched slots from the records'
+	// bases, for records the GPU wrote (the CPU walk would wait for them). Tessellation, mesh,
+	// quad-list and 8-bit index draws keep the CPU walk.
+	const auto vertex_records = [&] {
+		const auto prim         = m_ucfg.GetPrimType();
+		const auto records_size = static_cast<uint64_t>(draw_count - 1) * stride_in_bytes +
+		                          (indexed ? sizeof(vk::DrawIndexedIndirectCommand)
+		                                   : sizeof(vk::DrawIndirectCommand));
+		return IndirectDrawGpuEnabled() && prim != Prospero::PrimitiveType::kPatch &&
+		       prim != Prospero::PrimitiveType::kQuadListLegacy &&
+		       !(indexed && m_index_type_and_size == 2u) &&
+		       IndirectDrawOffsets(registers, records.offsets) &&
+		       !ShaderVertexStageIsMesh(m_sh_ctx.GetVs(), m_ctx) &&
+		       Libs::LibKernel::Memory::IsGpuDirtyBufferRange(args_addr, records_size);
+	};
 	const bool gpu_records =
-	    !patched || (MeshIndirectGpuEnabled() && IndirectDrawOffsets(registers, records.offsets) &&
-	                 ShaderVertexStageIsMesh(m_sh_ctx.GetVs(), m_ctx));
+	    !patched ||
+	    (MeshIndirectGpuEnabled() && IndirectDrawOffsets(registers, records.offsets) &&
+	     ShaderVertexStageIsMesh(m_sh_ctx.GetVs(), m_ctx)) ||
+	    vertex_records();
 	if (gpu_records && (!indexed || m_index_buffer_size != 0) &&
 	    (indexed ? executor.DrawIndex(CurrentBuffer(),
 	                                  {.index_count         = m_index_buffer_size,

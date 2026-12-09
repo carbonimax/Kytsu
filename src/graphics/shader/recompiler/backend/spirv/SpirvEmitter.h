@@ -63,6 +63,8 @@ struct Profile {
 	// row_xmask on AMD) instead of a shuffle by a computed lane, which the AMD driver lowers to a
 	// readlane loop over the distinct lanes in a wave64.
 	bool dpp_row_xor = false;
+	// Pixel shader DPP quad_perm reads go through quad operations, which keep the helper lanes (KYTY_DPP_QUAD_OPS=0: off).
+	bool dpp_quad_ops = false;
 	// On unless KYTY_SPV_NONWRITABLE=0: the guest buffer arrays of a program that does not write them and
 	// has no GLC/DLC access are NonWritable, so the AMD driver loads uniform values (the guest's
 	// scalar loads) through the scalar cache instead of holding them in vector registers.
@@ -71,6 +73,11 @@ struct Profile {
 	// the region then need the lanes to reconverge at its merge block, which AMD does and the modules
 	// do not ask for (no maximal reconvergence).
 	bool exec_branches = false;
+	// A Device AcquireRelease fence follows each atomic in pixel shaders and single-wave workgroups,
+	// as before multi-wave workgroups dropped it. The AMD driver turns it into waits and L0/L1
+	// invalidations; RDNA atomics carry no fence of their own. The emulator leaves it out unless
+	// KYTY_PS_ATOMIC_BARRIER=1.
+	bool single_wave_atomic_barrier = true;
 	// KYTY_CONST_READ_ALIAS=1: a program that writes guest buffers reads its guest scalar loads through
 	// a NonWritable view of the same binding, so the AMD driver loads them through the scalar cache
 	// instead of vector registers. The guest's scalar loads do not see the program's own writes either
