@@ -290,6 +290,8 @@ struct ValueEmitContext {
 	EmitterState&                                                      state;
 	const std::unordered_map<const IR::Inst*, uint32_t>*               dispatcher_spills = nullptr;
 	std::unordered_map<const IR::Inst*, std::pair<uint32_t, uint32_t>> dispatcher_block_loads;
+	// Later dwords of a FLAT load already loaded with its first one (KYTY_FLAT_PAGE_ONCE).
+	std::unordered_map<const IR::Inst*, uint32_t>                      grouped_loads;
 	uint32_t                                                           scratch_u32_variable = 0;
 	ValueEmitContext*                                                  other_half = nullptr;
 	uint32_t                                                           half       = 0;

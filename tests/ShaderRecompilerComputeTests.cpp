@@ -1684,6 +1684,8 @@ struct TestCase {
   std::vector<u32> expected_gds;
   std::vector<std::pair<std::string, size_t>> decoded_counts;
   std::vector<std::pair<std::string, size_t>> ir_counts;
+  // Occurrences of a text in the disassembled SPIR-V.
+  std::vector<std::pair<std::string, size_t>> spirv_counts;
   u32 expected_mip_descriptors = 0;
   std::optional<std::vector<u32>> expected_buffer_resources;
   size_t max_spirv_words = 0;
@@ -2359,7 +2361,7 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
     Fail(test.name, "SPIR-V emission",
          "no Device-scope relaxed OpAtomicLoad through a PhysicalStorageBuffer pointer");
   }
-  if (test.required_spirv.empty() && test.forbidden_spirv.empty()) {
+  if (test.required_spirv.empty() && test.forbidden_spirv.empty() && test.spirv_counts.empty()) {
     return;
   }
 
@@ -2381,6 +2383,12 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
            std::string("found forbidden text: ") + forbidden);
     }
   }
+  for (const auto &[needle, expected] : test.spirv_counts) {
+    size_t actual = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) actual++;
+    Require(test.name, "SPIR-V disassembly", actual == expected,
+            needle + " count=" + std::to_string(actual) + ", expected=" + std::to_string(expected));
+  }
 }
 
 bool g_host_denorm_preserve_f32 = false;
@@ -2393,6 +2401,11 @@ bool g_host_dpp_row_xor = false;
 const bool g_host_nonwritable_buffers = [] {
   const char *value = std::getenv("KYTY_SPV_NONWRITABLE");
   return value == nullptr || value[0] != '0';
+}();
+// The emitter's KYTY_FLAT_PAGE_ONCE (off unless 1).
+const bool g_flat_page_once = [] {
+  const char *value = std::getenv("KYTY_FLAT_PAGE_ONCE");
+  return value != nullptr && value[0] == '1';
 }();
 // Profile::exec_branches of every compiled case: the device gate, or KYTY_EXEC_BRANCHES.
 bool g_host_exec_branches = false;
@@ -46357,6 +46370,112 @@ TestCase GlobalLoadFaultsKeepEveryPageOfAWord() {
   return test;
 }
 
+// FLAT/GLOBAL loads of 2 to 4 dwords at a run-time address, in one page or across a page end.
+// Guest page 0 of the window is backed at byte backing[0] of the buffer and page 1 at backing[1],
+// which does not follow page 0: a word read through the wrong page's lookup reads the 0xee filler.
+// An unbacked page reads zero and records its fault. With KYTY_FLAT_PAGE_ONCE=1 a load looks up
+// its first page once, and the next page once when its words run into it; otherwise each dword
+// looks up its word and, unaligned, the next one.
+enum class FlatPages { SamePage, Crossing, FirstPageOnly, SecondPageOnly, EndsAtPageEnd };
+
+TestCase FlatLoadPages(FlatPages kind) {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32 Page = BufferCache::CACHING_PAGESIZE;
+  constexpr u32 NoBacking = UINT32_MAX;
+  static_assert((BufferCache::PageIndex(GuestBase) & 31u) == 0);
+  struct Load {
+    u32 offset;
+    u32 dwords;
+  };
+  std::vector<Load> loads;
+  std::array<u32, 2> backing{0, NoBacking};
+  u32 buffer_bytes = Page;
+  TestCase test;
+  switch (kind) {
+  case FlatPages::SamePage:
+    test.name = "FlatLoadPagesSamePage";
+    loads = {{64, 4}, {65, 3}, {66, 2}, {67, 4}};
+    test.fault_free_address = GuestBase;
+    break;
+  case FlatPages::Crossing:
+    test.name = "FlatLoadPagesCrossing";
+    backing = {0, Page + 128};
+    buffer_bytes = Page + 256;
+    loads = {{Page - 8, 4}, {Page - 6, 4}, {Page - 1, 3}, {Page - 4, 2}};
+    test.fault_free_address = GuestBase;
+    break;
+  case FlatPages::FirstPageOnly:
+    test.name = "FlatLoadPagesFirstPageOnly";
+    loads = {{Page - 8, 4}, {Page - 6, 2}, {Page - 12, 3}};
+    test.fault_address = GuestBase + Page;
+    break;
+  case FlatPages::SecondPageOnly:
+    test.name = "FlatLoadPagesSecondPageOnly";
+    backing = {NoBacking, 256};
+    loads = {{Page - 8, 4}, {Page - 3, 2}, {64, 4}};
+    test.fault_address = GuestBase;
+    break;
+  case FlatPages::EndsAtPageEnd:
+    // Aligned loads that end exactly at the page end never touch the unbacked next page.
+    test.name = "FlatLoadPagesEndsAtPageEnd";
+    loads = {{Page - 16, 4}, {Page - 8, 2}, {Page - 12, 3}};
+    test.fault_free_address = GuestBase;
+    break;
+  }
+  const auto guest_byte = [](u32 offset) { return static_cast<uint8_t>(offset * 7u + 0x31u); };
+  test.initial.assign(buffer_bytes / 4u, 0xeeeeeeeeu);
+  auto *bytes = reinterpret_cast<uint8_t *>(test.initial.data());
+  for (u32 page = 0; page < 2u; page++) {
+    if (backing[page] == NoBacking) continue;
+    test.bda_mappings.push_back({GuestBase + page * Page, backing[page]});
+    for (u32 at = 0; at < Page && backing[page] + at < buffer_bytes; at++)
+      bytes[backing[page] + at] = guest_byte(page * Page + at);
+  }
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_ADD_NC_U32, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  auto &code = test.code;
+  AppendSMovLiteral(&code, 0, static_cast<u32>(GuestBase));
+  AppendSMovLiteral(&code, 1, static_cast<u32>(GuestBase >> 32u));
+  u32 vdst = 1;
+  for (const auto &load : loads) {
+    // v20 = v0 (the thread id, 0) + offset: a run-time address, so no page test folds away.
+    AppendVMovLiteral(&code, 21, load.offset);
+    code.push_back(EncodeVop2(0x25, 20, Vgpr(21), 0));
+    const auto opcode = load.dwords == 2u   ? O::FLAT_LOAD_DWORDX2
+                        : load.dwords == 3u ? O::FLAT_LOAD_DWORDX3
+                                            : O::FLAT_LOAD_DWORDX4;
+    code.push_back(EncodeFlat0(load.dwords == 2u ? 0x0d : load.dwords == 3u ? 0x0f : 0x0e, 2, 0));
+    code.push_back(EncodeFlat1(vdst, 0, 0, 20));
+    if (std::find(test.opcodes.begin(), test.opcodes.end(), opcode) == test.opcodes.end())
+      test.opcodes.push_back(opcode);
+    for (u32 dword = 0; dword < load.dwords; dword++) {
+      u32 value = 0;
+      for (u32 byte = 0; byte < 4u; byte++) {
+        const u32 offset = load.offset + 4u * dword + byte;
+        if (backing[offset / Page] != NoBacking) value |= u32{guest_byte(offset)} << (8u * byte);
+      }
+      test.expected.push_back(value);
+    }
+    vdst += load.dwords;
+  }
+  for (u32 reg = 1; reg < vdst; reg++) AppendStoreVgpr(&code, reg, reg - 1u);
+  AppendEnd(&code);
+  // Two lookups per load (the second one only runs across a page end), or two per dword.
+  test.spirv_counts = {
+      {" OpFunctionCall ", 2u * (g_flat_page_once ? static_cast<u32>(loads.size()) : vdst - 1u)}};
+  test.compute_info.threads_num[0] = 1;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 32;
+  test.has_compute_info = true;
+  return test;
+}
+
+constexpr std::array AllFlatPages{FlatPages::SamePage, FlatPages::Crossing,
+                                  FlatPages::FirstPageOnly, FlatPages::SecondPageOnly,
+                                  FlatPages::EndsAtPageEnd};
+
 TestCase FlatSegmentIgnoresSaddrAndMasksOffsetMsb() {
   using O = ShaderOpcode;
 
@@ -57466,6 +57585,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(FlatStoreSlcCaptured);
   AddCase(FlatLoadVariants);
   AddCase(FlatSubdwordLoadsApplyByteOffset);
+  for (const auto kind : AllFlatPages) cases.push_back(FlatLoadPages(kind));
   cases.push_back(GlobalLoadShortD16Captured(32));
   cases.push_back(GlobalLoadShortD16Captured(64));
   cases.push_back(GlobalLoadShortD16Captured(32, true));
@@ -65443,6 +65563,21 @@ int main(int argc, char **argv) {
     for (bool array : {false, true}) RunCase(&vulkan, Vop1MoveRelWideWindow(array));
     RunCase(&vulkan, Vop1MoveRelWindowDescriptor());
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--flat-page-once-only") == 0) {
+    // Multi-dword FLAT loads (KYTY_FLAT_PAGE_ONCE) and the other FLAT/GLOBAL load cases.
+    VulkanHarness vulkan;
+    for (const auto kind : AllFlatPages) RunCase(&vulkan, FlatLoadPages(kind));
+    RunCase(&vulkan, FlatLoadVariants());
+    RunCase(&vulkan, FlatSubdwordLoadsApplyByteOffset());
+    RunCase(&vulkan, FlatLoadDlcCaptured(32));
+    RunCase(&vulkan, FlatLoadDlcCaptured(64));
+    RunCase(&vulkan, FlatVirtualAddressRebasesGuestAllocation());
+    RunCase(&vulkan, GlobalSignedImmediateRebasesBeforeSaddr());
+    RunCase(&vulkan, GlobalLoadRecordsUnbackedPage());
+    RunCase(&vulkan, GlobalLoadFaultsKeepEveryPageOfAWord());
+    RunCase(&vulkan, FlatSegmentIgnoresSaddrAndMasksOffsetMsb());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--nonwritable-only") == 0) {

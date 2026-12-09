@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
@@ -263,6 +264,155 @@ uint32_t LoadBda(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint3
 		                   : Binary(state, spv::OpBitwiseAnd, TypeU32(state), merged,
 		                            ConstantU32(state, bits == 8u ? 0xffu : 0xffffu));
 	});
+}
+
+// KYTY_FLAT_PAGE_ONCE=1: the dwords of one FLAT/GLOBAL load share their page lookups (see
+// LoadBdaGroup). Unset or 0: one lookup per dword, two when it is unaligned.
+bool FlatPageOnce() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_FLAT_PAGE_ONCE");
+		return value != nullptr && value[0] == '1';
+	}();
+	return enabled;
+}
+
+// The dwords of the FLAT/GLOBAL load that `inst` starts: `inst` and the loads right after it in
+// its block with the same opcode, arguments (address and EXEC) and access, each 4 bytes further.
+std::vector<const IR::Inst*> FlatLoadGroup(ValueEmitContext& ctx, const IR::Inst& inst) {
+	std::vector<const IR::Inst*> group {&inst};
+	const auto*                  block = ctx.state.current_block;
+	if (block == nullptr) return group;
+	auto it = std::find_if(block->begin(), block->end(),
+	                       [&](const IR::Inst& other) { return &other == &inst; });
+	if (it == block->end()) return group;
+	const auto& first = ctx.Memory(inst);
+	for (++it; it != block->end() && group.size() < 4u; ++it) {
+		if (it->GetOpcode() != inst.GetOpcode() || it->NumArgs() != inst.NumArgs()) break;
+		const auto& mem = ctx.Memory(*it);
+		if (mem.kind != first.kind || mem.coherent || mem.planning_only ||
+		    mem.address_is_full != first.address_is_full ||
+		    mem.offset != first.offset + 4u * static_cast<uint32_t>(group.size()))
+			break;
+		bool same = true;
+		for (size_t index = 0; same && index < inst.NumArgs(); index++) {
+			same = it->Arg(index) == inst.Arg(index);
+		}
+		if (!same) break;
+		group.push_back(&*it);
+	}
+	return group;
+}
+
+// `count` dwords from `address` (any alignment) with the values, words read and pages recorded of
+// `count` LoadBda calls, but one page lookup for the first word and a second one only when the
+// words read run into the next page (16 bytes never span more than two pages). The words read are
+// aligned .. aligned + 4 * (count - 1), plus the next one when the address is unaligned.
+uint32_t LoadBdaGroup(ValueEmitContext& ctx, uint32_t address, uint32_t active, uint32_t count) {
+	auto&      state = ctx.state;
+	const auto u32   = TypeU32(state);
+	const auto u64   = TypeU64(state);
+	const auto type  = TypeU32Composite(state, count);
+	return EmitValueOrDefaultIfCondition(state, active, type, state.builder.Constant(spv::OpConstantNull, type), [&]() {
+		const auto aligned =
+		    Binary(state, spv::OpBitwiseAnd, u64, address, ConstantU64(state, ~uint64_t {3}));
+		const auto byte = Binary(state, spv::OpBitwiseAnd, u32, Unary(state, spv::OpUConvert, u32, address),
+		                         ConstantU32(state, 3));
+		const auto unaligned = Binary(state, spv::OpINotEqual, TypeBool(state), byte, ConstantU32(state, 0));
+		const auto page_offset =
+		    Binary(state, spv::OpBitwiseAnd, u32, Unary(state, spv::OpUConvert, u32, aligned),
+		           ConstantU32(state, BufferCache::CACHING_PAGESIZE - 1));
+		const auto last_offset =
+		    Binary(state, spv::OpIAdd, u32, page_offset,
+		           Select(state, u32, unaligned, ConstantU32(state, 4 * count),
+		                  ConstantU32(state, 4 * (count - 1))));
+		const auto crosses = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), last_offset,
+		                            ConstantU32(state, BufferCache::CACHING_PAGESIZE));
+		const auto bda0 = GetBdaPointer(state, aligned);
+		const auto bda1 = EmitValueOrDefaultIfCondition(state, crosses, u64, ConstantU64(state, 0), [&]() {
+			return GetBdaPointer(state, Binary(state, spv::OpIAdd, u64,
+			                                   Binary(state, spv::OpBitwiseOr, u64, aligned,
+			                                          ConstantU64(state, BufferCache::CACHING_PAGESIZE - 1)),
+			                                   ConstantU64(state, 1)));
+		});
+		const auto present0 = Binary(state, spv::OpINotEqual, TypeBool(state), bda0, ConstantU64(state, 0));
+		const auto present1 = Binary(state, spv::OpINotEqual, TypeBool(state), bda1, ConstantU64(state, 0));
+		const auto missing  = ConstantU32(state, state.program.info.bvh ? ~0u : 0u);
+		const auto load_word = [&](uint32_t index) {
+			auto pointer = Binary(state, spv::OpIAdd, u64, bda0, ConstantU64(state, 4u * index));
+			auto present = present0;
+			if (index != 0) {
+				const auto offset = Binary(state, spv::OpIAdd, u32, page_offset, ConstantU32(state, 4u * index));
+				const auto next = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), offset,
+				                         ConstantU32(state, BufferCache::CACHING_PAGESIZE));
+				const auto next_pointer =
+				    Binary(state, spv::OpIAdd, u64, bda1,
+				           Unary(state, spv::OpUConvert, u64,
+				                 Binary(state, spv::OpISub, u32, offset,
+				                        ConstantU32(state, BufferCache::CACHING_PAGESIZE))));
+				pointer = Select(state, u64, next, next_pointer, pointer);
+				present = Select(state, TypeBool(state), next, present1, present0);
+			}
+			return EmitValueOrDefaultIfCondition(state, present, u32, missing, [&]() {
+				const auto value = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpLoad, u32, value,
+				                          Unary(state, spv::OpConvertUToPtr, TypePhysicalU32Pointer(state), pointer),
+				                          spv::MemoryAccessAlignedMask, 4u);
+				return value;
+			});
+		};
+		std::array<uint32_t, 5> words {};
+		for (uint32_t index = 0; index < count; index++) words[index] = load_word(index);
+		words[count] = EmitValueOrZeroIfCondition(state, unaligned, [&]() { return load_word(count); });
+		// Same merge as LoadBda: the upper word only counts when the address is unaligned.
+		const auto shift = Binary(state, spv::OpShiftLeftLogical, u32, byte, ConstantU32(state, 3));
+		const auto upper_shift = Binary(
+		    state, spv::OpShiftLeftLogical, u32,
+		    Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpISub, u32, ConstantU32(state, 4), byte),
+		           ConstantU32(state, 3)),
+		    ConstantU32(state, 3));
+		std::array<uint32_t, 4> merged {};
+		for (uint32_t index = 0; index < count; index++) {
+			const auto upper = Select(state, u32, unaligned, words[index + 1], ConstantU32(state, 0));
+			merged[index] = Binary(state, spv::OpBitwiseOr, u32,
+			                       Binary(state, spv::OpShiftRightLogical, u32, words[index], shift),
+			                       Binary(state, spv::OpShiftLeftLogical, u32, upper, upper_shift));
+		}
+		const auto result = state.builder.AllocateId();
+		if (count == 2u)
+			state.builder.AddFunction(spv::OpCompositeConstruct, type, result, merged[0], merged[1]);
+		else if (count == 3u)
+			state.builder.AddFunction(spv::OpCompositeConstruct, type, result, merged[0], merged[1], merged[2]);
+		else
+			state.builder.AddFunction(spv::OpCompositeConstruct, type, result, merged[0], merged[1], merged[2],
+			                          merged[3]);
+		return result;
+	});
+}
+
+// A 32-bit FLAT/GLOBAL load under KYTY_FLAT_PAGE_ONCE: the first dword of a load loads them all
+// (LoadBdaGroup) and keeps the others for their own instructions, which come right after it.
+uint32_t LoadBdaShared(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem) {
+	auto& state = ctx.state;
+	if (const auto found = ctx.grouped_loads.find(&inst); found != ctx.grouped_loads.end()) {
+		const auto value = found->second;
+		ctx.grouped_loads.erase(found);
+		return value;
+	}
+	const auto active = ctx.Arg(inst, inst.NumArgs() - 1);
+	const auto group  = FlatLoadGroup(ctx, inst);
+	if (group.size() == 1u) return LoadBda(ctx, GuestAddress(ctx, inst, mem), active, 32u);
+	const auto count  = static_cast<uint32_t>(group.size());
+	const auto vector = LoadBdaGroup(ctx, GuestAddress(ctx, inst, mem), active, count);
+	uint32_t   first  = 0;
+	for (uint32_t index = 0; index < count; index++) {
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(state), value, vector, index);
+		if (index == 0)
+			first = value;
+		else
+			ctx.grouped_loads[group[index]] = value;
+	}
+	return first;
 }
 
 uint32_t ByteAddress(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
@@ -1922,8 +2072,10 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 		value = LoadBdaDword(ctx, GuestAddress(ctx, inst, mem));
 	else if (address_info.access == IR::AddressAccess::Read &&
 	         mem.kind != IR::ResourceKind::Scratch)
-		value = LoadBda(ctx, GuestAddress(ctx, inst, mem), ctx.Arg(inst, inst.NumArgs() - 1),
-		                address_info.data_bits, mem.coherent);
+		value = address_info.data_bits == 32u && !mem.coherent && FlatPageOnce()
+		            ? LoadBdaShared(ctx, inst, mem)
+		            : LoadBda(ctx, GuestAddress(ctx, inst, mem), ctx.Arg(inst, inst.NumArgs() - 1),
+		                      address_info.data_bits, mem.coherent);
 	else if (inst.GetType() == IR::Type::U8)
 		value = LoadSubword(ctx, inst, mem, 8);
 	else if (inst.GetType() == IR::Type::U16)
