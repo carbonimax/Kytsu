@@ -98,7 +98,7 @@ private:
 // recorder when it overlaps a pending copy.
 void NoteCpWrite(uint64_t address, uint64_t size);
 // GPU thread: a completion signal (or a command from another thread) is about to reach the guest;
-// drains the recorder when any copy is pending.
+// drains the recorder when any copy is pending. No-op off the GPU thread.
 void DrainPending();
 // PERF hostcopy line (KYTY_PERF_STATS=1).
 void Report(double seconds, uint64_t frames);

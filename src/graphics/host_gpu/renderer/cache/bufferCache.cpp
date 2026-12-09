@@ -3592,13 +3592,15 @@ void NoteCpWrite(uint64_t address, uint64_t size) {
 }
 
 void DrainPending() {
+	// g_issued and g_pending belong to the GPU thread (an unmap during shutdown runs on the caller's thread).
+	if (!PerfStats::IsGpuThread()) {
+		return;
+	}
 	if (g_issued == g_done.load(std::memory_order_acquire)) {
 		g_pending.Clear();
 		return;
 	}
-	if (PerfStats::IsGpuThread()) {
-		Drain(g_signal_drains);
-	}
+	Drain(g_signal_drains);
 }
 
 void Report(double seconds, uint64_t frames) {
