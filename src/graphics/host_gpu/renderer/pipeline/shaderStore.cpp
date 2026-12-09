@@ -73,9 +73,10 @@ constexpr std::array ShaderEnvironment {
     "KYTY_F16_ROUNDING",          "KYTY_TESS_HS_MODEL",              "KYTY_F16_STORE_RTZ",
     "KYTY_MOVREL_READ_MUX",       "KYTY_MOVREL_ARRAY",
     "KYTY_EXEC_SELECT_FORWARD",   "KYTY_COMPARE_SELECT_FOLD",
-    "KYTY_DEPTH_COMPARE_COLOR",   "KYTY_F16_NATIVE",                 "KYTY_DPP_ROW_XOR",
+    "KYTY_DEPTH_COMPARE_COLOR",   "KYTY_F16_NATIVE",                 "KYTY_DPP_ROW_XOR", "KYTY_DPP_QUAD_OPS",
     "KYTY_SPV_NONWRITABLE",
-    "KYTY_EXEC_BRANCHES",         "KYTY_CONST_READ_ALIAS",           "KYTY_FLAT_PAGE_ONCE",
+    "KYTY_EXEC_BRANCHES",         "KYTY_PS_ATOMIC_BARRIER",
+    "KYTY_CONST_READ_ALIAS",      "KYTY_FLAT_PAGE_ONCE",
 };
 
 uint64_t FrameChecksum(Frame frame, std::span<const uint8_t> compressed) {
@@ -472,7 +473,8 @@ std::vector<uint8_t> ShaderStoreHostKey(const GraphicContext& graphics) {
 	      properties.driverVersion, graphics.storage_bounds, graphics.storage_bounds_alignment,
 	      graphics.r8_srgb_views, graphics.r8g8_srgb_views, Config::RelaxedShaderFloatEnabled(),
 	      graphics.ray_query_enabled, graphics.denorm_preserve_f32,
-	      graphics.early_and_late_fragment_tests_enabled, graphics.f16_rte_native);
+	      graphics.early_and_late_fragment_tests_enabled, graphics.f16_rte_native,
+	      graphics.dpp_quad_ops);
 	key.Raw(properties.pipelineCacheUUID.data(), properties.pipelineCacheUUID.size());
 	for (const char* name: ShaderEnvironment) {
 		const char* value = std::getenv(name);

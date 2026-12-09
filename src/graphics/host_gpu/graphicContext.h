@@ -49,6 +49,7 @@ struct GraphicContext {
 	bool                               denorm_preserve_f32                   = false;
 	bool                               f16_rte_native                        = false;
 	bool                               dpp_row_xor                           = false;
+	bool                               dpp_quad_ops                          = false;
 	bool                               exec_branches                         = false;
 	// Stencil image -> image copies into attachment images are lost (ResolveStencilCopyViaBuffer).
 	bool                               stencil_copy_via_buffer               = false;
@@ -65,6 +66,9 @@ struct GraphicContext {
 	// VK_EXT_shader_float8 shaderFloat8, enabled for FSR only (FSR 4 then runs natively).
 	bool                               shader_float8_enabled                 = false;
 	bool                                      mesh_shader_enabled                   = false;
+	// shaderDrawParameters, for patched-offset indirect draws from GPU-read records
+	// (KYTY_INDIRECT_DRAW_GPU).
+	bool                                      draw_parameters_enabled               = false;
 	// Task shaders, for indirect mesh draws from GPU-read records (KYTY_MESH_INDIRECT_GPU).
 	bool                                      task_shader_enabled                   = false;
 	vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties                = {};

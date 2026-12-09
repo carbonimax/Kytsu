@@ -151,8 +151,8 @@ public:
 	// then averaged on the CPU). False when there is none or its format cannot be blitted.
 	[[nodiscard]] bool Thumbnail(uint64_t address, uint64_t size, uint32_t width, uint32_t height,
 	                             std::vector<uint8_t>& rgba);
-	// With storage readback, a GL2 writeback makes GPU-written images visible to the CPU; returns
-	// whether a download was recorded.
+	// A GL2 writeback makes the queued GPU-written images visible to the CPU; returns whether a
+	// download was recorded.
 	[[nodiscard]] bool WriteBackImages();
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
@@ -382,8 +382,17 @@ private:
 
 	// `staging`: a mapped download buffer of at least the image size, used instead of the reusable one.
 	// `capture` (GPU capture publish): also stencil associations and compressed video-out images.
-	[[nodiscard]] bool DownloadImageMemory(ImageId id, Buffer* staging = nullptr, bool capture = false);
-	[[nodiscard]] bool DownloadQueuedImages();
+	// `trap`: guest accesses to the image pages wait until the data lands (always with storage readback).
+	[[nodiscard]] bool DownloadImageMemory(ImageId id, Buffer* staging = nullptr, bool capture = false,
+	                                       bool trap = false);
+	// `written_back_only`: only the images whose shader writes a GL2 writeback writes back, trapped.
+	[[nodiscard]] bool DownloadQueuedImages(bool written_back_only = false);
+	// Shader writes reach guest memory at GL2 writebacks for guest-linear images, which the CPU reads
+	// as plain memory (e.g. a render target copied out for a JPEG encoder), and for every image with
+	// the storage readback option.
+	[[nodiscard]] bool WritesBackStorage(const ImageInfo& info) const noexcept {
+		return m_readback_storage_images || !info.IsTiled();
+	}
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
