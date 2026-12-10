@@ -3131,6 +3131,25 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	if (!is_written && !is_texel_buffer && !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		return false;
 	}
+	// Staging more than the ring at once takes a one-time host buffer of that size, which drivers
+	// refuse above their allocation limit (2 GiB on AMD): synchronize ring-sized parts instead.
+	// Each part records its copies before the next one maps the ring; parts end on tracker pages.
+	if (const auto part = Common::AlignDown(m_staging_buffer.Size(), TRACKER_PAGE_SIZE);
+	    part != 0 && size > part) {
+		const auto end = vaddr + size;
+		for (auto begin = vaddr; begin < end;) {
+			const auto next = std::min(end, Common::AlignDown(begin + part, TRACKER_PAGE_SIZE));
+			(void)SynchronizeBuffer(buffer, begin, next - begin, is_written, false);
+			begin = next;
+		}
+		if (!is_texel_buffer || is_written) {
+			return false;
+		}
+		NoteBufferWrite(vaddr, size);
+		const bool filled = SynchronizeBufferFromImage(buffer, vaddr, size);
+		m_sync_other += filled ? 1 : 0;
+		return filled;
+	}
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size = 0;
 	vk::Buffer                  source;
