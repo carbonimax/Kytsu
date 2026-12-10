@@ -426,6 +426,10 @@ private:
 	MultiLevelPageTable<uint64_t, 16, 44, 16>         m_read_ticks;
 	// KYTY_UNMAP_RANGE_WAIT: latest tick that bound a cached buffer over each 64 KiB (reads and writes).
 	MultiLevelPageTable<uint64_t, 16, 44, 16>         m_use_ticks;
+	// The last chunks NoteUse wrote and their tick: a binding inside them at the same tick is skipped.
+	// shortcut: one slot, so draws alternating large ranges still walk their chunks; keep one per buffer if
+	// a profile shows NoteUse.
+	uint64_t                                          m_use_first = 1, m_use_last = 0, m_use_tick = 0;
 	void                                              NoteUse(uint64_t vaddr, uint64_t size);
 	struct SideCopy {
 		uint64_t begin = 0, end = 0, tick = 0;
