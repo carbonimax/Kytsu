@@ -206,6 +206,8 @@ public:
 	uint64_t         head_hash      = 0;
 	uint64_t         tail_hash      = 0;
 	ImageId          depth_id {};
+	// Single-sample copy of sample 0, for shaders that read this multisampled image as 2D.
+	ImageId          first_sample_id {};
 	// Another description of the same guest bytes stays registered beside this one while both
 	// only mirror those bytes (KYTY_IMAGE_CHURN_OPT); a GPU write to either drops the others.
 	bool             guest_siblings = false;

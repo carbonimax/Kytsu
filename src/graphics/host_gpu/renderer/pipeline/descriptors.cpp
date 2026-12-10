@@ -768,7 +768,14 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		(void)SelectSampledColorView(image->info.pixel_format, desc.view_info.format,
 		                             descriptor.DstSelXYZW());
 	}
+	// The shader reads a multisampled image as 2D: it samples a single-sample copy of sample 0.
+	const bool first_sample = !storage && desc.info.samples > 1 &&
+	                          resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+	if (first_sample && (stencil_association || image->info.IsDepth())) {
+		EXIT("sample 0 of a multisampled depth or stencil texture is not supported\n");
+	}
 	TextureBinding binding {id, nullptr, std::move(desc)};
+	binding.first_sample = first_sample;
 	return binding;
 }
 
@@ -1657,7 +1664,9 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			binding.image_view = binding.mip_views.front();
 		} else {
 			PerfStats::ScopedTimer view_timer(PerfStats::Counter::BindViewNs, PerfStats::SrtProfEnabled());
-			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+			binding.image_view = binding.first_sample
+			                         ? texture_cache.FindFirstSampleTexture(binding.image_id, binding.desc)
+			                         : texture_cache.FindTexture(binding.image_id, binding.desc);
 		}
 	}
 }
@@ -1796,6 +1805,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			}
 			binding.layout = image.backing.state.layout;
+			if (binding.first_sample) {
+				auto& companion = m_context.GetTextureCache().GetImage(image.first_sample_id);
+				companion.Transit(vk::ImageLayout::eShaderReadOnlyOptimal,
+				                  vk::AccessFlagBits2::eShaderRead, {}, vk_buffer);
+				binding.layout = companion.backing.state.layout;
+			}
 		}
 		if (bind_prof) {
 			PerfStats::Add(PerfStats::Counter::BindTransitNs, bind_ns(transit_start));
