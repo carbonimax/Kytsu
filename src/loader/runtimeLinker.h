@@ -193,6 +193,7 @@ uint64_t CalcFlexibleMemorySize(const Elf64_Phdr* phdr, uint16_t phnum);
 bool TestMainEntryUsesGuestStack();
 bool TestModuleRelocationUsesWritableHostMapping();
 bool TestRelocationSkipsNoneEntries();
+bool TestRelocationTargetBounds();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 bool TestDebugPrintOnGuestStack();
 #endif

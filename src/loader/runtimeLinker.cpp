@@ -1049,6 +1049,12 @@ static RelocationInfo GetRelocationInfo(Elf64_Rela* r, Program* program) {
 	return ret;
 }
 
+// The 8-byte relocation target lies inside the module image.
+static bool RelocationTargetInImage(const Program* program, uint64_t vaddr) {
+	return program->base_size >= sizeof(uint64_t) && vaddr >= program->base_vaddr &&
+	       vaddr - program->base_vaddr <= program->base_size - sizeof(uint64_t);
+}
+
 static bool RelocateRecord(uint32_t index, Elf64_Rela* r, Program* program, bool jmprela_table) {
 	KYTY_PROFILER_FUNCTION();
 
@@ -1076,6 +1082,13 @@ static bool RelocateRecord(uint32_t index, Elf64_Rela* r, Program* program, bool
 		}
 	}
 
+	// The target comes from the file: never write outside the module image.
+	if (!RelocationTargetInImage(program, ri.vaddr)) {
+		EXIT("relocation target 0x%016" PRIx64 " outside module image [0x%016" PRIx64 ", +0x%" PRIx64
+		     "): %s\n",
+		     ri.vaddr, program->base_vaddr, program->base_size,
+		     Common::PathToString(program->file_name).c_str());
+	}
 	const bool patched = PatchGuestMemory64(ri.vaddr, value);
 	if (patched && !ri.resolved) {
 		// Unresolved objects point at no-access memory, so the first read faults far from here.
@@ -1105,6 +1118,7 @@ bool TestRelocationSkipsNoneEntries() {
 
 	Program program;
 	program.base_vaddr   = reinterpret_cast<uint64_t>(words);
+	program.base_size    = sizeof(words);
 	program.dynamic_info = std::make_unique<DynamicInfo>();
 	Elf64_Rela none {};
 	Elf64_Rela relative {.r_offset = 8, .r_info = R_X86_64_RELATIVE, .r_addend = 0x40};
@@ -1113,6 +1127,20 @@ bool TestRelocationSkipsNoneEntries() {
 	const bool relative_done = RelocateRecord(1, &relative, &program, false);
 	return none_done && relative_done && words[0] == sentinel &&
 	       words[1] == program.base_vaddr + 0x40;
+}
+
+bool TestRelocationTargetBounds() {
+	Program program;
+	program.base_vaddr = 0x10000;
+	program.base_size  = 0x20;
+	const bool inside  = RelocationTargetInImage(&program, 0x10000) &&
+	                    RelocationTargetInImage(&program, 0x10018);
+	const bool outside = !RelocationTargetInImage(&program, 0xfff8) &&
+	                     !RelocationTargetInImage(&program, 0x10019) &&
+	                     !RelocationTargetInImage(&program, 0x10020) &&
+	                     !RelocationTargetInImage(&program, UINT64_MAX);
+	program.base_size  = 4;
+	return inside && outside && !RelocationTargetInImage(&program, 0x10000);
 }
 #endif
 
