@@ -551,8 +551,11 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
 					// A direct call always enters a function, even one that lies inside the
 					// caller's range because .eh_frame did not list it. Tail jumps are left
 					// out: they can target the middle of a function, and splitting it there
-					// would truncate the red-zone liveness of its first half.
-					if (branch_target >= segment_start && branch_target < segment_end) {
+					// would truncate the red-zone liveness of its first half. A call to the next
+					// instruction reads its own address with a following pop and stays in the
+					// same function, so it is not a function entry.
+					if (branch_target != next_address && branch_target >= segment_start &&
+					    branch_target < segment_end) {
 						function.callees.insert(branch_target);
 					}
 				}
@@ -606,8 +609,8 @@ DecodedFunction DecodeFunction(uintptr_t function_start, uintptr_t function_end,
 	return function;
 }
 
-// Adds the direct-call targets reachable from the known function starts, to a fixpoint.
-// Targets come from decoded control flow only, never from raw byte scans.
+// Adds the direct-call targets reachable from the known function starts, and the functions that
+// follow their decoded code after alignment padding, to a fixpoint.
 void AddDecodedCallees(uintptr_t segment_start, uintptr_t segment_end,
                        std::vector<uintptr_t>* starts) {
 	std::set<uintptr_t>    known(starts->begin(), starts->end());
@@ -622,6 +625,36 @@ void AddDecodedCallees(uintptr_t segment_start, uintptr_t segment_end,
 			if (known.insert(callee).second) {
 				pending.push_back(callee);
 			}
+		}
+		// Functions reached only through pointers (lambdas, virtual functions) are neither called
+		// directly nor always listed in .eh_frame. Clang pads between functions with int3 up to
+		// the 16-byte function alignment, so the aligned address after the padding that ends a
+		// function starts another one.
+		if (function.instructions.empty()) {
+			continue;
+		}
+		const auto& [last_address, last] = *function.instructions.rbegin();
+		uintptr_t  next                  = last_address + last.instruction.length;
+		const bool complete =
+		    !function.has_indirect_branch && IsControlFlowTerminator(last.instruction);
+		if (!complete) {
+			// Blocks reached only through an unresolved jump table still belong to this
+			// function: step over them linearly up to the int3 padding that ends it.
+			while (next < end && *reinterpret_cast<const u8*>(next) != 0xcc) {
+				const auto decoded = DecodeCodeInstruction(next, end);
+				if (decoded.instruction.length == 0) {
+					break;
+				}
+				next += decoded.instruction.length;
+			}
+		}
+		const uintptr_t padding_start = next;
+		while (next < end && *reinterpret_cast<const u8*>(next) == 0xcc) {
+			++next;
+		}
+		if (next < end && (next & 15u) == 0 && (complete || next != padding_start) &&
+		    known.insert(next).second) {
+			pending.push_back(next);
 		}
 	}
 	starts->assign(known.begin(), known.end());
