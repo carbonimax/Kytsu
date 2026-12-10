@@ -60,6 +60,17 @@ namespace Libs::Graphics {
 
 namespace {
 
+// The compiled info, with the host subgroup size of a workgroup program (two guest lanes per
+// invocation on 32-lane subgroups); compute pipelines require that size.
+ShaderRecompiler::IR::CompiledShaderInfo TakeCompiledInfo(ShaderRecompiler::IR::Program&&      program,
+                                                          const ShaderRecompiler::CompileOptions& options) {
+	auto info = std::move(program).TakeCompiledInfo();
+	if (const auto* workgroup = ShaderWorkgroupInput(options.stage, options.input_info)) {
+		info.subgroup_size = std::min(info.wave_size, workgroup->host_subgroup_size);
+	}
+	return info;
+}
+
 // GPU capture: the guest bytes the SRT walk loads, walked again while recording (the walk itself
 // keeps only the reads a specialization needs).
 void CaptureSrtReads(const ShaderRecompiler::IR::ResourcePlan& plan,
@@ -538,7 +549,7 @@ struct PipelineCache::ProgramCache {
 		}
 		Permutation permutation {
 		    .handle         = {.module = module},
-		    .program        = std::move(result.program).TakeCompiledInfo(),
+		    .program        = TakeCompiledInfo(std::move(result.program), options),
 		    .specialization = std::move(specialization),
 		    .function_code  = {function_code.begin(), function_code.end()},
 		};
@@ -980,7 +991,7 @@ struct PipelineCache::ProgramCache {
 		auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
 		                                               permutation.specialization, push_data);
 		const bool spirv_equal = !stored.empty() && result.spirv == stored;
-		const auto info       = std::move(result.program).TakeCompiledInfo();
+		const auto info       = TakeCompiledInfo(std::move(result.program), options);
 		ShaderRecompiler::IR::Writer fresh;
 		ShaderRecompiler::IR::Writer loaded;
 		ShaderRecompiler::IR::IoAll(fresh, info);
@@ -2084,8 +2095,15 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	WaitWarmUp();
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
 	const auto        params      = PrepareProgram(regs, input_info);
-	input_info.lds_storage = input_info.lds_size_dwords * 4u >
-	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+	const auto&       limits      = m_graphics.GetPhysicalDeviceProperties().limits;
+	// A wave64 group over the host invocation limit (1024 on AMD) runs two guest lanes per
+	// invocation on 32-lane subgroups, which halves its invocations.
+	const auto threads = input_info.threads_num[0] * input_info.threads_num[1] * input_info.threads_num[2];
+	if (input_info.wave_size == 64u && threads > limits.maxComputeWorkGroupInvocations &&
+	    m_graphics.compute_subgroup_size_control_enabled && m_graphics.min_subgroup_size <= 32u) {
+		input_info.host_subgroup_size = 32u;
+	}
+	input_info.lds_storage = input_info.lds_size_dwords * 4u > limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;
 	const auto        program          = m_program_cache->Get(params, input_info, push_data);
 	// HW_ID2 reads are translated with the graphics compute queue's values.

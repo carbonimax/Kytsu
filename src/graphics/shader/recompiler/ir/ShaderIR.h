@@ -744,6 +744,9 @@ struct CompiledShaderInfo {
 	bool       has_address_writes = false;
 	ShaderInfo info;
 	Bindings   bindings;
+	// Host subgroup size the module was compiled for: the guest wave size, or 32 when a wave64
+	// compute or mesh program runs two guest lanes per invocation.
+	uint32_t   subgroup_size = 64;
 };
 
 struct UniformFillPlan {
