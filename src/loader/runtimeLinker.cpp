@@ -865,11 +865,12 @@ ReportUnhandledHostException(const Common::HostException::ExceptionInfo& excepti
 		uint64_t nearest_end   = 0;
 		if (Libs::LibKernel::Memory::DescribeNearestGpuMapping(info->access_violation_vaddr,
 		                                                     &nearest_begin, &nearest_end)) {
-			std::printf("nearest guest mapping: [0x%016" PRIx64 " .. 0x%016" PRIx64 ")\n",
-			            nearest_begin, nearest_end);
+			fmt::format_to(out, "nearest guest mapping: [0x{:016x} .. 0x{:016x})\n", nearest_begin,
+			               nearest_end);
 		} else {
-			std::printf("nearest guest mapping: (none known)\n");
+			fmt::format_to(out, "nearest guest mapping: (none known)\n");
 		}
+		flush();
 	}
 	std::fflush(stdout);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
