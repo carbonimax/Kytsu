@@ -3870,6 +3870,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
 		LateRead::NoteBackingWrite(dst_vaddr, size, true);
+		m_memory_tracker.MarkRegionAsCpuModified(dst_vaddr, size);
 		return;
 	}
 
