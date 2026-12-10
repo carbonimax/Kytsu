@@ -794,6 +794,12 @@ static bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exc
 			prof_note(access == GpuAccess::Write ? Prof::Fault::Write : Prof::Fault::Read);
 			return true;
 		}
+		// A fault raised while its range was being remapped but handled after: retry it.
+		if (access != GpuAccess::Execute &&
+		    Libs::LibKernel::Memory::WaitBackingRemap(info->access_violation_vaddr, true)) {
+			prof_note(Prof::Fault::Remap);
+			return true;
+		}
 		if (const auto length =
 		        Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(info->exception_address)) {
 			Loader::X64InstructionEmulator::SkipLoad(info->native_context, length);

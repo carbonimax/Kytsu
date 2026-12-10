@@ -25,6 +25,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <thread>
@@ -181,16 +183,127 @@ static int                   g_test_vma_memo_mode = -1; // -1 = KYTY_VMA_MEMO
 static std::atomic<uint64_t> g_test_vma_memo_hits {0};
 #endif
 
-// Windows cannot unmap part of a file view: a partial unmap remaps the surviving parts, which
-// briefly leaves them unmapped and resets their protection. Guest accesses in that window wait
-// (WaitBackingRemap), and the GPU tracker's watch protections are restored afterwards.
-static std::atomic<uint64_t> g_remap_begin {0};
-static std::atomic<uint64_t> g_remap_end {0};
+// Ranges whose guest mapping is briefly absent while the emulator replaces it: on Windows the
+// surviving parts of a file view split by a partial unmap (a view cannot be unmapped in part), and
+// a guest MAP_FIXED over a mapping (unmapped, then mapped again). On the console these are atomic,
+// so guest threads keep using the memory: a fault inside such a range waits until the mapping is
+// back and is retried (WaitBackingRemap). Several replacements can run at once, and a fault can be
+// handled just after its range is mapped again.
+struct TransientUnmapWindow {
+	std::atomic<uint64_t> id {0};
+	std::atomic<uint64_t> start {0};
+	std::atomic<uint64_t> end {0};
+	std::atomic<int64_t>  closed_ns {0}; // 0 while the range is being remapped
+	std::atomic<bool>     owned {false}; // an open Scope holds this entry
+};
 
-static void BeginBackingRemap(uint64_t vaddr, uint64_t size) noexcept {
-	g_remap_end.store(vaddr + size, std::memory_order_relaxed);
-	g_remap_begin.store(vaddr, std::memory_order_release);
-}
+class TransientUnmapWindows {
+	using Window = TransientUnmapWindow;
+
+public:
+	class Scope {
+	public:
+		Scope(uint64_t start, uint64_t end) noexcept: m_window(Open(start, end)) {}
+		~Scope() {
+			m_window->closed_ns.store(Now(), std::memory_order_release);
+			m_window->owned.store(false, std::memory_order_release);
+		}
+		KYTY_CLASS_NO_COPY(Scope);
+
+	private:
+		Window* m_window;
+	};
+
+	// The newest recent range holding vaddr (0: none); waits while it is still being remapped.
+	// open_only: only ranges still being remapped, not those mapped again in the last second.
+	static uint64_t Wait(uint64_t vaddr, bool open_only) noexcept {
+		constexpr int64_t Second  = 1000000000;
+		uint64_t          matched = 0;
+		for (auto& window: s_windows) {
+			// The id names one opening of this entry (Open's seqlock): read it with the range until
+			// both belong to the same opening. id 0 on an owned entry means Open is writing it.
+			uint64_t id    = 0;
+			uint64_t start = 0;
+			uint64_t end   = 0;
+			for (;;) {
+				id    = window.id.load(std::memory_order_acquire);
+				start = window.start.load(std::memory_order_relaxed);
+				end   = window.end.load(std::memory_order_relaxed);
+				std::atomic_thread_fence(std::memory_order_acquire);
+				const bool stable = window.id.load(std::memory_order_relaxed) == id;
+				if (stable && (id != 0 || !window.owned.load(std::memory_order_acquire))) {
+					break;
+				}
+				std::this_thread::yield();
+			}
+			if (id == 0 || vaddr < start || vaddr >= end ||
+			    (open_only && window.closed_ns.load(std::memory_order_acquire) != 0)) {
+				continue;
+			}
+			const auto begin  = Now();
+			int64_t    closed = 0;
+			for (;;) {
+				closed = window.closed_ns.load(std::memory_order_acquire);
+				if (closed != 0) {
+					break;
+				}
+				// Reuse needs the original Scope to have closed first.
+				if (window.id.load(std::memory_order_acquire) != id) {
+					closed = Now();
+					break;
+				}
+				if (Now() - begin > Second * 10) {
+					return 0; // never closed: report the fault
+				}
+				std::this_thread::yield();
+			}
+			// The fault may be handled after the mapping is already back.
+			if (Now() - closed < Second) {
+				matched = std::max(matched, id);
+			}
+		}
+		return matched;
+	}
+
+private:
+	// Claims an entry no open Scope holds; scopes span one remap, so one frees up shortly.
+	static Window* Claim() noexcept {
+		for (;;) {
+			for (size_t i = 0; i < s_windows.size(); i++) {
+				auto& window =
+				    s_windows[s_next.fetch_add(1, std::memory_order_relaxed) % s_windows.size()];
+				bool expected = false;
+				if (window.owned.compare_exchange_strong(expected, true, std::memory_order_acquire)) {
+					return &window;
+				}
+			}
+			std::this_thread::yield();
+		}
+	}
+
+	static Window* Open(uint64_t start, uint64_t end) noexcept {
+		auto& window = *Claim();
+		// Seqlock: id 0 while the range changes, then the new id publishes the range.
+		window.id.store(0, std::memory_order_relaxed);
+		std::atomic_thread_fence(std::memory_order_release);
+		window.closed_ns.store(0, std::memory_order_relaxed);
+		window.start.store(start, std::memory_order_relaxed);
+		window.end.store(end, std::memory_order_relaxed);
+		window.id.store(s_opened.fetch_add(1, std::memory_order_relaxed) + 1,
+		                std::memory_order_seq_cst);
+		return &window;
+	}
+
+	static int64_t Now() noexcept {
+		return std::chrono::duration_cast<std::chrono::nanoseconds>(
+		           std::chrono::steady_clock::now().time_since_epoch())
+		    .count();
+	}
+
+	inline static std::array<Window, 64> s_windows {};
+	inline static std::atomic<uint32_t>  s_next {0};
+	inline static std::atomic<uint64_t>  s_opened {0};
+};
 
 static void RestoreBackingProtection(uint64_t vaddr, uint64_t size) noexcept {
 	if (g_gpu_resources != nullptr && size != 0) {
@@ -202,18 +315,28 @@ static void RestoreBackingProtection(uint64_t vaddr, uint64_t size) noexcept {
 	}
 }
 
-static void EndBackingRemap() noexcept {
-	g_remap_begin.store(0, std::memory_order_release);
-	g_remap_end.store(0, std::memory_order_relaxed);
-}
-
-bool WaitBackingRemap(uint64_t vaddr) noexcept {
-	const auto begin = g_remap_begin.load(std::memory_order_acquire);
-	if (begin == 0 || vaddr < begin || vaddr >= g_remap_end.load(std::memory_order_relaxed)) {
+bool WaitBackingRemap(uint64_t vaddr, bool recent) noexcept {
+	const auto window = TransientUnmapWindows::Wait(vaddr, !recent);
+	if (window == 0) {
 		return false;
 	}
-	while (g_remap_begin.load(std::memory_order_acquire) == begin) {
-		std::this_thread::yield();
+	// A page that keeps faulting after it was mapped again is a real access violation.
+	constexpr uint32_t    MaxRetries  = 16;
+	thread_local uint64_t last_page   = 0;
+	thread_local uint64_t last_window = 0;
+	thread_local uint32_t retries     = 0;
+	const auto            page        = vaddr & ~uint64_t {0x3fff};
+	retries     = page == last_page && window == last_window ? retries + 1 : 1;
+	last_page   = page;
+	last_window = window;
+	if (retries > MaxRetries) {
+		return false;
+	}
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+		LOGF("Memory: retried a guest access to 0x%016" PRIx64
+		     " made while its mapping was being replaced\n",
+		     vaddr);
 	}
 	return true;
 }
@@ -2026,6 +2149,10 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 		EXIT("unknown prot: %d\n", prot);
 	}
 
+	// Guest threads may use a mapping that MAP_FIXED replaces: until the new one is in place,
+	// their faults wait and are retried (WaitBackingRemap).
+	std::optional<TransientUnmapWindows::Scope> replacing;
+
 	auto     in_addr         = reinterpret_cast<uint64_t>(*addr_in_out);
 	uint64_t out_addr        = 0;
 	bool     reserved_target = false;
@@ -2039,6 +2166,7 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 			return KERNEL_ERROR_ENOMEM;
 		}
 		if (!IsReservedSpan(in_addr, len)) {
+			replacing.emplace(in_addr, in_addr + len);
 			const int result = ReplaceFixedRangeWithReserved(in_addr, len);
 			if (result != OK) {
 				return result;
@@ -2743,6 +2871,10 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 		return g_guest_address_space->MapBacking(target_addr, len, direct_memory_start, mode,
 		                                         &shared_failure);
 	};
+	// Guest threads may use a mapping that MAP_FIXED replaces: until the new one is in place,
+	// their faults wait and are retried (WaitBackingRemap).
+	std::optional<TransientUnmapWindows::Scope> replacing;
+
 	if (fixed) {
 		if (in_addr == 0 || (in_addr & (PAGE_SIZE - 1u)) != 0 ||
 		    (alignment != 0 && in_addr % alignment != 0)) {
@@ -2778,6 +2910,7 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 			if (IsReservedSpan(in_addr, len, VirtualRangeType::Prt)) {
 				replaced_type = VirtualRangeType::Prt;
 			} else if (!IsReservedSpan(in_addr, len)) {
+				replacing.emplace(in_addr, in_addr + len);
 				const int result = ReplaceFixedRangeWithReserved(in_addr, len);
 				if (result != OK) {
 					return result;
