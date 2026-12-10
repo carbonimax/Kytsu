@@ -82,7 +82,9 @@ struct MaterializeTimes {
 inline thread_local MaterializeTimes t_materialize_times;
 
 // Refreshes cached resources and specialization in place. A failed refresh must not be used.
-bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot, ResourceSpecialization& specialization, bool emulate_image_min_lod = false);
+// `retry` (optional) is set when the failure is specific to this dispatch — a write overlapping
+// the function table a linked call was resolved from — so the caller can skip and re-link later.
+bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot, ResourceSpecialization& specialization, bool emulate_image_min_lod = false, bool* retry = nullptr);
 
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);
