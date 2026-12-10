@@ -2409,7 +2409,7 @@ const bool g_host_single_wave_atomic_barrier = [] {
   const char *value = std::getenv("KYTY_PS_ATOMIC_BARRIER");
   return value != nullptr && value[0] != '\0' && value[0] != '0';
 }();
-// Profile::const_read_alias of every compiled case: KYTY_CONST_READ_ALIAS=1 (off by default).
+// Profile::const_read_alias of every compiled case: on unless KYTY_CONST_READ_ALIAS=0.
 bool g_host_const_read_alias = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
@@ -12714,7 +12714,7 @@ public:
   void CheckBcAliasWriteOrder() {
     constexpr const char *name = "BcAliasWriteOrder";
     const char *mode = std::getenv("KYTY_TEXCACHE_OVERLAP_INVALIDATE");
-    if (mode == nullptr || std::strtol(mode, nullptr, 10) == 0) {
+    if (mode != nullptr && std::strtol(mode, nullptr, 10) == 0) {
       std::printf("[host]    %-32s skipped (KYTY_TEXCACHE_OVERLAP_INVALIDATE off)\n", name);
       return;
     }
@@ -28892,7 +28892,7 @@ private:
       g_host_dpp_quad_ops = dpp_quad_ops == nullptr || dpp_quad_ops[0] != '0';
       // The production gate of the per-lane EXEC branches (vulkanWindow.cpp).
       const char *const_read_alias = std::getenv("KYTY_CONST_READ_ALIAS");
-      g_host_const_read_alias = const_read_alias != nullptr && const_read_alias[0] == '1';
+      g_host_const_read_alias = const_read_alias == nullptr || const_read_alias[0] != '0';
       const char *exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
       g_host_exec_branches = exec_branches != nullptr && exec_branches[0] != '\0'
                                  ? exec_branches[0] != '0'
@@ -39911,9 +39911,9 @@ TestCase VectorNestedExecForwardsSelects() {
   test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
   test.compute_info.thread_ids_num = 1;
   test.has_compute_info = true;
-  // KYTY_EXEC_SELECT_DEMAND=1: only v2, read outside the nested region, keeps its EXEC select.
+  // KYTY_EXEC_SELECT_DEMAND (default on): only v2, read outside the nested region, keeps its EXEC select.
   const char *demand = std::getenv("KYTY_EXEC_SELECT_DEMAND");
-  const bool forwarded = demand != nullptr && *demand != '\0' && std::strcmp(demand, "0") != 0;
+  const bool forwarded = demand == nullptr || std::strcmp(demand, "0") != 0;
   if (const char *forward = std::getenv("KYTY_EXEC_SELECT_FORWARD");
       forward == nullptr || std::strcmp(forward, "0") != 0)
     test.ir_counts = {{" = SelectU32 ", forwarded ? 1u : 3u}};

@@ -702,11 +702,11 @@ static bool ExecSelectForwarding() {
 	return enabled;
 }
 
-// KYTY_EXEC_SELECT_DEMAND=1 also runs ForwardDemandedSelects (default off). Read once.
+// KYTY_EXEC_SELECT_DEMAND also runs ForwardDemandedSelects (default on, =0 turns it off). Read once.
 static bool DemandedSelectForwarding() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_EXEC_SELECT_DEMAND");
-		return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
+		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
 	return enabled;
 }
