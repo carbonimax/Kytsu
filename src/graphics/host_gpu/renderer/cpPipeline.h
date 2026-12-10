@@ -22,8 +22,9 @@
 // a register write or a direct draw, before running commands from other threads, before any submit
 // or timeline wait of its own, before reading GPU-written memory and before faults it takes, so
 // labels, EOP/RELEASE_MEM, waits and flips keep their order and their point in the stream.
-// Dispatches, indirect draws, draws that write memory from shaders (see KYTY_QUEUE_WRITER_DRAWS
-// below) and draws using the image heap run on the GPU thread as before, after a drain.
+// Dispatches, indirect draws, draws that write memory outside predictable buffer bindings (see
+// KYTY_QUEUE_WRITER_DRAWS below) and draws using the image heap run on the GPU thread as before,
+// after a drain.
 // Only the back holds the render mutex for a queued draw; the front's lookups use the program
 // cache, which only the GPU thread touches, and the buffer tracker's own lock. A pixel permutation
 // that the resolved targets reject is looked up again by the front (the back parks meanwhile).
@@ -105,7 +106,7 @@ void               SetHeapHook(HeapFn hook) noexcept;
 void               NoteHeapAcquire() noexcept;
 [[nodiscard]] bool TakeHeapInline() noexcept;
 
-// KYTY_QUEUE_WRITER_DRAWS (default 0 = off): draws that write buffers from shaders.
+// KYTY_QUEUE_WRITER_DRAWS (default 1): draws that write buffers from shaders. 0: inline after a drain.
 //   1: queued like the other draws when every write goes through a buffer binding the lookup
 //      resolved (no address writes, DMA, GDS, BDA table or fault buffer, finite descriptors). The
 //      front keeps each queued writer's guest ranges until the back finishes it; a GPU-thread read
@@ -115,7 +116,7 @@ void               NoteHeapAcquire() noexcept;
 //      drain. Hot-switchable (KYTY_AB_FLAG=queue_writer_draws): queued ranges keep being checked.
 //   2: verify. Writers stay inline; their predicted ranges are checked against the ranges their
 //      bindings mark written, and kept as shadow ranges until the next drain, counting the reads
-//      and GPU-thread faults that would have met them ("PERF cppipe ... verify").
+//      and GPU-thread faults that would have met them ("PERF cpwriters ... verify").
 [[nodiscard]] int  WriterDrawsMode() noexcept;
 // Mode 1 and the A/B arm on: the front queues this writer draw.
 [[nodiscard]] bool QueueWriterDraws() noexcept;

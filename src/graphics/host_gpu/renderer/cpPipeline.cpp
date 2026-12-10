@@ -342,8 +342,8 @@ int WriterDrawsMode() noexcept {
 	static std::atomic<int64_t> mode_once {Common::OnceUnset};
 	return static_cast<int>(Common::Once(mode_once, [] {
 		const char* value = std::getenv("KYTY_QUEUE_WRITER_DRAWS");
-		const int   m     = value != nullptr ? std::atoi(value) : 0;
-		return m == 1 || m == 2 ? m : 0;
+		const int   m     = value != nullptr ? std::atoi(value) : 1;
+		return m == 0 || m == 2 ? m : 1;
 	}));
 }
 
