@@ -1602,12 +1602,29 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	    })) {
 		const auto raster =
 		    render_sample_count(buffer.GetRegisters().GetAaConfig().msaa_num_samples);
+		// Every target was bound as an attachment; a dropped one must not stay marked, or a stage
+		// sampling it looks for an attachment layout this pass never sets.
+		std::array<ImageId, RENDER_COLOR_ATTACHMENTS_MAX + 1> unmarked {};
+		size_t                                                unmarked_count = 0;
+		for (const auto& color: colors) {
+			if (color.desc.info.samples != raster) unmarked[unmarked_count++] = color.image_id;
+		}
 		const auto dropped = std::ranges::remove_if(colors, [&](const RenderColorInfo& color) {
 			return color.desc.info.samples != raster;
 		});
 		state.color_count -= static_cast<uint32_t>(dropped.size());
 		if (state.depth_info.image_id && state.depth_info.desc.info.samples != raster) {
-			state.depth_info = {};
+			unmarked[unmarked_count++] = state.depth_info.image_id;
+			state.depth_info           = {};
+		}
+		const auto kept = std::span {state.color_info, state.color_count};
+		for (size_t i = 0; i < unmarked_count; i++) {
+			const auto id = unmarked[i];
+			if (state.depth_info.image_id == id ||
+			    std::ranges::any_of(kept, [&](const RenderColorInfo& c) { return c.image_id == id; })) {
+				continue;
+			}
+			m_context.GetTextureCache().GetImage(id).binding.is_target = false;
 		}
 		static std::atomic_bool logged = false;
 		if (!logged.exchange(true, std::memory_order_relaxed)) {
