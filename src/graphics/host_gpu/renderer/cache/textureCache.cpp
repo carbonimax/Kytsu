@@ -75,12 +75,12 @@ bool TcLockOrder() {
 	return enabled;
 }
 
-// KYTY_TEXCACHE_OVERLAP_INVALIDATE=1 (default 0): every GPU image write takes an order stamp, and a
+// KYTY_TEXCACHE_OVERLAP_INVALIDATE (default 1, =0 turns it off): every GPU image write takes an order stamp, and a
 // raw/BC alias publishes the older of two GPU-written images first, so the newer bytes land last.
 bool OverlapWriteOrder() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_TEXCACHE_OVERLAP_INVALIDATE");
-		return value != nullptr && std::strtol(value, nullptr, 10) != 0;
+		return value == nullptr || std::strtol(value, nullptr, 10) != 0;
 	}();
 	return enabled;
 }
