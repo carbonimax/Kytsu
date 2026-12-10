@@ -695,6 +695,11 @@ add_executable(image_heap_policy_tests EXCLUDE_FROM_ALL
 target_link_libraries(image_heap_policy_tests common)
 target_include_directories(image_heap_policy_tests PRIVATE ${inc_headers})
 
+add_executable(cp_pending_writes_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/CpPendingWritesTests.cpp"
+)
+target_include_directories(cp_pending_writes_tests PRIVATE ${inc_headers})
+
 add_executable(async_pipeline_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/AsyncPipelinePolicyTests.cpp"
 )
@@ -1153,6 +1158,7 @@ if(BUILD_TESTING)
 	add_test(NAME unmap_wait_policy COMMAND $<TARGET_FILE:unmap_wait_policy_tests>)
 	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
 	add_test(NAME async_pipeline_policy COMMAND $<TARGET_FILE:async_pipeline_policy_tests>)
+	add_test(NAME cp_pending_writes COMMAND $<TARGET_FILE:cp_pending_writes_tests>)
 	add_test(NAME tess_pretranslate_policy COMMAND $<TARGET_FILE:tess_pretranslate_policy_tests>)
 	add_test(NAME staging_memory_policy COMMAND $<TARGET_FILE:staging_memory_policy_tests>)
 	add_test(NAME recorder_host_copy COMMAND $<TARGET_FILE:recorder_host_copy_tests>)
@@ -1415,6 +1421,7 @@ if(BUILD_TESTING)
 		unmap_wait_policy_tests
 		image_heap_policy_tests
 		async_pipeline_policy_tests
+		cp_pending_writes_tests
 		tess_pretranslate_policy_tests
 		staging_memory_policy_tests
 		recorder_host_copy_tests
