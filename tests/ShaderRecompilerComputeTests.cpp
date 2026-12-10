@@ -771,7 +771,7 @@ void SettleReleases(Scheduler &scheduler, Count live_allocations) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
   auto last = live_allocations();
   for (int stable = 0; stable < 20 && std::chrono::steady_clock::now() < deadline;) {
-    scheduler.PopPendingOperations();
+    scheduler.StartOperation();
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const auto now = live_allocations();
     stable = now == last ? stable + 1 : 0;
@@ -3460,6 +3460,39 @@ public:
               "an empty queue queried the timeline, or a finished tick stayed pending");
     }
 
+    // A release held across a command-buffer restart waits for the buffer its handles reach.
+    const auto release_tick = scheduler.CurrentTick();
+    uint32_t released = 0;
+    scheduler.DeferRelease([owned = std::make_unique<uint32_t>(4), &released] {
+      released += *owned;
+    });
+    scheduler.Wait(release_tick);
+    const auto restarted_tick = scheduler.CurrentTick();
+    scheduler.StartOperation();
+    Require("SchedulerTimeline", "release across a restart",
+            restarted_tick == release_tick + 1 && scheduler.IsFree(release_tick) &&
+                released == 0,
+            "a release ran while the command buffer restarted after it still recorded");
+    scheduler.Flush();
+    scheduler.Wait(restarted_tick);
+    scheduler.StartOperation();
+    scheduler.StartOperation();
+    Require("SchedulerTimeline", "release after the restarted tick", released == 4,
+            "a release did not run exactly once after the restarted command buffer completed");
+
+    const auto attributed_tick = scheduler.CurrentTick();
+    uint32_t attributed = 0;
+    scheduler.DeferOperation([&scheduler] { scheduler.Flush(); });
+    scheduler.Flush();
+    scheduler.Wait(attributed_tick);
+    scheduler.DeferRelease([&attributed] { ++attributed; });
+    scheduler.StartOperation();
+    scheduler.Wait(attributed_tick + 1);
+    scheduler.StartOperation();
+    Require("SchedulerTimeline", "release attributed to the recording tick",
+            attributed == 1,
+            "a release issued before the operation boundary was stamped with a later tick");
+
     vk::SemaphoreTypeCreateInfo timeline_type{};
     timeline_type.sType = vk::StructureType::eSemaphoreTypeCreateInfo;
     timeline_type.semaphoreType = vk::SemaphoreType::eTimeline;
@@ -3518,7 +3551,12 @@ public:
         std::ranges::find(blocked_handles, scheduler.Current().Handle()) !=
             blocked_handles.end(),
         "completed command buffers were not reused after timeline progress");
+    CheckTextureReleaseBoundary();
+    uint32_t shutdown_released = 0;
+    scheduler.DeferRelease([&shutdown_released] { ++shutdown_released; });
     scheduler.Shutdown();
+    Require("SchedulerTimeline", "shutdown release", shutdown_released == 1,
+            "shutdown did not run a release it still held");
 
     CommandScheduler draining(Renderer(), m_runtime_context);
     HW::Context drain_registers{};
@@ -3556,6 +3594,65 @@ public:
             reentrant == 2 && concurrent_completed.load(),
             "shutdown lost reentrant or concurrent deferred work");
     std::printf("[host]    %-32s ok\n", "SchedulerTimeline");
+  }
+
+  // A deleted image keeps its slot until the command buffer recording at the next operation
+  // boundary has completed.
+  void CheckTextureReleaseBoundary() {
+    constexpr const char *name = "TextureReleaseBoundary";
+    constexpr uintptr_t base = 0x000000020a400000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uintptr_t image_offset = 0x10000;
+    constexpr uint64_t image_size = 0x4000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_size, 0, &physical) == 0,
+            "texture release allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map",
+            LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x33, 0x10, physical,
+                allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture release mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      const auto desc = MakeLinearDesc(
+          base + image_offset, image_size, vk::Format::eR8G8B8A8Unorm,
+          Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
+          {64, 64, 1}, 1, 4, 1);
+      const auto image = TextureCacheTestAccess::InsertImage(cache, desc.info);
+      const auto recorded_tick = scheduler.CurrentTick();
+      TextureCacheTestAccess::DeleteImage(cache, image);
+      Require(name, "recorded", TextureCacheTestAccess::Owner(cache, image) != nullptr,
+              "deleting a recorded image freed its slot before the operation boundary");
+      scheduler.Flush();
+      scheduler.Wait(recorded_tick);
+      scheduler.StartOperation();
+      Require(name, "sealed", TextureCacheTestAccess::Owner(cache, image) != nullptr,
+              "a released texture slot was not held until the operation boundary");
+      scheduler.Flush();
+      scheduler.Wait(recorded_tick + 1);
+      scheduler.StartOperation();
+      Require(name, "released", TextureCacheTestAccess::Owner(cache, image) == nullptr,
+              "a sealed texture release did not erase its slot");
+      scheduler.Finish();
+    }
+    Require(name, "unmap",
+            LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(physical, allocation_size) == 0,
+            "texture release unmapping failed");
+    std::printf("[host]    %-32s ok\n", name);
   }
 
   void CheckGpuMappedRangeLifecycle() {
@@ -12940,7 +13037,7 @@ public:
                                  const char *stage) {
       const auto deadline = Clock::now() + std::chrono::seconds(2);
       while (live_allocations() != live && Clock::now() < deadline) {
-        scheduler.PopPendingOperations();
+        scheduler.StartOperation();
       }
       Require(name, stage, live_allocations() == live,
               "a released scratch was never destroyed");
@@ -12959,10 +13056,12 @@ public:
       SettleReleases(scheduler, live_allocations);
       const auto base = live_allocations();
 
-      // 1. Each release runs as early as the scheduler allows, like the renderer's polling.
+      // 1. Each release runs as early as the scheduler allows, like the renderer's polling. The
+      // next operation starts in the same command buffer: that stamps the release with its tick.
       for (int i = 0; i < iterations; i++) {
         const auto tick = scheduler.CurrentTick();
         use_scratch(scheduler, target.buffer, static_cast<uint32_t>(i), 1);
+        scheduler.StartOperation();
         scheduler.Flush();
         release_all(scheduler, base, "early release");
         Require(name, "release after its tick", scheduler.IsFree(tick),
@@ -12984,6 +13083,7 @@ public:
       constexpr int held = 6;
       for (int i = 0; i < held; i++) {
         use_scratch(scheduler, target.buffer, 0x100u + static_cast<uint32_t>(i), 1);
+        scheduler.StartOperation();
         if (i == 0) {
           SubmitInfo gated;
           gated.AddWait(gate, 1);
@@ -12996,7 +13096,7 @@ public:
       auto longest_poll = Clock::duration::zero();
       for (int poll = 0; poll < 200; poll++) {
         const auto start = Clock::now();
-        scheduler.PopPendingOperations();
+        scheduler.StartOperation();
         longest_poll = std::max(longest_poll, Clock::now() - start);
       }
       Require(name, "held releases", held_live == base + held && live_allocations() == held_live,
@@ -13013,6 +13113,7 @@ public:
       release_all(scheduler, base, "held release");
       for (int i = 0; i < 20; i++) {
         use_scratch(scheduler, target.buffer, 0x200u + static_cast<uint32_t>(i), 1);
+        scheduler.StartOperation();
         scheduler.Flush();
         release_all(scheduler, base, "recycled fence release");
       }
@@ -13235,6 +13336,7 @@ public:
         record_busy(scheduler.Current().Handle(), 1);
         const auto retire_tick = scheduler.CurrentTick();
         BufferCacheTestAccess::DeleteBuffer(cache, id);
+        scheduler.StartOperation(); // the next operation stamps the release with T0
         scheduler.Flush();
         record_busy(scheduler.Current().Handle(), busy_iterations);
         scheduler.Flush();
@@ -13245,7 +13347,7 @@ public:
                 "the later submissions did not follow the retire tick");
         const auto deadline = Clock::now() + std::chrono::seconds(5);
         while (BufferCacheTestAccess::IsBufferAllocated(cache, id) && Clock::now() < deadline) {
-          scheduler.PopPendingOperations();
+          scheduler.StartOperation();
         }
         Require(name, "delete release",
                 !BufferCacheTestAccess::IsBufferAllocated(cache, id) && live_allocations() < created,
