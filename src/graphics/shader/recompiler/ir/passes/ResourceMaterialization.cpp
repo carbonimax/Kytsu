@@ -1210,6 +1210,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		                 swizzle != FormatFillSwizzle(format)))) {
 			image.shader_swizzle = swizzle;
 		}
+		// shortcut: 10_11_11 only; the other formats the host keeps swapped (5_6_5, 5_5_5_1,
+		// 1_5_5_5, 4_4_4_4, 2_10_10_10) need the same once a title writes them through storage.
+		image.storage_swaps_xz = storage && format == Prospero::BufferFormat::k10_11_11Float;
 		image.numeric_class = Prospero::SampledTextureNumericClass(
 		    depth_bits ? Prospero::BufferFormat::k16UNorm
 		               : Prospero::RemapTextureFormat(CompareFormat(base, format)));
@@ -1342,6 +1345,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 				image.mip_count         = image_class.mip_count;
 				image.conversion_format = image_class.conversion_format;
 				image.shader_swizzle    = image_class.shader_swizzle;
+				image.storage_swaps_xz  = image_class.storage_swaps_xz;
 				image.cube              = image_class.cube;
 			}
 			const bool same_coordinates = image.dimension == image_class.dimension &&
@@ -1355,6 +1359,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			if ((!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
 			     !unfiltered_coordinates && !prefix_coordinates) ||
 			    image.conversion_format != image_class.conversion_format ||
+			    image.storage_swaps_xz != image_class.storage_swaps_xz ||
 			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
 				return SpecializationFail(
 				    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
@@ -2468,6 +2473,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		image.cube                       = source.cube;
 		image.sample_min_lod             = source.sample_min_lod;
 		image.view_min_level             = source.view_min_level;
+		image.storage_swaps_xz           = source.storage_swaps_xz;
 		image.null_fallback              = source.null_fallback;
 		image.skip_degamma               = source.skip_degamma;
 		image.manual_compare             = source.manual_compare;
