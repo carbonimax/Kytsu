@@ -93,7 +93,7 @@
             "upscaling packet did not consume its reserved payload before the suffix");
         const auto recorded_tick = scheduler.CurrentTick();
         scheduler.Flush();
-        scheduler.Wait(recorded_tick);
+        scheduler.WaitRetired(recorded_tick);
         scheduler.StartOperation();
         Require(name, "upscale operation boundary", boundary_released == expected_released,
             "a release held before the upscaling packet ran later than its recording buffer");
