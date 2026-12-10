@@ -51,18 +51,29 @@ bool IsLaunchedCount(const Program& program, Value value) {
 }
 
 // ~0 >> ((0 - (count | K)) & 63) with K & 63 == 0: the low `count` lanes (all 64 for count 64).
-bool IsLaunchedMask(const Program& program, Value value) {
+// ~0 >> ((64 - ((count | K) & 0xff)) & 63) with K & 0xff == 0 is the same mask.
+bool IsLaunchedMask(const Program& program, Value value, bool from_64) {
 	const auto* shift = Op(value, ValueOpcode::ShiftRightLogical64);
 	if (shift == nullptr) return false;
 	const auto ones = shift->Arg(0).Resolve();
 	if (!ones.IsImmediate() || ones.GetType() != Type::U64 || ones.U64() != ~0ull) return false;
 	const auto* negate = Op(shift->Arg(1), ValueOpcode::ISub32);
-	if (negate == nullptr || !IsU32(negate->Arg(0), 0u)) return false;
-	auto count = negate->Arg(1).Resolve();
+	if (negate == nullptr) return false;
+	auto     count       = negate->Arg(1).Resolve();
+	uint32_t merged_mask = 63u;
+	if (from_64 && IsU32(negate->Arg(0), 64u)) {
+		const auto* low    = Op(count, ValueOpcode::BitwiseAnd32);
+		const auto  masked = low != nullptr ? OtherThan(*low, 0xffu) : std::nullopt;
+		if (!masked) return false;
+		count       = *masked;
+		merged_mask = 0xffu;
+	} else if (!IsU32(negate->Arg(0), 0u)) {
+		return false;
+	}
 	if (const auto* merged = Op(count, ValueOpcode::BitwiseOr32); merged != nullptr) {
 		for (uint32_t side = 0; side < 2u; side++) {
 			const auto other = merged->Arg(side ^ 1u).Resolve();
-			if (other.IsImmediate() && other.GetType() == Type::U32 && (other.U32() & 63u) == 0u) {
+			if (other.IsImmediate() && other.GetType() == Type::U32 && (other.U32() & merged_mask) == 0u) {
 				count = merged->Arg(side).Resolve();
 				break;
 			}
@@ -72,7 +83,7 @@ bool IsLaunchedMask(const Program& program, Value value) {
 }
 
 // INotEqual32((word >> (LaneId & 31)) & 1, 0) with word = LaneId < 32 ? mask.lo : mask.hi.
-bool IsLaunchedLaneTest(const Program& program, const Inst& inst) {
+bool IsLaunchedLaneTest(const Program& program, const Inst& inst, bool from_64) {
 	const auto bit = OtherThan(inst, 0u);
 	const auto* one = bit ? Op(*bit, ValueOpcode::BitwiseAnd32) : nullptr;
 	const auto shifted_value = one != nullptr ? OtherThan(*one, 1u) : std::nullopt;
@@ -90,12 +101,12 @@ bool IsLaunchedLaneTest(const Program& program, const Inst& inst) {
 	if (low == nullptr || high == nullptr || !IsU32(low->Arg(1), 0u) || !IsU32(high->Arg(1), 1u) ||
 	    !(low->Arg(0).Resolve() == high->Arg(0).Resolve()))
 		return false;
-	return IsLaunchedMask(program, low->Arg(0));
+	return IsLaunchedMask(program, low->Arg(0), from_64);
 }
 
 } // namespace
 
-uint32_t FoldLaunchedLaneTests(Program& program) {
+uint32_t FoldLaunchedLaneTests(Program& program, bool from_64) {
 	if (program.stage != ShaderType::Vertex || program.wave_size != 64u || program.blocks.empty()) {
 		return 0;
 	}
@@ -103,7 +114,7 @@ uint32_t FoldLaunchedLaneTests(Program& program) {
 	for (auto* block: program.blocks) {
 		for (auto& inst: *block) {
 			if (inst.GetOpcode() != ValueOpcode::INotEqual32 || !inst.HasUses() ||
-			    !IsLaunchedLaneTest(program, inst))
+			    !IsLaunchedLaneTest(program, inst, from_64))
 				continue;
 			inst.ReplaceUsesWith(Value(true));
 			folded++;
