@@ -144,6 +144,58 @@ void TestFreeAndIdReuse() {
   Check(Collect(cache, 70).size() == 1, "touching a rebuilt item failed");
 }
 
+// TouchOnce with a per-object stamp must give exactly the order plain Touch calls give, through random touches,
+// repeats within a tick, frees and re-inserts (a stamp left over from a freed object must not hide a touch).
+void TestTouchOnceMatchesTouch() {
+  using Cache = Common::LeastRecentlyUsedCache<uint32_t, uint64_t>;
+  struct Obj {
+    size_t id = 0;
+    uint64_t stamp = UINT64_MAX;
+    bool live = false;
+  };
+  Cache plain;
+  Cache once;
+  std::vector<Obj> plain_objs(64);
+  std::vector<Obj> once_objs(64);
+  uint64_t tick = 0;
+  uint64_t rng = 12345;
+  const auto next = [&] {
+    rng = rng * 6364136223846793005ull + 1442695040888963407ull;
+    return static_cast<uint32_t>(rng >> 33);
+  };
+  uint64_t repeats = 0;
+  for (int step = 0; step < 200000; ++step) {
+    const uint32_t op = next() % 100;
+    const uint32_t index = next() % 64;
+    if (op < 3) {
+      ++tick;
+    } else if (!plain_objs[index].live) {
+      plain_objs[index] = {plain.Insert(index, tick), UINT64_MAX, true};
+      // an Image keeps its stamp across Unregister/Register
+      once_objs[index] = {once.Insert(index, tick), once_objs[index].stamp, true};
+    } else if (op < 8) {
+      plain.Free(plain_objs[index].id);
+      once.Free(once_objs[index].id);
+      plain_objs[index].live = false;
+      once_objs[index].live = false;
+    } else {
+      plain.Touch(plain_objs[index].id, tick);
+      if (once_objs[index].stamp == tick) {
+        ++repeats;
+      }
+      once.TouchOnce(once_objs[index].id, tick, once_objs[index].stamp);
+    }
+    if (step % 1000 == 0) {
+      std::vector<uint32_t> a;
+      std::vector<uint32_t> b;
+      plain.ForEachItemBelow(UINT64_MAX, [&](uint32_t o) { a.push_back(o); });
+      once.ForEachItemBelow(UINT64_MAX, [&](uint32_t o) { b.push_back(o); });
+      Check(a == b, "TouchOnce gave a different order than Touch");
+    }
+  }
+  Check(repeats > 1000, "the random run did not exercise same-tick repeats");
+}
+
 } // namespace
 
 int main() {
@@ -151,6 +203,7 @@ int main() {
   TestEarlyExitCallback();
   TestTouchReordersAndSkips();
   TestFreeAndIdReuse();
+  TestTouchOnceMatchesTouch();
   std::puts("LruCacheTests: all cases passed");
   return 0;
 }

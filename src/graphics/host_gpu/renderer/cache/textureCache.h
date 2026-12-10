@@ -151,8 +151,8 @@ public:
 	// then averaged on the CPU). False when there is none or its format cannot be blitted.
 	[[nodiscard]] bool Thumbnail(uint64_t address, uint64_t size, uint32_t width, uint32_t height,
 	                             std::vector<uint8_t>& rgba);
-	// With storage readback, a GL2 writeback makes GPU-written images visible to the CPU; returns
-	// whether a download was recorded.
+	// A GL2 writeback makes the queued GPU-written images visible to the CPU; returns whether a
+	// download was recorded.
 	[[nodiscard]] bool WriteBackImages();
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
@@ -281,7 +281,12 @@ private:
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id);
 	void                      FreeImage(ImageId id);
-	void                      TouchImage(Image& image);
+	// Inline: ~300 000 calls per frame in a level, nearly all within a tick that already touched the image.
+	void TouchImage(Image& image) {
+		if (image.registered) {
+			m_lru_cache.TouchOnce(image.lru_id, m_gc_tick, image.lru_touch_tick);
+		}
+	}
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
 	// Stops watching [address, track_addr_end): the watch keeps its prefix below address.
@@ -350,7 +355,9 @@ private:
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
 	// The stencil aspect of a stencil association (`depth_id`), in its guest plane layout.
 	void DownloadStencil(Image& plane, Buffer& destination, uint64_t destination_offset);
-	void CommitGpuWrite(Image& image);
+	// The levels and layers written order raw/BC alias publishes (KYTY_TEXCACHE_OVERLAP_INVALIDATE).
+	void CommitGpuWrite(Image& image, uint32_t base_level = 0, uint32_t level_count = UINT32_MAX,
+	                    bool all_layers = true);
 	// Caller holds m_lock. Volume layer ranges select depth slices.
 	void ClearImage(CommandBuffer& command, ImageId id, vk::Format format,
 	                const vk::ImageSubresourceRange& range, const vk::ClearValue& clear);
@@ -375,8 +382,17 @@ private:
 
 	// `staging`: a mapped download buffer of at least the image size, used instead of the reusable one.
 	// `capture` (GPU capture publish): also stencil associations and compressed video-out images.
-	[[nodiscard]] bool DownloadImageMemory(ImageId id, Buffer* staging = nullptr, bool capture = false);
-	[[nodiscard]] bool DownloadQueuedImages();
+	// `trap`: guest accesses to the image pages wait until the data lands (always with storage readback).
+	[[nodiscard]] bool DownloadImageMemory(ImageId id, Buffer* staging = nullptr, bool capture = false,
+	                                       bool trap = false);
+	// `written_back_only`: only the images whose shader writes a GL2 writeback writes back, trapped.
+	[[nodiscard]] bool DownloadQueuedImages(bool written_back_only = false);
+	// Shader writes reach guest memory at GL2 writebacks for guest-linear images, which the CPU reads
+	// as plain memory (e.g. a render target copied out for a JPEG encoder), and for every image with
+	// the storage readback option.
+	[[nodiscard]] bool WritesBackStorage(const ImageInfo& info) const noexcept {
+		return m_readback_storage_images || !info.IsTiled();
+	}
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;

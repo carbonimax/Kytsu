@@ -734,7 +734,7 @@ bool EmittingInGuestLoop(const EmitterState& state) {
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
 	// RDNA atomics carry no fence of their own: a returned value is ordered by its use (S_WAITCNT
 	// VMCNT), and other waves observe memory through GLC accesses.
-	if (!WorkgroupIsSingleWave(state)) {
+	if (!state.profile.single_wave_atomic_barrier || !WorkgroupIsSingleWave(state)) {
 		return;
 	}
 	const auto scope  = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;

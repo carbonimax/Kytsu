@@ -8,4 +8,8 @@ namespace Libs::Graphics::ShaderRecompiler::IR {
 // operand Select(c, a, b) can read a directly: lanes where c is false discard the result.
 void ForwardGuardedSelects(const BlockList& blocks);
 
+// The same, with every condition a value is known to be needed under: each condition of a nested
+// select, each term of a logical and, and the EXEC of the buffer accesses it feeds.
+void ForwardDemandedSelects(const BlockList& blocks);
+
 } // namespace Libs::Graphics::ShaderRecompiler::IR

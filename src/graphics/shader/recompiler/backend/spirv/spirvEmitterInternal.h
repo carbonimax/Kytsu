@@ -126,6 +126,8 @@ struct EmitterState {
 	// The host has no subgroup builtins in this stage: the lane id is a Private variable.
 	bool                                            emulated_lane_id = false;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
+	// Profile::const_read_alias: NonWritable 32-bit view of the guest buffers for ReadConstBuffer (0: none).
+	uint32_t                                         const_read_variable = 0;
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
 	uint32_t                                         bda_pagetable_variable  = 0;

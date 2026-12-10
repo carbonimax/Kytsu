@@ -223,6 +223,14 @@ public:
 	// memory that work reads the guest's bytes when it runs, so the write first waits for every
 	// earlier GPU access to those bytes (64 KiB granularity). No-op without imported memory.
 	void BeforeCpuWrite(uint64_t vaddr, uint64_t size);
+	// KYTY_UNMAP_RANGE_WAIT (GPU thread): latest tick whose work bound a cached buffer over the range
+	// (0: none; UINT64_MAX: the range is outside the tracked address space).
+	[[nodiscard]] uint64_t LatestUseTick(uint64_t vaddr, uint64_t size);
+	// KYTY_UNMAP_RANGE_WAIT (GPU thread): the range has GPU-written bytes, readbacks being published,
+	// or imported buffers, so an unmap must finish the queue.
+	[[nodiscard]] bool     UnmapNeedsFinish(uint64_t vaddr, uint64_t size);
+	// KYTY_UNMAP_RANGE_WAIT=2: LatestWriteTick (a second, independent tracker) for the verification.
+	[[nodiscard]] uint64_t UnmapVerifyWriteTick(uint64_t vaddr, uint64_t size) { return LatestWriteTick(vaddr, size); }
 	static void        ReportImport(double seconds);
 	// KYTY_STREAM_REUSE: one "PERF streamreuse" line (stream path outcomes since the last one).
 	static void        ReportStreamReuse(double seconds, uint64_t frames);
@@ -416,6 +424,13 @@ private:
 	uint64_t m_import_shader = 0; // listed compute shader binding now (KYTY_MEM_IMPORT_SHADERS)
 	// KYTY_MEM_IMPORT: latest tick that may read each 64 KiB of imported memory (BeforeCpuWrite).
 	MultiLevelPageTable<uint64_t, 16, 44, 16>         m_read_ticks;
+	// KYTY_UNMAP_RANGE_WAIT: latest tick that bound a cached buffer over each 64 KiB (reads and writes).
+	MultiLevelPageTable<uint64_t, 16, 44, 16>         m_use_ticks;
+	// The last chunks NoteUse wrote and their tick: a binding inside them at the same tick is skipped.
+	// shortcut: one slot, so draws alternating large ranges still walk their chunks; keep one per buffer if
+	// a profile shows NoteUse.
+	uint64_t                                          m_use_first = 1, m_use_last = 0, m_use_tick = 0;
+	void                                              NoteUse(uint64_t vaddr, uint64_t size);
 	struct SideCopy {
 		uint64_t begin = 0, end = 0, tick = 0;
 	};

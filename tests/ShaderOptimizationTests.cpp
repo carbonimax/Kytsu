@@ -4,6 +4,8 @@
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/LaunchedLaneFolding.h"
 #include "graphics/shader/recompiler/ir/passes/Optimizations.h"
+#include "graphics/shader/recompiler/ir/passes/PrivateLaneSlots.h"
+#include "graphics/shader/recompiler/ir/passes/SelectForwarding.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -84,6 +86,9 @@ struct LaneTestShape {
 	bool       merge          = true;
 	bool       swap_halves    = false;
 	bool       commuted       = false;
+	bool       subtract_64    = false; // ~0 >> (64 - (count & low_bits)), the other guest form
+	uint32_t   low_bits       = 0xffu;
+	bool       from_64        = true; // KYTY_SHADER_OPT_LANES_64
 };
 
 struct LaneTestResult {
@@ -111,7 +116,11 @@ LaneTestResult RunLaneTest(const LaneTestShape& shape) {
 		                       : f.Emit(ValueOpcode::BitwiseOr32, {count, Value(shape.merged_bits)}, 0, ballot_block);
 	}
 	// The guest computes the mask after the branch, from the value it kept in s3.
-	const auto negative = f.Emit(ValueOpcode::ISub32, {Value(0u), count}, 0, body);
+	if (shape.subtract_64) {
+		count = shape.commuted ? f.Emit(ValueOpcode::BitwiseAnd32, {Value(shape.low_bits), count}, 0, body)
+		                       : f.Emit(ValueOpcode::BitwiseAnd32, {count, Value(shape.low_bits)}, 0, body);
+	}
+	const auto negative = f.Emit(ValueOpcode::ISub32, {Value(shape.subtract_64 ? 64u : 0u), count}, 0, body);
 	const auto mask     = f.Emit(ValueOpcode::ShiftRightLogical64, {Value(~uint64_t {0}), negative}, 0, body);
 	const auto lo       = f.Emit(ValueOpcode::CompositeExtractU64, {mask, Value(shape.swap_halves ? 1u : 0u)}, 0, body);
 	const auto hi       = f.Emit(ValueOpcode::CompositeExtractU64, {mask, Value(shape.swap_halves ? 0u : 1u)}, 0, body);
@@ -125,7 +134,7 @@ LaneTestResult RunLaneTest(const LaneTestShape& shape) {
 	// An EXEC-masked VGPR write: the select keeps the old value in lanes the test rejects.
 	const auto written  = f.Emit(ValueOpcode::SelectU32, {active, UserData(f, 2, body), UserData(f, 3, body)}, 0, body);
 	f.Use(written, body);
-	const auto folded = FoldLaunchedLaneTests(f.program);
+	const auto folded = FoldLaunchedLaneTests(f.program, shape.from_64);
 	f.Simplify();
 	return {folded, f.Count(ValueOpcode::INotEqual32), f.Count(ValueOpcode::ShiftRightLogical64), f.Count(ValueOpcode::Ballot)};
 }
@@ -144,6 +153,16 @@ void TestLaunchedLaneFold() {
 	LaneTestShape aligned;
 	aligned.merged_bits = 0x40u;
 	Check(RunLaneTest(aligned).folded == 1u, "lanes: merged bits above the shift range folded");
+	LaneTestShape negated;
+	negated.from_64 = false;
+	Check(RunLaneTest(negated).folded == 1u, "lanes: 0 - count folded without the 64 form");
+	LaneTestShape wide;
+	wide.subtract_64       = true;
+	const auto wide_result = RunLaneTest(wide);
+	Check(wide_result.folded == 1u && wide_result.wide_shifts == 0u && wide_result.ballots == 0u,
+	      "lanes: 64 - (count & 0xff) folded");
+	wide.commuted = true;
+	Check(RunLaneTest(wide).folded == 1u, "lanes: commuted 64 - (count & 0xff) folded");
 }
 
 // Anything that is not that exact test, or not a wave64 vertex shader, is left alone.
@@ -170,6 +189,198 @@ void TestLaunchedLaneKept() {
 	shape             = {};
 	shape.swap_halves = true;
 	kept(shape, "lanes: swapped mask halves kept");
+	shape             = {};
+	shape.subtract_64 = true;
+	shape.from_64     = false;
+	kept(shape, "lanes: 64 - (count & 0xff) kept with the switch off");
+	shape.from_64     = true;
+	shape.low_bits    = 0x3fu;
+	kept(shape, "lanes: 64 - (count & 0x3f) kept");
+	shape.low_bits    = 0xffu;
+	shape.merged_bits = 0x80u;
+	kept(shape, "lanes: merged bits inside the count byte kept");
+	shape.merged_bits = 1u << 28u;
+	shape.ballot_late = true;
+	kept(shape, "lanes: 64 form, ballot outside the entry block kept");
+}
+
+// Select(a, x, y) read under b && a, or by an access predicated by it, reads x. Each user that does
+// not imply a keeps it.
+enum class SelectUser : uint32_t {
+	And,         // Select(b && a, value + 1, old)
+	Nested,      // Select(b, Select(a, value + 1, old), old2)
+	Load,        // LoadBufferU32 at that address, predicated by b && a
+	StoreData,   // StoreBufferU32 of it, predicated by b && a
+	AtomicData,  // BufferAtomicUMin32 of it, predicated by b && a
+	AndTerm,     // a && (value < 5) as a condition
+	FirstTerm,   // (value < 5) && a: the first term guards the second, not the reverse
+	Vote,        // Select(Vote(a), value + 1, old)
+	Other,       // Select(b, value + 1, old)
+	Descriptor,  // the resource operand of a predicated load
+	Phi,         // a Phi read under a
+	Shuffle,     // another lane reads it
+	TwoUsers,    // And, and a plain use
+};
+
+size_t RunDemandedSelect(SelectUser user) {
+	Fixture     f;
+	const auto  a     = f.Emit(ValueOpcode::SLessThan32, {UserData(f, 0), Value(7u)});
+	const auto  b     = f.Emit(ValueOpcode::SLessThan32, {UserData(f, 1), Value(9u)});
+	const auto  old   = UserData(f, 2);
+	const auto  other = UserData(f, 3);
+	const auto  x     = f.Emit(ValueOpcode::IAdd32, {UserData(f, 4), Value(3u)});
+	const auto  value = f.Emit(ValueOpcode::SelectU32, {a, x, other});
+	const auto  both  = f.Emit(ValueOpcode::LogicalAnd, {b, a});
+	const auto  next  = [&] { return f.Emit(ValueOpcode::IAdd32, {value, Value(1u)}); };
+	const auto  buffer = [&](Value word) {
+		return f.Emit(ValueOpcode::GetBufferResource, {word, Value(0u), Value(0u), Value(0u)});
+	};
+	const auto keep = [&](Value condition) { f.Use(f.Emit(ValueOpcode::SelectU32, {condition, next(), old})); };
+	switch (user) {
+		case SelectUser::And: keep(both); break;
+		case SelectUser::Nested:
+			f.Use(f.Emit(ValueOpcode::SelectU32,
+			             {b, f.Emit(ValueOpcode::SelectU32, {a, next(), old}), UserData(f, 5)}));
+			break;
+		case SelectUser::Load:
+			f.Use(f.Emit(ValueOpcode::LoadBufferU32, {buffer(Value(0u)), next(), Value(0u), Value(0u), both}));
+			break;
+		case SelectUser::StoreData:
+			f.Emit(ValueOpcode::StoreBufferU32, {buffer(Value(0u)), Value(0u), Value(0u), Value(0u), next(), both});
+			break;
+		case SelectUser::AtomicData:
+			f.Emit(ValueOpcode::BufferAtomicUMin32,
+			       {buffer(Value(0u)), Value(0u), Value(0u), Value(0u), next(), both});
+			break;
+		case SelectUser::AndTerm:
+		case SelectUser::FirstTerm: {
+			const auto term = f.Emit(ValueOpcode::SLessThan32, {value, Value(5u)});
+			f.Use(f.Emit(ValueOpcode::SelectU32,
+			             {user == SelectUser::AndTerm ? f.Emit(ValueOpcode::LogicalAnd, {a, term})
+			                                          : f.Emit(ValueOpcode::LogicalAnd, {term, a}),
+			              UserData(f, 6), UserData(f, 7)}));
+			break;
+		}
+		case SelectUser::Vote: keep(f.Emit(ValueOpcode::ConditionRef, {a})); break;
+		case SelectUser::Other: keep(b); break;
+		case SelectUser::Descriptor:
+			f.Use(f.Emit(ValueOpcode::LoadBufferU32, {buffer(next()), Value(0u), Value(0u), Value(0u), both}));
+			break;
+		case SelectUser::Phi: {
+			auto* join = f.AddBlock();
+			f.block->AddBranch(join);
+			auto& phi = join->AppendNewInst(ValueOpcode::Phi, {}, static_cast<uint64_t>(Type::U32));
+			phi.AddPhiOperand(f.block, next());
+			f.Use(f.Emit(ValueOpcode::SelectU32, {a, Value(&phi), old}, 0, join), join);
+			break;
+		}
+		case SelectUser::Shuffle:
+			f.Use(f.Emit(ValueOpcode::SelectU32,
+			             {a, f.Emit(ValueOpcode::ReadLane, {next(), Value(0u)}), old}));
+			break;
+		case SelectUser::TwoUsers:
+			keep(both);
+			f.Use(value);
+			break;
+	}
+	ForwardDemandedSelects(f.program.blocks);
+	f.Simplify();
+	size_t reads = 0;
+	for (const auto* block: f.program.blocks) {
+		for (const auto& inst: *block) {
+			reads += inst.GetOpcode() == ValueOpcode::SelectU32 && inst.Arg(0) == a && inst.Arg(1) == x;
+		}
+	}
+	return reads;
+}
+
+void TestDemandedSelects() {
+	Check(RunDemandedSelect(SelectUser::And) == 0u, "demand: select under a wider condition");
+	Check(RunDemandedSelect(SelectUser::Nested) == 0u, "demand: nested selects");
+	Check(RunDemandedSelect(SelectUser::Load) == 0u, "demand: predicated load address");
+	Check(RunDemandedSelect(SelectUser::StoreData) == 0u, "demand: predicated store data");
+	Check(RunDemandedSelect(SelectUser::AtomicData) == 0u, "demand: predicated atomic data");
+	Check(RunDemandedSelect(SelectUser::AndTerm) == 0u, "demand: second term of a logical and");
+	Check(RunDemandedSelect(SelectUser::FirstTerm) == 1u, "demand: first term kept");
+	Check(RunDemandedSelect(SelectUser::Vote) == 1u, "demand: wave vote kept");
+	Check(RunDemandedSelect(SelectUser::Other) == 1u, "demand: unrelated condition kept");
+	Check(RunDemandedSelect(SelectUser::Descriptor) == 1u, "demand: descriptor word kept");
+	Check(RunDemandedSelect(SelectUser::Phi) == 1u, "demand: value carried by a Phi kept");
+	Check(RunDemandedSelect(SelectUser::Shuffle) == 1u, "demand: value another lane reads kept");
+	Check(RunDemandedSelect(SelectUser::TwoUsers) == 1u, "demand: select with an unguarded use kept");
+}
+
+// A store and a load at 4 * LaneId + offset in a private LDS array of `dwords` words.
+struct LaneSlotShape {
+	ShaderType   stage     = ShaderType::Pixel;
+	uint32_t     dwords    = 128;
+	uint32_t     offset    = 256;
+	uint32_t     shift     = 2;
+	bool         lane      = true;               // false: another per-invocation value
+	ResourceKind extra     = ResourceKind::None; // one more access of this kind, unknown address
+	uint32_t     secondary = 0;
+};
+
+uint32_t RunLaneSlots(const LaneSlotShape& shape) {
+	Fixture f;
+	f.program.stage   = shape.stage;
+	const auto memory = [&](ResourceKind kind, uint32_t offset) {
+		MemoryInfo info;
+		info.kind             = kind;
+		info.offset           = offset;
+		info.secondary_offset = shape.secondary;
+		f.program.memory_info.push_back(info);
+		return static_cast<uint64_t>(f.program.memory_info.size() - 1u);
+	};
+	const auto lane    = shape.lane ? f.Emit(ValueOpcode::LaneId) : UserData(f, 0);
+	const auto address = f.Emit(ValueOpcode::ShiftLeftLogical32, {lane, Value(shape.shift)});
+	const auto store   = f.Emit(ValueOpcode::WriteSharedU32, {address, UserData(f, 1), Value(true)},
+	                            memory(ResourceKind::Lds, 0));
+	const auto load    = f.Emit(ValueOpcode::LoadSharedU32, {address, Value(true)},
+	                            memory(ResourceKind::Lds, shape.offset));
+	f.Use(load);
+	if (shape.extra != ResourceKind::None) {
+		f.Use(f.Emit(ValueOpcode::LoadSharedU32, {UserData(f, 2), Value(true)}, memory(shape.extra, 0)));
+	}
+	const auto folded   = FoldPrivateLaneSlots(f.program, shape.dwords);
+	const bool constant = store.Instruction()->Arg(0).IsImmediate() &&
+	                      load.Instruction()->Arg(0).IsImmediate();
+	Check(constant == (folded != 0u), "lane slots: reported accesses");
+	return folded;
+}
+
+void TestPrivateLaneSlots() {
+	Check(RunLaneSlots({}) == 2u, "lane slots: pixel shader folded");
+	LaneSlotShape shape;
+	shape.stage = ShaderType::Vertex;
+	Check(RunLaneSlots(shape) == 2u, "lane slots: vertex shader folded");
+	shape       = {};
+	shape.extra = ResourceKind::Gds;
+	Check(RunLaneSlots(shape) == 2u, "lane slots: GDS access ignored");
+	const auto kept = [](const LaneSlotShape& each, const char* message) {
+		Check(RunLaneSlots(each) == 0u, message);
+	};
+	shape       = {};
+	shape.stage = ShaderType::Compute;
+	kept(shape, "lane slots: shared LDS kept");
+	shape        = {};
+	shape.dwords = 127;
+	kept(shape, "lane slots: lane 63 out of bounds kept");
+	shape       = {};
+	shape.shift = 3;
+	kept(shape, "lane slots: other stride kept");
+	shape      = {};
+	shape.lane = false;
+	kept(shape, "lane slots: other index kept");
+	shape       = {};
+	shape.extra = ResourceKind::Lds;
+	kept(shape, "lane slots: unknown LDS address kept");
+	shape           = {};
+	shape.secondary = 4;
+	kept(shape, "lane slots: paired access kept");
+	shape        = {};
+	shape.offset = 254;
+	kept(shape, "lane slots: unaligned offset kept");
 }
 
 } // namespace
@@ -200,6 +411,8 @@ int main(int argc, char** argv) {
 		};
 		Run("lanes fold", TestLaunchedLaneFold);
 		Run("lanes kept", TestLaunchedLaneKept);
+		Run("demanded selects", TestDemandedSelects);
+		Run("private lane slots", TestPrivateLaneSlots);
 	} catch (const std::exception& exception) {
 		std::fprintf(stderr, "FAILED: %s\n", exception.what());
 		return 1;
@@ -216,3 +429,5 @@ int main(int argc, char** argv) {
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.cpp"
 #include "graphics/shader/recompiler/ir/passes/LaunchedLaneFolding.cpp"
 #include "graphics/shader/recompiler/ir/passes/Optimizations.cpp"
+#include "graphics/shader/recompiler/ir/passes/PrivateLaneSlots.cpp"
+#include "graphics/shader/recompiler/ir/passes/SelectForwarding.cpp"
