@@ -292,6 +292,10 @@ bool SkipNoticeScreen() {
 	return g_config->skip_notice_screen;
 }
 
+bool PollBackoffEnabled() {
+	return g_config->poll_backoff_enabled;
+}
+
 const std::string& GetLaunchActivity() {
 	return g_config->launch_activity;
 }

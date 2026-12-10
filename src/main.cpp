@@ -106,6 +106,7 @@ static void PrintUsage() {
 	::printf("  --perf-overlay                       Show the performance panel (F2 or Cmd+P).\n");
 	::printf("  --playgo-hack                        Report 1000 PlayGo chunks without chunk metadata.\n");
 	::printf("  --skip-notice-screen                 Skip startup logos and notices in supported games.\n");
+	::printf("  --no-poll-backoff                    Let failed event-flag polls spin instead of yielding.\n");
 	::printf(
 	    "  --unreal-screen-percentage <10-200>  Render Unreal Engine games at this share of their\n"
 	    "                                       output (r.ScreenPercentage).\n");
@@ -238,6 +239,7 @@ static constexpr Flag FLAGS[] = {
     {"--perf-overlay", &ConfigOptions::perf_overlay_enabled},
     {"--playgo-hack", &ConfigOptions::playgo_hack_enabled},
     {"--skip-notice-screen", &ConfigOptions::skip_notice_screen},
+    {"--no-poll-backoff", &ConfigOptions::poll_backoff_enabled, false},
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
     {"--redzone", &ConfigOptions::red_zone_protection_enabled},
 #endif

@@ -1,6 +1,7 @@
 #include "kernel/eventFlag.h"
 #include "kernel/syncTrace.h"
 
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "common/timer.h"
@@ -8,9 +9,11 @@
 #include "libs/libs.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace Libs::LibKernel::EventFlag {
@@ -36,6 +39,8 @@ public:
 	void Set(uint64_t bits);
 	void Clear(uint64_t bits);
 	int  Cancel(uint64_t bits);
+
+	[[nodiscard]] const std::string& GetName() const { return m_name; }
 
 private:
 	// A waiting thread, on its stack. Whoever releases it decides its outcome.
@@ -92,6 +97,56 @@ bool ValidWait(uint64_t bits, uint32_t mode) {
 uint64_t TickDeadline(uint64_t now_ns, uint32_t micros) {
 	constexpr uint64_t TICK_NS = 1000000;
 	return (now_ns / TICK_NS + (uint64_t {micros} + 999) / 1000 + 1) * TICK_NS;
+}
+
+// Guests poll event flags in loops. On the console every poll is a system call; here a failed
+// poll returns in about 0.1 us, so such a loop spins, and the threads it feeds never get idle long
+// enough to sleep (seen with an audio engine's thread waiting for its next tick). Once one thread
+// has failed to poll one flag many times back to back, give up the CPU after each further failed
+// poll: first yield, then sleep briefly. A successful poll or a different flag resets the count.
+// So does a gap longer than POLL_LOOP_GAP between two failed polls: such a loop does real work
+// between its polls and is not slowed down. A zero-timeout wait already sleeps to the next tick.
+constexpr uint32_t POLL_SPIN_FAILURES  = 16;
+constexpr uint32_t POLL_YIELD_FAILURES = 64;
+constexpr uint32_t POLL_SLEEP_MICROS   = 50;
+constexpr auto     POLL_LOOP_GAP       = std::chrono::microseconds(100);
+
+struct PollBackoff {
+	const KernelEventFlagPrivate*         flag     = nullptr;
+	uint32_t                              failures = 0;
+	std::chrono::steady_clock::time_point last_failure;
+	bool                                  logged = false;
+};
+
+thread_local PollBackoff t_poll_backoff;
+
+void OnEventFlagPoll(const KernelEventFlagPrivate* flag, bool success) {
+	auto& state = t_poll_backoff;
+	if (success) {
+		state.failures = 0;
+		return;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	const bool same_loop =
+	    state.failures > 0 && state.flag == flag && now - state.last_failure <= POLL_LOOP_GAP;
+	state.flag         = flag;
+	state.failures     = same_loop ? state.failures + 1 : 1;
+	state.last_failure = now;
+	if (state.failures <= POLL_SPIN_FAILURES || !Config::PollBackoffEnabled()) {
+		return;
+	}
+	if (state.failures <= POLL_YIELD_FAILURES) {
+		std::this_thread::yield();
+	} else {
+		if (!state.logged) {
+			state.logged = true;
+			LOGF("\tEventFlag poll backoff: thread %d sleeps between failed polls of %s\n",
+			     Common::Thread::GetThreadIdUnique(), flag->GetName().c_str());
+		}
+		Common::Thread::SleepMicro(POLL_SLEEP_MICROS);
+	}
+	// The loop's next poll comes after this pause; measure the gap from its end.
+	state.last_failure = std::chrono::steady_clock::now();
 }
 
 } // namespace
@@ -290,6 +345,7 @@ int KYTY_SYSV_ABI KernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, 
 
 	uint64_t  pattern = 0;
 	const int ret     = ef->Poll(bit_pattern, wait_mode, &pattern);
+	OnEventFlagPoll(ef, ret == OK);
 	if (result_pat != nullptr) {
 		*result_pat = pattern;
 	}
