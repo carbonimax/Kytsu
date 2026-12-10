@@ -1341,7 +1341,19 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			continue;
 		}
 
-		EXIT_NOT_IMPLEMENTED(remaining_dw < 2);
+		if (remaining_dw < 2) {
+			// A single dword is too short for any packet: a type-0/type-3 header with no body,
+			// or a type-2 NOP carrying a count, which is filler and not a length. Games really do
+			// leave one word behind the last real packet: consume it and the buffer is done.
+			static std::atomic<uint32_t> tail_log_count {0};
+			if (tail_log_count.fetch_add(1, std::memory_order_relaxed) < 16) {
+				LOGF("CP: trailing dword 0x%08" PRIx32 " at offset=0x%05" PRIx32 "\n", packet[0],
+				     total_dw - remaining_dw);
+			}
+			cursor.offset_dw++;
+			execution.m_made_progress = true;
+			continue;
+		}
 
 		if ((packet_header >> 30u) == 0u) {
 			const auto packet_dw = ((packet_header >> 16u) & 0x3fffu) + 2u;
@@ -1561,10 +1573,12 @@ static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters
 	write(registers.draw_index, draw_index);
 }
 
-// Writes the GS user-data slots the packet patches; false when the shaders cannot read the
-// offsets from GPU records: a first-index or subdraw-index destination, or another stage's
-// user data (upstream a5b3673a).
-static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets) {
+// Writes the user-data slots the packet patches in the block at `base` (the vertex stage's: GS,
+// or HS for tessellation); false when the shaders cannot read the offsets from GPU records: a
+// first-index or subdraw-index destination, or another stage's user data (upstream a5b3673a).
+static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets,
+                                uint32_t base = Pm4::SPI_SHADER_USER_DATA_GS_0) {
+	offsets = {};
 	if (registers.index_offset != Pm4::SH_NOP || registers.draw_index != Pm4::SH_NOP) {
 		return false;
 	}
@@ -1573,8 +1587,8 @@ static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectO
 		if (location == Pm4::SH_NOP) {
 			continue;
 		}
-		const uint32_t index = location - Pm4::SPI_SHADER_USER_DATA_GS_0;
-		if (location < Pm4::SPI_SHADER_USER_DATA_GS_0 || index >= HW::UserSgprInfo::SGPRS_MAX) {
+		const uint32_t index = location - base;
+		if (location < base || index >= HW::UserSgprInfo::SGPRS_MAX) {
 			return false;
 		}
 		*slot = static_cast<uint8_t>(index);
@@ -1621,19 +1635,23 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	const bool       patched = registers.vertex_offset != Pm4::SH_NOP ||
 	                     registers.instance_offset != Pm4::SH_NOP ||
 	                     registers.index_offset != Pm4::SH_NOP || registers.draw_index != Pm4::SH_NOP;
-	// With KYTY_INDIRECT_DRAW_GPU, a plain vertex shader loads the patched slots from the records'
-	// bases, for records the GPU wrote (the CPU walk would wait for them). Tessellation, mesh,
-	// quad-list and 8-bit index draws keep the CPU walk.
+	// With KYTY_INDIRECT_DRAW_GPU, a plain vertex shader, or the local shader of a tessellated
+	// draw (its user data is the HS block; KYTY_INDIRECT_DRAW_GPU_TESS=0: CPU walk), loads the
+	// patched slots from the records' bases, for records the GPU wrote (the CPU walk would wait
+	// for them). Mesh, quad-list and 8-bit index draws keep the CPU walk.
 	const auto vertex_records = [&] {
 		const auto prim         = m_ucfg.GetPrimType();
+		const bool tess         = prim == Prospero::PrimitiveType::kPatch;
 		const auto records_size = static_cast<uint64_t>(draw_count - 1) * stride_in_bytes +
 		                          (indexed ? sizeof(vk::DrawIndexedIndirectCommand)
 		                                   : sizeof(vk::DrawIndirectCommand));
-		return IndirectDrawGpuEnabled() && prim != Prospero::PrimitiveType::kPatch &&
+		return IndirectDrawGpuEnabled() && (!tess || IndirectDrawGpuTessEnabled()) &&
 		       prim != Prospero::PrimitiveType::kQuadListLegacy &&
 		       !(indexed && m_index_type_and_size == 2u) &&
-		       IndirectDrawOffsets(registers, records.offsets) &&
-		       !ShaderVertexStageIsMesh(m_sh_ctx.GetVs(), m_ctx) &&
+		       IndirectDrawOffsets(registers, records.offsets,
+		                           tess ? Pm4::SPI_SHADER_USER_DATA_HS_0
+		                                : Pm4::SPI_SHADER_USER_DATA_GS_0) &&
+		       (tess || !ShaderVertexStageIsMesh(m_sh_ctx.GetVs(), m_ctx)) &&
 		       Libs::LibKernel::Memory::IsGpuDirtyBufferRange(args_addr, records_size);
 	};
 	const bool gpu_records =

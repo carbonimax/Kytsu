@@ -489,6 +489,17 @@ bool IndirectDrawGpuEnabled() {
 	return enabled;
 }
 
+// The same for the local shader of tessellated draws (patched HS user data); default on with
+// KYTY_INDIRECT_DRAW_GPU, KYTY_INDIRECT_DRAW_GPU_TESS=0 keeps their CPU walk.
+bool IndirectDrawGpuTessEnabled() {
+	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
+	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
+		const char* value = std::getenv("KYTY_INDIRECT_DRAW_GPU_TESS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}));
+	return enabled;
+}
+
 // KYTY_DRAW_WRITE_CHAIN=0 restores one pass and one pair of barriers per buffer-writing draw.
 static bool DrawWriteChaining() {
 	static const bool enabled = [] {
@@ -496,6 +507,57 @@ static bool DrawWriteChaining() {
 		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
 	return enabled;
+}
+
+// The render area must lie inside every attachment. The guest extent comes from discovery, the
+// attachment is a view of a cache image: should the image be smaller (an alias of a transient
+// pool recreated at another size), rendering the guest extent would write past it. Bounded to the
+// image, and logged.
+// From usa-ratt's fork (15cddeb, "bound the render area to attachment images").
+static vk::Extent2D ClampToBacking(const Image& image, uint32_t base_level, vk::Extent2D extent,
+                                   uint64_t address, const char* kind) {
+	vk::Extent2D backing {std::max(image.info.extent.width >> base_level, 1u),
+	                      std::max(image.info.extent.height >> base_level, 1u)};
+	if (image.backing.image != nullptr) {
+		// What was really allocated, which can differ from what the cache believes.
+		backing.width  = std::min(backing.width, std::max(image.backing.extent.width >> base_level, 1u));
+		backing.height = std::min(backing.height, std::max(image.backing.extent.height >> base_level, 1u));
+	}
+	if (backing.width >= extent.width && backing.height >= extent.height) {
+		return extent;
+	}
+	static std::atomic<uint32_t> reports {0};
+	if (reports.fetch_add(1, std::memory_order_relaxed) < 32u) {
+		std::printf("Render target: %s 0x%016" PRIx64 " is %ux%u but its image is %ux%u (level %u): "
+		     "render area bounded to the image\n",
+		     kind, address, extent.width, extent.height, backing.width, backing.height,
+		     base_level);
+		std::fflush(stdout);
+	}
+	return {std::min(extent.width, backing.width), std::min(extent.height, backing.height)};
+}
+
+// The same for array layers: a layered pass (a shadow cascade, say) over more layers than the image has
+// writes past its end. Bounded to the image, and logged.
+static uint32_t ClampLayersToBacking(const Image& image, uint32_t base_layer, uint32_t layer_count,
+                                     uint64_t address, const char* kind) {
+	if (image.backing.image == nullptr) {
+		return layer_count;
+	}
+	// Fork: a volume image has one array layer and renders its depth slices as layers (2D-array view).
+	const uint32_t total     = std::max(image.backing.layers, image.backing.extent.depth);
+	const uint32_t available = total > base_layer ? total - base_layer : 1u;
+	if (layer_count <= available) {
+		return layer_count;
+	}
+	static std::atomic<uint32_t> reports {0};
+	if (reports.fetch_add(1, std::memory_order_relaxed) < 32u) {
+		std::printf("Render target: %s 0x%016" PRIx64 " renders %u layers from layer %u but its image has %u: "
+		            "layers bounded to the image\n",
+		            kind, address, layer_count, base_layer, total);
+		std::fflush(stdout);
+	}
+	return available;
 }
 
 RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
@@ -526,10 +588,13 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
 		              buffer.Handle());
-		const auto extent       = target.Extent();
+		const auto extent = ClampToBacking(image, view.base_level, target.Extent(),
+		                                   target.desc.info.data.address, "color");
 		state.width             = std::min(state.width, extent.width);
 		state.height            = std::min(state.height, extent.height);
-		state.num_layers        = std::min(state.num_layers, view.layer_count);
+		state.num_layers        = std::min(state.num_layers,
+		                                   ClampLayersToBacking(image, view.base_layer, view.layer_count,
+		                                                        target.desc.info.data.address, "color"));
 		state.num_color_attachments = std::max(state.num_color_attachments, target.target_slot + 1);
 		auto& attachment            = state.color_attachments[target.target_slot];
 		attachment.image_view   = image_view;
@@ -633,9 +698,15 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		              ImageSubresourceRange {view.base_level, view.level_count, view.base_layer,
 		                                     view.layer_count},
 		              buffer.Handle());
-		state.width               = std::min(state.width, depth.desc.info.extent.width);
-		state.height              = std::min(state.height, depth.desc.info.extent.height);
-		state.num_layers          = std::min(state.num_layers, view.layer_count);
+		const auto depth_extent =
+		    ClampToBacking(image, view.base_level,
+		                   {depth.desc.info.extent.width, depth.desc.info.extent.height},
+		                   depth.desc.info.data.address, "depth");
+		state.width  = std::min(state.width, depth_extent.width);
+		state.height = std::min(state.height, depth_extent.height);
+		state.num_layers          = std::min(state.num_layers,
+		                                     ClampLayersToBacking(image, view.base_layer, view.layer_count,
+		                                                          depth.desc.info.data.address, "depth"));
 		auto&      attachment     = state.depth_stencil_attachment;
 		attachment.image_view     = image_view;
 		attachment.image_layout   = layout;
@@ -2250,19 +2321,30 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 // Vulkan offsets for a prepared draw, or nullopt when its indirect records need the CPU:
 // quad-list draws for counts, mesh draws without the task shader (KYTY_MESH_INDIRECT_GPU, payload
 // room), and vertex shaders whose user data the packet patches, unless their program loads those
-// slots from the records' bases (KYTY_INDIRECT_DRAW_GPU). Indirect records carry their own
-// offsets.
-static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        ucfg,
-                                                   const ShaderVertexInputInfo& vs,
-                                                   DrawOffsetSource             source,
-                                                   int32_t                      first_vertex,
-                                                   uint32_t                     first_instance,
-                                                   const DrawIndirectArgs&      indirect) {
+// slots from the records' bases (KYTY_INDIRECT_DRAW_GPU) and, for a tessellated draw's local
+// shader, the HS, which shares that user data but has no bases, reads neither slot. Indirect
+// records carry their own offsets.
+static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig& ucfg,
+                                                   const std::array<ShaderVertexInputInfo, 3>& stages,
+                                                   DrawOffsetSource        source,
+                                                   int32_t                 first_vertex,
+                                                   uint32_t                first_instance,
+                                                   const DrawIndirectArgs& indirect) {
+	const auto& vs = stages[0];
 	if (indirect.address != 0) {
 		const bool mesh = vs.stage.program->stage == ShaderType::Mesh;
+		const auto hs_reads = [&](uint8_t slot) {
+			// HS user SGPRs start at s8 of its user data (PrepareTessellationPrograms).
+			const auto& hs = *stages[1].stage.program;
+			return slot != ShaderIndirectOffsets::None &&
+			       std::ranges::find(hs.info.user_data_registers,
+			                         hs.user_data_base + 8u + slot) != hs.info.user_data_registers.end();
+		};
 		if (ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy ||
 		    ((mesh || indirect.offsets != ShaderIndirectOffsets {}) &&
-		     (!vs.indirect_draw || vs.indirect_offsets != indirect.offsets))) {
+		     (!vs.indirect_draw || vs.indirect_offsets != indirect.offsets)) ||
+		    (vs.indirect_draw && vs.stage.program->stage == ShaderType::Local &&
+		     (hs_reads(indirect.offsets.vertex) || hs_reads(indirect.offsets.instance)))) {
 			return std::nullopt;
 		}
 		return DrawEmitInfo {.indirect = indirect};
@@ -2393,7 +2475,7 @@ bool RenderExecutor::DrawIndexBody(CommandBuffer& buffer,
 
 	LogDrawStateIfNeeded(buffer, draw, state, args.index_type_and_size,
 	                     args.index_addr);
-	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
+	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info, args.offset_source,
 	                                  args.base_vertex, args.first_instance, args.indirect);
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
@@ -2494,7 +2576,7 @@ bool RenderExecutor::DrawAutoBody(CommandBuffer& buffer,
 	}
 
 	LogDrawStateIfNeeded(buffer, draw, state, 0, nullptr);
-	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
+	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info, args.offset_source,
 	                                  static_cast<int32_t>(args.first_vertex), args.first_instance,
 	                                  args.indirect);
 	if (emit) {

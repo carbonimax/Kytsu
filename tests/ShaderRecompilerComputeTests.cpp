@@ -1724,6 +1724,7 @@ struct GraphicsCase {
   u32 height = 1;
   std::vector<u32> gds_initial;
   std::vector<u32> expected_gds;
+  u32 pixel_lds_dwords = 0;
 };
 
 struct GraphicsResult {
@@ -2421,7 +2422,7 @@ const bool g_host_single_wave_atomic_barrier = [] {
   const char *value = std::getenv("KYTY_PS_ATOMIC_BARRIER");
   return value != nullptr && value[0] != '\0' && value[0] != '0';
 }();
-// Profile::const_read_alias of every compiled case: KYTY_CONST_READ_ALIAS=1 (off by default).
+// Profile::const_read_alias of every compiled case: on unless KYTY_CONST_READ_ALIAS=0.
 bool g_host_const_read_alias = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
@@ -2678,6 +2679,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   pixel_info.ps_single_sample = test.samples == vk::SampleCountFlagBits::e1;
   pixel_info.custom_interpolation_mask = test.pixel_custom_interpolation_mask;
   pixel_info.object_primitive_id = !test.object_ids.empty();
+  pixel_info.lds_size_dwords = test.pixel_lds_dwords;
   for (u32 i = 0; i < std::size(pixel_info.interpolator_settings); i++) {
     pixel_info.interpolator_settings[i] = i;
   }
@@ -5805,14 +5807,105 @@ public:
       if (unmap_wait != 0) {
         // A binding of the cached buffer in the command buffer being recorded (a small CPU-dirty read
         // through ObtainBuffer would take the stream ring instead): the unmap submits it and waits for it.
-        (void)cache.ObtainBufferForImage(index_begin + 0x100, sizeof(uint32_t));
-        const auto bound_tick = scheduler.CurrentTick();
+        // Twice: the same binding in the next command buffer is noted again (no stale skip).
+        for (int pass = 0; pass < 2; pass++) {
+          (void)cache.ObtainBufferForImage(index_begin + 0x100, sizeof(uint32_t));
+          const auto bound_tick = scheduler.CurrentTick();
+          resources.UnmapMemory(index_begin, index_page);
+          Require(name, "scoped unmap of a bound range",
+                  scheduler.CurrentTick() == bound_tick + 1 + verify_finish &&
+                      scheduler.IsFree(bound_tick) &&
+                      !resources.IsMapped(index_begin, index_page),
+                  "unmapping a range bound by recorded work did not submit and wait for it");
+          resources.MapMemory(index_begin, index_page);
+        }
+
+        // Priority-operation ranges: the running operation and a queued one are both seen, a range
+        // next to them is not.
+        const uint64_t run_begin = index_begin + 0x100;
+        const uint64_t queued_begin = index_begin + 2 * index_page;
+        std::atomic<bool> op_running{false};
+        std::atomic<bool> op_release{false};
+        scheduler.DeferPriorityOperation(
+            [&] {
+              op_running = true;
+              while (!op_release) {
+                std::this_thread::yield();
+              }
+            },
+            run_begin, run_begin + 4);
+        scheduler.Flush();
+        while (!op_running) {
+          std::this_thread::yield();
+        }
+        scheduler.DeferPriorityOperation([] {}, queued_begin, queued_begin + 4);
+        const bool active_seen =
+            scheduler.HasPendingPriorityOperations(run_begin + 3, 1) &&
+            scheduler.HasPendingPriorityOperations(index_begin, index_page);
+        const bool queued_seen =
+            scheduler.HasPendingPriorityOperations(queued_begin, 1) &&
+            scheduler.HasPendingPriorityOperations(queued_begin - 1, 2);
+        const bool others_unseen =
+            !scheduler.HasPendingPriorityOperations(run_begin + 4, queued_begin - run_begin - 4) &&
+            !scheduler.HasPendingPriorityOperations(run_begin - 1, 1) &&
+            !scheduler.HasPendingPriorityOperations(queued_begin + 4, index_page) &&
+            !scheduler.HasPendingPriorityOperations(run_begin, 0);
+        op_release = true;
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        // An operation without guest range (flips, interrupts) matches nothing.
+        scheduler.DeferPriorityOperation([] {}, 0, 0);
+        const bool empty_unseen = scheduler.HasPendingPriorityOperations() &&
+                                  !scheduler.HasPendingPriorityOperations(0, UINT64_MAX);
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        Require(name, "priority operation ranges",
+                active_seen && queued_seen && others_unseen && empty_unseen &&
+                    !scheduler.HasPendingPriorityOperations(index_begin, index_span),
+                "running or queued priority-operation ranges were missed, or unrelated ones matched");
+
+        // An unmap next to a pending ranged operation does not wait for it; an unmap over it finishes.
+        std::atomic<bool> next_ran{false};
+        std::atomic<bool> over_ran{false};
+        scheduler.DeferPriorityOperation([&] { next_ran = true; }, index_begin + index_page,
+                                         index_begin + index_page + 4);
+        const auto next_tick = scheduler.CurrentTick();
         resources.UnmapMemory(index_begin, index_page);
-        Require(name, "scoped unmap of a bound range",
-                scheduler.CurrentTick() == bound_tick + 1 + verify_finish &&
-                    scheduler.IsFree(bound_tick) &&
+        Require(name, "unmap next to a deferred range",
+                scheduler.CurrentTick() == next_tick + verify_finish &&
+                    (verify_finish != 0 || (!next_ran &&
+                        scheduler.HasPendingPriorityOperations(index_begin + index_page, 4))) &&
                     !resources.IsMapped(index_begin, index_page),
-                "unmapping a range bound by recorded work did not submit and wait for it");
+                "unmapping next to a pending ranged operation waited for it");
+        resources.MapMemory(index_begin, index_page);
+        scheduler.DeferPriorityOperation([&] { over_ran = true; }, run_begin, run_begin + 4);
+        const auto over_tick = scheduler.CurrentTick();
+        resources.UnmapMemory(index_begin, index_page);
+        Require(name, "unmap over a deferred range",
+                scheduler.CurrentTick() == over_tick + 1 && over_ran && next_ran &&
+                    !scheduler.HasPendingPriorityOperations() &&
+                    !resources.IsMapped(index_begin, index_page),
+                "unmapping over a pending ranged operation did not finish it first");
+        resources.MapMemory(index_begin, index_page);
+
+        // Device-address work (PrepareBda) may reach any range: a cached range nothing bound since
+        // then still waits for that tick.
+        // Earlier synchronizations queued by the fixture run first, so the measured one submits nothing.
+        (void)cache.FindBuffer(index_begin + 0x100, sizeof(uint32_t));
+        for (int sync = 0; sync < 4 && (sync == 0 || cache.HasPendingBdaSync()); sync++) {
+          resources.PrepareBda();
+          scheduler.Finish();
+          scheduler.DrainPriorityOperations();
+        }
+        const bool bda_registered =
+            cache.IsRegionRegistered(index_begin, index_page) && !cache.HasPendingBdaSync();
+        const auto bda_tick = scheduler.CurrentTick();
+        resources.PrepareBda();
+        resources.UnmapMemory(index_begin, index_page);
+        Require(name, "unmap after device-address work",
+                bda_registered && scheduler.CurrentTick() == bda_tick + 1 + verify_finish &&
+                    scheduler.IsFree(bda_tick) && !resources.IsMapped(index_begin, index_page),
+                "unmapping after device-address work did not wait for it");
         resources.MapMemory(index_begin, index_page);
       }
       const auto index_bridge =
@@ -12634,7 +12727,7 @@ public:
   void CheckBcAliasWriteOrder() {
     constexpr const char *name = "BcAliasWriteOrder";
     const char *mode = std::getenv("KYTY_TEXCACHE_OVERLAP_INVALIDATE");
-    if (mode == nullptr || std::strtol(mode, nullptr, 10) == 0) {
+    if (mode != nullptr && std::strtol(mode, nullptr, 10) == 0) {
       std::printf("[host]    %-32s skipped (KYTY_TEXCACHE_OVERLAP_INVALIDATE off)\n", name);
       return;
     }
@@ -28812,7 +28905,7 @@ private:
       g_host_dpp_quad_ops = dpp_quad_ops == nullptr || dpp_quad_ops[0] != '0';
       // The production gate of the per-lane EXEC branches (vulkanWindow.cpp).
       const char *const_read_alias = std::getenv("KYTY_CONST_READ_ALIAS");
-      g_host_const_read_alias = const_read_alias != nullptr && const_read_alias[0] == '1';
+      g_host_const_read_alias = const_read_alias == nullptr || const_read_alias[0] != '0';
       const char *exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
       g_host_exec_branches = exec_branches != nullptr && exec_branches[0] != '\0'
                                  ? exec_branches[0] != '0'
@@ -36103,6 +36196,41 @@ TestCase CvtPkrtzF16F32RuntimeEdges() {
   return test;
 }
 
+TestCase Vop3OutputModifierFlushesNegativeZero() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovLiteral(&code, 0, 0x80000000u);
+  AppendVMovLiteral(&code, 1, 0x3f800000u);
+  AppendVMovLiteral(&code, 2, 0xbf000000u);
+  AppendVMovLiteral(&code, 3, 0x80800000u);
+  AppendVMovLiteral(&code, 4, 0x40000000u);
+  AppendVMovLiteral(&code, 5, 0x3f000000u);
+  AppendVop3(&code, 0x108, 10, Vgpr(0), Vgpr(1), 0, 0, 0, false, 1);
+  AppendVop3(&code, 0x103, 11, Vgpr(0), Vgpr(0), 0, 0, 0, false, 3);
+  AppendVop3(&code, 0x108, 12, Vgpr(2), Vgpr(1), 0, 0, 0, false, 2);
+  AppendVop3(&code, 0x108, 13, Vgpr(0), Vgpr(1));
+  code.push_back(EncodeVop2(0x08, 14, 249, 1));
+  code.push_back(EncodeVop2Sdwa(0, 6, 0, 6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1));
+  AppendVop3(&code, 0x108, 15, Vgpr(3), Vgpr(1), 0, 0, 0, false, 3);
+  code.push_back(EncodeVop2(0x08, 17, Vgpr(3), 5));
+  code.push_back(EncodeVop2(0x1d, 15, Vgpr(17), 15));
+  code.insert(code.end(), {EncodeVop2(0x1b, 15, 255, 15), 0x80000000u});
+  AppendVop3(&code, 0x108, 16, Vgpr(4), Vgpr(1), 0, 0, 0, true, 3);
+  for (u32 dst = 10; dst <= 16; dst++) {
+    AppendStoreVgpr(&code, dst, dst - 10);
+  }
+  AppendEnd(&code);
+
+  return {"Vop3OutputModifierFlushesNegativeZero",
+          code,
+          {},
+          {0x00000000u, 0x00000000u, 0xc0000000u, 0x80000000u, 0x00000000u,
+           0x00000000u, 0x3f800000u},
+          {O::V_MOV_B32, O::V_MUL_F32, O::V_ADD_F32, O::V_XOR_B32, O::V_AND_B32,
+           O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
+}
+
 TestCase CvtPkrtzF16F32SdwaAndOutputModifiers() {
   using O = ShaderOpcode;
 
@@ -39796,6 +39924,51 @@ std::vector<TestCase> ExecBranchCases() {
     cases.push_back(std::move(test));
   }
   return cases;
+}
+
+// Values of an outer EXEC region read only in a nested one, through arithmetic and stores.
+TestCase VectorNestedExecForwardsSelects() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "VectorNestedExecForwardsSelects";
+  auto &code = test.code;
+  code.push_back(EncodeVop1(0x01, 20, Vgpr(0)));         // v20 = lane
+  AppendVMovU32(&code, 2, 1000);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(20), 2));      // v1 = lane + 1000
+  AppendVMovU32(&code, 3, 7);
+  code.push_back(EncodeVopc(0xc4, InlineU32(40), 20));   // vcc = 40 > lane
+  code.push_back(EncodeSop1(0x24, 8, 106));              // s_and_saveexec_b64 s[8:9], vcc
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(1), 1));       // v1 = v1 + v1
+  code.push_back(EncodeVop2(0x1d, 3, Vgpr(1), 3));       // v3 = v1 ^ v3
+  code.push_back(EncodeVopc(0xc4, InlineU32(3), 20));    // vcc = 3 > lane
+  code.push_back(EncodeSop1(0x24, 10, 106));             // s_and_saveexec_b64 s[10:11], vcc
+  code.push_back(EncodeVop2(0x25, 2, Vgpr(3), 2));       // v2 = v3 + v2
+  AppendStoreVgprAtLaneDwordOffset(&code, 3, 20, 64);
+  code.push_back(EncodeSop1(0x04, 126, 8));              // s_mov_b64 exec, s[8:9]
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 0);
+  AppendEnd(&code);
+  test.initial.assign(128, 0xdeadbeefu);
+  test.expected = test.initial;
+  for (u32 lane = 0; lane < 64; ++lane) {
+    const u32 v3 = ((lane + 1000) * 2) ^ 7;
+    test.expected[lane] = lane < 3 ? v3 + 1000 : 1000;
+    if (lane < 3) test.expected[64 + lane] = v3;
+  }
+  test.compute_info.wave_size = 64;
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  // KYTY_EXEC_SELECT_DEMAND (default on): only v2, read outside the nested region, keeps its EXEC select.
+  const char *demand = std::getenv("KYTY_EXEC_SELECT_DEMAND");
+  const bool forwarded = demand == nullptr || std::strcmp(demand, "0") != 0;
+  if (const char *forward = std::getenv("KYTY_EXEC_SELECT_FORWARD");
+      forward == nullptr || std::strcmp(forward, "0") != 0)
+    test.ir_counts = {{" = SelectU32 ", forwarded ? 1u : 3u}};
+  test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B64,
+                  O::V_XOR_B32, O::S_MOV_B64, O::V_LSHLREV_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
 }
 
 TestCase VectorF64WideningConversions() {
@@ -56561,6 +56734,60 @@ GraphicsCase GraphicsDsAddtidScratchExport() {
            O::DS_READ_ADDTID_B32, O::EXP, O::S_ENDPGM}};
 }
 
+// Two lane slots, rewritten and read back by every pixel of a quad grid.
+GraphicsCase GraphicsDsAddtidLaneSlots() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  code.push_back(EncodeSMovB32(124, InlineU32(0)));
+  AppendVMovLiteral(&code, 0, 0x3f000000u); // 0.5
+  AppendVMovLiteral(&code, 1, 0x3e800000u); // 0.25
+  code.push_back(EncodeDs0(0xb0, 0)); // ds_write_addtid_b32 v1
+  code.push_back(EncodeDs1(0, 1, 0));
+  code.push_back(EncodeDs0(0xb0, 256)); // ds_write_addtid_b32 v1 offset:256
+  code.push_back(EncodeDs1(0, 1, 0));
+  code.push_back(EncodeDs0(0xb0, 0)); // ds_write_addtid_b32 v0
+  code.push_back(EncodeDs1(0, 0, 0));
+  code.push_back(EncodeDs0(0xb1, 0)); // ds_read_addtid_b32 v4
+  code.push_back(EncodeDs1(4, 0, 0));
+  code.push_back(EncodeDs0(0xb1, 256)); // ds_read_addtid_b32 v5 offset:256
+  code.push_back(EncodeDs1(5, 0, 0));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 5, 4, 5));
+  AppendEnd(&code);
+
+  GraphicsCase test{"GraphicsDsAddtidLaneSlots",
+                    code,
+                    {},
+                    {O::S_MOV_B32, O::V_MOV_B32, O::DS_WRITE_ADDTID_B32,
+                     O::DS_READ_ADDTID_B32, O::EXP, O::S_ENDPGM}};
+  test.width = test.height = 8;
+  test.pixel_lds_dwords = 128;
+  for (u32 i = 0; i < test.width * test.height * 2; i++)
+    test.expected_pixel.insert(test.expected_pixel.end(), {0x3f000000u, 0x3e800000u});
+  return test;
+}
+
+// KYTY_SHADER_OPT_LANE_SLOTS=1: the private LDS array is indexed with constants.
+void CheckAddtidLaneSlots() {
+  using ShaderRecompiler::IR::ValueOpcode;
+  const auto test = GraphicsDsAddtidLaneSlots();
+  const bool folded = (ShaderRecompiler::IR::ShaderOptimizationsFromEnvironment() &
+                       ShaderRecompiler::IR::ShaderOptPrivateLaneSlots) != 0;
+  u32 accesses = 0;
+  const auto compiled = CompileFragmentCase(test);
+  for (const auto *block : compiled.program.blocks)
+    for (const auto &inst : *block) {
+      if (inst.GetOpcode() != ValueOpcode::LoadSharedU32 &&
+          inst.GetOpcode() != ValueOpcode::WriteSharedU32)
+        continue;
+      accesses++;
+      Require(test.name, "lane slots", inst.Arg(0).Resolve().IsImmediate() == folded,
+              "the lane slots did not follow the switch");
+    }
+  Require(test.name, "lane slots", accesses == 5, "unexpected LDS accesses");
+}
+
 GraphicsCase GraphicsDsAppendHelperQuad() {
   using O = ShaderOpcode;
   std::vector<u32> code;
@@ -57413,6 +57640,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(CvtPkrtzF16F32SubnormalRoundsTowardZero);
   AddCase(CvtPkrtzF16F32RuntimeEdges);
   AddCase(CvtPkrtzF16F32SdwaAndOutputModifiers);
+  AddCase(Vop3OutputModifierFlushesNegativeZero);
   AddCase(PackedMinMaxF16NanAndSignedZeroEdges);
   AddCase(VectorMinMaxF16Ops);
   AddCase(VectorCvtF16U16ByteSource);
@@ -57513,6 +57741,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorFractF64CapturedChainRuntimeExec);
   AddCase(VectorExecRegionForwardsSelects);
   for (auto &test : ExecBranchCases()) cases.push_back(std::move(test));
+  AddCase(VectorNestedExecForwardsSelects);
   for (auto &test : ConstReadAliasCases()) cases.push_back(std::move(test));
   AddCase(VectorF64ModesModifiersAndExec);
   AddCase(VectorF64WideningConversions);
@@ -57957,6 +58186,7 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsFrontFaceBits(true, true),
       GraphicsFlatInterpolatorExport(),
       GraphicsDsAddtidScratchExport(),
+      GraphicsDsAddtidLaneSlots(),
       GraphicsDsAppendSkipsHelperLanes(false),
       GraphicsDsAppendSkipsHelperLanes(true),
       GraphicsDsOrderedCountSkipsHelperLanes(),
@@ -65475,6 +65705,47 @@ void CheckTessellationWaveSizes(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// KYTY_INDIRECT_DRAW_GPU on a tessellated draw: the packet patches the record's bases into HS
+// user data 12/13 (s20/s21 of the LS), so a local shader of GPU-read records loads both from
+// Vulkan's bases instead of user data, and its index VGPRs v2/v5 exclude them.
+void CheckTessellationIndirectBases() {
+  using namespace ShaderRecompiler;
+  constexpr const char *name = "TessellationIndirectBases";
+  // v2 += s20, v5 += s21, then the LDS store of CheckTessellationWaveSizes keeps both live.
+  const std::vector<u32> local{EncodeVop2(0x25, 2, 20, 2), EncodeVop2(0x25, 5, 21, 5),
+                               EncodeVop2(0x0b, 21, 255u, 3), 16u,
+                               EncodeDs0(0x0e, (3u << 8u) | 1u), EncodeDs1Ex(0, 5, 2, 21),
+                               EncodeSop1(0x20, 0, 6), 0xffffffffu};
+  const std::array<u32, 14> user_data{};
+  for (const bool indirect : {false, true}) {
+    ShaderVertexInputInfo vertex{};
+    vertex.logical_stage = ShaderType::Local;
+    vertex.tess = {.input_control_points = 3, .output_control_points = 3, .ls_stride = 16,
+                   .hs_stride = 16};
+    vertex.indirect_draw = indirect;
+    vertex.indirect_offsets = indirect ? ShaderIndirectOffsets{12, 13} : ShaderIndirectOffsets{};
+    CompileOptions options{.stage = ShaderType::Local};
+    options.user_data_base = 8;
+    options.user_data = user_data;
+    options.input_info.vertex = &vertex;
+    auto compiled = CompileProgram(TranslateProgram(local, options), options, {});
+    ValidateSpirv(name, compiled.spirv);
+    const auto &info = compiled.program.info;
+    const auto reads = [&](u32 reg) {
+      return std::ranges::find(info.user_data_registers, reg) != info.user_data_registers.end();
+    };
+    const auto input = [&](IR::StageInputKind kind) {
+      return std::ranges::any_of(info.inputs, [&](const auto &in) { return in.kind == kind; });
+    };
+    Require(name, indirect ? "GPU-read records" : "CPU-patched user data",
+            reads(20) != indirect && reads(21) != indirect &&
+                input(IR::StageInputKind::BaseVertex) == indirect &&
+                input(IR::StageInputKind::BaseInstance) == indirect,
+            "the local shader did not take its patched bases from Vulkan only for GPU records");
+  }
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 #include "HardwareTableTests.inc"
 
 // A buffer atomic without a returned value (GLC=0), then a load of the same dword, in a single-wave
@@ -65641,6 +65912,7 @@ int main(int argc, char **argv) {
     if (name == "mad32x16") RunCase(&vulkan, Vop3Mad32x16());
     else if (name == "negative-offset") RunCase(&vulkan, BufferNegativeDynamicOffsetReadsZero());
     else if (name == "div-f32") RunCase(&vulkan, DivideF32Precise());
+    else if (name == "omod-negative-zero") RunCase(&vulkan, Vop3OutputModifierFlushesNegativeZero());
     else if (name == "ds-minmax") {
       RunCase(&vulkan, DsFloatMinMaxClasses(false));
       RunCase(&vulkan, DsFloatMinMaxClasses(true));
@@ -65850,9 +66122,16 @@ int main(int argc, char **argv) {
     for (const auto &test : ExecBranchCases()) RunCase(&vulkan, test);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--lane-slots-only") == 0) {
+    VulkanHarness vulkan;
+    CheckAddtidLaneSlots();
+    RunGraphicsCase(&vulkan, GraphicsDsAddtidLaneSlots());
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--exec-select-forward-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, VectorExecRegionForwardsSelects());
+    RunCase(&vulkan, VectorNestedExecForwardsSelects());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--compare-select-fold-only") == 0) {
@@ -66139,6 +66418,7 @@ int main(int argc, char **argv) {
     CheckTessellationPrograms();
     CheckEmbeddedFetchVertexOffset();
     CheckTessellationWaveSizes(vulkan);
+    CheckTessellationIndirectBases();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--cmpx-eq-u16-only") == 0) {
@@ -67521,6 +67801,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
+  CheckTessellationIndirectBases();
   vulkan.CheckOrderedDispatch();
   vulkan.CheckZeroStrideBufferBinding();
   RunStorageBoundsTests(vulkan);

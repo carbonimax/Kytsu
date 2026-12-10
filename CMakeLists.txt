@@ -1209,9 +1209,12 @@ if(BUILD_TESTING)
 	add_test(NAME shader_recompiler_atomic_barrier COMMAND ${CMAKE_COMMAND} -E env KYTY_PS_ATOMIC_BARRIER=1 $<TARGET_FILE:shader_recompiler_compute_tests> --atomic-barrier-only)
 	add_test(NAME shader_recompiler_atomic_barrier_off COMMAND ${CMAKE_COMMAND} -E env KYTY_PS_ATOMIC_BARRIER=0 $<TARGET_FILE:shader_recompiler_compute_tests> --atomic-barrier-only)
 	set_tests_properties(shader_recompiler_movrel_array PROPERTIES ENVIRONMENT KYTY_MOVREL_ARRAY=1)
-	add_test(NAME shader_recompiler_exec_select_forward COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --exec-select-forward-only)
+	add_test(NAME shader_recompiler_exec_select_forward COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_SELECT_DEMAND=0 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-select-forward-only)
 	add_test(NAME shader_recompiler_exec_branches COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_BRANCHES=1 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-branches-only)
 	add_test(NAME shader_recompiler_exec_branches_off COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_BRANCHES=0 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-branches-only)
+	add_test(NAME shader_recompiler_exec_select_demand COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_SELECT_DEMAND=1 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-select-forward-only)
+	add_test(NAME shader_recompiler_lane_slots COMMAND ${CMAKE_COMMAND} -E env KYTY_SHADER_OPT_LANE_SLOTS=0 $<TARGET_FILE:shader_recompiler_compute_tests> --lane-slots-only)
+	add_test(NAME shader_recompiler_lane_slots_on COMMAND ${CMAKE_COMMAND} -E env KYTY_SHADER_OPT_LANE_SLOTS=1 $<TARGET_FILE:shader_recompiler_compute_tests> --lane-slots-only)
 	add_test(NAME shader_recompiler_const_read_alias COMMAND ${CMAKE_COMMAND} -E env KYTY_CONST_READ_ALIAS=1 $<TARGET_FILE:shader_recompiler_compute_tests> --const-read-alias-only)
 	add_test(NAME shader_recompiler_const_read_alias_off COMMAND ${CMAKE_COMMAND} -E env KYTY_CONST_READ_ALIAS=0 $<TARGET_FILE:shader_recompiler_compute_tests> --const-read-alias-only)
 	add_test(NAME shader_recompiler_compare_select_fold COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compare-select-fold-only)
@@ -1226,6 +1229,7 @@ if(BUILD_TESTING)
 	add_test(NAME shader_recompiler_f16_store_rtz COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-float16-store-only)
 	set_tests_properties(shader_recompiler_f16_store_rtz PROPERTIES ENVIRONMENT KYTY_F16_STORE_RTZ=1)
 	add_test(NAME shader_recompiler_hw_sincos COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --hw-table-only sincos)
+	add_test(NAME shader_recompiler_omod_negative_zero COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --fork-correctness-only omod-negative-zero)
 	add_test(NAME shader_recompiler_helper_quad
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --ds-append-helper-quad-only)
 	add_test(NAME shader_recompiler_tessellation
@@ -1347,7 +1351,7 @@ if(BUILD_TESTING)
 	# whole 256 KiB windows by design (BufferCache::ReadFaultMemory).
 	# Its residency checks set the memory thresholds themselves, so idle collection stays off.
 	set_tests_properties(buffer_cache_dirty_gc PROPERTIES ENVIRONMENT
-		"KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0")
+		"KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0;KYTY_UNMAP_RANGE_WAIT=0")
 	# KYTY_UNMAP_RANGE_WAIT: the same case with scoped unmap waits, and with their verification.
 	add_test(NAME buffer_cache_unmap_range_wait
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
@@ -1364,7 +1368,7 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
 	add_test(NAME texture_cache_htile_clear
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
-	# Raw/BC alias write order, opt-in (read once): also runs the cache flow with the switch on.
+	# Raw/BC alias write order (default on, read once): runs the cache flow with the switch set explicitly.
 	add_test(NAME texture_cache_bc_alias_order
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --bc-alias-order-only)
 	set_tests_properties(texture_cache_bc_alias_order PROPERTIES
