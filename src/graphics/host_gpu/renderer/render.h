@@ -48,6 +48,8 @@ enum class DrawOffsetSource : uint8_t {
 bool MeshIndirectGpuEnabled();
 // GPU-written records of patched-offset plain vertex draws are read on the GPU (KYTY_INDIRECT_DRAW_GPU=0: off).
 bool IndirectDrawGpuEnabled();
+// The same for tessellated draws' local shaders (KYTY_INDIRECT_DRAW_GPU_TESS=0: off).
+bool IndirectDrawGpuTessEnabled();
 
 struct DrawIndirectArgs {
 	uint64_t              address = 0;
