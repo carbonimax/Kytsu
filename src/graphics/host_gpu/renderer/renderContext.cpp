@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/cache/recorderHostCopy.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/unmapWaitPolicy.h"
 #include "graphics/presentation/videoOut.h"
@@ -183,6 +184,9 @@ bool RenderContext::WaitUnmapRange(uint64_t vaddr, uint64_t size) {
 	auto& st = g_unmap_stats;
 	// A draw the CP pipeline's back thread is still recording may bind the range.
 	CpPipeline::Drain();
+	// Stream copies the recorder makes later read guest bytes without a use tick; the command loop
+	// drains them before each command, but an unmap run inline on the GPU thread does not.
+	RecorderHostCopy::DrainPending();
 	UnmapWait::State state;
 	state.texture      = m_texture_cache.IsRegionRegistered(vaddr, size);
 	state.image_heap   = m_image_heap.HasMemory(vaddr, size);
