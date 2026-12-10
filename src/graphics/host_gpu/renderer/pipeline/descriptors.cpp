@@ -1493,6 +1493,8 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				size = std::min(size,
 				                uint64_t {graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange} -
 				                    (graphics.StorageMinAlignment() - 1));
+				// The host buffer must also stay within the device buffer limit (2 GiB on AMD).
+				size = cache.FitWindow(address, size);
 			}
 			if (unmapped) {
 				static std::atomic<uint32_t> logged {0};

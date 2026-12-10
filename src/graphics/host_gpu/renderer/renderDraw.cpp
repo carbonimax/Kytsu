@@ -749,6 +749,7 @@ struct VertexBufferRange {
 	uint64_t acquired_end;
 	Buffer*  buffer;
 	uint64_t offset;
+	bool     fitted = false; // acquired_end cut by the device buffer limit (FitWindow)
 
 	[[nodiscard]] uint64_t RequestedSize() const { return requested_end - base_address; }
 };
@@ -810,8 +811,10 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		// PPSA20298
 		// A vertex buffer the game names before the region is backed is not an error: on the
 		// hardware an unbacked range reads zero and drops writes, so binding nothing reproduces it.
-		const auto size =
+		const auto mapped =
 		    Libs::LibKernel::Memory::TryClampRangeSize(range.base_address, range.RequestedSize());
+		const auto size = cache.FitWindow(range.base_address, mapped);
+		range.fitted    = size < mapped;
 		if (size == 0) {
 			static std::atomic<uint32_t> reported = 0;
 			if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -849,12 +852,31 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 			continue;
 		}
 
+		// A slot of a range fitted to the device buffer limit may start past the cut.
 		const auto range = std::ranges::find_if(merged_ranges, [&](const VertexBufferRange& value) {
-			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end;
+			return vertex.addr >= value.base_address &&
+			       vertex.addr < (value.fitted ? value.requested_end : value.acquired_end);
 		});
 		if (range == merged_ranges.end()) {
 			EXIT("vertex buffer address is outside the acquired range: addr=0x%016" PRIx64 "\n",
 			     vertex.addr);
+		}
+		// A slot crossing the cut of a range fitted to the device buffer limit gets its own fitted
+		// window (a range cut at the mapped end still cuts its slots there).
+		if (range->fitted && size > range->acquired_end - std::min(vertex.addr, range->acquired_end)) {
+			const auto fitted = cache.FitWindow(
+			    vertex.addr, Libs::LibKernel::Memory::TryClampRangeSize(vertex.addr, size));
+			if (fitted == 0) {
+				prepared.buffers[i] = cache.GetBuffer(NULL_BUFFER_ID).Handle();
+				prepared.offsets[i] = 0;
+				prepared.sizes[i]   = 0;
+				continue;
+			}
+			const auto [own_buffer, own_offset] = cache.ObtainBuffer(vertex.addr, fitted, false);
+			prepared.buffers[i]                 = own_buffer->Handle();
+			prepared.offsets[i]                 = own_offset;
+			prepared.sizes[i]                   = fitted;
+			continue;
 		}
 
 		prepared.buffers[i] = range->buffer->Handle();
