@@ -1037,6 +1037,10 @@ static bool ResolveTextureDesc(const RenderContext& context,
 		                     std::countr_zero(samples));
 		desc.info.metadata.range         = {descriptor.MetaAddr() << 8u, metadata_size.size};
 		desc.info.metadata.dcc_alpha_msb = descriptor.DccAlphaPos();
+		// As with unmapped texels, a heap entry with an unusable DCC range stays null.
+		if (resource.heap && !desc.info.metadata.ValidColorRange()) {
+			return false;
+		}
 	}
 	desc.view_info = TextureViewInfo(resource, descriptor, view_format, surface_format, storage,
 	                                 view_levels, desc.info.resources.layers);

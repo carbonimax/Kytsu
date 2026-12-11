@@ -215,10 +215,18 @@ void GraphicContext::DestroyAllocator() {
 }
 
 void GraphicContext::ReportDeviceLost(vk::Result result, const char* site) const {
-	static std::atomic_flag reported = ATOMIC_FLAG_INIT;
-	if (result != vk::Result::eErrorDeviceLost || reported.test_and_set()) {
+	if (result != vk::Result::eErrorDeviceLost) {
 		return;
 	}
+	// Several threads can see the loss at once: the others wait here for the report, so their
+	// EXIT does not end the process while it is being written.
+	static std::mutex report_mutex;
+	static bool       reported = false;
+	std::lock_guard   lock(report_mutex);
+	if (reported) {
+		return;
+	}
+	reported = true;
 	if (!device_fault_enabled) {
 		LOGF("Device lost at %s: no fault record (VK_EXT_device_fault off or not offered)\n", site);
 		return;
@@ -242,10 +250,11 @@ void GraphicContext::LogMemoryBudget() const {
 	vmaGetHeapBudgets(allocator, budgets);
 	for (uint32_t i = 0; i < properties.memoryHeapCount; i++) {
 		LOGF("VMA heap %u: usage=%" PRIu64 ", budget=%" PRIu64 ", allocation=%" PRIu64
-		     ", blocks=%" PRIu64 "\n",
+		     ", blocks=%" PRIu64 ", device_local=%s\n",
 		     i, static_cast<uint64_t>(budgets[i].usage), static_cast<uint64_t>(budgets[i].budget),
 		     static_cast<uint64_t>(budgets[i].statistics.allocationBytes),
-		     static_cast<uint64_t>(budgets[i].statistics.blockBytes));
+		     static_cast<uint64_t>(budgets[i].statistics.blockBytes),
+		     (properties.memoryHeaps[i].flags & vk::MemoryHeapFlagBits::eDeviceLocal) ? "true" : "false");
 	}
 }
 

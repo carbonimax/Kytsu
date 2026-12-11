@@ -17,7 +17,10 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace Libs {
@@ -792,6 +795,18 @@ static int kyty_printf_internal(bool sn, char* sn_s, size_t sn_n, const char* fo
 		CopyTruncated(sn_s, sn_n, buffer, idx);
 	} else {
 		LOGF_COLOR(Log::Color::BrightMagenta, "%s", buffer.data());
+		// KYTY_GUEST_STDOUT=1: also on stderr, flushed at once, for games that exit without
+		// showing their own error while the normal log is silent. Off by default (it can flood).
+		static const bool forward_to_stderr = [] {
+			const char* value = std::getenv("KYTY_GUEST_STDOUT");
+			return value != nullptr && std::strcmp(value, "1") == 0;
+		}();
+		if (forward_to_stderr) {
+			std::string message("GUEST_STDOUT: ");
+			message.append(buffer.data(), idx);
+			std::fwrite(message.data(), 1, message.size(), stderr);
+			std::fflush(stderr);
+		}
 	}
 
 	// return written chars without terminating \0
