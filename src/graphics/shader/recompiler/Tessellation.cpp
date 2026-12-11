@@ -163,6 +163,13 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 			const auto third = read(inst.src2);
 			Address    value;
 			switch (inst.opcode) {
+				case Opcode::V_SWAP_B32:
+					// The source register receives the old destination value.
+					if (inst.src0.kind == OperandKind::Vgpr && inst.src0.reg < IR::NumVectorRegs) {
+						value = lhs;
+						registers[inst.src0.reg] = registers.at(inst.dst.reg);
+					}
+					break;
 				case Opcode::V_BFE_U32:
 					if (lhs.kind == Kind::PackedControlPoint && rhs.kind == Kind::Affine &&
 					    rhs.coefficient == 0u && third.kind == Kind::Affine &&
