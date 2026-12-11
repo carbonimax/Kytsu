@@ -215,10 +215,18 @@ void GraphicContext::DestroyAllocator() {
 }
 
 void GraphicContext::ReportDeviceLost(vk::Result result, const char* site) const {
-	static std::atomic_flag reported = ATOMIC_FLAG_INIT;
-	if (result != vk::Result::eErrorDeviceLost || reported.test_and_set()) {
+	if (result != vk::Result::eErrorDeviceLost) {
 		return;
 	}
+	// Several threads can see the loss at once: the others wait here for the report, so their
+	// EXIT does not end the process while it is being written.
+	static std::mutex report_mutex;
+	static bool       reported = false;
+	std::lock_guard   lock(report_mutex);
+	if (reported) {
+		return;
+	}
+	reported = true;
 	if (!device_fault_enabled) {
 		LOGF("Device lost at %s: no fault record (VK_EXT_device_fault off or not offered)\n", site);
 		return;
