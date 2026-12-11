@@ -1849,16 +1849,30 @@ int KYTY_SYSV_ABI KernelRtldThreadAtexitDecrement(uint64_t* /*c*/) {
 	return 0;
 }
 
+// Number of CPU cores exposed to the guest, and the matching affinity mask.
+static constexpr uint32_t GUEST_CPU_COUNT = 13;
+static constexpr uint64_t GUEST_CPU_MASK  = (1ull << GUEST_CPU_COUNT) - 1;
+
 static uint64_t KYTY_SYSV_ABI KernelGetAvailableCpumask() {
 	PRINT_NAME();
 
-	return 0x1fff;
+	return GUEST_CPU_MASK;
 }
 
 static KYTY_SYSV_ABI int KernelGetCurrentCpu() {
 	PRINT_NAME();
 
-	return 0;
+	// KYTY_REAL_CURRENT_CPU=1: report the host CPU the thread runs on, folded into the guest
+	// range so it is always a bit of KernelGetAvailableCpumask(). Off: always core 0, as before.
+	static const bool real_cpu = [] {
+		const char* value = std::getenv("KYTY_REAL_CURRENT_CPU");
+		const bool  on    = value != nullptr && std::strcmp(value, "1") == 0;
+		if (on) {
+			::printf("Kernel: sceKernelGetCurrentCpu reports the host CPU (KYTY_REAL_CURRENT_CPU=1)\n");
+		}
+		return on;
+	}();
+	return real_cpu ? static_cast<int>(Common::Thread::GetCurrentCpu() % GUEST_CPU_COUNT) : 0;
 }
 
 int KYTY_SYSV_ABI clock_gettime(int clock_id, LibKernel::KernelTimespec* time) {

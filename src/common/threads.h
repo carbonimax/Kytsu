@@ -19,6 +19,8 @@ namespace Thread {
 void SleepMicro(uint32_t micros);
 void SleepNano(uint64_t nanos);
 bool IsMainThread();
+// Host logical CPU the calling thread runs on; 0 if the platform cannot tell.
+uint32_t GetCurrentCpu();
 // Unique per thread; never reused by another thread.
 int GetThreadIdUnique();
 
