@@ -1320,6 +1320,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srgb-texture-only)
 	add_test(NAME unmapped_texture
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --unmapped-texture-only)
+	add_test(NAME ps_pos_fixed_pt
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --ps-pos-fixed-pt-only)
 	add_test(NAME resolve_inplace_new_context
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --resolve-inplace-only)
 	set_tests_properties(resolve_inplace_new_context PROPERTIES ENVIRONMENT KYTY_RESOLVE_INPLACE=1)

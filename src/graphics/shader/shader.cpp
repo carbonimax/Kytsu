@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -357,6 +358,15 @@ static void ShaderSetPixelInputLayout(uint32_t ps_input_ena, uint32_t ps_input_a
 	ps_info.ps_pos_w      = (active_inputs & 0x00000800u) != 0;
 	ps_info.ps_front_face = (active_inputs & 0x00001000u) != 0;
 	ps_info.ps_ancillary  = (active_inputs & 0x00002000u) != 0;
+	ps_info.ps_sample_coverage_input = (active_inputs & 0x00004000u) != 0;
+	ps_info.ps_pos_fixed_pt          = (active_inputs & 0x00008000u) != 0;
+	if (ps_info.ps_sample_coverage_input) {
+		static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+		if (!logged.test_and_set(std::memory_order_relaxed)) {
+			LOGF("ShaderSetPixelInputLayout(): SPI_PS_INPUT_ENA.SAMPLE_COVERAGE is reserved but "
+			     "not implemented yet; the register reads as zero\n");
+		}
+	}
 }
 
 static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserSgprInfo& user_sgpr,
@@ -626,7 +636,9 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(static_cast<uint32_t>(info.ps_pos_w));
 	key.push_back(static_cast<uint32_t>(info.ps_front_face));
 	key.push_back(static_cast<uint32_t>(info.ps_front_face_all_bits));
-	key.push_back(static_cast<uint32_t>(info.ps_ancillary));
+	key.push_back(static_cast<uint32_t>(info.ps_ancillary) |
+	              (static_cast<uint32_t>(info.ps_sample_coverage_input) << 1u) |
+	              (static_cast<uint32_t>(info.ps_pos_fixed_pt) << 2u));
 	key.push_back(static_cast<uint32_t>(info.ps_no_perspective));
 	key.push_back(static_cast<uint32_t>(info.parameter_mode));
 	key.push_back(static_cast<uint32_t>(info.ps_depth_export_enable));
@@ -729,7 +741,9 @@ void BuildStageTranslationKey(const ShaderPixelInputInfo& info, std::vector<uint
 	              (static_cast<uint32_t>(info.ps_pos_z) << 2u) |
 	              (static_cast<uint32_t>(info.ps_pos_w) << 3u) |
 	              (static_cast<uint32_t>(info.ps_front_face) << 4u) |
-	              (static_cast<uint32_t>(info.ps_ancillary) << 5u));
+	              (static_cast<uint32_t>(info.ps_ancillary) << 5u) |
+	              (static_cast<uint32_t>(info.ps_sample_coverage_input) << 6u) |
+	              (static_cast<uint32_t>(info.ps_pos_fixed_pt) << 7u));
 }
 
 void BuildStageTranslationKey(const ShaderComputeInputInfo& info, std::vector<uint32_t>& key) {
@@ -1077,6 +1091,8 @@ void ShaderDbgDumpInputInfo(const ShaderPixelInputInfo& info) {
 	     "\t ps_front_face        = %s\n"
 	     "\t ps_front_face_all_bits = %s\n"
 	     "\t ps_ancillary         = %s\n"
+	     "\t ps_sample_coverage_input = %s\n"
+	     "\t ps_pos_fixed_pt      = %s\n"
 	     "\t ps_sample_shading    = %s\n"
 	     "\t ps_no_perspective    = %s\n"
 	     "\t ps_pixel_kill_enable = %s\n"
@@ -1089,6 +1105,7 @@ void ShaderDbgDumpInputInfo(const ShaderPixelInputInfo& info) {
 	     info.ps_pos_y ? "true" : "false", info.ps_pos_z ? "true" : "false",
 	     info.ps_pos_w ? "true" : "false", info.ps_front_face ? "true" : "false",
 	     info.ps_front_face_all_bits ? "true" : "false", info.ps_ancillary ? "true" : "false",
+	     info.ps_sample_coverage_input ? "true" : "false", info.ps_pos_fixed_pt ? "true" : "false",
 	     info.ps_sample_shading ? "true" : "false", info.ps_no_perspective ? "true" : "false",
 	     info.ps_pixel_kill_enable ? "true" : "false", info.ps_early_z ? "true" : "false",
 	     info.ps_early_late_z ? "true" : "false", info.lds_size_dwords);

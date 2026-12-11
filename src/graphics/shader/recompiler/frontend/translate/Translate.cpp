@@ -1609,8 +1609,29 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                      builtin(IR::StageInputKind::FrontFacing));
 			}
 			if (ps->ps_ancillary) {
-				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(reg),
+				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(reg++),
 				                      builtin(IR::StageInputKind::PackedAncillary));
+			}
+			if (ps->ps_sample_coverage_input) {
+				// No coverage builtin is modelled as a pixel input yet: the register is only
+				// reserved so POS_FIXED_PT keeps its hardware slot, and it reads as zero.
+				reg++;
+			}
+			if (ps->ps_pos_fixed_pt) {
+				// POS_FIXED_PT packs the integer pixel position, x in the low half and y in the
+				// high half. FragCoord sits on the pixel centre, so truncation gives the pixel.
+				const auto pixel_x = entry_ir.Emit(
+				    IR::ValueOpcode::ConvertU32F32,
+				    {entry_ir.BitCastF32(builtin(IR::StageInputKind::FragCoord, 0))});
+				const auto pixel_y = entry_ir.Emit(
+				    IR::ValueOpcode::ConvertU32F32,
+				    {entry_ir.BitCastF32(builtin(IR::StageInputKind::FragCoord, 1))});
+				const auto masked_x =
+				    entry_ir.BitwiseAnd(IR::U32(pixel_x), IR::U32(IR::Value(0xffffu)));
+				const auto shifted_y =
+				    entry_ir.ShiftLeftLogical(IR::U32(pixel_y), IR::U32(IR::Value(16u)));
+				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(reg++),
+				                      entry_ir.BitwiseOr(masked_x, shifted_y));
 			}
 		} else if (options.stage == ShaderType::Vertex) {
 			// Vulkan owns primitive assembly; each vertex subgroup is one NGG wave.
