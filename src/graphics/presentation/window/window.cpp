@@ -138,8 +138,20 @@ namespace {
 std::unique_ptr<WindowContext> g_window;
 Common::Mutex                  g_luminance_mutex;
 DisplayLuminance               g_luminance;
+std::atomic<int64_t>           g_display_refresh_ns {0};
 
 } // namespace
+
+// Main thread (SDL display queries). SDL reads the exact rational rate (Windows: DXGI mode).
+static void RefreshDisplayRefresh(SDL_Window* window) {
+	const auto* mode   = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window));
+	int64_t     period = 0;
+	if (mode != nullptr && mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0) {
+		period = INT64_C(1000000000) * mode->refresh_rate_denominator / mode->refresh_rate_numerator;
+		LOGF("Display refresh: %d/%d Hz\n", mode->refresh_rate_numerator, mode->refresh_rate_denominator);
+	}
+	g_display_refresh_ns.store(period, std::memory_order_relaxed);
+}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 // A factory caches output descriptions, so each query creates a new one.
@@ -448,7 +460,7 @@ void WindowContext::ProcessWindowEvent(const SDL_WindowEvent& event) {
 		case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
 			LOGF("Window %" PRIu32 " closed\n", window_event.windowID);
 			break;
-		case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+		case SDL_EVENT_WINDOW_DISPLAY_CHANGED: RefreshDisplayRefresh(window); [[fallthrough]];
 		case SDL_EVENT_WINDOW_HDR_STATE_CHANGED: RefreshDisplayLuminance(window); break;
 		default:
 			LOGF("Window %" PRIu32 " got unknown event %" PRIu32 "\n", window_event.windowID,
@@ -474,6 +486,7 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 
 			break;
 		}
+		case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED: RefreshDisplayRefresh(window); break;
 		default:
 			LOGF("Display %" PRIu32 " got unknown event 0x%" PRIx32 "\n", display.displayID,
 			     static_cast<uint32_t>(display.type));
@@ -837,6 +850,7 @@ static void WindowCreate(WindowContext& context) {
 	}
 
 	RefreshDisplayLuminance(context.window);
+	RefreshDisplayRefresh(context.window);
 	SDL_SetWindowPosition(context.window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
 	HostInputInit(context.window);
 	InitializeSystemOverlayInput(context.window);
@@ -887,6 +901,10 @@ void WindowShutdown() {
 DisplayLuminance WindowGetDisplayLuminance() {
 	Common::LockGuard lock(g_luminance_mutex);
 	return g_luminance;
+}
+
+int64_t WindowGetDisplayRefreshNs() {
+	return g_display_refresh_ns.load(std::memory_order_relaxed);
 }
 
 static int WindowIconRead(void* user, char* data, int size) {
