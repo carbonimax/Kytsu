@@ -1312,8 +1312,18 @@ int KYTY_SYSV_ABI KernelStat(const char* path, FileStat* sb) {
 		return OK;
 	}
 
-	const auto real_file_name = g_mount_points->ResolvePath(path);
+	bool       read_only      = false;
+	const auto real_file_name = g_mount_points->ResolvePath(path, &read_only);
 	const int  result         = StatHostPath(real_file_name, sb);
+	// Show a chmod to read-only on writable mounts; other files keep 0777.
+	if (result == OK && !read_only) {
+		std::error_code ec;
+		const auto      host = std::filesystem::status(real_file_name, ec);
+		if (!ec && (host.permissions() & std::filesystem::perms::owner_write) ==
+		               std::filesystem::perms::none) {
+			sb->st_mode &= ~0222u;
+		}
+	}
 	if (result == OK && Config::UnrealScreenPercentage() != 0) {
 		if (const auto served = UnrealCommandLine(path, real_file_name)) {
 			SetStatSize(sb, served->size(), false);
@@ -1882,6 +1892,84 @@ int KYTY_SYSV_ABI KernelCheckReachability(const char* path) {
 	auto real_name = g_mount_points->ResolvePath(mounted_path);
 
 	return Common::File::GetInfo(real_name) ? OK : KERNEL_ERROR_ENOENT;
+}
+
+// On Windows only the write bits matter: they set or clear the read-only attribute.
+static int SetHostPermissions(const std::filesystem::path& real_name, uint32_t mode) {
+	static std::atomic_bool s_reported {false};
+	if (!s_reported.exchange(true)) {
+		::printf("FileSystem: chmod %s 0%o (first call)\n", Common::PathToString(real_name).c_str(),
+		         mode & 07777u);
+	}
+	std::error_code ec;
+	std::filesystem::permissions(real_name, static_cast<std::filesystem::perms>(mode & 07777u), ec);
+	if (!ec) {
+		return OK;
+	}
+	LOGF("\t chmod failed: %s (ec = %d)\n", ec.message().c_str(), ec.value());
+	if (ec == std::errc::permission_denied || ec == std::errc::operation_not_permitted) {
+		return KERNEL_ERROR_EPERM;
+	}
+	if (ec == std::errc::no_such_file_or_directory) {
+		return KERNEL_ERROR_ENOENT;
+	}
+	if (ec == std::errc::read_only_file_system) {
+		return KERNEL_ERROR_EROFS;
+	}
+	return KERNEL_ERROR_EIO;
+}
+
+int KYTY_SYSV_ABI KernelChmod(const char* path, uint32_t mode) {
+	PRINT_NAME();
+
+	if (path == nullptr) {
+		return KERNEL_ERROR_EFAULT;
+	}
+	if (std::strlen(path) > 255) {
+		return KERNEL_ERROR_ENAMETOOLONG;
+	}
+
+	LOGF("\t KernelChmod: path = %s, mode = 0%o\n", path, mode & 07777u);
+
+	bool       read_only = false;
+	const auto real_name = g_mount_points->ResolvePath(path, &read_only);
+	if (real_name.empty() || !Common::File::GetInfo(real_name)) {
+		return KERNEL_ERROR_ENOENT;
+	}
+	if (read_only) {
+		return KERNEL_ERROR_EROFS;
+	}
+	return SetHostPermissions(real_name, mode);
+}
+
+int KYTY_SYSV_ABI KernelFchmod(int fd, uint32_t mode) {
+	PRINT_NAME();
+
+	if (fd < DESCRIPTOR_MIN) {
+		return KERNEL_ERROR_EBADF;
+	}
+	if (::Libs::Network::Net::IsSocket(fd)) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	auto* file = g_files->GetFile(fd);
+	if (file == nullptr || !file->opened) {
+		return KERNEL_ERROR_EBADF;
+	}
+	if (file->special != SpecialFile::None) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	LOGF("\t KernelFchmod: fd = %d, file = %s, mode = 0%o\n", fd,
+	     Common::PathToString(file->real_name).c_str(), mode & 07777u);
+
+	bool read_only = false;
+	g_mount_points->ResolvePath(file->name, &read_only);
+	if (read_only) {
+		return KERNEL_ERROR_EROFS;
+	}
+	// shortcut: goes by the path opened, so a file renamed while open is not followed; use the
+	// open handle if a title needs that.
+	return SetHostPermissions(file->real_name, mode);
 }
 
 } // namespace Libs::LibKernel::FileSystem

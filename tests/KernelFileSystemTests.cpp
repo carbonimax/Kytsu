@@ -439,6 +439,84 @@ void TestPosixRename(const std::filesystem::path &root) {
         "POSIX rename of a missing file reports ENOENT");
 }
 
+void TestChmod(const std::filesystem::path &temp_dir) {
+  namespace Kernel = Libs::LibKernel;
+  Loader::SymbolDatabase symbols;
+  Libs::InitLibKernel_1(&symbols);
+  const auto find = [&](const char *nid, const char *text) {
+    const auto *symbol = symbols.FindByNid(nid, Loader::SymbolType::Func);
+    Check(symbol != nullptr, text);
+    return symbol->vaddr;
+  };
+  using PathFn = int(KYTY_SYSV_ABI *)(const char *, uint32_t);
+  using FdFn = int(KYTY_SYSV_ABI *)(int, uint32_t);
+  const auto kernel_chmod = reinterpret_cast<PathFn>(find("fgIsQ10xYVA", "resolve sceKernelChmod"));
+  const auto posix_chmod = reinterpret_cast<PathFn>(find("z0dtnPxYgtg", "resolve posix chmod"));
+  const auto kernel_fchmod = reinterpret_cast<FdFn>(find("UtszJWHrDcA", "resolve sceKernelFchmod"));
+  const auto posix_fchmod = reinterpret_cast<FdFn>(find("n01yNbQO5W4", "resolve posix fchmod"));
+
+  const auto root = temp_dir / "chmod";
+  std::filesystem::create_directories(root / "sub_dir");
+  FileSystem::Mount(root, "/chmod_test");
+  FileSystem::Mount(root, "/chmod_ro", true);
+
+  Check(kernel_chmod(nullptr, 0777) == Kernel::KERNEL_ERROR_EFAULT, "chmod null path");
+  const std::string long_path(256, 'a');
+  Check(kernel_chmod(long_path.c_str(), 0777) == Kernel::KERNEL_ERROR_ENAMETOOLONG,
+        "chmod long path");
+  Check(kernel_chmod("/unmounted_point/file.txt", 0777) == Kernel::KERNEL_ERROR_ENOENT,
+        "chmod unmounted path");
+  Check(kernel_chmod("/chmod_test/missing.txt", 0777) == Kernel::KERNEL_ERROR_ENOENT,
+        "chmod missing file");
+
+  {
+    Common::File f;
+    Check(f.Create(root / "sample.txt"), "create chmod fixture");
+    const char text[] = "hello chmod";
+    f.Write(text, sizeof(text));
+  }
+  Check(kernel_chmod("/chmod_ro/sample.txt", 0444) == Kernel::KERNEL_ERROR_EROFS,
+        "chmod on a read-only mount");
+  Check(kernel_chmod("/chmod_test/sample.txt", 0644) == OK, "chmod file");
+  Check(posix_chmod(nullptr, 0777) == -1 &&
+            *Libs::Posix::GetErrorAddr() == Libs::Posix::POSIX_EFAULT,
+        "posix chmod null path");
+  Check(posix_chmod("/chmod_test/sample.txt", 0644) == 0, "posix chmod file");
+
+  FileSystem::FileStat sb {};
+  Check(FileSystem::KernelStat("/chmod_test/sample.txt", &sb) == OK && (sb.st_mode & 0777) == 0777,
+        "a writable file still reports 0777");
+  Check(kernel_chmod("/chmod_test/sample.txt", 0444) == OK &&
+            FileSystem::KernelStat("/chmod_test/sample.txt", &sb) == OK &&
+            (sb.st_mode & 0222) == 0 && (sb.st_mode & 0444) == 0444,
+        "stat shows a chmod to read-only");
+  Check(FileSystem::KernelStat("/chmod_ro/sample.txt", &sb) == OK && (sb.st_mode & 0777) == 0777,
+        "read-only mounts keep reporting 0777");
+  Check(kernel_chmod("/chmod_test/sample.txt", 0644) == OK &&
+            FileSystem::KernelStat("/chmod_test/sample.txt", &sb) == OK &&
+            (sb.st_mode & 0222) != 0,
+        "chmod back to writable");
+
+  Check(kernel_fchmod(-1, 0644) == Kernel::KERNEL_ERROR_EBADF, "fchmod invalid fd");
+  Check(posix_fchmod(-1, 0644) == -1 && *Libs::Posix::GetErrorAddr() == Libs::Posix::POSIX_EBADF,
+        "posix fchmod invalid fd");
+  const int fd = FileSystem::KernelOpen("/chmod_test/sample.txt", 0x0002, 0644);
+  Check(fd >= 0, "open chmod fixture");
+  Check(kernel_fchmod(fd, 0444) == OK && FileSystem::KernelStat("/chmod_test/sample.txt", &sb) == OK &&
+            (sb.st_mode & 0222) == 0,
+        "fchmod open file");
+  Check(posix_fchmod(fd, 0644) == 0, "posix fchmod open file");
+  Check(FileSystem::KernelClose(fd) == OK, "close chmod fixture");
+
+  const int dir_fd = FileSystem::KernelOpen("/chmod_test/sub_dir", 0x00020000, 0755);
+  Check(dir_fd >= 0, "open directory descriptor");
+  Check(kernel_fchmod(dir_fd, 0755) == OK, "fchmod directory descriptor");
+  Check(FileSystem::KernelClose(dir_fd) == OK, "close directory descriptor");
+
+  FileSystem::Umount("/chmod_ro");
+  FileSystem::Umount("/chmod_test");
+}
+
 void TestRandomDevices() {
   namespace Net = Libs::Network::Net;
   for (const auto* path : {"/dev/urandom", "/dev/random"}) {
@@ -3644,6 +3722,7 @@ int main(int argc, char** argv) {
   TestSaveOpenVisibility();
   TestStatTimes();
   TestUtimes();
+  TestChmod(temporary.Path());
   TestFsync();
   TestSaveTruncate();
   TestSaveWritev();

@@ -2053,6 +2053,18 @@ int KYTY_SYSV_ABI mkdir(const char* path, uint16_t mode) {
 	return POSIX_CALL(LibKernel::FileSystem::KernelMkdir(path, mode));
 }
 
+int KYTY_SYSV_ABI chmod(const char* path, uint32_t mode) {
+	PRINT_NAME();
+
+	return POSIX_CALL(LibKernel::FileSystem::KernelChmod(path, mode));
+}
+
+int KYTY_SYSV_ABI fchmod(int fd, uint32_t mode) {
+	PRINT_NAME();
+
+	return POSIX_CALL(LibKernel::FileSystem::KernelFchmod(fd, mode));
+}
+
 int KYTY_SYSV_ABI rmdir(const char* path) {
 	PRINT_NAME();
 
@@ -3131,12 +3143,6 @@ int32_t KYTY_SYSV_ABI FiberGetThreadFramePointerAddress(uint64_t* addr_frame_poi
 
 } // namespace Fiber
 
-int chmod(const char* path, int mode) {
-	PRINT_NAME();
-
-	return OK;
-}
-
 int KYTY_SYSV_ABI KernelAioInitializeImpl(void* param, int32_t size) {
 	PRINT_NAME();
 
@@ -3452,6 +3458,8 @@ LIB_DEFINE(InitLibKernel_1_FS) {
 	LIB_FUNC("1-LFLmRFxxM", FileSystem::KernelMkdir);
 	LIB_FUNC("naInUjYt3so", FileSystem::KernelRmdir);
 	LIB_FUNC("uWyW3v98sU4", FileSystem::KernelCheckReachability);
+	LIB_FUNC("fgIsQ10xYVA", FileSystem::KernelChmod);
+	LIB_FUNC("UtszJWHrDcA", FileSystem::KernelFchmod);
 }
 
 LIB_DEFINE(InitLibKernel_1_Mem) {
@@ -3668,7 +3676,8 @@ LIB_DEFINE(InitLibKernel_1_Pthread) {
 	LIB_FUNC_POSIX_KERNEL("9eMlfusH4sU", Posix::flock);
 	LIB_FUNC_POSIX_KERNEL("mqQMh1zPPT8", Posix::fstat);
 
-	LIB_FUNC_POSIX_KERNEL("z0dtnPxYgtg", chmod);
+	LIB_FUNC_POSIX_KERNEL("z0dtnPxYgtg", Posix::chmod);
+	LIB_FUNC_POSIX_KERNEL("n01yNbQO5W4", Posix::fchmod);
 	LIB_FUNC_POSIX_KERNEL("VAzswvTOCzI", FileSystem::KernelUnlink);
 	LIB_FUNC("JGMio+21L4c", Posix::mkdir);
 	LIB_FUNC_POSIX_KERNEL("c7ZnT7V1B98", Posix::rmdir);

@@ -93,6 +93,8 @@ int KYTY_SYSV_ABI     KernelGetdents(int fd, char* buf, int nbytes);
 int KYTY_SYSV_ABI     KernelMkdir(const char* path, uint16_t mode);
 int KYTY_SYSV_ABI     KernelRmdir(const char* path);
 int KYTY_SYSV_ABI     KernelCheckReachability(const char* path);
+int KYTY_SYSV_ABI     KernelChmod(const char* path, uint32_t mode);
+int KYTY_SYSV_ABI     KernelFchmod(int fd, uint32_t mode);
 
 } // namespace Libs::LibKernel::FileSystem
 
