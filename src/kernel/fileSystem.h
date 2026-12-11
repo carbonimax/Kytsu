@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace Libs::LibKernel::FileSystem {
 
@@ -68,6 +69,14 @@ bool IsUnrealCommandLinePath(const std::string& guest_path);
 // That command line with r.ScreenPercentage=<percentage> appended, its trailing line ends and NULs
 // removed. With --unreal-screen-percentage, the game reads this text instead of the file's.
 std::string AppendUnrealScreenPercentage(std::string command_line, uint32_t percentage);
+
+// Guest names may contain characters that Windows rejects in filenames (for example ':') or
+// strips (a trailing '.' or ' ' in a path component). Those are stored on the host as %XX, and a
+// literal '%' is stored as %25 only where it would otherwise read as such an escape. The mapping
+// is one-to-one, and names without these cases keep their existing host path.
+std::string EncodeHostFilename(std::string_view guest_name);
+// Reverses EncodeHostFilename.
+std::string DecodeHostFilename(std::string_view host_name);
 
 int KYTY_SYSV_ABI     KernelOpen(const char* path, int flags, uint16_t mode);
 int KYTY_SYSV_ABI     KernelClose(int d);
