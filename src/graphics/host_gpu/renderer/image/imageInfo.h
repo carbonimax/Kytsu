@@ -166,6 +166,9 @@ struct ImageInfo {
 		       GetColorTransform() == other.GetColorTransform();
 	}
 	[[nodiscard]] ImageSubresource SubresourceOf(const ImageInfo& container) const noexcept;
+	// Layers [first, first + count) as an image of their own, or nothing when the guest slices
+	// are not uniform (volume, uneven level sizes, or a slice stride other than size / layers).
+	[[nodiscard]] std::optional<ImageInfo> Layers(uint32_t first, uint32_t count) const;
 };
 
 struct ImageViewInfo {

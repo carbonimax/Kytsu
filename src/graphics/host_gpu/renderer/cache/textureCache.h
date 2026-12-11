@@ -344,12 +344,13 @@ private:
 	// Plain read its runs not GPU-modified and the same code bytes, touched as the read would).
 	[[nodiscard]] bool          KeepColorClear(const KeptFind& find);
 	[[nodiscard]] bool          KeptClearHolds(const ColorClearResult& kept);
-	void                        InitializeImage(ImageId id);
+	void                        InitializeImage(ImageId id, uint32_t first_layer = 0);
 	// `dcc_as_plain` (GPU capture): a compressed video-out image is written as if every DCC block
 	// were uncompressed, the layout the cache itself uploads for DCC targets.
 	[[nodiscard]] bool          CanDownload(const Image& image, bool dcc_as_plain = false) const;
 	[[nodiscard]] bool          CanDownloadStencil(const Image& plane) const;
-	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
+	void UploadImage(Image& image, const ImageInfo& range, uint32_t first_layer, Buffer& source,
+	                 uint64_t source_offset);
 	void DownloadImage(Image& image, Buffer& destination, uint64_t destination_offset,
 	                   uint64_t destination_size, uint32_t levels);
 	void DownloadDepth(Image& image, Buffer& destination, uint64_t destination_offset);
