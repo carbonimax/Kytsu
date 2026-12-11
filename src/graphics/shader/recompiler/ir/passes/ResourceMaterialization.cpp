@@ -2161,17 +2161,18 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	}
 	SrtReadCapture capture {runtime, reads};
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
+	snapshot.workgroup_counts = false;
+	for (uint32_t source = 0; source < program.descriptor_sources.size() && !snapshot.workgroup_counts;
+	     ++source) {
+		snapshot.workgroup_counts = WalkedActive(program, source) &&
+		                            uses_workgroup_count(program.descriptor_sources[source]);
+	}
 	std::array<uint32_t, 3> workgroup_counts {};
-	if (runtime.indirect_args_address != 0u) {
-		for (uint32_t source = 0; source < program.descriptor_sources.size(); ++source) {
-			if (!WalkedActive(program, source) ||
-			    !uses_workgroup_count(program.descriptor_sources[source])) continue;
-			if ((runtime.indirect_args_address & 3u) != 0u ||
-			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
-			               observed, workgroup_counts)) return false;
-			observed.workgroup_counts = workgroup_counts;
-			break;
-		}
+	if (runtime.indirect_args_address != 0u && snapshot.workgroup_counts) {
+		if ((runtime.indirect_args_address & 3u) != 0u ||
+		    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
+		               observed, workgroup_counts)) return false;
+		observed.workgroup_counts = workgroup_counts;
 	}
 	snapshot.uniform_fill = {};
 	const auto& fill = program.uniform_fill;
