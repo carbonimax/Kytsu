@@ -189,14 +189,49 @@ void EmitMeshEntryPoint(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
 	EmitLabel(state, state.builder.AllocateId());
+	// Workgroup memory starts undefined and only invocation 0 stores the guest's allocation
+	// request (EmitMeshAllocate): it clears the pair first, so a group without a request emits
+	// nothing instead of whatever the memory held.
+	{
+		state.lane_half  = 0;
+		const auto first = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpIEqual, TypeBool(state), first,
+		                          EmitLocalInvocationIndex(state), ConstantU32(state, 0));
+		EmitIfCondition(state, first, [&] {
+			for (uint32_t field = 0; field < 2; field++) {
+				state.builder.AddFunction(
+				    spv::OpStore,
+				    MeshElement(state, state.mesh_allocation, spv::StorageClassWorkgroup,
+				                TypeU32(state), ConstantU32(state, field)),
+				    ConstantU32(state, 0));
+			}
+		});
+	}
 	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
 	                          state.mesh_guest_func);
 	// All guest waves finish before the uniform Vulkan allocation and output stores.
 	EmitBarrier(state);
-	const auto vertices   = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
-	                                 TypeU32(state), ConstantU32(state, 0));
-	const auto primitives = MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
-	                                 TypeU32(state), ConstantU32(state, 1));
+	// The request's 10/11-bit fields can exceed the declared maxima; counts above them are
+	// undefined for the host (some drivers lose the device), so hold them to the maxima, and draw
+	// no primitives without vertices.
+	const auto& limits   = state.input_info.vertex->mesh;
+	const auto  vertices = EmitUMin32(state,
+	                                  MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup,
+	                                           TypeU32(state), ConstantU32(state, 0)),
+	                                  ConstantU32(state, limits.max_vertices));
+	const auto  requested_primitives =
+	    EmitUMin32(state,
+	               MeshLoad(state, state.mesh_allocation, spv::StorageClassWorkgroup, TypeU32(state),
+	                        ConstantU32(state, 1)),
+	               ConstantU32(state, limits.max_primitives));
+	const auto no_vertices = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), no_vertices, vertices,
+	                          ConstantU32(state, 0));
+	const auto primitives = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpSelect, TypeU32(state), primitives, no_vertices,
+	                          ConstantU32(state, 0), requested_primitives);
+	// The last vertex a primitive may name; only read where primitives != 0, so it cannot wrap.
+	const auto last_vertex = EmitBinaryU32(state, spv::OpISub, vertices, ConstantU32(state, 1));
 	state.builder.AddFunction(spv::OpSetMeshOutputsEXT, vertices,
 	                          primitives); // OpSetMeshOutputsEXT
 	for (uint32_t half = 0; half < state.lane_count; half++) {
@@ -236,10 +271,12 @@ void EmitMeshEntryPoint(EmitterState& state) {
 			const auto type = MeshPrimitiveType(state);
 			uint32_t   vertex[3] {};
 			for (uint32_t component = 0; component < size; component++) {
-				vertex[component] = state.builder.AllocateId();
+				const auto raw = state.builder.AllocateId();
 				state.builder.AddFunction(
-				    spv::OpBitFieldUExtract, TypeU32(state), vertex[component], packed,
+				    spv::OpBitFieldUExtract, TypeU32(state), raw, packed,
 				    ConstantU32(state, component * 10u), ConstantU32(state, 9));
+				// The 9-bit field can name up to 511: keep it on an emitted vertex.
+				vertex[component] = EmitUMin32(state, raw, last_vertex);
 			}
 			auto primitive = vertex[0];
 			if (size > 1u) {

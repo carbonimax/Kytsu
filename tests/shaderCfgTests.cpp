@@ -12540,6 +12540,9 @@ void TestMeshExportStorage() {
           "mesh draw prefix was lost or spilled shader data wrapped into push constants");
     Check(SpirvSourceHasInstructionUsing(source, "OpBitFieldUExtract", "%uint_10 %uint_9"),
           "NGG primitive vertex indices must be 9 bits; bit 9 of each field is the edge flag");
+    Check(SpirvSourceHasInstructionUsing(source, "UMin", "%uint_192") &&
+              SpirvSourceHasInstructionUsing(source, "UMin", "%uint_176"),
+          "mesh output counts must be held to the declared maxima");
     const auto &binary = result.spirv;
     for (const auto builtin : {3u, 4u}) {
       auto expected = builtin == 3u ? std::vector<uint32_t>{0, 3}
