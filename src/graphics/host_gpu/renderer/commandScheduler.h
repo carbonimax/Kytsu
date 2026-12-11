@@ -159,6 +159,7 @@ private:
 	// Guest ranges of m_priority_operations (same order) and of the running one.
 	std::deque<std::pair<uint64_t, uint64_t>> m_priority_ranges;
 	std::pair<uint64_t, uint64_t>             m_priority_active_range {0, 0};
+	size_t m_priority_ranged = 0; // queued ranges that are not empty (flips and interrupts are)
 	OperationState               m_operation_state      = OperationState::Open;
 	const bool                   m_release_waits_for_fence;
 	bool                         m_record_main = false;

@@ -54,15 +54,23 @@
 
 #if defined(__linux__)
 #include <asm/prctl.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <ucontext.h>
 #include <unistd.h>
 #endif
 
 #if defined(__APPLE__)
+#include <climits>
+#include <csignal>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -461,6 +469,63 @@ void TestProsperoArgumentAndInfoSizeContracts() {
 	            "KernelVirtualQuery(unknown flags)");
 
 	std::printf("[host]    %-48s ok\n", test);
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+uintptr_t g_guest_hole_start   = 0;
+uintptr_t g_guest_hole_end     = 0;
+void*     g_guest_hole_blocker = nullptr;
+
+void ReserveGuestHoleBlocker(uintptr_t start, size_t size) {
+	SYSTEM_INFO info {};
+	GetSystemInfo(&info);
+	const size_t granularity = info.dwAllocationGranularity;
+	const auto   padding     = 0x1000000 + granularity;
+	if (size < padding * 2 + granularity) {
+		Libs::LibKernel::Memory::TestBeforeNextGuestReserve(ReserveGuestHoleBlocker);
+		return;
+	}
+	g_guest_hole_start   = start;
+	g_guest_hole_end     = start + size;
+	g_guest_hole_blocker = VirtualAlloc(reinterpret_cast<void*>(start + padding), granularity,
+	                                    MEM_RESERVE, PAGE_NOACCESS);
+}
+#endif
+
+void TestGuestReservationRace() {
+	const char* test = "GuestReservationRace";
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	using namespace Libs::LibKernel::Memory;
+	Shutdown();
+	TestBeforeNextGuestReserve(ReserveGuestHoleBlocker);
+	Initialize();
+	TestBeforeNextGuestReserve(nullptr);
+	Check(test, g_guest_hole_blocker != nullptr, "failed to inject guest reservation blocker");
+
+	SYSTEM_INFO system_info {};
+	GetSystemInfo(&system_info);
+	const auto               granularity = system_info.dwAllocationGranularity;
+	const auto               blocker     = reinterpret_cast<uintptr_t>(g_guest_hole_blocker);
+	MEMORY_BASIC_INFORMATION info {};
+	const bool intact = VirtualQuery(g_guest_hole_blocker, &info, sizeof(info)) != 0 &&
+	                    info.AllocationBase == g_guest_hole_blocker && info.State == MEM_RESERVE &&
+	                    info.RegionSize == granularity;
+	const bool excluded = !TestGuestAddressRangeIsOwned(blocker, granularity);
+	const bool before =
+	    TestGuestAddressRangeIsOwned(g_guest_hole_start, blocker - g_guest_hole_start);
+	const bool after     = TestGuestAddressRangeIsOwned(blocker + granularity,
+	                                                    g_guest_hole_end - blocker - granularity);
+	const bool released  = VirtualFree(g_guest_hole_blocker, 0, MEM_RELEASE) != 0;
+	g_guest_hole_blocker = nullptr;
+	Shutdown();
+	Initialize();
+	Check(test, intact && excluded, "guest reservation took ownership of the blocker");
+	Check(test, before && after, "guest reservation skipped a free fragment around the blocker");
+	Check(test, released, "failed to release guest reservation blocker");
+	std::printf("[host]    %-48s ok\n", test);
+#else
+	std::printf("[host]    %-48s skipped\n", test);
+#endif
 }
 
 void TestGuestAddressSpaceOwnsReservationsBeforeBacking() {
@@ -7260,9 +7325,126 @@ void TestRaisedSignalsReachWaitingThread() {
 
 int RunTrinityTests();
 
+[[noreturn]] void ReportFaultTo(const char* log_path) {
+	static Common::Subsystems subsystems;
+	subsystems.Initialize<Config::Lifecycle>();
+	Config::ConfigOptions options;
+	options.printf_direction   = Config::LogDirection::File;
+	options.printf_output_file = std::filesystem::path(log_path);
+	Config::Load(options);
+	subsystems.Initialize<Log::Lifecycle>();
+	static std::array<uint8_t, 96>       code {};
+	static std::array<uint64_t, 32>      stack {};
+	Common::HostException::ExceptionInfo info {};
+	code[48]               = 0xc3;
+	stack[0]               = 0x1122334455667788ull;
+	info.type              = Common::HostException::ExceptionType::AccessViolation;
+	info.exception_address = reinterpret_cast<uint64_t>(code.data()) + 48;
+	info.rsp               = reinterpret_cast<uint64_t>(stack.data());
+	info.rax               = 0x0123456789abcdefull;
+	Loader::ReportUnhandledHostException(info);
+}
+
+constexpr std::chrono::milliseconds FaultReportChildTimeout {30000};
+
+int RunFaultReportChild(const char* test, const std::filesystem::path& log_path) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	char self[MAX_PATH] {};
+	Check(test, GetModuleFileNameA(nullptr, self, MAX_PATH) != 0, "GetModuleFileName failed");
+	std::string command =
+	    std::string("\"") + self + "\" --fault-report \"" + log_path.string() + "\"";
+	STARTUPINFOA        startup {sizeof(startup)};
+	PROCESS_INFORMATION process {};
+	Check(test,
+	      CreateProcessA(nullptr, command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+	                     nullptr, nullptr, &startup, &process) != 0,
+	      "CreateProcess failed");
+	const auto timeout = static_cast<DWORD>(FaultReportChildTimeout.count());
+	const bool exited  = WaitForSingleObject(process.hProcess, timeout) == WAIT_OBJECT_0;
+	if (!exited) {
+		TerminateProcess(process.hProcess, 1);
+		WaitForSingleObject(process.hProcess, INFINITE);
+	}
+	DWORD exit_code = 0;
+	GetExitCodeProcess(process.hProcess, &exit_code);
+	CloseHandle(process.hThread);
+	CloseHandle(process.hProcess);
+	Check(test, exited, "the fault report child timed out");
+	return static_cast<int>(exit_code);
+#else
+#if defined(__APPLE__)
+	std::vector<char> self(PATH_MAX);
+	uint32_t          self_size = static_cast<uint32_t>(self.size());
+	if (_NSGetExecutablePath(self.data(), &self_size) != 0) {
+		self.resize(self_size);
+		Check(test, _NSGetExecutablePath(self.data(), &self_size) == 0,
+		      "_NSGetExecutablePath failed");
+	}
+	const char* self_path = self.data();
+#else
+	const char* self_path = "/proc/self/exe";
+#endif
+	const pid_t pid = ::fork();
+	Check(test, pid >= 0, "fork failed");
+	if (pid == 0) {
+		const int null_fd = ::open("/dev/null", O_WRONLY);
+		::dup2(null_fd, STDOUT_FILENO);
+		::dup2(null_fd, STDERR_FILENO);
+		::execl(self_path, self_path, "--fault-report", log_path.c_str(), nullptr);
+		std::_Exit(0x7e);
+	}
+	const auto deadline = std::chrono::steady_clock::now() + FaultReportChildTimeout;
+	int        status   = 0;
+	pid_t      waited   = 0;
+	while ((waited = ::waitpid(pid, &status, WNOHANG)) == 0 &&
+	       std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	if (waited == 0) {
+		::kill(pid, SIGKILL);
+		::waitpid(pid, &status, 0);
+	}
+	Check(test, waited == pid, "the fault report child timed out");
+	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+#endif
+}
+
+void TestFaultReportReachesTheLogFile() {
+	const char* test      = "FaultReportReachesTheLogFile";
+	const auto  stamp     = std::chrono::steady_clock::now().time_since_epoch().count();
+	const auto  log_path  = std::filesystem::temp_directory_path() /
+	                       ("kyty_fault_report_" + std::to_string(stamp) + ".txt");
+	const int   exit_code = RunFaultReportChild(test, log_path);
+	std::string text;
+	{
+		Common::File log(log_path, Common::File::Mode::Read);
+		if (!log.IsInvalid()) {
+			const auto data = log.ReadWholeBuffer();
+			text.assign(reinterpret_cast<const char*>(data.data()), data.size());
+		}
+	}
+	std::error_code ec;
+	std::filesystem::remove(log_path, ec);
+	Check(test, exit_code == 321 || exit_code == (321 & 0xff),
+	      "the fault report did not end in EXIT");
+	Check(test, text.find("Unhandled host exception") != std::string::npos,
+	      "the fault report is missing from the log file");
+	Check(test,
+	      // The fork's thread line also carries the pc and the access.
+	      text.find("--- Guest fault context ---\nthread: (host thread), pc 0x") != std::string::npos &&
+	          text.find("\nrax=0123456789abcdef") != std::string::npos &&
+	          text.find("\n c3 00 00") != std::string::npos &&
+	          text.find("stack:\n  1122334455667788 0000000000000000") != std::string::npos,
+	      "the guest fault context is missing from the log file");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 int main(int argc, char** argv) {
 	if (argc == 2 && std::strcmp(argv[1], "--trinity-only") == 0) {
 		return RunTrinityTests();
+	}
+	if (argc == 3 && std::strcmp(argv[1], "--fault-report") == 0) {
+		ReportFaultTo(argv[2]);
 	}
 	InitSubsystems();
 	if (argc == 2 && std::strcmp(argv[1], "--memory-bottlenecks-only") == 0) {
@@ -7371,6 +7553,7 @@ int main(int argc, char** argv) {
 		return g_failed_tests == 0 ? 0 : 1;
 	}
 
+	RunTest(TestGuestReservationRace);
 	RunTest(TestFlexibleZeroingTracksBackingLifetime);
 #if defined(__x86_64__) || defined(_M_X64)
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -7489,6 +7672,7 @@ int main(int argc, char** argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestRaisedSignalsReachWaitingThread);
 #endif
+	RunTest(TestFaultReportReachesTheLogFile);
 	// Memory callbacks remain registered for the rest of the process.
 	RunTest(TestAsanShadowLifetimeAcrossRangeEdits);
 	RunTest(TestAsanAliasedPhysicalRelease);

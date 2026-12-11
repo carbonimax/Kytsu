@@ -337,6 +337,7 @@ void CommandScheduler::QueueOperation(std::queue<PendingOperation>& queue, Commo
 		queue.push({std::move(operation), CurrentTick()});
 		if (priority) {
 			m_priority_ranges.emplace_back(begin, end);
+			m_priority_ranged += begin < end ? 1 : 0;
 		}
 		lock.unlock();
 		if (priority) {
@@ -363,7 +364,8 @@ bool CommandScheduler::HasPendingPriorityOperations(uint64_t vaddr, uint64_t siz
 	    UnmapWait::Overlaps(m_priority_active_range.first, m_priority_active_range.second, vaddr, size)) {
 		return true;
 	}
-	return std::ranges::any_of(m_priority_ranges, [&](const auto& range) {
+	// Most of the time only flips and interrupts are queued: no scan.
+	return m_priority_ranged != 0 && std::ranges::any_of(m_priority_ranges, [&](const auto& range) {
 		return UnmapWait::Overlaps(range.first, range.second, vaddr, size);
 	});
 }
@@ -385,6 +387,7 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 			m_priority_active_tick  = operation.tick;
 			m_priority_active_range = m_priority_ranges.front();
 			m_priority_ranges.pop_front();
+			m_priority_ranged -= m_priority_active_range.first < m_priority_active_range.second ? 1 : 0;
 		}
 		m_master.Wait(operation.tick);
 		if (!stop.stop_requested()) {

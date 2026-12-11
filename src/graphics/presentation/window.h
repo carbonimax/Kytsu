@@ -21,6 +21,9 @@ struct DisplayLuminance {
 
 [[nodiscard]] DisplayLuminance WindowGetDisplayLuminance();
 
+// Refresh period of the display showing the game window, 0 when the host reports none.
+[[nodiscard]] int64_t WindowGetDisplayRefreshNs();
+
 } // namespace Libs::Graphics
 
 #endif /* EMULATOR_INCLUDE_EMULATOR_GRAPHICS_WINDOW_H_ */

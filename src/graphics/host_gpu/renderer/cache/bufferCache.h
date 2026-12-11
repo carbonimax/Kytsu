@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/bufferCachePolicy.h"
+#include "graphics/host_gpu/renderer/cpPendingWrites.h"
 #include "graphics/host_gpu/renderer/cache/streamReusePolicy.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeapPolicy.h"
 
@@ -157,6 +158,7 @@ public:
 	void OverlayOwnedWrites(uint64_t vaddr, void* data, uint64_t size);
 	// GPU thread: the tracker page of vaddr may hold GPU-written bytes (page bits only).
 	[[nodiscard]] bool MaybeGpuModifiedPage(uint64_t vaddr) {
+		(void)CpPipeline::ReadHazard(vaddr, sizeof(uint32_t)); // a queued writer marks its pages first
 		return m_memory_tracker.MaybeGpuModifiedOnGpuThread(vaddr, sizeof(uint32_t));
 	}
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
@@ -426,6 +428,10 @@ private:
 	MultiLevelPageTable<uint64_t, 16, 44, 16>         m_read_ticks;
 	// KYTY_UNMAP_RANGE_WAIT: latest tick that bound a cached buffer over each 64 KiB (reads and writes).
 	MultiLevelPageTable<uint64_t, 16, 44, 16>         m_use_ticks;
+	// The last chunks NoteUse wrote and their tick: a binding inside them at the same tick is skipped.
+	// shortcut: one slot, so draws alternating large ranges still walk their chunks; keep one per buffer if
+	// a profile shows NoteUse.
+	uint64_t                                          m_use_first = 1, m_use_last = 0, m_use_tick = 0;
 	void                                              NoteUse(uint64_t vaddr, uint64_t size);
 	struct SideCopy {
 		uint64_t begin = 0, end = 0, tick = 0;

@@ -8,6 +8,8 @@
 
 #include <array>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 // KYTY_CP_PIPELINE (default 1; 0 = off): pipelined command processor, slice 2.1 (direct graphics
 // draws).
@@ -20,8 +22,9 @@
 // a register write or a direct draw, before running commands from other threads, before any submit
 // or timeline wait of its own, before reading GPU-written memory and before faults it takes, so
 // labels, EOP/RELEASE_MEM, waits and flips keep their order and their point in the stream.
-// Dispatches, indirect draws, draws that write memory from shaders and draws using the image heap
-// run on the GPU thread as before, after a drain.
+// Dispatches, indirect draws, draws that write memory outside predictable buffer bindings (see
+// KYTY_QUEUE_WRITER_DRAWS below) and draws using the image heap run on the GPU thread as before,
+// after a drain.
 // Only the back holds the render mutex for a queued draw; the front's lookups use the program
 // cache, which only the GPU thread touches, and the buffer tracker's own lock. A pixel permutation
 // that the resolved targets reject is looked up again by the front (the back parks meanwhile).
@@ -102,6 +105,34 @@ using HeapFn = void (*)(void* context);
 void               SetHeapHook(HeapFn hook) noexcept;
 void               NoteHeapAcquire() noexcept;
 [[nodiscard]] bool TakeHeapInline() noexcept;
+
+// KYTY_QUEUE_WRITER_DRAWS (default 1): draws that write buffers from shaders. 0: inline after a drain.
+//   1: queued like the other draws when every write goes through a buffer binding the lookup
+//      resolved (no address writes, DMA, GDS, BDA table or fault buffer, finite descriptors). The
+//      front keeps each queued writer's guest ranges until the back finishes it; a GPU-thread read
+//      of such a range (SRT walker loads, GPU-dirty queries and synchronized reads) drains first,
+//      and a walk that loaded one runs again. A drain inside a lookup that cannot finish the writer
+//      (back parked on a re-lookup) marks the lookup stale: the draw looks up again after a full
+//      drain. Hot-switchable (KYTY_AB_FLAG=queue_writer_draws): queued ranges keep being checked.
+//   2: verify. Writers stay inline; their predicted ranges are checked against the ranges their
+//      bindings mark written, and kept as shadow ranges until the next drain, counting the reads
+//      and GPU-thread faults that would have met them ("PERF cpwriters ... verify").
+[[nodiscard]] int  WriterDrawsMode() noexcept;
+// Mode 1 and the A/B arm on: the front queues this writer draw.
+[[nodiscard]] bool QueueWriterDraws() noexcept;
+// Front: a guest range the record about to be published writes (shadow: the inline writer just run).
+void NotePendingWrite(uint64_t address, uint64_t size, bool shadow) noexcept;
+// Front, after a lookup: a read inside it met a writer the back could not finish (clears it).
+[[nodiscard]] bool TakeStaleLookup() noexcept;
+// Front: a guest page fault taken by the GPU thread (verify counts).
+void NoteFrontFault(uint64_t address) noexcept;
+// Verify mode, front: the ranges an inline writer is predicted to write, checked against the
+// bindings it makes until EndVerifyDraw (null predicted = none expected).
+void BeginVerifyDraw(const std::vector<std::pair<uint64_t, uint64_t>>* predicted) noexcept;
+void EndVerifyDraw() noexcept;
+// "PERF cpwriters" counts: a writer draw queued / run inline under verify.
+void NoteWriterQueued() noexcept;
+void NoteWriterVerified() noexcept;
 
 // KYTY_PERF_STATS: what happened to the draws the front saw ("PERF cppipe" line).
 enum class Stat : uint32_t {

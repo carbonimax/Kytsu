@@ -1912,6 +1912,7 @@ void TestStorageFillSwizzle() {
                           Case{F::k8_8UNorm, DstSel(4, 5, 0, 1), ShaderImageIdentitySwizzle},
                           Case{F::k8_8UNorm, x001, x001},
                           Case{F::k11_11_10Float, xyz1, ShaderImageIdentitySwizzle},
+                          Case{F::k10_11_11Float, xyz1, ShaderImageIdentitySwizzle},
                           Case{F::k8_8_8_8UNorm, xyz1, xyz1},
                           Case{F::k16SInt, x001, x001}}) {
     data[0] = uint32_t(test.format) << 20u;
@@ -1919,6 +1920,8 @@ void TestStorageFillSwizzle() {
     Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
               specialization.images[0].shader_swizzle == test.expected,
           "a storage swizzle was dropped where it stores a channel, or kept where it only fills");
+    Check(specialization.images[0].storage_swaps_xz == (test.format == F::k10_11_11Float),
+          "only a 10_11_11 float storage view swaps X and Z");
   }
 }
 

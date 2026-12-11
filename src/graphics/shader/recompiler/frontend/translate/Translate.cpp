@@ -402,6 +402,7 @@ IR::F32 Translator::ApplyF32ResultModifiers(const Decoder::Operand& operand, IR:
 			case 2u: multiplier = 4.0f; break;
 			default: break;
 		}
+		value = IR::F32(ir.Emit(IR::ValueOpcode::FPAdd32, {value, IR::Value::F32(0.0f)}));
 		value = IR::F32(ir.Emit(IR::ValueOpcode::FPMul32, {value, IR::Value::F32(multiplier)}));
 	}
 	if (operand.clamp) {
@@ -1293,6 +1294,24 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			    entry_ir.Emit(IR::ValueOpcode::GetBuiltin,
 			                  {IR::Value(static_cast<uint32_t>(kind)), IR::Value(component)}));
 		};
+		// Vertex or instance index of a vertex or tessellation local shader. GPU-read indirect
+		// records (KYTY_INDIRECT_DRAW_GPU, upstream a5b3673a): Vulkan adds the record's bases to
+		// the indices; the hardware passes them only in the user SGPRs the packet patches.
+		const auto vertex_stage_index = [&](IR::StageInputKind kind) {
+			const auto* vertex = options.input_info.vertex;
+			if (!vertex->indirect_draw) {
+				return builtin(kind);
+			}
+			const bool instance = kind == IR::StageInputKind::InstanceIndex;
+			const auto slot =
+			    instance ? vertex->indirect_offsets.instance : vertex->indirect_offsets.vertex;
+			const auto base = builtin(instance ? IR::StageInputKind::BaseInstance
+			                                   : IR::StageInputKind::BaseVertex);
+			if (slot < options.user_data_count) {
+				entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(options.user_data_base + slot), base);
+			}
+			return entry_ir.ISub(builtin(kind), base);
+		};
 		for (uint32_t index = 0; index < options.user_data_count; index++) {
 			const auto reg = static_cast<IR::ScalarReg>(options.user_data_base + index);
 			if (IR::RegIndex(reg) >= IR::NumSgprs) {
@@ -1500,10 +1519,10 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		} else if (options.stage == ShaderType::Local) {
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3), active_lane_count());
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(2),
-			                      builtin(IR::StageInputKind::VertexIndex));
+			                      vertex_stage_index(IR::StageInputKind::VertexIndex));
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(3), IR::U32(IR::Value(0u)));
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
-			                      builtin(IR::StageInputKind::InstanceIndex));
+			                      vertex_stage_index(IR::StageInputKind::InstanceIndex));
 		} else if (options.stage == ShaderType::TessellationControl) {
 			const auto& tess = options.input_info.vertex->tess;
 			entry_ir.SetScalarReg(
@@ -1584,29 +1603,10 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                      IR::U32(IR::Value(options.wave_size << 12u)));
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3),
 			                      entry_ir.BitwiseOr(active_lane_count(), IR::U32(IR::Value(1u << 28u))));
-			// GPU-read indirect records (KYTY_INDIRECT_DRAW_GPU, upstream a5b3673a): Vulkan adds the
-			// record's bases to the indices; the hardware passes them only in the user SGPRs the
-			// packet patches.
-			const bool  indirect = options.input_info.vertex->indirect_draw;
-			const auto& offsets  = options.input_info.vertex->indirect_offsets;
-			const auto  index    = [&](uint8_t slot, IR::StageInputKind kind,
-                                   IR::StageInputKind base_kind) {
-				if (!indirect) {
-					return builtin(kind);
-				}
-				const auto base = builtin(base_kind);
-				if (slot < options.user_data_count) {
-					entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(options.user_data_base + slot),
-					                      base);
-				}
-				return entry_ir.ISub(builtin(kind), base);
-			};
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
-			                      index(offsets.vertex, IR::StageInputKind::VertexIndex,
-			                            IR::StageInputKind::BaseVertex));
+			                      vertex_stage_index(IR::StageInputKind::VertexIndex));
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(8),
-			                      index(offsets.instance, IR::StageInputKind::InstanceIndex,
-			                            IR::StageInputKind::BaseInstance));
+			                      vertex_stage_index(IR::StageInputKind::InstanceIndex));
 		}
 	}
 	for (const auto& cfg_block: cfg.blocks) {

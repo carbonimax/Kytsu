@@ -1,6 +1,11 @@
 #include "graphics/shader/recompiler/ir/passes/SelectForwarding.h"
+#include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 
+#include <algorithm>
+#include <functional>
+#include <iterator>
 #include <unordered_map>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -201,7 +206,149 @@ std::unordered_map<const Inst*, Value> ComputeGuards(const BlockList& blocks) {
 	return guards;
 }
 
+// Buffer accesses whose last operand is the EXEC bit the emitter tests before it reads any other
+// per-lane operand.
+bool IsPredicatedAccess(ValueOpcode op) {
+	switch (op) {
+		case ValueOpcode::LoadBufferU8:
+		case ValueOpcode::LoadBufferU16:
+		case ValueOpcode::LoadBufferU32:
+		case ValueOpcode::LoadBufferU32x2:
+		case ValueOpcode::LoadBufferU32x3:
+		case ValueOpcode::LoadBufferU32x4:
+		case ValueOpcode::StoreBufferU8:
+		case ValueOpcode::StoreBufferU16:
+		case ValueOpcode::StoreBufferU32:
+		case ValueOpcode::StoreBufferU32x2:
+		case ValueOpcode::StoreBufferU32x3:
+		case ValueOpcode::StoreBufferU32x4:
+		case ValueOpcode::BufferAtomicSwap32:
+		case ValueOpcode::BufferAtomicCmpSwap32:
+		case ValueOpcode::BufferAtomicSwap64:
+		case ValueOpcode::BufferAtomicIAdd32:
+		case ValueOpcode::BufferAtomicIAdd64:
+		case ValueOpcode::BufferAtomicISub32:
+		case ValueOpcode::BufferAtomicSMin32:
+		case ValueOpcode::BufferAtomicUMin32:
+		case ValueOpcode::BufferAtomicUMin64:
+		case ValueOpcode::BufferAtomicSMax32:
+		case ValueOpcode::BufferAtomicUMax32:
+		case ValueOpcode::BufferAtomicAnd32:
+		case ValueOpcode::BufferAtomicAnd64:
+		case ValueOpcode::BufferAtomicOr32:
+		case ValueOpcode::BufferAtomicOr64:
+		case ValueOpcode::BufferAtomicXor32: return true;
+		default: return false;
+	}
+}
+
+using Conditions = std::vector<const Inst*>; // sorted
+using Demands    = std::unordered_map<const Inst*, Conditions>;
+
+bool Contains(const Conditions& conditions, const Inst* condition) {
+	return std::ranges::binary_search(conditions, condition, std::less<> {});
+}
+
+// Adds a condition and every term it is a logical and of.
+void AddCondition(Conditions& conditions, Value condition) {
+	const auto* inst = condition.TryInstruction();
+	if (inst == nullptr) return;
+	const auto at = std::ranges::lower_bound(conditions, inst, std::less<> {});
+	if (at != conditions.end() && *at == inst) return;
+	conditions.insert(at, inst);
+	const bool masked = inst->GetOpcode() == ValueOpcode::SelectU1 && inst->Arg(2).IsImmediate() &&
+	                    !inst->Arg(2).U1();
+	if (inst->GetOpcode() == ValueOpcode::LogicalAnd || masked) {
+		AddCondition(conditions, inst->Arg(0));
+		AddCondition(conditions, inst->Arg(1));
+	}
+}
+
+// The conditions under which `user` needs its operand. A logical and only guards its second
+// operand: each guarding the other would let both be replaced.
+Conditions OperandDemand(const Demands& demands, const Inst& user, size_t operand) {
+	if (user.Parent() == nullptr) return {};
+	const auto op = user.GetOpcode();
+	if (IsPredicatedAccess(op)) {
+		Conditions conditions;
+		if (operand != 0 && operand + 1u < user.NumArgs()) {
+			AddCondition(conditions, user.Arg(user.NumArgs() - 1u));
+		}
+		return conditions;
+	}
+	if (!IsLaneLocal(op)) return {};
+	const auto found      = demands.find(&user);
+	auto       conditions = found != demands.end() ? found->second : Conditions {};
+	if (operand == 1 && (IsSelect(op) || op == ValueOpcode::LogicalAnd)) {
+		AddCondition(conditions, user.Arg(0));
+	}
+	return conditions;
+}
+
+// The conditions every use of an instruction needs it under.
+Demands ComputeDemands(const BlockList& blocks) {
+	Demands demands;
+	for (auto block = blocks.rbegin(); block != blocks.rend(); ++block) {
+		auto& instructions = (*block)->Instructions();
+		for (auto inst = instructions.rbegin(); inst != instructions.rend(); ++inst) {
+			if (!IsLaneLocal(inst->GetOpcode()) || !inst->HasUses()) continue;
+			Conditions common;
+			bool       first = true;
+			for (const auto& use: inst->Uses()) {
+				auto conditions = OperandDemand(demands, *use.user, use.operand);
+				if (first) {
+					common = std::move(conditions);
+				} else {
+					Conditions both;
+					std::ranges::set_intersection(common, conditions, std::back_inserter(both),
+					                              std::less<> {});
+					common = std::move(both);
+				}
+				first = false;
+				if (common.empty()) break;
+			}
+			if (!common.empty()) demands.emplace(&*inst, std::move(common));
+		}
+	}
+	return demands;
+}
+
 } // namespace
+
+void ForwardDemandedSelects(const BlockList& blocks) {
+	for (bool changed = true; changed;) {
+		changed = false;
+		EliminateDeadCode(blocks); // a dead user would hide its operands' demands
+		const auto demands = ComputeDemands(blocks);
+		// As in ForwardGuardedSelects, a select is only forwarded when all its uses can be.
+		const auto skips = [](const Inst& user, size_t operand, const Inst& select) {
+			return user.GetOpcode() == select.GetOpcode() && operand == 2 &&
+			       user.Arg(0) == select.Arg(0);
+		};
+		std::vector<Inst*> selects;
+		for (auto* block: blocks) {
+			for (auto& inst: *block) {
+				if (!IsSelect(inst.GetOpcode()) || !inst.HasUses()) continue;
+				const auto* condition = inst.Arg(0).TryInstruction();
+				if (condition == nullptr) continue;
+				if (std::ranges::all_of(inst.Uses(), [&](const Use& use) {
+					    return skips(*use.user, use.operand, inst) ||
+					           Contains(OperandDemand(demands, *use.user, use.operand), condition);
+				    })) {
+					selects.push_back(&inst);
+				}
+			}
+		}
+		for (auto* select: selects) {
+			const auto uses = select->Uses();
+			for (const auto& use: uses) {
+				use.user->SetArg(use.operand, skips(*use.user, use.operand, *select) ? select->Arg(2)
+				                                                                     : select->Arg(1));
+				changed = true;
+			}
+		}
+	}
+}
 
 void ForwardGuardedSelects(const BlockList& blocks) {
 	for (bool changed = true; changed;) {
