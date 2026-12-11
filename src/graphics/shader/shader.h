@@ -136,6 +136,14 @@ struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
 	}
 };
 
+// A VGPR the LS part of a merged LS+HS program leaves to its HS part, at an LS output offset.
+struct ShaderTessellationCarry {
+	uint16_t vgpr   = 0;
+	uint16_t offset = 0;
+
+	bool operator==(const ShaderTessellationCarry&) const = default;
+};
+
 struct ShaderTessellationInputInfo {
 	uint32_t input_control_points  = 0;
 	uint32_t output_control_points = 0;
@@ -146,6 +154,15 @@ struct ShaderTessellationInputInfo {
 	uint32_t domain                = 0;
 	uint32_t partitioning          = 0;
 	uint32_t output_topology       = 0;
+
+	// Fixed size: the draw state that holds this info is compared and copied bytewise.
+	static constexpr uint32_t                        CarriedMax    = 16;
+	uint32_t                                         carried_count = 0;
+	std::array<ShaderTessellationCarry, CarriedMax> carried {};
+
+	[[nodiscard]] std::span<const ShaderTessellationCarry> Carried() const {
+		return std::span(carried).first(carried_count);
+	}
 };
 
 struct ShaderPixelInputInfo;
