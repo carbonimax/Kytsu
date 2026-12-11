@@ -2075,6 +2075,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			EXIT_IF((args_buffer.second & 3u) != 0);
 		}
 	}
+	{
+		// Discovery can read back PS5 metadata and submit the scheduler. Reserve draw buffers only
+		// after image identities are final; attachment layout transitions follow buffer alias copies.
+		// The vertex, index and indirect acquisitions above can join cache buffers: bind the shader
+		// buffers after them, so a storage binding never names a buffer a join retired.
+		BufferCache::UploadBatch upload_batch(m_context.GetBufferCache(), true);
+		for (auto* stage: stages) {
+			RebindBuffers(*stage);
+		}
+	}
 	// Without the dynamic loop state the loop is a pipeline property: find out before the pipeline.
 	bool depth_feedback = false;
 	if (state.depth_info.image_id && !m_context.GetGraphics().attachment_feedback_loop_dynamic &&

@@ -65,35 +65,63 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 	if (resources.buffers.size() != program.info.buffers.size()) {
 		EXIT("compute runtime buffer count does not match shader metadata\n");
 	}
-	// A whole-surface clear needs no XOR-swizzled tile addresses, and image and address writes
-	// reach memory other than metadata.
+	// A whole-surface clear needs no XOR-swizzled tile addresses. Image, address, run-time
+	// descriptor (DMA) and GDS accesses reach memory the buffer checks below never see: consuming
+	// such a dispatch would drop them.
 	if (program.info.has_bitwise_xor || program.has_address_writes ||
-	    std::ranges::any_of(program.info.images, [](const auto& image) { return image.written; })) {
+	    std::ranges::any_of(program.info.images, [](const auto& image) { return image.written; }) ||
+	    std::ranges::none_of(program.info.buffers, [](const auto& resource) { return resource.written; })) {
 		return false;
 	}
 	auto& cache = buffer.GetContext().GetTextureCache();
+	// Once per reason: a dispatch writing metadata that these checks (new with official PR #1803)
+	// now run instead of consuming as a clear.
+	const auto note_kept = [&](std::atomic_bool& noted, const char* reason) {
+		if (noted.load(std::memory_order_relaxed)) {
+			return;
+		}
+		for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+			const auto address = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48();
+			if (program.info.buffers[i].written && address != 0 && cache.IsMeta(address) &&
+			    !noted.exchange(true)) {
+				std::printf("Warning: compute dispatch writing HTile metadata at 0x%016" PRIx64
+				            " runs instead of a metadata clear (%s)\n",
+				            address, reason);
+				return;
+			}
+		}
+	};
+	if (program.info.uses_dma || program.info.uses_gds) {
+		static std::atomic_bool noted {false};
+		note_kept(noted, "DMA or GDS access");
+		return false;
+	}
+	// A clear reads at most a few constants (the clear value, the surface layout). A larger or
+	// unbounded read is data being copied, e.g. onto HTile memory a game freed and reused.
+	constexpr uint64_t MaxClearConstantsBytes = 4096;
+	Common::SmallVector<TextureCache::MetaClearTarget, 8> targets;
 	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
 		const auto& resource   = program.info.buffers[i];
 		const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-		const bool  meta       = cache.IsMeta(descriptor.Base48());
-		// Only write-only metadata becomes a clear: metadata that is also read is not proven to be
-		// fully overwritten, and writes to other memory must still happen.
-		if (resource.written != meta || (meta && resource.read)) {
+		const auto  address    = descriptor.Base48();
+		if (address == 0) {
+			continue; // an unbound slot reaches no memory
+		}
+		// Metadata that is also read is not proven to be fully overwritten.
+		if (resource.written && resource.read) {
 			return false;
 		}
-	}
-
-	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
-		const auto& resource = program.info.buffers[i];
-		if (resource.written) {
-			const auto descriptor =
-			    DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);
-			if (cache.ClearMeta(descriptor.Base48())) {
-				return true;
-			}
+		if (!resource.written && resource.read &&
+		    (descriptor.NumRecords() == UINT32_MAX || descriptor.GetSize() > MaxClearConstantsBytes)) {
+			static std::atomic_bool noted {false};
+			note_kept(noted, "reads more than 4 KiB");
+			return false;
 		}
+		targets.push_back({address, resource.written});
 	}
-	return false;
+	// Only write-only metadata becomes a clear, and writes to other memory must still happen: the
+	// texture cache checks every target and marks the surfaces under one lock, all or none.
+	return cache.ClearMetaSurfaces({targets.begin(), targets.size()});
 }
 
 bool ResolveComputeBufferFill(const ShaderComputeInputInfo& input, uint32_t group_x,

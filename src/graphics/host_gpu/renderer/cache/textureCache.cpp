@@ -2873,8 +2873,7 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 	}
 }
 
-bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size) {
-	const auto selected = m_texture_cache.FindImageFromRange(vaddr, size);
+bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, ImageId selected) {
 	if (!selected) {
 		return false;
 	}
@@ -3014,6 +3013,31 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, uint
 	});
 }
 
+// A partial write into a readable GPU-written image first publishes the image, so its other texels
+// survive; any other image the write reaches re-uploads from the buffer cache at its next use.
+void TextureCache::PrepareBufferWrite(uint64_t address, uint64_t size, uint8_t reason) {
+	std::scoped_lock                lock {m_lock};
+	Common::SmallVector<ImageId, 8> ids;
+	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { ids.push_back(id); });
+	for (const auto id: ids) {
+		auto&       image    = m_slot_images[id];
+		const auto& data     = image.info.data;
+		const bool  readable = !image.depth_id && CanDownload(image);
+		if (!readable && data.address != address) {
+			continue;
+		}
+		const bool covered = address <= data.address && data.End() <= address + size;
+		if (readable && !covered && image.SafeToDownload() && BcAlias::Publish(*this, image)) {
+			continue;
+		}
+		if (RefreshProf::Enabled()) [[unlikely]] {
+			RefreshProf::NoteDirty(image, reason, address, size);
+		}
+		image.ClearGpuModified();
+		image.MarkBufferModified();
+	}
+}
+
 bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	Common::SmallVector<ImageId, 8> targets;
@@ -3147,6 +3171,28 @@ bool TextureCache::ClearMeta(uint64_t address) {
 		return false;
 	}
 	found->second.clear_mask.set();
+	return true;
+}
+
+// Under one lock: an unmap on another thread cannot drop a surface between the check and the clear.
+bool TextureCache::ClearMetaSurfaces(std::span<const MetaClearTarget> targets) {
+	std::scoped_lock lock {m_lock};
+	bool             any_written = false;
+	for (const auto& target: targets) {
+		// A written binding must be metadata; a read-only one must not be (input to the dispatch).
+		if (target.written != m_surface_metas.contains(target.address)) {
+			return false;
+		}
+		any_written |= target.written;
+	}
+	if (!any_written) {
+		return false;
+	}
+	for (const auto& target: targets) {
+		if (target.written) {
+			m_surface_metas.find(target.address)->second.clear_mask.set();
+		}
+	}
 	return true;
 }
 
