@@ -2873,8 +2873,7 @@ void TextureCache::DownloadImage(Image& image, Buffer& destination, uint64_t des
 	}
 }
 
-bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size) {
-	const auto selected = m_texture_cache.FindImageFromRange(vaddr, size);
+bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, ImageId selected) {
 	if (!selected) {
 		return false;
 	}

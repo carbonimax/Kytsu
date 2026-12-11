@@ -3100,7 +3100,7 @@ void BufferCache::EndUploadBatch() {
 }
 
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
-                                    bool is_texel_buffer) {
+                                    bool is_texel_buffer, ImageId image) {
 	MemTrackProf::Timer prof_timer(MemTrackProf::Counter::SyncNs, MemTrackProf::Counter::SyncCount);
 	if (buffer.IsImported()) {
 		m_sync_other++;
@@ -3126,7 +3126,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		g_import_stats.read_syncs.fetch_add(1, std::memory_order_relaxed);
 		if (is_texel_buffer) {
 			NoteBufferWrite(vaddr, size);
-			const bool filled = SynchronizeBufferFromImage(buffer, vaddr, size);
+			const bool filled = SynchronizeBufferFromImage(buffer, image);
 			if (filled) {
 				g_import_stats.image_syncs.fetch_add(1, std::memory_order_relaxed);
 			}
@@ -3243,7 +3243,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	if (is_texel_buffer && !is_written) {
 		// May copy an image into the buffer.
 		NoteBufferWrite(vaddr, size);
-		const bool filled = SynchronizeBufferFromImage(buffer, vaddr, size);
+		const bool filled = SynchronizeBufferFromImage(buffer, image);
 		m_sync_other += filled ? 1 : 0;
 		return filled;
 	}
@@ -3648,9 +3648,28 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	if (imported_range) {
 		g_import_stats.stream_skips.fetch_add(1, std::memory_order_relaxed);
 	}
+	// A formatted read of a GPU-written image reads the image, not the guest bytes: GPU image writes
+	// do not mark the tracker's pages GPU-modified, so the range can still look streamable.
+	const auto image = is_texel_buffer && !is_written ? m_texture_cache.FindImageFromRange(vaddr, size)
+	                                                  : ImageId {};
+	auto       end   = vaddr + size;
+	// Not grown over a GPU-written buffer page: InvalidateMemoryFromGPU only marks images starting
+	// at a written address, so that image still looks current and its download would overwrite it.
+	bool written_past_read = false;
+	if (image) {
+		const auto image_end = [&] {
+			std::scoped_lock lock {m_texture_cache.m_lock};
+			const auto&      range = m_texture_cache.m_slot_images[image].info.data;
+			return range.address == vaddr ? range.End() : end;
+		}();
+		if (image_end > end) {
+			written_past_read = m_memory_tracker.IsRegionGpuModified(end, image_end - end);
+			end               = written_past_read ? end : image_end;
+		}
+	}
 	if (!is_written && size <= CACHING_PAGESIZE && !imported_range &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
-	    m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+	    m_memory_tracker.IsRegionCpuModified(vaddr, size) && (!image || written_past_read)) {
 		const auto alignment = std::max<uint64_t>(
 		    m_graphics.physical_device_properties.limits.minUniformBufferOffsetAlignment, 1);
 		auto&                  stream = StreamRing();
@@ -3726,8 +3745,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		}
 	}
 
-	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, size)) {
-		id = FindBuffer(vaddr, size);
+	if (IsBufferInvalid(id) || !m_slot_buffers[id].IsInBounds(vaddr, end - vaddr)) {
+		id = FindBuffer(vaddr, end - vaddr);
 	}
 	static uint32_t shader_logs = 0;
 	if (m_import_shader != 0 && ImportLogEnabled() && (m_slot_buffers[id].IsImported() || shader_logs++ < 64)) {
@@ -3744,7 +3763,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			     is_written ? "write" : "read", vaddr, size, imported.CpuAddress(), imported.Size());
 		}
 		DemoteImported(imported.CpuAddress(), imported.Size());
-		id = FindBuffer(vaddr, size);
+		id = FindBuffer(vaddr, end - vaddr);
 	}
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
@@ -3771,7 +3790,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		WaitPendingPublishes(vaddr, size, false);
 		EagerNoteWrite(vaddr, size);
 	}
-	(void)SynchronizeBuffer(buffer, vaddr, size, is_written, is_texel_buffer);
+	(void)SynchronizeBuffer(buffer, vaddr, end - vaddr, is_written, is_texel_buffer, image);
 	if (is_written) {
 		if (buffer.IsImported()) {
 			LateRead::NoteBackingWrite(vaddr, size, true); // the GPU writes guest memory itself
