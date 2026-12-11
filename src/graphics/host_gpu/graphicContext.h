@@ -33,6 +33,7 @@ struct GraphicContext {
 	bool                               device_fault_enabled                  = false;
 	bool                               null_descriptor_enabled               = false;
 	bool                               compute_subgroup_size_control_enabled = false;
+	bool                               fill_mode_non_solid_enabled           = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                                      shader_buffer_int64_atomics_enabled   = false;
 	bool                                      shader_cull_distance_enabled          = false;
