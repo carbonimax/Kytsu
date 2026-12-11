@@ -160,6 +160,9 @@ struct ImageResource {
 	Prospero::BufferFormat        conversion_format = Prospero::BufferFormat::kInvalid;
 	uint32_t                      shader_swizzle    = ShaderImageIdentitySwizzle;
 	Prospero::BufferFormat        srgb_decode       = Prospero::BufferFormat::kInvalid;
+	// A storage view of 10_11_11 float, which the host keeps with X and Z swapped: stores swap them,
+	// as a sampled view's component mapping does for reads (storage images are only written).
+	bool                          storage_swaps_xz  = false;
 	bool                          read              = false;
 	bool                          written           = false;
 	bool                          atomic            = false;

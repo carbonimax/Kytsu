@@ -55235,6 +55235,38 @@ TestCase ImageStoreBgraUsesInverseSwizzle() {
   return test;
 }
 
+// The host keeps 10_11_11 float as B10G11R11 with X and Z swapped; a sampled view maps them
+// back, so a storage store must swap them too: (1, 0.5, 2) puts Z = 2 in the host's low 11 bits.
+TestCase ImageStore10_11_11FloatSwapsXz() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovU32(&code, 20, 1);
+  AppendVMovU32(&code, 21, 2);
+  AppendVMovU32(&code, 22, 0);
+  AppendVMovLiteral(&code, 0, 0x3f800000u);
+  AppendVMovLiteral(&code, 1, 0x3f000000u);
+  AppendVMovLiteral(&code, 2, 0x40000000u);
+  code.push_back(EncodeMimg0(0x08, 0x7));
+  code.push_back(EncodeMimg1(0, 20));
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "ImageStore10_11_11FloatSwapsXz";
+  test.code = code;
+  test.opcodes = {O::V_MOV_B32, O::IMAGE_STORE, O::S_ENDPGM};
+  test.has_user_data = true;
+  test.user_data[0] = 0x1000u;
+  test.user_data[1] = static_cast<uint32_t>(Prospero::BufferFormat::k10_11_11Float) << 20u;
+  test.storage_image_format = vk::Format::eB10G11R11UfloatPack32;
+  test.storage_image_dwords_per_pixel = 1;
+  test.storage_image_rgba = std::vector<u32>(16, 0);
+  test.expected_storage_image_rgba = std::vector<u32>(16, 0);
+  // Host R (bits 0-10) = 2.0, G = 0.5, B (bits 22-31) = 1.0.
+  test.expected_storage_image_rgba[2 * 4 + 1] = 0x400u | (0x380u << 11u) | (0x1e0u << 22u);
+  return test;
+}
+
 TestCase ImageStoreYzwxUsesInverseSwizzle() {
   using O = ShaderOpcode;
 
@@ -58158,6 +58190,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(ImageStoreRgbOneUsesInverseSwizzle);
   AddCase(ImageStoreDuplicateSelectorUsesInverseSwizzle);
   AddCase(ImageStoreBgraUsesInverseSwizzle);
+  AddCase(ImageStore10_11_11FloatSwapsXz);
   AddCase(ImageStoreYzwxUsesInverseSwizzle);
   AddCase(ImageStoreR32FloatUsesFormatlessStorageImage);
   AddCase(ImageStoreR32SintUsesRawUintView);
@@ -67658,6 +67691,11 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckUnifiedImageViewCache();
     RunCase(&vulkan, ImageStoreBgraUsesInverseSwizzle());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--storage-10-11-11-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, ImageStore10_11_11FloatSwapsXz());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--storage-mip-host-only") == 0) {

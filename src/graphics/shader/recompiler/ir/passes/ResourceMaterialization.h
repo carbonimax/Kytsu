@@ -39,6 +39,7 @@ struct ResourceSpecialization {
 		uint32_t                      view_min_level             = 0;
 		bool                          null_fallback              = false;
 		bool                          heap                       = false;
+		bool                          storage_swaps_xz           = false; // ImageResource::storage_swaps_xz
 		bool                          operator==(const Image&) const = default;
 	};
 

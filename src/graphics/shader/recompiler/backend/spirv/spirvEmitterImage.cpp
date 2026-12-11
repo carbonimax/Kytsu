@@ -641,8 +641,11 @@ uint32_t StoreTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t d
 	uint32_t values[4] {zero, zero, zero, zero};
 	auto packed_value = zero;
 	const auto dmask = mem.dmask != 0u ? mem.dmask : 1u;
+	const bool swap_xz = ctx.state.program.info.images[mem.resource].storage_swaps_xz;
 	for (uint32_t component = 0; component < (converted ? info.component_count : 4u); component++) {
-		const auto source = InverseSwizzle(swizzle, component);
+		// Host X holds the guest's Z and host Z its X.
+		const auto guest  = swap_xz && (component == 0u || component == 2u) ? 2u - component : component;
+		const auto source = InverseSwizzle(swizzle, guest);
 		const bool selected = source < 4u && ((dmask >> source) & 1u) != 0u;
 		uint32_t raw = zero;
 		if (selected) {
