@@ -3175,6 +3175,28 @@ bool TextureCache::ClearMeta(uint64_t address) {
 	return true;
 }
 
+// Under one lock: an unmap on another thread cannot drop a surface between the check and the clear.
+bool TextureCache::ClearMetaSurfaces(std::span<const MetaClearTarget> targets) {
+	std::scoped_lock lock {m_lock};
+	bool             any_written = false;
+	for (const auto& target: targets) {
+		// A written binding must be metadata; a read-only one must not be (input to the dispatch).
+		if (target.written != m_surface_metas.contains(target.address)) {
+			return false;
+		}
+		any_written |= target.written;
+	}
+	if (!any_written) {
+		return false;
+	}
+	for (const auto& target: targets) {
+		if (target.written) {
+			m_surface_metas.find(target.address)->second.clear_mask.set();
+		}
+	}
+	return true;
+}
+
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	std::scoped_lock lock {m_lock};
 	const auto       found = m_surface_metas.find(address);

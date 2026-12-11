@@ -7430,7 +7430,8 @@ public:
 
     const auto MakeInput = [](uint64_t address, bool read, bool written,
                               ShaderRecompiler::IR::CompiledShaderInfo &program,
-                              ShaderRecompiler::IR::ResourceSnapshot &snapshot) {
+                              ShaderRecompiler::IR::ResourceSnapshot &snapshot,
+                              uint32_t records = 8) {
       program.stage = ShaderType::Compute;
       ShaderRecompiler::IR::BufferResource resource{};
       resource.read = read;
@@ -7441,7 +7442,7 @@ public:
       ShaderBufferResource descriptor{};
       descriptor.UpdateAddress48(address);
       descriptor.fields[1] |= 16u << 16u;
-      descriptor.fields[2] = 8;
+      descriptor.fields[2] = records;
       descriptor.fields[3] =
           DstSel(4, 5, 6, 7) |
           (static_cast<uint32_t>(Prospero::BufferFormat::k32_32_32_32UInt)
@@ -7539,6 +7540,78 @@ public:
             !image_consumed && !address_consumed &&
                 !texture_cache.IsMetaCleared(mixed_meta, 0),
             "a dispatch writing an image or address was replaced by a clear");
+
+    // Official PR #1803: a game can free a depth target and reuse its HTile memory for other
+    // data while the metadata entry remains. A dispatch writing that address is a clear only if
+    // it reads constants at most, reaches no memory outside its bound buffers, and every written
+    // binding is metadata; the surfaces are then all marked, or none.
+    constexpr uint64_t scene_data = 0x0000000204300000ull;
+    constexpr std::array<uint64_t, 10> metas{
+        0x0000000204203000ull, 0x0000000204203100ull, 0x0000000204203200ull,
+        0x0000000204203300ull, 0x0000000204203400ull, 0x0000000204203500ull,
+        0x0000000204203600ull, 0x0000000204203700ull, 0x0000000204203800ull,
+        0x0000000204203900ull};
+    for (const auto meta : metas) {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, meta);
+    }
+    const auto consume = [&](uint64_t meta, uint32_t read_records, bool dma, bool gds) {
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      (void)MakeInput(scene_data, true, false, program, snapshot, read_records);
+      const auto input = MakeInput(meta, false, true, program, snapshot);
+      program.info.uses_dma = dma;
+      program.info.uses_gds = gds;
+      return RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input, command);
+    };
+    // 0x2400 records of 16 bytes: a scene-data upload onto reused HTile memory.
+    Require(name, "data copy into HTile memory preserved",
+            !consume(metas[0], 0x2400, false, false) && !texture_cache.IsMetaCleared(metas[0], 0),
+            "a dispatch copying data into HTile memory was replaced by a clear");
+    Require(name, "unbounded read preserved",
+            !consume(metas[1], UINT32_MAX, false, false) && !texture_cache.IsMetaCleared(metas[1], 0),
+            "a dispatch with an unbounded read was replaced by a clear");
+    Require(name, "4 KiB of constants consumed",
+            consume(metas[2], 256, false, false) && texture_cache.IsMetaCleared(metas[2], 0),
+            "a clear reading 4 KiB of constants was not consumed");
+    Require(name, "4 KiB and one element preserved",
+            !consume(metas[3], 257, false, false) && !texture_cache.IsMetaCleared(metas[3], 0),
+            "a dispatch reading more than 4 KiB was replaced by a clear");
+    Require(name, "DMA and GDS dispatches preserved",
+            !consume(metas[4], 1, true, false) && !consume(metas[4], 1, false, true) &&
+                !texture_cache.IsMetaCleared(metas[4], 0),
+            "a dispatch with DMA or GDS access was replaced by a clear");
+    {
+      // An unbound written slot reaches no memory; every written surface is marked.
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      (void)MakeInput(0, false, true, program, snapshot);
+      (void)MakeInput(metas[5], false, true, program, snapshot);
+      const auto input = MakeInput(metas[6], false, true, program, snapshot);
+      Require(name, "null slot and two surfaces consumed",
+              RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input, command) &&
+                  texture_cache.IsMetaCleared(metas[5], 0) &&
+                  texture_cache.IsMetaCleared(metas[6], 0),
+              "a clear of two surfaces with an unbound slot did not mark both");
+    }
+    {
+      // A later binding that rejects the dispatch leaves the earlier surface unmarked.
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      (void)MakeInput(metas[7], false, true, program, snapshot);
+      const auto input = MakeInput(metas[8], true, false, program, snapshot);
+      Require(name, "all or nothing",
+              !RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input, command) &&
+                  !texture_cache.IsMetaCleared(metas[7], 0),
+              "a rejected dispatch left an earlier surface marked cleared");
+    }
+    {
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      const auto input = MakeInput(0, false, true, program, snapshot);
+      Require(name, "only unbound writes preserved",
+              !RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input, command),
+              "a dispatch writing only unbound slots was consumed");
+    }
     scheduler.Finish();
     std::printf("[host]    %-32s ok\n", name);
   }
