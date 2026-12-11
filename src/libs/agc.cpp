@@ -40,14 +40,19 @@ static RenderContext* g_renderer = nullptr;
 
 namespace AgcDriver {
 
+#if defined(__APPLE__) && defined(__x86_64__)
+// Keep the driver block within the Rosetta system-reserved guest range.
+static constexpr uint64_t DriverDmemBase = 0x0fbfe00000ull;
+#else
 static constexpr uint64_t DriverDmemBase = 0x0fe0000000ull;
+#endif
 static constexpr uint32_t DriverDmemSize = 0x200000;
 static constexpr uint32_t AgcDmemOffset  = 0x40000;
 
 struct DriverDmem {
 	std::mutex mutex;
 	int64_t    physical_offset = -1;
-	// The host cannot own DriverDmemBase (x86_64 macOS under Rosetta keeps 0xfc0000000 and up).
+	// The host could not map the driver block at DriverDmemBase.
 	bool unavailable = false;
 };
 
