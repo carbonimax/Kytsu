@@ -2122,9 +2122,14 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	return plan;
 }
 
-bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot, ResourceSpecialization& specialization, bool emulate_image_min_lod) {
+bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot, ResourceSpecialization& specialization, bool emulate_image_min_lod, bool* retry) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
-	if (!program.resource_tracking_complete) return false;
+	if (!program.resource_tracking_complete) {
+		// A table-linked call adds captured reads, so an incomplete plan can come from a global
+		// store into the table. Skip this dispatch; the next refresh re-reads it and re-links.
+		if (retry != nullptr && !program.call_table_reads.empty()) *retry = true;
+		return false;
+	}
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
@@ -2255,12 +2260,22 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		buffer.null_fallback      = !runtime.null_descriptor_supported && (descriptor.Base48() == 0u || descriptor.GetSize() == 0u);
 	}
 	MaterialChains chains;
-	if (validate_buffer_keys) {
+	if (validate_buffer_keys || !program.call_table_reads.empty()) {
 		// Only the resolved destinations can write. Check after all indirect children exist.
 		for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 			const auto root = i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
 			const auto& resource = program.info.buffers[root];
-			if (resource.written && BufferWriteOverlaps(resource, snapshot.buffers[i], reads))
+			if (!resource.written) continue;
+			// A linked call resolves its target from the function table. A store into that range
+			// would make the shader run the refresh-time link instead of the target it loaded, so
+			// reject the dispatch; the next dispatch refreshes the table and re-links. The table is
+			// also part of "reads", so classify it before the non-retryable selection overlap.
+			if (!program.call_table_reads.empty() &&
+			    BufferWriteOverlaps(resource, snapshot.buffers[i], program.call_table_reads)) {
+				if (retry != nullptr) *retry = true;
+				return SpecializationFail("buffer write overlaps a captured call table");
+			}
+			if (validate_buffer_keys && BufferWriteOverlaps(resource, snapshot.buffers[i], reads))
 				return SpecializationFail("buffer write overlaps its descriptor selection");
 		}
 	}
@@ -2726,7 +2741,9 @@ void IoValues(Reader& reader, std::list<Inst>& values, ControlPhis& phis) {
 // Binds every plan field: one added later fails to compile here until it is stored or derived.
 template <class S, class P> void IoPlan(S& io, P& plan) {
 	auto& [stage, shader_hash, user_data_base, user_data_count, values, memory_info, descriptor_sources,
-	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
+	       selector_groups, control_flow, control_phis, srt_reads, source_reads,
+	       // Not stored: programs with linked calls are never written to the shader store.
+	       call_table_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
 	       // Derived on load (the walker and its scratch), or GPU-thread walk state (KYTY_SRT_WALK_REUSE).
 	       srt_code, srt_user_data, srt_captures, srt_restart, srt_scratch, srt_memo_user_data,
