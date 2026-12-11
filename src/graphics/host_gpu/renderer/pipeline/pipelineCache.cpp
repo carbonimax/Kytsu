@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "graphics/shader/shaderPretranslate.h"
@@ -2103,6 +2104,9 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
+	for (auto& stage: vertex_info) {
+		stage.raw_parameter_mask = 0;
+	}
 	if (pixel_active) {
 		m_program_cache->Get(pixel_params, pixel_info, push_data);
 		for (const auto& output: pixel_info.stage.program->info.outputs) {
@@ -2119,6 +2123,9 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				state.mrt_mask |= color_output_mask & (1u << slot);
 			}
 		}
+		// The last pre-rasterization stage writes the pixel shader's raw varyings as integers.
+		last_stage.raw_parameter_mask = ShaderRecompiler::Spirv::PixelRawParameterMask(
+		    pixel_info, pixel_info.stage.program->info.inputs);
 	}
 	// KYTY_TESS_PRETRANSLATE: with skipped tessellation draws (KYTY_ASYNC_TESS), the new LS, HS and DS
 	// programs of a draw go to workers together and the draw is skipped; it then has no vertex program.
