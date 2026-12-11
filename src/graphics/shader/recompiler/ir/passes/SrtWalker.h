@@ -114,6 +114,11 @@ void      EnableWalkStats() noexcept;
 [[nodiscard]] bool WalkStatsEnabled() noexcept;
 void      NoteWalkerFaultRead(bool backing) noexcept;
 WalkStats TakeWalkStats() noexcept;
+// KYTY_QUEUE_WRITER_DRAWS: called after every walk, reused or run, with its guest load addresses
+// (`count` of them, one every `stride` entries); true means a queued writer draw covered one and
+// has finished since (drained), so the walk runs again. Null (the default) calls nothing.
+using WalkHazardHook = bool (*)(const uint64_t* addresses, size_t count, size_t stride);
+void SetWalkHazardHook(WalkHazardHook hook) noexcept;
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);

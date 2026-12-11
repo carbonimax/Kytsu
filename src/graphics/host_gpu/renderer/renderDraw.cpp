@@ -2621,6 +2621,43 @@ static bool DrawWritesMemory(const DrawRenderState& state) {
 	       (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage));
 }
 
+// KYTY_QUEUE_WRITER_DRAWS: the guest ranges a buffer-writing draw's bindings will mark written, from
+// the stage snapshots its lookup captured: the range FindBuffers starts from (it only shrinks it).
+// False when a write is not described that way (address writes, DMA, GDS, BDA table, fault buffer,
+// unbounded or oversized descriptors): such a draw stays on the GPU thread.
+static bool PredictDrawWrites(const DrawRenderState& state, std::vector<std::pair<uint64_t, uint64_t>>& ranges) {
+	using ShaderRecompiler::IR::DescriptorBindingKind;
+	ranges.clear();
+	const auto stage_writes = [&](const ShaderStageRuntime& runtime) {
+		const auto& program = *runtime.program;
+		const auto& counts  = program.bindings.descriptor_counts;
+		if (program.has_address_writes || program.info.uses_dma || program.info.uses_gds ||
+		    counts[static_cast<size_t>(DescriptorBindingKind::Gds)] != 0 ||
+		    counts[static_cast<size_t>(DescriptorBindingKind::BdaPagetable)] != 0 ||
+		    counts[static_cast<size_t>(DescriptorBindingKind::FaultBuffer)] != 0) {
+			return false;
+		}
+		const auto& resources = *runtime.resources;
+		for (uint32_t i = 0; i < program.info.buffers.size() && i < resources.buffers.size(); i++) {
+			const auto& metadata = program.info.buffers[i];
+			if (!metadata.written || metadata.descriptor_index == UINT32_MAX) continue;
+			ShaderBufferResource descriptor;
+			std::memcpy(descriptor.fields, resources.buffers[i].dwords.data(), sizeof(descriptor.fields));
+			if (descriptor.NumRecords() == UINT32_MAX) return false; // sized against other stages' reads
+			const auto address = descriptor.Base48();
+			const auto size    = ShaderRecompiler::IR::BufferBindingSize(metadata, descriptor);
+			if (address < BufferCache::CACHING_PAGESIZE || size == 0) continue; // binds nothing
+			if (size >= (uint64_t {1} << 30u)) return false;                     // clamped to mappings
+			ranges.emplace_back(address, size);
+		}
+		return true;
+	};
+	for (const auto& vs: state.VertexStages()) {
+		if (!stage_writes(vs.stage)) return false;
+	}
+	return !state.ps_active || stage_writes(state.ps_input_info.stage);
+}
+
 // GPU thread: a re-lookup serves a draw that already began its image heap draw.
 static bool g_pipeline_relookup = false;
 
@@ -2862,7 +2899,22 @@ bool RenderExecutor::PipelineDraw(CommandBuffer& buffer,
 		RefreshShaders(buffer, record.state, guessed, true);
 	}
 	CpPipeline::SetInLookup(false);
-	const bool heap = CpPipeline::TakeHeapInline();
+	bool heap = CpPipeline::TakeHeapInline();
+	// KYTY_QUEUE_WRITER_DRAWS: a read inside the lookup met a queued writer the back could not finish
+	// then (parked on a re-lookup): look up again once the back is idle.
+	while (CpPipeline::TakeStaleLookup()) {
+		CpPipeline::Drain();
+		ResetDrawStateForLookup(record.state, topology, in_place);
+		CpPipeline::SetInLookup(true);
+		{
+			CpSplitProf::LookupScope lookup;
+			RefreshShaders(buffer, record.state, guessed, true);
+		}
+		CpPipeline::SetInLookup(false);
+		// shortcut: an image heap draw begun by the stale lookup stays begun; redo the heap hook too
+		// if a title ever shows a stale lookup on a heap draw ("PERF cpwriters ... stale").
+		heap |= CpPipeline::TakeHeapInline();
+	}
 	if (in_place == 2) {
 		VerifyDrawStateLookup(buffer, record.state, topology, guessed);
 	}
@@ -2871,17 +2923,41 @@ bool RenderExecutor::PipelineDraw(CommandBuffer& buffer,
 		return true;
 	}
 	// A draw without a compiled vertex program is skipped inline, like the unqueued path does.
-	if (heap || !record.state.vertex_info[0].stage || DrawWritesMemory(record.state)) {
+	const bool writes = !heap && record.state.vertex_info[0].stage && DrawWritesMemory(record.state);
+	// KYTY_QUEUE_WRITER_DRAWS: the ranges a writer draw marks written (front only).
+	static std::vector<std::pair<uint64_t, uint64_t>> write_ranges;
+	const int  writer_mode = writes ? CpPipeline::WriterDrawsMode() : 0;
+	const bool predicted   = writer_mode != 0 && PredictDrawWrites(record.state, write_ranges);
+	const bool queue_write = predicted && CpPipeline::QueueWriterDraws();
+	if (heap || !record.state.vertex_info[0].stage || (writes && !queue_write)) {
 		// Later lookups may read what this draw writes, and the image heap is per draw: run it here.
 		CpPipeline::Note(heap ? CpPipeline::Stat::InlineHeap : CpPipeline::Stat::InlineWrites);
 		CpPipeline::Drain();
+		const bool verify = predicted && writer_mode == 2;
+		if (verify) {
+			CpPipeline::BeginVerifyDraw(&write_ranges);
+		}
 		const auto stage = heap ? DrawPrepared::LookedUpHeapBegun : DrawPrepared::LookedUp;
 		if (indexed) {
 			DrawIndexBody(buffer, *index_args, &record.state, nullptr, stage);
 		} else {
 			DrawAutoBody(buffer, *auto_args, &record.state, nullptr, stage);
 		}
+		if (verify) {
+			CpPipeline::EndVerifyDraw();
+			CpPipeline::NoteWriterVerified();
+			for (const auto& [address, size]: write_ranges) {
+				CpPipeline::NotePendingWrite(address, size, true);
+			}
+		}
 		return true;
+	}
+	if (writes) {
+		// Before Publish: the ranges belong to this record.
+		CpPipeline::NoteWriterQueued();
+		for (const auto& [address, size]: write_ranges) {
+			CpPipeline::NotePendingWrite(address, size, false);
+		}
 	}
 	record.indexed   = indexed;
 	if (indexed) {

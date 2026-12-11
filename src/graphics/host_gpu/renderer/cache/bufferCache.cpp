@@ -3780,6 +3780,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			std::lock_guard ranges_lock(m_gpu_ranges_mutex);
 			m_gpu_modified_ranges.Add(vaddr, size);
 		}
+		CpPipeline::NoteBoundWrite(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 		NoteBufferWrite(vaddr, size);
 	}
@@ -3948,6 +3949,8 @@ bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size, bool wait_eager) {
+	// KYTY_QUEUE_WRITER_DRAWS: a queued writer draw covering the range binds (marks) it first.
+	(void)CpPipeline::ReadHazard(vaddr, size);
 	// Dirty bytes only exist on GPU-dirty tracker pages; the page bits are cheaper to test.
 	if (GuestGpu::IsGpuThread() && !m_memory_tracker.MaybeGpuModifiedOnGpuThread(vaddr, size)) {
 		return false;

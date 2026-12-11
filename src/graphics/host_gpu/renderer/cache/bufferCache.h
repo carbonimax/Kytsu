@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/bufferCachePolicy.h"
+#include "graphics/host_gpu/renderer/cpPendingWrites.h"
 #include "graphics/host_gpu/renderer/cache/streamReusePolicy.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeapPolicy.h"
 
@@ -157,6 +158,7 @@ public:
 	void OverlayOwnedWrites(uint64_t vaddr, void* data, uint64_t size);
 	// GPU thread: the tracker page of vaddr may hold GPU-written bytes (page bits only).
 	[[nodiscard]] bool MaybeGpuModifiedPage(uint64_t vaddr) {
+		(void)CpPipeline::ReadHazard(vaddr, sizeof(uint32_t)); // a queued writer marks its pages first
 		return m_memory_tracker.MaybeGpuModifiedOnGpuThread(vaddr, sizeof(uint32_t));
 	}
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
