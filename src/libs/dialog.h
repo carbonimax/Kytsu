@@ -52,6 +52,8 @@ int KYTY_SYSV_ABI SaveDataDialogIsReadyToDisplay();
 int KYTY_SYSV_ABI SaveDataDialogTerminate();
 int KYTY_SYSV_ABI SaveDataDialogProgressBarInc(int target, uint32_t delta);
 int KYTY_SYSV_ABI SaveDataDialogProgressBarSetValue(int target, uint32_t rate);
+// Current value of a progress bar target, 0-100 (for tests and a future dialog view).
+uint32_t SaveDataDialogGetProgressBarValue(int target);
 
 } // namespace SaveDataDialog
 
