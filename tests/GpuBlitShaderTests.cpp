@@ -9,6 +9,32 @@
 
 namespace {
 
+// Upstream KytyPS5 PR #2558 (nordicov): a color metadata range may have an unknown size, but its
+// address must be valid; a heap texture failing this takes the null-texture path.
+bool ImageMetadataColorRange() {
+	using Libs::Graphics::ImageMetadataInfo;
+	using Libs::Graphics::LOWER_ADDRESS_SIZE;
+	struct Case {
+		uint64_t address;
+		uint64_t size;
+		bool     valid;
+	};
+	bool ok = true;
+	for (const auto& c: {Case {0, 0, false}, Case {LOWER_ADDRESS_SIZE - 1, 0, true},
+	                     Case {LOWER_ADDRESS_SIZE - 1, 1, true}, Case {LOWER_ADDRESS_SIZE - 1, 2, false},
+	                     Case {LOWER_ADDRESS_SIZE, 0, false}, Case {UINT64_MAX, 2, false}}) {
+		ImageMetadataInfo metadata {};
+		metadata.range = {c.address, c.size};
+		if (metadata.ValidColorRange() != c.valid) {
+			std::printf("metadata range %016llx+%llu: expected valid=%d\n",
+			            static_cast<unsigned long long>(c.address), static_cast<unsigned long long>(c.size),
+			            c.valid);
+			ok = false;
+		}
+	}
+	return ok;
+}
+
 // sRGB, linear, PQ and linear-nit PQ formats in R and B order; drawn sources go through the
 // overlay shader, the others are blitted.
 bool VideoOutSourceFlagsAndRouting() {
@@ -87,6 +113,11 @@ bool MeshIndirectTaskDeclaresLocalSize() {
 } // namespace
 
 int main() {
+	if (!ImageMetadataColorRange()) {
+		std::printf("FAIL ImageMetadata.ColorRange\n");
+		return 1;
+	}
+	std::printf("PASS ImageMetadata.ColorRange\n");
 	if (!VideoOutSourceFlagsAndRouting()) {
 		std::printf("FAIL VideoOutFormat.SourceFlagsAndRouting\n");
 		return 1;
