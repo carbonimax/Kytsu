@@ -7326,15 +7326,23 @@ int RunTrinityTests();
 	options.printf_output_file = std::filesystem::path(log_path);
 	Config::Load(options);
 	subsystems.Initialize<Log::Lifecycle>();
-	static std::array<uint8_t, 96>       code {};
-	static std::array<uint64_t, 32>      stack {};
+	// The fault sits 0x340 bytes into the code, so the prologue window (pc-0x300) is readable.
+	static std::array<uint8_t, 0x400>             code {};
+	static std::array<uint64_t, 32>               stack {};
+	alignas(16) static std::array<uint64_t, 2>    frame {};
+	alignas(16) static std::array<uint8_t, 0x100> object {};
 	Common::HostException::ExceptionInfo info {};
-	code[48]               = 0xc3;
+	code[0x340]            = 0xc3;
+	code[0x3bf]            = 0xe8; // the byte before the frame's return address (past the prologue window)
 	stack[0]               = 0x1122334455667788ull;
+	frame[1]               = reinterpret_cast<uint64_t>(code.data()) + 0x3c0;
+	object[0]              = 0x5a;
 	info.type              = Common::HostException::ExceptionType::AccessViolation;
-	info.exception_address = reinterpret_cast<uint64_t>(code.data()) + 48;
+	info.exception_address = reinterpret_cast<uint64_t>(code.data()) + 0x340;
 	info.rsp               = reinterpret_cast<uint64_t>(stack.data());
+	info.rbp               = reinterpret_cast<uint64_t>(frame.data());
 	info.rax               = 0x0123456789abcdefull;
+	info.rbx               = reinterpret_cast<uint64_t>(object.data());
 	Loader::ReportUnhandledHostException(info);
 }
 
@@ -7429,6 +7437,15 @@ void TestFaultReportReachesTheLogFile() {
 	          text.find("\n c3 00 00") != std::string::npos &&
 	          text.find("stack:\n  1122334455667788 0000000000000000") != std::string::npos,
 	      "the guest fault context is missing from the log file");
+	Check(test,
+	      text.find("prologue (pc-0x300 .. pc+0x40):") != std::string::npos &&
+	          text.find("frames:\n ") != std::string::npos &&
+	          // The caller window is the 64 bytes that end at the frame's return address.
+	          text.find(" 00 e8\n") != std::string::npos &&
+	          text.find("caller (return ") != std::string::npos &&
+	          text.find("mem rbx (") != std::string::npos &&
+	          text.find("):\n 5a 00 00") != std::string::npos,
+	      "the prologue, frame chain, caller code or register windows are missing");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
