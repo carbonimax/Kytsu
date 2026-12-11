@@ -5193,6 +5193,13 @@ void TestRelocationSkipsNoneEntries() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+void TestRelocationTargetBounds() {
+	const char* test = "RelocationTargetBounds";
+	Check(test, Loader::TestRelocationTargetBounds(),
+	      "a relocation target outside the module image was accepted, or one inside was rejected");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 volatile sig_atomic_t g_instruction_traps = 0;
 
@@ -7657,6 +7664,7 @@ int main(int argc, char** argv) {
 	RunTest(TestModuleRelocationUsesWritableHostMapping);
 	RunTest(TestModuleSegmentsUseFlexibleMemory);
 	RunTest(TestRelocationSkipsNoneEntries);
+	RunTest(TestRelocationTargetBounds);
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestGuestTlsReadsUseThreadTcb);
 #endif
