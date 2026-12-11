@@ -21,6 +21,8 @@
 #include <atomic>
 #include <memory>
 #include <shared_mutex>
+#include <span>
+#include <utility>
 #include <vector>
 
 namespace Libs::VideoOut {
@@ -78,10 +80,14 @@ public:
 	                                           uint64_t* end) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
+	// One GPU-thread pass over [address, size) ranges, each handled as by UnmapMemory, in order.
+	void               UnmapMemoryBatch(std::span<const std::pair<uint64_t, uint64_t>> ranges);
 	void               PrepareBda();
 	void               RunGarbageCollector();
 	// KYTY_UNMAP_RANGE_WAIT: one "PERF unmapwait" line (unmap waits since the last one).
 	static void        ReportUnmapWait(double seconds, uint64_t frames);
+	// KernelBatchMap2: one pass over `ranges` merged reserved targets; `skipped` entry unmaps it covered.
+	static void        NoteUnmapBatch(uint64_t ranges, uint64_t skipped);
 
 	void AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
 	void DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
@@ -98,6 +104,8 @@ private:
 	// KYTY_UNMAP_RANGE_WAIT (GPU thread, UnmapMemory): waits for the work that used the range and
 	// returns true, or returns false when the caller must finish the queue.
 	bool WaitUnmapRange(uint64_t vaddr, uint64_t size);
+	// GPU thread (or teardown): UnmapMemory's work for one range.
+	void UnmapRangeOnGpuThread(uint64_t vaddr, uint64_t size);
 
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;

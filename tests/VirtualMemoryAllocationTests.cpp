@@ -3259,6 +3259,91 @@ void TestFixedReplacementGpuUnmaps() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+void TestBatchMapGpuUnmapsOnePass() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test       = "BatchMapGpuUnmapsOnePass";
+	constexpr uint64_t page       = SceKernelPageSize;
+	constexpr int      map_direct = 0;
+	constexpr int      unmap      = 1;
+	int64_t            physical   = -1;
+	CheckOk(test,
+	        KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), 4 * page, page,
+	                                   SceKernelMtypeC, &physical),
+	        "KernelAllocateDirectMemory");
+	const auto entry = [](uint64_t address, int64_t offset, uint64_t length, int operation) {
+		KernelBatchMapEntry result {};
+		result.start      = reinterpret_cast<void*>(address);
+		result.offset     = static_cast<uint64_t>(offset);
+		result.length     = length;
+		result.protection = SceKernelProtCpuRw;
+		result.operation  = operation;
+		return result;
+	};
+	void* reserve = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&reserve, 4 * page, 0, page),
+	        "KernelReserveVirtualRange");
+	const auto base = reinterpret_cast<uint64_t>(reserve);
+
+	// Fixed maps into the reservation: one GPU unmap pass over their (merged) targets, then the maps.
+	KernelBatchMapEntry maps[] = {entry(base, physical, page, map_direct),
+	                              entry(base + page, physical + page, page, map_direct),
+	                              entry(base + 3 * page, physical + 3 * page, page, map_direct)};
+	int                 done   = -1;
+	g_gpu_range_events.clear();
+	TestSetGpuRangeCallback(ObserveGpuRange);
+	CheckOk(test, KernelBatchMap2(maps, 3, &done, SceKernelMapFixed), "batch of fixed maps");
+	TestSetGpuRangeCallback(nullptr);
+	Check(test,
+	      g_gpu_range_events == std::vector<GpuRangeEvent> {{false, base, 2 * page},
+	                                                        {false, base + 3 * page, page},
+	                                                        {true, base, page},
+	                                                        {true, base + page, page},
+	                                                        {true, base + 3 * page, page}},
+	      "batched fixed maps did not unmap their reserved targets from the GPU in one pass first");
+
+	// A range mapped by an earlier entry is a mapping again: later entries unmap it for real.
+	const auto          third   = base + 2 * page;
+	KernelBatchMapEntry remap[] = {entry(third, physical + 2 * page, page, map_direct),
+	                               entry(third, 0, page, unmap),
+	                               entry(third, physical + 2 * page, page, map_direct)};
+	g_gpu_range_events.clear();
+	TestSetGpuRangeCallback(ObserveGpuRange);
+	CheckOk(test, KernelBatchMap2(remap, 3, &done, SceKernelMapFixed), "map, unmap and map again");
+	TestSetGpuRangeCallback(nullptr);
+	Check(test,
+	      g_gpu_range_events == std::vector<GpuRangeEvent> {{false, third, page},
+	                                                        {true, third, page},
+	                                                        {false, third, page},
+	                                                        {false, third, page},
+	                                                        {true, third, page}},
+	      "a batch skipped the GPU unmap of a range an earlier entry mapped");
+	ExpectRange(test, Query(test, third), third, third + page, SceKernelProtCpuRw, 0, 1, 0, 1,
+	            nullptr, physical + 2 * page);
+	CheckOk(test, KernelMunmap(base, 4 * page), "KernelMunmap");
+
+	// An entry that fails leaves the later reserved targets reserved: nothing is GPU-mapped there.
+	CheckOk(test, KernelReserveVirtualRange(&reserve, 2 * page, 0, page),
+	        "KernelReserveVirtualRange(second)");
+	const auto          second    = reinterpret_cast<uint64_t>(reserve);
+	KernelBatchMapEntry failing[] = {entry(second, physical, page, map_direct),
+	                                 entry(second + page, physical + 1, page, map_direct)};
+	g_gpu_range_events.clear();
+	TestSetGpuRangeCallback(ObserveGpuRange);
+	Check(test,
+	      KernelBatchMap2(failing, 2, &done, SceKernelMapFixed) == Libs::LibKernel::KERNEL_ERROR_EINVAL &&
+	          done == 1,
+	      "a misaligned direct offset did not stop the batch after one entry");
+	TestSetGpuRangeCallback(nullptr);
+	Check(test,
+	      g_gpu_range_events ==
+	          std::vector<GpuRangeEvent> {{false, second, 2 * page}, {true, second, page}},
+	      "a failing batch mapped or unmapped more than its processed entries on the GPU");
+	ExpectRange(test, Query(test, second + page), second + page, second + 2 * page, 0, 0, 0, 0, 0);
+	CheckOk(test, KernelMunmap(second, 2 * page), "KernelMunmap(second)");
+	CheckOk(test, KernelCheckedReleaseDirectMemory(physical, 4 * page), "release direct memory");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestFixedReserveValidatesBeforeUnmapping() {
 	using namespace Libs::LibKernel::Memory;
 	const char*        test = "FixedReserveValidatesBeforeUnmapping";
@@ -7608,6 +7693,7 @@ int main(int argc, char** argv) {
 	RunTest(TestRangeNamesCoverWholePages);
 	RunTest(TestMprotectSkipsUncommittedRanges);
 	RunTest(TestFixedReplacementGpuUnmaps);
+	RunTest(TestBatchMapGpuUnmapsOnePass);
 	RunTest(TestFixedReserveValidatesBeforeUnmapping);
 	RunTest(TestDirectMapQueryOffsetAndPartialMunmap);
 	RunTest(TestDirectPartialProtectUnmapPreservesNeighbors);

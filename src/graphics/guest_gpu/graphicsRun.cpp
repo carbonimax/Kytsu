@@ -414,11 +414,18 @@ void GuestGpu::SendCommand(Common::UniqueFunction<void>&& command) {
 		command();
 		return;
 	}
-	Common::LockGuard lock(m_queue_mutex);
-	EXIT_IF(!m_accepting);
-	m_commands.push_back(std::move(command));
-	m_pending_commands.fetch_add(1, std::memory_order_release);
-	m_work_available.Signal();
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		EXIT_IF(!m_accepting);
+		m_commands.push_back(std::move(command));
+		m_pending_commands.fetch_add(1, std::memory_order_release);
+		m_work_available.Signal();
+	}
+	// A GPU thread waiting for a flip slot runs the command now. Outside m_queue_mutex: the flip
+	// queue takes its own mutex first, then this one (Wake).
+	if (m_renderer.HasVideoOut()) {
+		m_renderer.GetVideoOut().NotifyGpuCommandQueued();
+	}
 }
 
 void GuestGpu::Wake() {

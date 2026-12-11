@@ -343,6 +343,10 @@ void MaybeReport() noexcept {
 	            n(Counter::WaitOtherCount), ms(Counter::SideReadNs), n(Counter::SideReadCount),
 	            static_cast<double>(n(Counter::Submits)) / seconds,
 	            static_cast<double>(n(Counter::IdleSubmits)) / seconds);
+	if (n(Counter::FlipSlotWaits) != 0) {
+		std::printf("PERF flipslot %.1fs: waits=%" PRIu64 " ran_commands=%" PRIu64 "\n", seconds,
+		            n(Counter::FlipSlotWaits), n(Counter::FlipSlotCommands));
+	}
 	std::printf("PERF staging %.1fs: write=%.1fms bytes=%.1fMB copies=%" PRIu64 "\n", seconds,
 	            ms(Counter::StagingWriteNs), static_cast<double>(n(Counter::StagingWriteBytes)) / 1048576.0,
 	            n(Counter::StagingWriteCount));

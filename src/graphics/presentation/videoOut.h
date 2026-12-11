@@ -37,6 +37,8 @@ public:
 	void PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void CompleteFlip(uint64_t request_id);
 	void WaitForSubmitSlot(int handle);
+	// A command was queued for the GPU thread: wakes it if it waits for a flip slot.
+	void NotifyGpuCommandQueued();
 	// Fork: a flip-done wait suspends its command processor until the labelled buffer is safe.
 	[[nodiscard]] bool IsSafeForRendering(const uint64_t* label);
 
