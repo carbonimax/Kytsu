@@ -36,6 +36,11 @@ public:
 	void               SendCommandSync(Common::UniqueFunction<void>&& command);
 	// Retries blocked submissions now instead of after the 100 ms stall timeout.
 	void               Wake();
+	// GPU thread: runs the commands other threads queued (also while it waits for a flip slot).
+	void               ProcessCommands();
+	[[nodiscard]] bool HasPendingCommands() const noexcept {
+		return m_pending_commands.load(std::memory_order_acquire) != 0;
+	}
 
 	// Submitted command memory is borrowed and must remain valid until GPU execution completes.
 	void Submit(std::span<const uint32_t> commands);
@@ -86,7 +91,6 @@ private:
 	};
 
 	void              Enqueue(Submission submission);
-	void              ProcessCommands();
 	bool              Process(Submission& submission);
 	// GPU capture: the frame boundary (`frame_end`) or a scope boundary (GpuCapture::ScopeBoundary).
 	void              CaptureBoundary(bool frame_end);
