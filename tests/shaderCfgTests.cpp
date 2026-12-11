@@ -8875,16 +8875,19 @@ void TestNewShaderRecompilerCfgIdenticalBranchTargets() {
   auto options = MakeCompileOptions(ShaderType::Compute);
   auto result = RecompileForTest(shader, options);
   auto &program = result.program;
-  Check(!program.dispatcher_fallback && program.blocks.size() == 1u,
-        "identical-target fixture needs a single structured entry block");
-
+  // Translation always prepends a typed entry block whose only edge leads to the s_endpgm block.
   auto *entry = program.blocks.front();
-  auto *merge = program.block_storage.emplace_back(std::make_unique<IR::Block>()).get();
-  merge->id = entry->id + 1u;
-  program.blocks.push_back(merge);
-  entry->AddBranch(merge);
-  entry->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch,
-                       .true_block = merge, .false_block = merge, .merge_block = merge};
+  auto *merge = entry->terminator.true_block;
+  Check(!program.dispatcher_fallback && program.blocks.size() == 2u &&
+            entry->terminator.kind == CFG::TerminatorKind::Branch && merge != nullptr &&
+            entry->ImmSuccessors().size() == 1u && entry->ImmSuccessors()[0] == merge,
+        "identical-target fixture needs a structured entry block with one edge");
+  const auto plain = Spirv::EmitProgram(program, options.input_info);
+
+  // Turn that edge into a selection whose two targets and merge are the same block.
+  entry->terminator.kind = CFG::TerminatorKind::ConditionalBranch;
+  entry->terminator.false_block = merge;
+  entry->terminator.merge_block = merge;
   entry->SetCondition(IR::Value(true));
 
   const auto spirv = Spirv::EmitProgram(program, options.input_info);
@@ -8892,8 +8895,9 @@ void TestNewShaderRecompilerCfgIdenticalBranchTargets() {
         "identical-target branch emitted a selection merge");
   Check(!SpirvContainsOpcode(spirv, spv::OpBranchConditional),
         "identical-target branch emitted a conditional branch");
-  Check(SpirvInstructionOpcodeCount(spirv, spv::OpBranch) == 2u,
-        "expected the function entry edge and the unconditional edge to the merge");
+  Check(SpirvInstructionOpcodeCount(spirv, spv::OpBranch) ==
+            SpirvInstructionOpcodeCount(plain, spv::OpBranch),
+        "identical-target branch must emit the same unconditional edges as a plain branch");
   CheckSpirvBinaryValidates(spirv);
 }
 
