@@ -1279,6 +1279,8 @@ if(BUILD_TESTING)
 	add_test(NAME graphics_draw_index_storage_join
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-index-storage-join-only)
 	set_tests_properties(graphics_draw_index_storage_join PROPERTIES SKIP_RETURN_CODE 77)
+	add_test(NAME graphics_partial_cp_copy
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --partial-cp-copy-only)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
 	add_test(NAME trinity_mode

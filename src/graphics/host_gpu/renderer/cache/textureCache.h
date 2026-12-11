@@ -130,6 +130,8 @@ public:
 	                                    uint8_t reason = RefreshProf::HostWrite);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
 	                                           uint8_t reason = RefreshProf::GpuStorage);
+	// CP copies and fills: every image the write overlaps, not only one based at `address`.
+	void               PrepareBufferWrite(uint64_t address, uint64_t size, uint8_t reason);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);

@@ -3014,6 +3014,31 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, uint
 	});
 }
 
+// A partial write into a readable GPU-written image first publishes the image, so its other texels
+// survive; any other image the write reaches re-uploads from the buffer cache at its next use.
+void TextureCache::PrepareBufferWrite(uint64_t address, uint64_t size, uint8_t reason) {
+	std::scoped_lock                lock {m_lock};
+	Common::SmallVector<ImageId, 8> ids;
+	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { ids.push_back(id); });
+	for (const auto id: ids) {
+		auto&       image    = m_slot_images[id];
+		const auto& data     = image.info.data;
+		const bool  readable = !image.depth_id && CanDownload(image);
+		if (!readable && data.address != address) {
+			continue;
+		}
+		const bool covered = address <= data.address && data.End() <= address + size;
+		if (readable && !covered && image.SafeToDownload() && BcAlias::Publish(*this, image)) {
+			continue;
+		}
+		if (RefreshProf::Enabled()) [[unlikely]] {
+			RefreshProf::NoteDirty(image, reason, address, size);
+		}
+		image.ClearGpuModified();
+		image.MarkBufferModified();
+	}
+}
+
 bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	Common::SmallVector<ImageId, 8> targets;
