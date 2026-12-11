@@ -482,6 +482,10 @@ void MaybeReport() noexcept {
 		            n(Counter::AsyncBlockWrites), n(Counter::AsyncBlockDepthOnly), n(Counter::AsyncBlockQuery),
 		            n(Counter::AsyncBlockPasses), n(Counter::AsyncBlockCap), n(Counter::AsyncBlockNotRedrawn));
 	}
+	if (n(Counter::FlipsNoSuspend) != 0) {
+		std::printf("PERF flipgc %.1fs: flips_without_suspend=%" PRIu64 " frames=%" PRIu64 "\n", seconds,
+		            n(Counter::FlipsNoSuspend), n(Counter::Frames));
+	}
 	if (n(Counter::DescSetAllocs) + n(Counter::DescPoolCreates) != 0) {
 		static uint64_t pools = 0; // pools are only destroyed with their heap: created = alive
 		pools += n(Counter::DescPoolCreates);
