@@ -19,6 +19,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <string_view>
+#include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
@@ -234,6 +236,21 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 [[nodiscard]] bool HasFormatFeature(vk::FormatProperties      properties,
                                     vk::FormatFeatureFlagBits feature) {
 	return static_cast<bool>(properties.optimalTilingFeatures & feature);
+}
+
+// vkCmdBlitImage converts between the two formats: both support blits, and both are integer
+// formats of the same signedness or both are not integer.
+[[nodiscard]] bool BlitConverts(const GraphicContext& graphics, vk::Format source,
+                                vk::Format destination) {
+	const auto integer_class = [](vk::Format format) {
+		const std::string_view numeric = vk::componentNumericFormat(format, 0);
+		return numeric == "UINT" || numeric == "SINT" ? numeric : std::string_view {};
+	};
+	return integer_class(source) == integer_class(destination) &&
+	       HasFormatFeature(graphics.GetFormatProperties(source),
+	                        vk::FormatFeatureFlagBits::eBlitSrc) &&
+	       HasFormatFeature(graphics.GetFormatProperties(destination),
+	                        vk::FormatFeatureFlagBits::eBlitDst);
 }
 
 [[nodiscard]] vk::ImageUsageFlags ImageUsageFlags(GraphicContext& graphics, const ImageInfo& info) {
@@ -638,16 +655,42 @@ void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
 	    std::max(backing.extent.width >> destination_range.base_level, 1u);
 	const auto destination_height =
 	    std::max(backing.extent.height >> destination_range.base_level, 1u);
-	const bool copy = source.backing.samples == 1;
+	const bool copy    = source.backing.samples == 1;
+	const bool convert = !copy && source.backing.format != backing.format;
 	EXIT_IF(layers == 0 ||
 	        (copy ? !ImageViewOps::FormatsCompatible(source.backing.format, backing.format)
-	              : source.backing.format != backing.format));
+	              : convert && !BlitConverts(m_graphics, source.backing.format, backing.format)));
 	auto resolved_source_range             = source_range;
 	auto resolved_destination_range        = destination_range;
 	resolved_source_range.layer_count      = layers;
 	resolved_destination_range.layer_count = layers;
 	const vk::Extent3D resolve_extent {std::min(source_width, destination_width),
 	                                   std::min(source_height, destination_height), 1};
+	if (convert) {
+		// vkCmdResolveImage needs one format: resolve into a scratch image of the source format,
+		// then blit it into the destination, which converts the format.
+		auto&                       scratch = ResolveScratch(source, resolve_extent, layers);
+		const ImageSubresourceRange scratch_range {0, 1, 0, layers};
+		scratch.Resolve(source, resolved_source_range, scratch_range);
+		auto command = m_scheduler.Current().Handle();
+		scratch.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead,
+		                scratch_range, command);
+		Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite,
+		        resolved_destination_range, command);
+		const vk::Offset3D end {static_cast<int32_t>(resolve_extent.width),
+		                        static_cast<int32_t>(resolve_extent.height), 1};
+		vk::ImageBlit      region {};
+		region.srcSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, layers};
+		region.srcOffsets[1]  = end;
+		region.dstSubresource = {vk::ImageAspectFlagBits::eColor,
+		                         resolved_destination_range.base_level,
+		                         resolved_destination_range.base_layer, layers};
+		region.dstOffsets[1]  = end;
+		command.blitImage(scratch.backing.image, vk::ImageLayout::eTransferSrcOptimal,
+		                  backing.image, vk::ImageLayout::eTransferDstOptimal, region,
+		                  vk::Filter::eNearest);
+		return;
+	}
 
 	m_scheduler.EndRendering();
 	auto command = m_scheduler.Current().Handle();
@@ -676,6 +719,26 @@ void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
 		command.resolveImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
 		                     backing.image, vk::ImageLayout::eTransferDstOptimal, region);
 	}
+}
+
+// One scratch image per destination, replaced when the source format, extent or layer count
+// changes; the old one is freed after the GPU work that used it.
+Image& Image::ResolveScratch(const Image& source, vk::Extent3D extent, uint32_t layers) {
+	const auto& current = m_resolve_scratch;
+	if (current == nullptr || current->backing.format != source.backing.format ||
+	    current->backing.extent != extent || current->backing.layers != layers) {
+		ImageInfo scratch {};
+		scratch.pixel_format    = source.backing.format;
+		scratch.guest_format    = source.info.guest_format;
+		scratch.type            = Prospero::ImageType::kColor2D;
+		scratch.extent          = extent;
+		scratch.resources       = {1, layers};
+		scratch.bytes_per_block = source.info.bytes_per_block;
+		scratch.samples         = 1;
+		m_scheduler.DeferOperation([retired = std::move(m_resolve_scratch)] {});
+		m_resolve_scratch = std::make_unique<Image>(m_graphics, m_scheduler, scratch);
+	}
+	return *m_resolve_scratch;
 }
 
 uint32_t Image::CopyRows(uint64_t row_size, uint32_t rows, uint64_t capacity) noexcept {
