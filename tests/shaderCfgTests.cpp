@@ -8868,6 +8868,39 @@ void TestNewShaderRecompilerCfgPostEndTargetMergePS() {
   CheckSpirvBinaryValidates(result.spirv);
 }
 
+void TestNewShaderRecompilerCfgIdenticalBranchTargets() {
+  using namespace ShaderRecompiler;
+
+  const uint32_t shader[] = {EncodeSopp(0x01)};
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  auto result = RecompileForTest(shader, options);
+  auto &program = result.program;
+  // Translation always prepends a typed entry block whose only edge leads to the s_endpgm block.
+  auto *entry = program.blocks.front();
+  auto *merge = entry->terminator.true_block;
+  Check(!program.dispatcher_fallback && program.blocks.size() == 2u &&
+            entry->terminator.kind == CFG::TerminatorKind::Branch && merge != nullptr &&
+            entry->ImmSuccessors().size() == 1u && entry->ImmSuccessors()[0] == merge,
+        "identical-target fixture needs a structured entry block with one edge");
+  const auto plain = Spirv::EmitProgram(program, options.input_info);
+
+  // Turn that edge into a selection whose two targets and merge are the same block.
+  entry->terminator.kind = CFG::TerminatorKind::ConditionalBranch;
+  entry->terminator.false_block = merge;
+  entry->terminator.merge_block = merge;
+  entry->SetCondition(IR::Value(true));
+
+  const auto spirv = Spirv::EmitProgram(program, options.input_info);
+  Check(!SpirvContainsOpcode(spirv, spv::OpSelectionMerge),
+        "identical-target branch emitted a selection merge");
+  Check(!SpirvContainsOpcode(spirv, spv::OpBranchConditional),
+        "identical-target branch emitted a conditional branch");
+  Check(SpirvInstructionOpcodeCount(spirv, spv::OpBranch) ==
+            SpirvInstructionOpcodeCount(plain, spv::OpBranch),
+        "identical-target branch must emit the same unconditional edges as a plain branch");
+  CheckSpirvBinaryValidates(spirv);
+}
+
 void TestNewShaderRecompilerCfgLoopBreakContinue() {
   const uint32_t shader[] = {
       EncodeSMovB32(0, 128),       // s0 = 0
@@ -19438,6 +19471,7 @@ int main(int argc, char **argv) {
   TestNewShaderRecompilerStructuredU64Phi();
   TestNewShaderRecompilerCfgTerminalExitMergePS();
   TestNewShaderRecompilerCfgPostEndTargetMergePS();
+  TestNewShaderRecompilerCfgIdenticalBranchTargets();
   TestNewShaderRecompilerCfgLoopBreakContinue();
   TestNewShaderRecompilerCfgLoopHeaderDynamicScalarBufferLoadStructured();
   TestNewShaderRecompilerCfgLoopHeaderBufferLoadStructured();
