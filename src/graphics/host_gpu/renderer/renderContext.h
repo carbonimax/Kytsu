@@ -71,6 +71,7 @@ public:
 	// KYTY_EOP_AT_GPU: queues `command` on the GPU thread unless the guest GPU is stopping.
 	void TrySendGpuCommand(Common::UniqueFunction<void>&& command);
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
+	[[nodiscard]] bool IsAnyMapped(uint64_t vaddr, uint64_t size) const noexcept;
 	void RestorePageProtection(uint64_t vaddr, uint64_t size) noexcept {
 		m_page_manager.RestoreProtection(vaddr, size);
 	}
