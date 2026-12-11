@@ -23,6 +23,7 @@
 #include <optional>
 #include <string_view>
 #include <tuple>
+#include <span>
 #include <vector>
 
 #include "libatrac9.h"
@@ -89,6 +90,11 @@ constexpr int32_t NGS2_ERROR_UNKNOWN_WAVEFORM_FORMAT =
     static_cast<int32_t>(0x804a8432u);
 
 constexpr uint32_t NGS2_WAVEFORM_TYPE_ATRAC9 = 0x40;
+// Sampler voice control that turns the voice's peak meter on or off.
+constexpr uint32_t NGS2_SAMPLER_CONTROL_PEAK_METER = 9;
+// Peak meter blocks a sampler rack asks for in every game seen so far. What other counts mean is
+// unknown, so the meter always reports each grain's peak.
+constexpr uint32_t NGS2_SAMPLER_PEAK_METER_BLOCKS = 1;
 
 struct Ngs2SystemOption {
 	size_t    size                     = 0;
@@ -534,6 +540,13 @@ struct Ngs2SamplerFilterParam {
 	uint32_t        reserved3;
 };
 static_assert(sizeof(Ngs2SamplerFilterParam) == 48);
+
+// The SDK's SamplerVoicePeakMeterParam, sent after the control header.
+struct Ngs2SamplerPeakMeterParam {
+	uint32_t enable_flag;
+	uint32_t reserved;
+};
+static_assert(sizeof(Ngs2SamplerPeakMeterParam) == 8);
 
 // A biquad in direct form I: y = i0 * x + i1 * x1 + i2 * x2 + o1 * y1 + o2 * y2, in float.
 struct Ngs2SamplerFilter {
@@ -1091,6 +1104,10 @@ struct Ngs2VoiceInternal {
 	uint32_t                            skip_remaining     = 0;
 	const uint8_t*                      waveform_end       = nullptr;
 	std::vector<Ngs2SamplerFilter>      filters;
+	// The sampler voice peak meter. While it is enabled, peak_height holds the largest absolute
+	// sample of the voice's last render, which the sampler voice state reports.
+	bool                                peak_meter_enabled = false;
+	float                               peak_height        = 0.0f;
 
 	const uint8_t* WaveformData() const {
 		return blocks.empty() ? waveform_end : blocks.front().data + blocks.front().data_cursor;
@@ -1142,6 +1159,9 @@ struct Ngs2VoiceInternal {
 			matrix.clear();
 		}
 		filters.clear();
+		// Setup starts a new sound and clears the voice's other controls above, so the peak meter
+		// starts off too. SetEvent(4) has already cleared the last peak.
+		peak_meter_enabled = false;
 	}
 
 	void ClearWaveformBlocks() {
@@ -1302,6 +1322,9 @@ struct Ngs2VoiceInternal {
 			case 8:
 				state = Ngs2VoicePlayState::Empty;
 				reverb.Reset();
+				// A killed or reset voice starts its next sound from silence, so its last peak must
+				// not be reported before it renders again.
+				peak_height = 0.0f;
 				break;
 			case 16:
 				if (state == Ngs2VoicePlayState::Playing) {
@@ -2824,11 +2847,28 @@ static float Ngs2DefaultMatrixLevel(uint32_t src_channels, uint32_t src, uint32_
 	return src == dst ? 1.0f : 0.0f;
 }
 
+// Largest absolute sample in a voice's rendered output, as a linear level where 1.0 is full scale.
+// Levels above full scale are kept, since float sources and resonant filters can exceed it. A NaN
+// or infinite sample from a misbehaving filter is skipped, so the game never gets a peak it can't
+// turn into a level.
+static float Ngs2PeakHeight(std::span<const float> samples) {
+	float peak = 0.0f;
+	for (const float sample: samples) {
+		if (std::isfinite(sample)) {
+			peak = std::max(peak, std::abs(sample));
+		}
+	}
+	return peak;
+}
+
 static void Ngs2RenderVoice(Ngs2VoiceInternal& voice, const std::vector<Ngs2VoiceInternal*>& voices,
                             uint32_t grain) {
 	if (voice.rendered) {
 		return;
 	}
+	// A voice renders silence unless it plays below, including one left without channels by a
+	// deferred sampler setup.
+	voice.peak_height = 0.0f;
 	if (voice.channels == 0) {
 		voice.has_samples = false;
 		voice.rendered    = true;
@@ -2849,6 +2889,14 @@ static void Ngs2RenderVoice(Ngs2VoiceInternal& voice, const std::vector<Ngs2Voic
 				voice.RunFilters(0, voice.samples.data(), grain);
 				voice.RunFilters(1, voice.samples.data(), grain);
 				voice.has_samples = true;
+			}
+			// The meter reads the voice after its filters and before port volume and routing, so
+			// muting or attenuating a port doesn't hide the voice's level. It should move after
+			// the envelope once envelopes are implemented. The peak is already 0 from the start of
+			// this render when the voice produced nothing.
+			if (voice.peak_meter_enabled && voice.has_samples) {
+				voice.peak_height =
+				    Ngs2PeakHeight({voice.Buffer(0, grain), size_t {grain} * voice.channels});
 			}
 			// The voice ends in the grain its reader runs short of a closed, empty list; the filter
 			// tails end with it.
@@ -4269,6 +4317,31 @@ int KYTY_SYSV_ABI Ngs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamH
 						    std::clamp(*reinterpret_cast<const float*>(param + 1), 0.0f, 4.0f);
 						break;
 					}
+					case NGS2_SAMPLER_CONTROL_PEAK_METER: {
+						EXIT_NOT_IMPLEMENTED(voice->rack->type != Ngs2RackType::Sampler);
+						EXIT_NOT_IMPLEMENTED(param->size != sizeof(Ngs2VoiceParamHeader) +
+						                                        sizeof(Ngs2SamplerPeakMeterParam));
+						const auto& meter =
+						    *reinterpret_cast<const Ngs2SamplerPeakMeterParam*>(param + 1);
+						voice->peak_meter_enabled = meter.enable_flag != 0;
+						// Another block count could mean a longer window, shorter sub-blocks or an
+						// allocation size; logging it lets the first game that meters with one show which.
+						if (voice->peak_meter_enabled &&
+						    voice->rack->option.sampler.num_peak_meter_blocks != NGS2_SAMPLER_PEAK_METER_BLOCKS) {
+							static std::atomic_bool reported {false};
+							if (!reported.exchange(true)) {
+								Log::WriteToConsoleAndLog(fmt::sprintf(
+								    "warning: NGS2 peak meter on a rack with %u meter blocks, using 1 (the peak "
+								    "of the last grain only)\n",
+								    voice->rack->option.sampler.num_peak_meter_blocks));
+							}
+						}
+						if (!voice->peak_meter_enabled) {
+							voice->peak_height = 0.0f;
+						}
+						LOGF("\t peak meter enable flag = 0x%08" PRIx32 "\n", meter.enable_flag);
+						break;
+					}
 					case 0xa: {
 						EXIT_NOT_IMPLEMENTED(voice->rack->type != Ngs2RackType::Sampler);
 						if (param->size <
@@ -4485,10 +4558,12 @@ int KYTY_SYSV_ABI Ngs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* stat
 			if (state_size < sizeof(Ngs2SamplerVoiceState)) {
 				return NGS2_ERROR_INVALID_OUT_SIZE;
 			}
-			// The envelope and peak meter heights read 0.0: neither module is ever in use.
+			// The envelope height reads 0.0: that module is never in use. The peak meter reads the
+			// last render's peak while it is enabled.
 			auto& sampler = *reinterpret_cast<Ngs2SamplerVoiceState*>(state);
 			sampler       = {header};
 			Ngs2FillSamplerState(*voice, sampler);
+			sampler.peak_height = voice->peak_meter_enabled ? voice->peak_height : 0.0f;
 			break;
 		}
 		default: EXIT("unknown type: %s\n", magic_enum::enum_name(voice->rack->type));
