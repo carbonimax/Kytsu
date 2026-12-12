@@ -1313,6 +1313,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-rate-only)
 	add_test(NAME pm4_reset_queue
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --reset-queue-only)
+	add_test(NAME image_allocation_pressure
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-allocation-pressure-only)
 	add_test(NAME video_out_hdr10_to_sdr
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --video-out-only)
 	add_test(NAME depth_bits
