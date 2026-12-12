@@ -491,7 +491,8 @@ static uint64_t IdleSubmitMinWork() {
 		const char* env = std::getenv("KYTY_IDLE_SUBMIT");
 		return env != nullptr ? std::strtoull(env, nullptr, 10) : 8ull;
 	}));
-	return value;
+	// KYTY_AB_FLAG=idle_submit_n: the forced-off arm uses the default 8 (in-session threshold comparison).
+	return PerfStats::AbOff("idle_submit_n") ? 8u : value;
 }
 
 bool CommandScheduler::IdleSubmitEnabled() {
