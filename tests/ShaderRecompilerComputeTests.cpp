@@ -63385,6 +63385,7 @@ void CheckPm4IgnoredContextRegisters(RenderContext &renderer) {
                                 Pm4::PA_SC_BINNER_CNTL_1,
                                 Pm4::PA_SC_CONSERVATIVE_RASTERIZATION_CNTL,
                                 Pm4::PA_SC_SHADER_CONTROL,
+                                Pm4::PA_STEREO_CNTL,
                                 Pm4::CX_NOP}) {
     std::array<uint32_t, 3> command{
         KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), offset, ~0u};
