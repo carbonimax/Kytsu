@@ -827,6 +827,13 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	graphics.r4g4b4a4_render_targets =
 	    (graphics.GetFormatProperties(vk::Format::eR4G4B4A4UnormPack16).optimalTilingFeatures &
 	     blended_target) == blended_target;
+	const bool rgb9e5_targets =
+	    (graphics.GetFormatProperties(vk::Format::eE5B9G9R9UfloatPack32).optimalTilingFeatures &
+	     vk::FormatFeatureFlagBits::eColorAttachment) == vk::FormatFeatureFlagBits::eColorAttachment;
+	SetRgb9e5StandIn(!rgb9e5_targets);
+	if (!rgb9e5_targets) {
+		Log::WriteToConsoleAndLog("Warning: the host cannot render RGB9E5, using B10G11R11 for it.\n");
+	}
 	// Prefer the device clock. For the subgroup fallback, use timestampPeriod as an estimate.
 	graphics.subgroup_clock = shader_clock_extension && !shader_clock.shaderDeviceClock && shader_clock.shaderSubgroupClock;
 	if (shader_clock_extension && (shader_clock.shaderDeviceClock || graphics.subgroup_clock)) {

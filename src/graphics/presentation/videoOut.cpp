@@ -19,6 +19,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
+#include "graphics/presentation/window.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/hmd2.h"
@@ -29,6 +30,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <fmt/format.h>
 #include <list>
 #include <thread>
@@ -808,6 +811,13 @@ void VideoOutDriver::Impl::VblankEnd() {
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	using Clock = std::chrono::steady_clock;
 
+	// KYTY_VBLANK_FOLLOW_DISPLAY (default 1, 0 = off): tick at the rate of the display showing the window
+	// when it is within 0.5 % of the configured one (59.94 against 60 Hz). A 60.00 Hz tick against a
+	// 59.94 Hz display loses one vblank in FIFO (a doubled frame) every ~17 s. Other rates are kept.
+	const char* follow_env     = std::getenv("KYTY_VBLANK_FOLLOW_DISPLAY");
+	const bool  follow_display = follow_env == nullptr || std::strcmp(follow_env, "0") != 0;
+	int64_t     logged_period  = 0;
+
 	std::chrono::nanoseconds total_wait {};
 	while (!token.stop_requested()) {
 		const auto sleep_begin = Clock::now();
@@ -822,7 +832,17 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 
 		// The refresh rate is re-read every vblank: it can change while the thread runs.
 		const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
-		const auto period  = std::chrono::nanoseconds(std::chrono::seconds(1)) / refresh;
+		auto       period  = std::chrono::nanoseconds(std::chrono::seconds(1)) / refresh;
+		if (follow_display) {
+			const std::chrono::nanoseconds display(Graphics::WindowGetDisplayRefreshNs());
+			if (std::chrono::abs(display - period) * 200 < period) {
+				period = display;
+			}
+		}
+		if (period.count() != logged_period) {
+			logged_period = period.count();
+			LOGF("Vblank period: %" PRId64 " ns\n", logged_period);
+		}
 
 		VblankBegin();
 		bool presented = m_flip_queue.Flip();
@@ -1939,6 +1959,21 @@ KYTY_SYSV_ABI int VideoOutAdjustColor(int handle, const VideoOutColorSettings* s
 	}
 
 	return DriverState().Get(handle) == nullptr ? VIDEO_OUT_ERROR_INVALID_HANDLE : OK;
+}
+
+KYTY_SYSV_ABI int VideoOutSetGlobalBlendSpace(int handle, uint32_t space, uint32_t option) {
+	PRINT_NAME();
+
+	auto* ctx = DriverState().Get(handle);
+	if (ctx == nullptr) {
+		return VIDEO_OUT_ERROR_INVALID_HANDLE;
+	}
+
+	LOGF("\t space  = %" PRIu32 "\n"
+	     "\t option = %" PRIu32 "\n",
+	     space, option);
+
+	return OK;
 }
 
 } // namespace Libs::VideoOut

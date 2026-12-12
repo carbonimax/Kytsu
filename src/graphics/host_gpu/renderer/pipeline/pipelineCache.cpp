@@ -76,6 +76,17 @@ void CaptureSrtReads(const ShaderRecompiler::IR::ResourcePlan& plan,
 // even off the creating thread, so keep the previous 5 minutes.
 constexpr auto DriverCacheSaveInterval = std::chrono::minutes {5};
 
+// Linked leaf bodies produce very deep IR value graphs: translate, plan and compile programs with
+// linked calls on a large stack.
+template <typename F>
+void RunOnLinkedShaderStack(F&& work) {
+	constexpr size_t LinkedShaderStackBytes = size_t {256} << 20u;
+	// The caller blocks until the work is done; the work uses no thread-local state.
+	Common::RunWithStack(LinkedShaderStackBytes, [](void* arg) {
+		(*static_cast<std::remove_reference_t<F>*>(arg))();
+	}, const_cast<void*>(static_cast<const void*>(&work)));
+}
+
 uint8_t RemapSourceAlphaFactor(uint8_t factor) {
 	switch (static_cast<Prospero::BlendFactor>(factor)) {
 		case Prospero::BlendFactor::kSrcAlpha:
@@ -303,15 +314,25 @@ struct PipelineCache::ProgramCache {
 		bool RefreshCallSource(const ShaderRecompiler::IR::SrtRuntime& runtime) {
 			const auto revision = call_source->revision;
 			ShaderRecompiler::RefreshShaderSource(*call_source, runtime);
-			resource_plan.source_reads = call_source->reads;
+			skip_dispatch = call_source->unlinkable_call_pc != UINT32_MAX;
+			if (skip_dispatch) return false;
+			resource_plan.source_reads     = call_source->reads;
+			resource_plan.call_table_reads = call_source->table_reads;
 			return revision != call_source->revision;
 		}
 
 		template <bool HasCalls>
 		Permutation* FindPermutation(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                             ShaderRecompiler::IR::PushData::Window push_data, bool emulate_image_min_lod) {
-			EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
-			    resource_plan, runtime, resources, specialization, emulate_image_min_lod));
+			bool retry = false;
+			if (!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
+			                                                specialization, emulate_image_min_lod, &retry)) {
+				EXIT_IF(!retry);
+				// The write overlaps the function table this link was resolved from. Skip this
+				// dispatch; the next refresh re-reads the table and re-links.
+				skip_dispatch = true;
+				return nullptr;
+			}
 			CaptureSrtReads(resource_plan, runtime, resources);
 			for (auto& candidate: permutations) {
 				const auto& layout = candidate.program.bindings;
@@ -665,6 +686,7 @@ struct PipelineCache::ProgramCache {
 			                      IsDumpedShader(params.hash);
 			options.early_dump  = options.dump_ir;
 			options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
+			options.function_table_calls = Config::FunctionTableCallsEnabled();
 			options.dump_label  = label;
 			options.host_features = {graphics.shader_buffer_int64_atomics_enabled,
 			                         graphics.shader_cull_distance_enabled, graphics.subgroup_size,
@@ -676,7 +698,10 @@ struct PipelineCache::ProgramCache {
 			if (cached.store_plan != 0) [[unlikely]] {
 				LoadStoredPlan(cached, params, options, finish_options);
 			}
-			if (cached.skip_dispatch) return {};
+			// A shader the SRT walker could not resolve at all is permanently unsupported. A linked
+			// source is refreshed on every dispatch: a table that was empty (GPU-written or uploaded
+			// after the pipeline was built) can become linkable later.
+			if (cached.skip_dispatch && !cached.call_source) return {};
 			PerfStats::ScopedTimer srt_timer(PerfStats::Counter::SrtNs);
 			const bool prof = PerfStats::SrtProfEnabled();
 			const auto prof_start = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
@@ -689,11 +714,13 @@ struct PipelineCache::ProgramCache {
 					refresh_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 					                                       std::chrono::steady_clock::now() - prof_start).count());
 				}
-				if (!source_changed) permutation = cached.FindPermutation<true>(runtime, push_data, !graphics.image_view_min_lod_enabled);
+				if (!cached.skip_dispatch && !source_changed) permutation = cached.FindPermutation<true>(runtime, push_data, !graphics.image_view_min_lod_enabled);
 			} else {
 				permutation = cached.FindPermutation<false>(runtime, push_data,
 				                                            !graphics.image_view_min_lod_enabled);
 			}
+			// Not linkable yet, or materialization rejected this dispatch (a write overlaps the table).
+			if (cached.skip_dispatch) return {};
 			if (prof) {
 				ProfileLookup(cached, permutation, user_data,
 				              static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -813,7 +840,21 @@ struct PipelineCache::ProgramCache {
 		} else if (current != nullptr) {
 			if (!current->calls.empty()) {
 				if (entry == programs.end()) ShaderRecompiler::RefreshShaderSource(*current, runtime);
-				translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
+				if (current->unlinkable_call_pc != UINT32_MAX) {
+					PipelineCacheLog("!!! COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
+					                 "reason=GPU-selected callable cannot be linked yet; rendering is incomplete",
+					                 params.hash, current->unlinkable_call_pc);
+					// Keep the source: a later refresh re-reads the table and may be able to link.
+					if (entry == programs.end()) {
+						entry = programs.try_emplace(lookup_key, ShaderRecompiler::IR::ResourcePlan{},
+						    std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))).first;
+					}
+					entry->second.skip_dispatch = true;
+					return {};
+				}
+				RunOnLinkedShaderStack([&] {
+					translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
+				});
 				translated.program.source_reads = current->reads;
 			} else {
 				translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
@@ -823,19 +864,33 @@ struct PipelineCache::ProgramCache {
 		}
 		const auto diag_translated = diag_log ? PerfStats::SteadyUs() : 0;
 		const auto tess_translated = tess_begin != 0 ? PerfStats::SteadyUs() : 0;
+		// Plan extraction clones the descriptor and SRT value graphs recursively.
+		const auto extract_plan = [&](const ShaderRecompiler::ShaderSource* linked) {
+			ShaderRecompiler::IR::ResourcePlan plan;
+			if (linked == nullptr) return ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+			RunOnLinkedShaderStack([&] { plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program); });
+			plan.call_table_reads = linked->table_reads;
+			return plan;
+		};
 		if (entry == programs.end()) {
 			auto retained = !source.calls.empty() ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source)) : nullptr;
-			entry = programs.try_emplace(lookup_key,
-			    ShaderRecompiler::IR::ExtractResourcePlan(translated.program), std::move(retained)).first;
-			EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
-			    entry->second.resource_plan, runtime, entry->second.resources,
-			    entry->second.specialization, !graphics.image_view_min_lod_enabled));
+			auto plan     = extract_plan(retained.get());
+			entry = programs.try_emplace(lookup_key, std::move(plan), std::move(retained)).first;
+			bool retry = false;
+			if (!ShaderRecompiler::IR::MaterializeResources(
+			        entry->second.resource_plan, runtime, entry->second.resources,
+			        entry->second.specialization, !graphics.image_view_min_lod_enabled, &retry)) {
+				EXIT_IF(!retry);
+				entry->second.skip_dispatch = true;
+				return {};
+			}
 			CaptureSrtReads(entry->second.resource_plan, runtime, entry->second.resources);
 		} else if (source_changed) {
-			entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+			entry->second.resource_plan = extract_plan(entry->second.call_source.get());
 			if (const auto* permutation = entry->second.FindPermutation<true>(runtime, push_data, !graphics.image_view_min_lod_enabled)) {
 				return bind(*permutation);
 			}
+			if (entry->second.skip_dispatch) return {};
 		}
 		if (verify_local) {
 			// Emitted from the GPU thread's own translation with the same specialization.
@@ -845,9 +900,17 @@ struct PipelineCache::ProgramCache {
 		}
 		// Programs with GPU-selected calls depend on their callees' current code: not stored.
 		const bool store_module = store != nullptr && entry->second.call_source == nullptr;
-		entry->second.permutations.push_back(CompilePermutation(
-		    stage_name, lookup_key, options, std::move(translated), entry->second.specialization, push_data,
-		    entry->second.FunctionCode(), store_module ? &store_spirv : nullptr));
+		const auto compile = [&] {
+			entry->second.permutations.push_back(CompilePermutation(
+			    stage_name, lookup_key, options, std::move(translated), entry->second.specialization, push_data,
+			    entry->second.FunctionCode(), store_module ? &store_spirv : nullptr));
+		};
+		// Later passes and SPIR-V emission walk the same deep graphs.
+		if (entry->second.call_source != nullptr) {
+			RunOnLinkedShaderStack(compile);
+		} else {
+			compile();
+		}
 		if (store_module) {
 			StoreModule(entry->second, input_info, params, options);
 		}
@@ -2081,13 +2144,15 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 }
 
 ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
-                                               ShaderComputeInputInfo&      input_info) {
+                                               ShaderComputeInputInfo&      input_info,
+                                               bool                         shader_data_buffer) {
 	WaitWarmUp();
 	input_info.host_subgroup_size = m_graphics.SupportsComputeWave64() ? 64u : 32u;
 	const auto        params      = PrepareProgram(regs, input_info);
 	input_info.lds_storage = input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;
+	if (shader_data_buffer) push_data.end = 0; // no room: a permutation of its own (module id)
 	const auto        program          = m_program_cache->Get(params, input_info, push_data);
 	// HW_ID2 reads are translated with the graphics compute queue's values.
 	EXIT_NOT_IMPLEMENTED(program && input_info.async_compute && input_info.stage.program != nullptr &&

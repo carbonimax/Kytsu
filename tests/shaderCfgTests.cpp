@@ -7438,6 +7438,93 @@ void TestPixelAncillaryLayerInput() {
         "DPP write retained the old ancillary register value");
   CheckSpirvBinaryValidates(dpp_result.spirv);
 
+  constexpr uint32_t cvt_f16_f32 = 0x0a;
+  constexpr uint32_t sdwa_source = 249;
+  constexpr uint32_t sdwa_word1 = 5;
+  constexpr uint32_t sdwa_preserve = 2;
+  uint32_t high_word[] = {
+      EncodeSop1(0x04, 8, 126),
+      EncodeSop1(0x0a, 10, 126),
+      EncodeSop1(0x04, 126, 10),
+      EncodeVop3Word0(0x148, 6), EncodeVop3Word1(5 + 256, 128 + 8, 128 + 4),
+      EncodeVop1(cvt_f16_f32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_word1, sdwa_preserve),
+      EncodeVop3Word0(0x148, 7), EncodeVop3Word1(5 + 256, 128 + 16, 128 + 16),
+      EncodeVop1(0x01, 5, 3 + 256),
+      EncodeSop1(0x04, 126, 8),
+      EncodeExp0(0x00, 0x7), EncodeExp1(5, 6, 7, 0), EncodeSopp(0x01),
+  };
+  auto high_word_result = RecompileForTest(high_word, options);
+  Check(ProgramHasInput(high_word_result.program, StageInputKind::SampleId) &&
+            !ProgramHasInput(high_word_result.program,
+                             StageInputKind::PackedAncillary),
+        "high-word write kept ancillary bits that are never read");
+  CheckSpirvBinaryValidates(high_word_result.spirv);
+
+  constexpr uint32_t v_cmp_eq_f32 = 0x02;
+  constexpr uint32_t s_and_saveexec_b64 = 0x24;
+  constexpr uint32_t vcc = 106;
+  const uint32_t partial_exec_word[] = {
+      EncodeVopc(v_cmp_eq_f32, 256, 1),
+      EncodeSop1(s_and_saveexec_b64, 10, vcc),
+      EncodeVop3Word0(0x148, 6), EncodeVop3Word1(5 + 256, 128 + 8, 128 + 4),
+      EncodeVop1(cvt_f16_f32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_word1, sdwa_preserve),
+      EncodeVop3Word0(0x148, 7), EncodeVop3Word1(5 + 256, 128 + 16, 128 + 16),
+      EncodeVop1(0x01, 5, 3 + 256),
+      EncodeExp0(0x00, 0x7), EncodeExp1(5, 6, 7, 0), EncodeSopp(0x01),
+  };
+  auto partial_exec_result = RecompileForTest(partial_exec_word, options);
+  Check(ProgramHasInput(partial_exec_result.program, StageInputKind::SampleId) &&
+            !ProgramHasInput(partial_exec_result.program,
+                             StageInputKind::PackedAncillary),
+        "a later write under the same partial EXEC kept the high-word write's ancillary bits");
+  CheckSpirvBinaryValidates(partial_exec_result.spirv);
+
+  constexpr uint32_t sdwa_low_word = 4;
+  const uint32_t nested_word[] = {
+      EncodeSop1(0x04, 8, 126), EncodeSop1(0x0a, 10, 126),
+      EncodeSop1(0x04, 126, 10),
+      EncodeVop3Word0(0x148, 6), EncodeVop3Word1(5 + 256, 128 + 8, 128 + 4),
+      EncodeVop1(cvt_f16_f32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_low_word, sdwa_preserve),
+      EncodeVop1(cvt_f16_f32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_word1, sdwa_preserve),
+      EncodeVop3Word0(0x148, 7), EncodeVop3Word1(5 + 256, 128 + 16, 128 + 16),
+      EncodeVop1(0x01, 5, 3 + 256),
+      EncodeSop1(0x04, 126, 8), EncodeExp0(0x00, 0x7),
+      EncodeExp1(5, 6, 7, 0), EncodeSopp(0x01),
+  };
+  auto nested_word_result = RecompileForTest(nested_word, options);
+  Check(ProgramHasInput(nested_word_result.program, StageInputKind::SampleId) &&
+            !ProgramHasInput(nested_word_result.program,
+                             StageInputKind::PackedAncillary),
+        "nested high-word write kept ancillary bits covered by the low word");
+  CheckSpirvBinaryValidates(nested_word_result.spirv);
+
+  constexpr uint32_t v_mov_b32 = 0x01;
+  constexpr uint32_t sdwa_byte0 = 0;
+  constexpr uint32_t sdwa_byte1 = 1;
+  const uint32_t byte_chain[] = {
+      EncodeSop1(0x04, 8, 126), EncodeSop1(0x0a, 10, 126),
+      EncodeSop1(0x04, 126, 10),
+      EncodeVop3Word0(0x148, 6), EncodeVop3Word1(5 + 256, 128 + 8, 128 + 4),
+      EncodeVop1(cvt_f16_f32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_word1, sdwa_preserve),
+      EncodeVop1(v_mov_b32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_byte0, sdwa_preserve),
+      EncodeVop1(v_mov_b32, 5, sdwa_source),
+      EncodeVop1Sdwa(2, sdwa_byte1, sdwa_preserve),
+      EncodeSop1(0x04, 126, 8), EncodeExp0(0x00, 0x3),
+      EncodeExp1(5, 6, 0, 0), EncodeSopp(0x01),
+  };
+  auto byte_chain_result = RecompileForTest(byte_chain, options);
+  Check(ProgramHasInput(byte_chain_result.program, StageInputKind::SampleId) &&
+            !ProgramHasInput(byte_chain_result.program,
+                             StageInputKind::PackedAncillary),
+        "byte writes after a high-word write kept ancillary bits they overwrite");
+  CheckSpirvBinaryValidates(byte_chain_result.spirv);
+
   const uint32_t loop[] = {
       EncodeSop1(0x04, 8, 126),  // Save the original EXEC mask.
       EncodeSop1(0x0a, 126, 8),   // Widen for helper lanes.
@@ -7494,6 +7581,13 @@ void TestPixelAncillaryLayerInput() {
   dpp[3] = EncodeVop1Dpp(6); // Without BOUND_CTRL, lanes with inactive sources keep the value.
   ExpectFatal([&] { (void)RecompileForTest(dpp, options); },
               "DPP write without BOUND_CTRL silently replaced the ancillary value");
+  high_word[8] = EncodeVop3Word1(5 + 256, 128, 128 + 16);
+  ExpectFatal([&] { (void)RecompileForTest(high_word, options); },
+              "low ancillary word kept by a high-word write was silently replaced");
+  high_word[8] = EncodeVop3Word1(5 + 256, 128 + 16, 128 + 16);
+  high_word[9] = EncodeSopp(0x00);
+  ExpectFatal([&] { (void)RecompileForTest(high_word, options); },
+              "ancillary word with a written high half was exported whole");
 #endif
 }
 
@@ -11694,6 +11788,15 @@ void TestMemoryFedScalarLeafCall() {
                   std::pair<uint64_t, uint64_t>{base + 0x100, 12}) != snapshot.specialization_reads.end(),
           "call dependencies or writable ranges were lost before binding validation");
   }
+  // A written buffer that overlaps a captured function-table range cannot be specialized: the
+  // linked target was resolved from what the CPU read.
+  write_plan.call_table_reads = {{base + 0x100, 4}};
+  user_data[24]                = static_cast<uint32_t>(base + 0x100);
+  bool retry                   = false;
+  Check(!IR::MaterializeResources(write_plan, write_runtime, snapshot, specialization, false, &retry) &&
+            retry,
+        "write overlapping a captured function table was not a retryable rejection");
+  write_plan.call_table_reads.clear();
 
   // Relocating identical code updates dependencies without rebuilding the source.
   std::copy_n(memory.words.begin() + 64, 3, memory.words.begin() + 96);
@@ -12035,6 +12138,358 @@ void TestFrontHalfDecodeStopsAtHandoff() {
   Check(last.opcode == Opcode::S_SETPC_B64 && last.src0.kind == OperandKind::Sgpr &&
             last.src0.reg == 6u && last.pc == 103u * 4u && last.word_count == 1u,
         "front half decode did not stop at its stage hand-off");
+}
+
+// A function table read at a lane-selected entry (a waterfall over a per-lane index):
+// every distinct entry is linked and a compare chain on the target pair selects the callee.
+void TestFunctionTableLeafCall() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe0080000ull;
+  constexpr uint64_t callee_a = base + 0x100, callee_b = base + 0x140;
+  // v_readfirstlane_b32 s4, v0 ; s_lshl_b32 s4, s4, 4
+  // s_buffer_load_dwordx2 s[14:15], s[0:3], s4 ; s_swappc_b64 s[14:15], s[14:15] ; s_endpgm
+  const uint32_t shader[] = {EncodeVop1(0x02, 4, 256), EncodeSop2(0x1e, 4, 4, 132),
+      EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  struct Memory {
+    std::array<uint32_t, 128> words{};
+    uint64_t end = base + 0x14c;
+  } memory;
+  const auto set_entry = [&](uint32_t entry, uint64_t target) {
+    memory.words[entry * 4u] = static_cast<uint32_t>(target);
+    memory.words[entry * 4u + 1u] = static_cast<uint32_t>(target >> 32u);
+  };
+  set_entry(0, callee_a);
+  set_entry(1, callee_b | 1u); // SWAPPC ignores the low two bits; the chain compares the raw pair.
+  set_entry(2, callee_a);      // duplicate
+  set_entry(3, 0);             // empty slot
+  // Each callee: s_mov_b32 s5, literal ; s_setpc_b64 s[14:15] (NULL-destination SWAPPC).
+  memory.words[0x40] = EncodeSMovB32(5, 255);
+  memory.words[0x41] = 0x11111111u;
+  memory.words[0x42] = EncodeSop1(0x21, 125, 14);
+  memory.words[0x50] = EncodeSMovB32(5, 255);
+  memory.words[0x51] = 0x22222222u;
+  memory.words[0x52] = EncodeSop1(0x21, 125, 14);
+  const auto read = [](void *data, uint64_t address, std::span<uint32_t> out) {
+    const auto& m = *static_cast<Memory*>(data);
+    if (address < base || address > m.end || out.size_bytes() > m.end - address) return false;
+    std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(m.words.data()) + address - base,
+                out.size_bytes());
+    return true;
+  };
+  std::array<uint32_t, 64> user_data{};
+  user_data[0] = static_cast<uint32_t>(base);
+  user_data[1] = static_cast<uint32_t>(base >> 32u); // stride 0: records are bytes
+  user_data[2] = 64;                                 // four 16-byte entries
+  user_data[3] = 3u << 28u;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.function_table_calls = true;
+  options.user_data = user_data;
+  IR::SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                         .read_specialization_memory = read};
+
+  // Without the option the same call keeps the dispatch skip.
+  auto off_options = options;
+  off_options.function_table_calls = false;
+  const auto off = PrepareShaderSource(shader, off_options);
+  Check(off.unsupported_call_pc == 16u && off.calls.empty(),
+        "function table was linked although the option is off");
+
+  auto source = PrepareShaderSource(shader, options);
+  Check(source.unsupported_call_pc == UINT32_MAX && source.calls.size() == 1 &&
+            source.calls[0].table && source.calls[0].table->stride == 16 &&
+            source.calls[0].table->low_offset == 0,
+        "lane-selected function table was not recognized");
+  const auto& linked = RefreshShaderSource(source, runtime);
+  Check(source.revision == 1 &&
+            source.calls[0].table_targets == std::vector<uint64_t>{callee_a, callee_b | 1u} &&
+            source.linked->callees == std::vector<uint64_t>{callee_a, callee_b},
+        "function table entries were not deduplicated into callees");
+  const auto& native = linked.instructions[source.calls[0].instruction];
+  Check(native.opcode == Decoder::Opcode::S_BRANCH && native.branch_target == 24u,
+        "native table call did not jump to the dispatcher");
+  uint32_t calls = 0;
+  for (const auto& inst : linked.instructions) {
+    if (inst.opcode != Decoder::Opcode::S_SWAPPC_B64) continue;
+    ++calls;
+    const auto body = std::ranges::find(linked.instructions, inst.branch_target, &Decoder::Instruction::pc);
+    Check(body != linked.instructions.end() && body->opcode == Decoder::Opcode::S_MOV_B32,
+          "dispatcher call does not reach a callee body");
+    const auto ret = std::find_if(body, linked.instructions.end(), [](const auto& i) {
+      return i.opcode == Decoder::Opcode::S_BRANCH;
+    });
+    Check(ret != linked.instructions.end() && ret->branch_target == inst.pc + 4u,
+          "callee body does not return to its dispatcher entry");
+  }
+  Check(calls == 2, "dispatcher did not link one call per distinct target");
+  Check(std::ranges::is_sorted(linked.instructions, {}, &Decoder::Instruction::pc),
+        "linked instructions are not in pc order");
+  (void)TranslateProgram(linked, options);
+
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 1, "unchanged function table relinked");
+  set_entry(1, callee_a);
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 2 && source.linked->callees == std::vector<uint64_t>{callee_a},
+        "changed function table kept stale callees");
+  memory.words[0x41] = 0x33333333u;
+  (void)RefreshShaderSource(source, runtime);
+  Check(source.revision == 3, "changed callee code kept stale source");
+}
+
+// A table larger than one 1 MiB read chunk: entry 16384 starts in the second chunk, so the scan
+// must not stop at the first chunk. Also checks that a call target computed from GPU data without
+// a table read still disables the program (no single leaf can be linked).
+void TestFunctionTableChunkBoundary() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe0100000ull;
+  constexpr uint32_t stride = 64, low_offset = 16, entries = 16385;
+  constexpr uint32_t second_chunk = 16384;
+  constexpr uint64_t table_bytes = uint64_t{stride} * entries;
+  constexpr uint64_t callee_a = base + 0x110000, callee_b = base + 0x110040;
+  static_assert(second_chunk * stride == 0x100000u);
+  // v_readfirstlane_b32 s4, v0 ; s_mul_i32 s4, s4, 64
+  // s_buffer_load_dwordx2 s[14:15], s[0:3], s4 offset:16 ; s_swappc_b64 s[14:15], s[14:15] ; s_endpgm
+  const uint32_t shader[] = {EncodeVop1(0x02, 4, 256), EncodeSop2(0x26, 4, 4, 128 + stride),
+      EncodeSmem0(0x09, 14, 0), (4u << 25u) | low_offset, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  struct Memory {
+    std::vector<uint32_t> words = std::vector<uint32_t>(0x110080 / 4);
+  } memory;
+  const auto set_entry = [&](uint32_t entry, uint64_t target) {
+    const auto word = (entry * stride + low_offset) / 4u;
+    memory.words[word] = static_cast<uint32_t>(target);
+    memory.words[word + 1u] = static_cast<uint32_t>(target >> 32u);
+  };
+  set_entry(0, callee_a);
+  set_entry(second_chunk, callee_b);
+  for (const auto callee : {callee_a, callee_b}) {
+    const auto word = (callee - base) / 4u;
+    memory.words[word] = EncodeSMovB32(5, 255);
+    memory.words[word + 1u] = static_cast<uint32_t>(callee);
+    memory.words[word + 2u] = EncodeSop1(0x21, 125, 14);
+  }
+  const auto read = [](void *data, uint64_t address, std::span<uint32_t> out) {
+    const auto& m = *static_cast<Memory*>(data);
+    const auto end = base + m.words.size() * sizeof(uint32_t);
+    if (address < base || address > end || out.size_bytes() > end - address) return false;
+    std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(m.words.data()) + address - base,
+                out.size_bytes());
+    return true;
+  };
+  std::array<uint32_t, 64> user_data{};
+  user_data[0] = static_cast<uint32_t>(base);
+  user_data[1] = static_cast<uint32_t>(base >> 32u); // stride 0: records are bytes
+  user_data[2] = static_cast<uint32_t>(table_bytes);
+  user_data[3] = 3u << 28u;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.function_table_calls = true;
+  options.user_data = user_data;
+  IR::SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                         .read_specialization_memory = read};
+
+  auto source = PrepareShaderSource(shader, options);
+  Check(source.unsupported_call_pc == UINT32_MAX && source.calls.size() == 1 &&
+            source.calls[0].table && source.calls[0].table->stride == stride &&
+            source.calls[0].table->low_offset == low_offset,
+        "multiplied function-table index was not recognized");
+  const auto& linked = RefreshShaderSource(source, runtime);
+  Check(source.calls[0].table_targets == std::vector<uint64_t>{callee_a, callee_b},
+        "function-table entry in the second read chunk was skipped");
+  // Two live entries synthesize a dispatcher: each entry compares both words and calls its own
+  // linked body.
+  const auto call = linked.instructions[source.calls[0].instruction];
+  Check(call.opcode == Decoder::Opcode::S_BRANCH &&
+            call.branch_target == source.code.size() * sizeof(uint32_t),
+        "table call did not branch to the dispatcher");
+  Check(std::ranges::count_if(linked.instructions, [](const auto& inst) {
+          return inst.opcode == Decoder::Opcode::S_CMP_LG_U32;
+        }) == 4 &&
+            std::ranges::count_if(linked.instructions, [](const auto& inst) {
+              return inst.opcode == Decoder::Opcode::S_SWAPPC_B64;
+            }) == 2,
+        "dispatcher did not compare both words and call one body per target");
+  (void)TranslateProgram(linked, options);
+
+  // v_readfirstlane_b32 s14, v0 ; v_readfirstlane_b32 s15, v1 ; s_swappc_b64 s[14:15], s[14:15]
+  const uint32_t lane_target[] = {EncodeVop1(0x02, 14, 256), EncodeVop1(0x02, 15, 257),
+      EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  const auto disabled = PrepareShaderSource(lane_target, options);
+  Check(disabled.unsupported_call_pc == UINT32_MAX && disabled.calls.empty() &&
+            disabled.decoded.instructions.size() == 1 &&
+            disabled.decoded.instructions[0].opcode == Decoder::Opcode::S_ENDPGM,
+        "GPU-computed call target without a table did not disable the program");
+}
+
+// A 32-bit index product wraps modulo 2^32. A non-power-of-two stride can therefore select an
+// offset that is not on the stride grid, so recognition must reject it rather than link the
+// scanned target for every call.
+void TestFunctionTableNonPowerOfTwoStrideRejected() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe00a0000ull;
+  constexpr uint32_t stride = 12;
+  constexpr uint32_t wrapped_index = 357913942u; // * 12 wraps to offset 8
+  static_assert(wrapped_index * stride == 8u);
+  // v_readfirstlane_b32 s4, v0 ; s_mul_i32 s4, s4, 12
+  // s_buffer_load_dwordx2 s[14:15], s[0:3], s4 ; s_swappc_b64 s[14:15], s[14:15] ; s_endpgm
+  const uint32_t shader[] = {EncodeVop1(0x02, 4, 256), EncodeSop2(0x26, 4, 4, 128 + stride),
+      EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  std::array<uint32_t, 64> user_data{};
+  user_data[0] = static_cast<uint32_t>(base);
+  user_data[1] = static_cast<uint32_t>(base >> 32u);
+  user_data[2] = 24; // two 12-byte entries
+  user_data[3] = 3u << 28u;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.function_table_calls = true;
+  options.user_data = user_data;
+  auto source = PrepareShaderSource(shader, options);
+  Check(source.unsupported_call_pc == 16u && source.calls.empty(),
+        "wrapping non-power-of-two table stride was not rejected");
+}
+
+void TestFunctionTableSingleTargetAndEmpty() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe0090000ull;
+  constexpr uint64_t callee = base + 0x100;
+  // v_readfirstlane_b32 s4, v0 ; s_lshl_b32 s4, s4, 4
+  // s_buffer_load_dwordx2 s[14:15], s[0:3], s4 ; s_swappc_b64 s[14:15], s[14:15] ; s_endpgm
+  const uint32_t shader[] = {EncodeVop1(0x02, 4, 256), EncodeSop2(0x1e, 4, 4, 132),
+      EncodeSmem0(0x09, 14, 0), 4u << 25u, EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  struct Memory {
+    std::array<uint32_t, 128> words{};
+    uint64_t end = base + 0x10c;
+  } memory;
+  const auto read = [](void *data, uint64_t address, std::span<uint32_t> out) {
+    const auto& m = *static_cast<Memory*>(data);
+    if (address < base || address > m.end || out.size_bytes() > m.end - address) return false;
+    std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(m.words.data()) + address - base,
+                out.size_bytes());
+    return true;
+  };
+  std::array<uint32_t, 64> user_data{};
+  user_data[0] = static_cast<uint32_t>(base);
+  user_data[1] = static_cast<uint32_t>(base >> 32u);
+  user_data[2] = 16; // one 16-byte entry
+  user_data[3] = 3u << 28u;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.function_table_calls = true;
+  options.user_data = user_data;
+  IR::SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                         .read_specialization_memory = read};
+
+  memory.words[0] = static_cast<uint32_t>(callee);
+  memory.words[1] = static_cast<uint32_t>(callee >> 32u);
+  memory.words[0x40] = EncodeSMovB32(5, 255);
+  memory.words[0x41] = 0x11111111u;
+  memory.words[0x42] = EncodeSop1(0x21, 125, 14);
+  auto source = PrepareShaderSource(shader, options);
+  Check(source.unsupported_call_pc == UINT32_MAX && source.calls.size() == 1 &&
+            source.calls[0].table && source.calls[0].table->stride == 16,
+        "single-entry function table was not recognized");
+  const auto& linked = RefreshShaderSource(source, runtime);
+  Check(source.calls[0].table_targets == std::vector<uint64_t>{callee} &&
+            source.linked->callees == std::vector<uint64_t>{callee},
+        "single-entry function table was not reduced to one callee");
+  const auto& native = linked.instructions[source.calls[0].instruction];
+  Check(native.opcode == Decoder::Opcode::S_SWAPPC_B64 && native.branch_target == 24u,
+        "single-entry table call was not linked directly");
+  Check(std::ranges::none_of(linked.instructions, [](const auto& inst) {
+          return inst.opcode == Decoder::Opcode::S_CMP_LG_U32;
+        }),
+        "single-entry table synthesized a dispatcher");
+  (void)TranslateProgram(linked, options);
+
+  // An empty table cannot be linked: the caller must skip the dispatch instead of running a
+  // shader whose call would be dropped.
+  memory.words[0] = 0;
+  memory.words[1] = 0;
+  auto empty = PrepareShaderSource(shader, options);
+  (void)RefreshShaderSource(empty, runtime);
+  Check(empty.unlinkable_call_pc != UINT32_MAX && empty.unsupported_call_pc == UINT32_MAX &&
+            !empty.linked.has_value() && empty.revision == 0,
+        "empty function table did not take the dispatch-skip fallback");
+  // A table that cannot be read at refresh time is a retryable skip, not a fatal error.
+  auto unreadable = PrepareShaderSource(shader, options);
+  const auto saved_end = memory.end;
+  memory.end = base;
+  (void)RefreshShaderSource(unreadable, runtime);
+  Check(unreadable.unlinkable_call_pc != UINT32_MAX &&
+            unreadable.unsupported_call_pc == UINT32_MAX && !unreadable.linked.has_value(),
+        "unreadable function table did not take the dispatch-skip fallback");
+  memory.end = saved_end;
+  // The table is re-read on every refresh, so an upload after the first build still links.
+  memory.words[0] = static_cast<uint32_t>(callee);
+  memory.words[1] = static_cast<uint32_t>(callee >> 32u);
+  (void)RefreshShaderSource(empty, runtime);
+  Check(empty.unlinkable_call_pc == UINT32_MAX && empty.linked.has_value() &&
+            empty.linked->callees == std::vector<uint64_t>{callee},
+        "populated function table was not linked on a later refresh");
+  // A table that reads but whose leaf code is not mapped is a retryable skip.
+  auto       unreadable_leaf = PrepareShaderSource(shader, options);
+  const auto saved_leaf_end  = memory.end;
+  memory.end                 = base + 0x80;
+  (void)RefreshShaderSource(unreadable_leaf, runtime);
+  Check(unreadable_leaf.unlinkable_call_pc != UINT32_MAX &&
+            !unreadable_leaf.linked.has_value(),
+        "unreadable table callee was not a retryable skip");
+  memory.end = saved_leaf_end;
+  (void)RefreshShaderSource(unreadable_leaf, runtime);
+  Check(unreadable_leaf.unlinkable_call_pc == UINT32_MAX &&
+            unreadable_leaf.linked.has_value(),
+        "table callee did not link after its code became readable");
+}
+
+// An entry index computed from a scalar load and a launch register the CPU cannot trace (as in
+// real titles), not a lane read: only the table descriptor needs to be planned.
+// s_load_dword s5, s[0:1], 0x14 ; s_mul_i32 s6, s5, s20 (s20: launch register past the user data)
+// s_lshl_b32 s6, s6, 4 ; s_buffer_load_dwordx4 s[8:11], s[0:3], s6
+// s_mov_b32 s14, s8 ; s_mov_b32 s15, s9 ; s_swappc_b64 s[14:15], s[14:15] ; s_endpgm
+void TestFunctionTableLoadedIndex() {
+  using namespace ShaderRecompiler;
+  constexpr uint64_t base = 0xfe00b0000ull;
+  constexpr uint64_t callee_a = base + 0x100, callee_b = base + 0x140;
+  const uint32_t shader[] = {
+      EncodeSmem0(0x00, 5, 0), (125u << 25u) | 0x14u, EncodeSop2(0x26, 6, 5, 20),
+      EncodeSop2(0x1e, 6, 6, 132), EncodeSmem0(0x0a, 8, 0), 6u << 25u, EncodeSMovB32(14, 8),
+      EncodeSMovB32(15, 9), EncodeSop1(0x21, 14, 14), EncodeSopp(0x01)};
+  struct Memory {
+    std::array<uint32_t, 128> words{};
+    uint64_t end = base + 0x14c;
+  } memory;
+  memory.words[0] = static_cast<uint32_t>(callee_a);
+  memory.words[1] = static_cast<uint32_t>(callee_a >> 32u);
+  memory.words[4] = static_cast<uint32_t>(callee_b);
+  memory.words[5] = static_cast<uint32_t>(callee_b >> 32u);
+  for (const auto callee : {callee_a, callee_b}) {
+    const auto word = (callee - base) / 4u;
+    memory.words[word] = EncodeSMovB32(5, 255);
+    memory.words[word + 1u] = static_cast<uint32_t>(callee);
+    memory.words[word + 2u] = EncodeSop1(0x21, 125, 14);
+  }
+  const auto read = [](void *data, uint64_t address, std::span<uint32_t> out) {
+    const auto& m = *static_cast<Memory*>(data);
+    if (address < base || address > m.end || out.size_bytes() > m.end - address) return false;
+    std::memcpy(out.data(), reinterpret_cast<const uint8_t*>(m.words.data()) + address - base,
+                out.size_bytes());
+    return true;
+  };
+  std::array<uint32_t, 16> user_data{};
+  user_data[0] = static_cast<uint32_t>(base);
+  user_data[1] = static_cast<uint32_t>(base >> 32u);
+  user_data[2] = 32; // two 16-byte entries
+  user_data[3] = 3u << 28u;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.function_table_calls = true;
+  options.user_data = user_data;
+  IR::SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                         .read_specialization_memory = read};
+  auto source = PrepareShaderSource(shader, options);
+  Check(source.unsupported_call_pc == UINT32_MAX && source.calls.size() == 1 &&
+            source.calls[0].table && source.calls[0].table->stride == 16 &&
+            source.calls[0].table->low_offset == 0,
+        "function table indexed by an untraceable register was not recognized");
+  const auto& linked = RefreshShaderSource(source, runtime);
+  Check(source.linked->callees == std::vector<uint64_t>{callee_a, callee_b},
+        "function table indexed by an untraceable register did not link both entries");
+  (void)TranslateProgram(linked, options);
 }
 
 void TestFusedShaderHandoffPreservesRegisters() {
@@ -13824,6 +14279,227 @@ void TestSsaRewriteRemovesRegisterReads() {
         "SSA loop header Phi lost its entry or back-edge value");
   Check(sum.Instruction()->Arg(0) == phi && latch->Instructions().size() == 2u,
         "SSA read after a loop header kept its read or a trivial Phi");
+}
+
+void TestSsaRewriteResolvesJoinReads() {
+  using namespace ShaderRecompiler::IR;
+  constexpr ScalarReg s0{0};
+  constexpr size_t DeepDiamonds = 80;
+
+  const auto add_blocks = [](Program &program, size_t count) {
+    std::vector<Block *> blocks;
+    for (size_t index = 0; index < count; index++) {
+      blocks.push_back(
+          program.block_storage.emplace_back(std::make_unique<Block>())
+              .get());
+      program.blocks.push_back(blocks.back());
+    }
+    return blocks;
+  };
+  const auto use = [&](Block *block) {
+    const auto value = IREmitter(block).GetScalarReg(s0);
+    return &block->AppendNewInst(ValueOpcode::ReferenceU32, {value});
+  };
+  const auto phi_count = [](const Program &program) {
+    size_t count = 0;
+    for (const auto *block : program.blocks) {
+      for (const auto &inst : *block) {
+        count += inst.GetOpcode() == ValueOpcode::Phi ? 1u : 0u;
+      }
+    }
+    return count;
+  };
+  const auto is_phi = [](Value value, const Block *first, Value first_value,
+                         const Block *second, Value second_value) {
+    const auto *phi = value.TryInstruction();
+    return phi != nullptr && phi->GetOpcode() == ValueOpcode::Phi &&
+           phi->NumArgs() == 2u && phi->PhiBlock(0) == first &&
+           phi->Arg(0) == first_value && phi->PhiBlock(1) == second &&
+           phi->Arg(1) == second_value;
+  };
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 4);
+    const auto [entry, left, right, join] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3]};
+    entry->AddBranch(left);
+    entry->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(7u)));
+    const auto *join_use = use(join);
+    RewriteToSsa(program.blocks);
+    Check(join_use->Arg(0) == Value(7u) && phi_count(program) == 0u,
+          "SSA join of one value kept a Phi");
+  }
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 7);
+    const auto [entry, header, left, right, join, latch, tail] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3],
+                   blocks[4], blocks[5], blocks[6]};
+    entry->AddBranch(header);
+    header->AddBranch(left);
+    header->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    join->AddBranch(latch);
+    latch->AddBranch(header);
+    latch->AddBranch(tail);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(1u)));
+    IREmitter(right).SetScalarReg(s0, U32(Value(3u)));
+    const auto *join_use = use(join);
+    const auto *tail_use = use(tail);
+    RewriteToSsa(program.blocks);
+    const auto join_phi = join_use->Arg(0);
+    const auto *join_inst = join_phi.TryInstruction();
+    Check(join_inst != nullptr && join_inst->GetOpcode() == ValueOpcode::Phi &&
+              join_inst->NumArgs() == 2u && join_inst->PhiBlock(0) == left &&
+              join_inst->PhiBlock(1) == right &&
+              join_inst->Arg(1) == Value(3u),
+          "SSA join inside a loop lost a predecessor value");
+    const auto header_phi = join_inst->Arg(0);
+    Check(is_phi(header_phi, entry, Value(1u), latch, join_phi),
+          "SSA loop header Phi lost its entry or back-edge value");
+    Check(tail_use->Arg(0) == join_phi && phi_count(program) == 2u,
+          "SSA loop exit missed the join value");
+  }
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 7);
+    const auto [entry, header, body, exit, left, right, join] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3],
+                   blocks[4], blocks[5], blocks[6]};
+    entry->AddBranch(header);
+    header->AddBranch(body);
+    header->AddBranch(exit);
+    body->AddBranch(header);
+    exit->AddBranch(left);
+    exit->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(1u)));
+    IREmitter(right).SetScalarReg(s0, U32(Value(1u)));
+    const auto *join_use = use(join);
+    RewriteToSsa(program.blocks);
+    Check(join_use->Arg(0) == Value(1u) && phi_count(program) == 0u &&
+              join->Instructions().size() == 1u,
+          "SSA join Phi over a loop-invariant header value stayed");
+  }
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 3);
+    const auto [entry, join, dead] =
+        std::array{blocks[0], blocks[1], blocks[2]};
+    entry->AddBranch(join);
+    dead->AddBranch(join);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(7u)));
+    IREmitter(dead).SetScalarReg(s0, U32(Value(9u)));
+    const auto *join_use = use(join);
+    RewriteToSsa(program.blocks);
+    Check(is_phi(join_use->Arg(0), entry, Value(7u), dead, Value(9u)),
+          "SSA join with an unreachable predecessor lost its value");
+  }
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 5);
+    const auto [entry, reader, left, right, join] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3], blocks[4]};
+    join->AddBranch(reader);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(1u)));
+    IREmitter(left).SetScalarReg(s0, U32(Value(5u)));
+    IREmitter(right).SetScalarReg(s0, U32(Value(6u)));
+    const auto *reader_use = use(reader);
+    RewriteToSsa(program.blocks);
+    Check(is_phi(reader_use->Arg(0), left, Value(5u), right, Value(6u)),
+          "SSA read in unreachable code took a join before its predecessors were visited");
+  }
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 5);
+    const auto [entry, left, right, join, root] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3], blocks[4]};
+    root->AddBranch(left);
+    root->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(1u)));
+    IREmitter(root).SetScalarReg(s0, U32(Value(7u)));
+    const auto *join_use = use(join);
+    RewriteToSsa(program.blocks);
+    Check(join_use->Arg(0) == Value(7u) && phi_count(program) == 0u,
+          "SSA join in unreachable code read its predecessors before their write");
+  }
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 4);
+    const auto [entry, left, right, join] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3]};
+    entry->AddBranch(left);
+    entry->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    join->AddBranch(entry);
+    const auto *entry_use = use(entry);
+    IREmitter(entry).SetScalarReg(s0, U32(Value(1u)));
+    RewriteToSsa(program.blocks);
+    Check(entry_use->Arg(0) == Value(1u) && phi_count(program) == 0u,
+          "SSA read in an entry block with a predecessor took a join before its predecessors were visited");
+  }
+
+  {
+    Program program;
+    const auto blocks = add_blocks(program, 4);
+    const auto [entry, side, join, back] =
+        std::array{blocks[0], blocks[1], blocks[2], blocks[3]};
+    entry->AddBranch(side);
+    entry->AddBranch(join);
+    side->AddBranch(join);
+    join->AddBranch(back);
+    back->AddBranch(entry);
+    const auto *join_use = use(join);
+    IREmitter(back).SetScalarReg(s0, U32(Value(5u)));
+    RewriteToSsa(program.blocks);
+    Check(join_use->Arg(0) == Value(5u) && phi_count(program) == 0u,
+          "SSA join read walked through the entry block's predecessor before its write");
+  }
+
+  Program program;
+  const auto blocks = add_blocks(program, 2 + 3 * DeepDiamonds);
+  auto *split = blocks.front();
+  for (size_t index = 0; index < DeepDiamonds; index++) {
+    auto *left = blocks[1 + 3 * index];
+    auto *right = blocks[2 + 3 * index];
+    auto *join = blocks[3 + 3 * index];
+    split->AddBranch(left);
+    split->AddBranch(right);
+    left->AddBranch(join);
+    right->AddBranch(join);
+    split = join;
+  }
+  split->AddBranch(blocks.back());
+  IREmitter(blocks.front()).SetScalarReg(s0, U32(Value(5u)));
+  IREmitter(blocks[2]).SetScalarReg(s0, U32(Value(6u)));
+  const auto *last_use = use(blocks.back());
+  RewriteToSsa(program.blocks);
+  auto *first_join = blocks[3]->Instructions().begin()->GetOpcode() ==
+                                   ValueOpcode::Phi
+                               ? &*blocks[3]->Instructions().begin()
+                               : nullptr;
+  Check(first_join != nullptr &&
+            is_phi(Value(first_join), blocks[1], Value(5u), blocks[2],
+                   Value(6u)) &&
+            last_use->Arg(0) == Value(first_join) && phi_count(program) == 1u,
+        "SSA read through deep joins lost the first join's Phi");
 }
 
 void TestValuePhiValidation() {
@@ -18926,6 +19602,11 @@ int main(int argc, char **argv) {
   TestNewShaderRecompilerSetpcLongBranch();
   TestGraphicsComputeGetreg();
   TestMemoryFedScalarLeafCall();
+  TestFunctionTableLeafCall();
+  TestFunctionTableChunkBoundary();
+  TestFunctionTableNonPowerOfTwoStrideRejected();
+  TestFunctionTableSingleTargetAndEmpty();
+  TestFunctionTableLoadedIndex();
   TestScalarLeafCallSites();
   TestPlainSetpcThroughS6DecodesFollowingCode();
   TestFrontHalfDecodeStopsAtHandoff();
@@ -18947,6 +19628,7 @@ int main(int argc, char **argv) {
   TestEmitterValidatesFinalProgram();
 #endif
   TestSsaRewriteRemovesRegisterReads();
+  TestSsaRewriteResolvesJoinReads();
   TestValuePhiValidation();
   TestLaneMaskProjection();
   TestLateConstantPropagation();
