@@ -40,8 +40,9 @@ struct Profile {
 	bool native_float_to_int = false;
 	// Guard buffer prefix additions with a compare and select instead of the equivalent umin.
 	bool select_prefix_guard = false;
-	// OpReadClockKHR Device tick in picoseconds; 0 without shaderDeviceClock.
+	// OpReadClockKHR tick in picoseconds; 0 without a usable shader clock.
 	uint32_t device_clock_period_ps = 0;
+	bool subgroup_clock = false; // Subgroup fallback when the device clock is unavailable.
 	StorageBounds storage_bounds = StorageBounds::Shader;
 	// robustStorageBufferAccessSizeAlignment (1 or 4) with StorageBounds::Device.
 	uint32_t storage_bounds_alignment = 4;

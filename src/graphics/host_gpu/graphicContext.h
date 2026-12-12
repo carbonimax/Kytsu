@@ -84,6 +84,7 @@ struct GraphicContext {
 	bool                                      host_memory_import_enabled = false;
 	uint64_t                                  host_import_alignment      = 0;
 	uint32_t                           device_clock_period_ps                = 0;
+	bool                               subgroup_clock                        = false;
 	// KYTY_BOUNDS_MODE: storage buffer bounds (Spirv::StorageBounds: 0 shader, 1 select, 2 device),
 	// robustStorageBufferAccessSizeAlignment, and with mode 2 the verify counters (host-mapped).
 	uint8_t                            storage_bounds                        = 0;

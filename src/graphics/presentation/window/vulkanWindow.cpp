@@ -834,8 +834,9 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	if (!rgb9e5_targets) {
 		Log::WriteToConsoleAndLog("Warning: the host cannot render RGB9E5, using B10G11R11 for it.\n");
 	}
-	// The device clock ticks at timestampPeriod nanoseconds.
-	if (shader_clock_extension && shader_clock.shaderDeviceClock) {
+	// Prefer the device clock. For the subgroup fallback, use timestampPeriod as an estimate.
+	graphics.subgroup_clock = shader_clock_extension && !shader_clock.shaderDeviceClock && shader_clock.shaderSubgroupClock;
+	if (shader_clock_extension && (shader_clock.shaderDeviceClock || graphics.subgroup_clock)) {
 		graphics.device_clock_period_ps = static_cast<uint32_t>(
 		    std::lround(graphics.physical_device_properties.limits.timestampPeriod * 1000.0f));
 	}

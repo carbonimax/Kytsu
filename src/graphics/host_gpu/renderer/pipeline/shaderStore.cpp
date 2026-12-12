@@ -465,7 +465,7 @@ std::vector<uint8_t> ShaderStoreHostKey(const GraphicContext& graphics) {
 	Writer            key;
 	// The SPIR-V profile and host features of ProgramCache, then what selects compute variants.
 	IoAll(key, build, graphics.maintenance8_enabled, properties.vendorID,
-	      graphics.device_clock_period_ps, graphics.shader_buffer_int64_atomics_enabled,
+	      graphics.device_clock_period_ps, graphics.subgroup_clock, graphics.shader_buffer_int64_atomics_enabled,
 	      graphics.shader_cull_distance_enabled, graphics.subgroup_size,
 	      graphics.vertex_subgroups_supported, graphics.shader_resource_min_lod_enabled,
 	      graphics.null_descriptor_enabled, graphics.image_view_min_lod_enabled,

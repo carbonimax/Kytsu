@@ -1080,6 +1080,7 @@ struct PipelineCache::ProgramCache {
 		               graphics.physical_device_properties.vendorID == 0x1002u && CompareSelectFold(),
 		           .select_prefix_guard = !CompareSelectFold(),
 		           .device_clock_period_ps = graphics.device_clock_period_ps,
+		           .subgroup_clock = graphics.subgroup_clock,
 		           .storage_bounds = static_cast<ShaderRecompiler::Spirv::StorageBounds>(graphics.storage_bounds),
 		           .storage_bounds_alignment = graphics.storage_bounds_alignment,
 		           .storage_bounds_verify_address =

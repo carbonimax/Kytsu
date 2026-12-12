@@ -66733,6 +66733,22 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageAtomicSignedMinMax<true>());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--s-memrealtime-spirv-only") == 0) {
+    auto tests = ScalarMemRealtimeCases();
+    for (auto &test : tests) {
+      test.compile_only = true;
+      RunCase(nullptr, test);
+    }
+    auto &subgroup = tests[1];
+    ShaderProfile profile = *subgroup.profile;
+    profile.subgroup_clock = true;
+    subgroup.name = "ScalarMemRealtimeUsesSubgroupClock";
+    subgroup.profile = &profile;
+    subgroup.required_spirv = {"OpReadClockKHR %ulong %uint_3"};
+    subgroup.forbidden_spirv.push_back("OpReadClockKHR %ulong %uint_1");
+    RunCase(nullptr, subgroup);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--s-memrealtime-only") == 0) {
     VulkanHarness vulkan;
     for (const auto &test : ScalarMemRealtimeCases()) {
