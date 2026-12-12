@@ -1733,6 +1733,31 @@ static int KYTY_SYSV_ABI KernelGetModuleInfoFromAddr(uint64_t addr, int n, Modul
 	return 0;
 }
 
+static int KYTY_SYSV_ABI KernelDebugOutText(int channel, const char* text) {
+	PRINT_NAME();
+
+	if (channel < 0) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	if (text == nullptr) {
+		return KERNEL_ERROR_EFAULT;
+	}
+
+	constexpr size_t  DEBUG_TEXT_LIMIT = 0x10000;
+	const auto*       nul              = static_cast<const char*>(std::memchr(text, '\0', DEBUG_TEXT_LIMIT));
+	const size_t      len              = (nul != nullptr ? static_cast<size_t>(nul - text) : DEBUG_TEXT_LIMIT);
+	const std::string copied(text, len);
+
+	static Common::Mutex    s_debug_output_mutex;
+	const Common::LockGuard lock(s_debug_output_mutex);
+
+	if (std::fprintf(stderr, "[debug:%d] %s", channel, copied.c_str()) < 0 || std::fflush(stderr) != 0) {
+		return KERNEL_ERROR_EIO;
+	}
+
+	return OK;
+}
+
 static void KYTY_SYSV_ABI KernelDebugRaiseExceptionOnReleaseMode(int /*c1*/, int /*c2*/) {
 	PRINT_NAME();
 }
@@ -2356,6 +2381,7 @@ LIB_DEFINE(InitLibKernel_1_Posix) {
 	LIB_FUNC("EotR8a3ASf4", Posix::pthread_self);
 	LIB_FUNC("9vyP6Z7bqzc", Posix::pthread_rename_np);
 	LIB_FUNC_POSIX_KERNEL("lZzFeSxPl08", Posix::pthread_setcancelstate);
+	LIB_FUNC_POSIX_KERNEL("2dEhvvjlq30", Posix::pthread_setcanceltype);
 	LIB_FUNC("a2P9wYGeZvc", Posix::pthread_setprio);
 	LIB_FUNC("FIs3-UQT9sg", Posix::pthread_getschedparam);
 	LIB_FUNC_IN("libkernel", "P41kTWUS3EI", Posix::pthread_getschedparam);
@@ -3739,6 +3765,7 @@ LIB_DEFINE(InitLibKernel_1) {
 	LIB_FUNC("iKJMWrAumPE", LibKernel::getargc);
 	LIB_FUNC("NNtFaKJbPt0", LibKernel::close);
 	LIB_FUNC("OMDRKKAZ8I4", LibKernel::KernelDebugRaiseException);
+	LIB_FUNC("9JYNqN6jAKI", LibKernel::KernelDebugOutText);
 	LIB_FUNC("Ou3iL1abvng", LibKernel::stack_chk_fail);
 	LIB_FUNC("p5EcQeEeJAE", LibKernel::KernelRtldSetApplicationHeapAPI);
 	LIB_FUNC("pB-yGZ2nQ9o", LibKernel::KernelSetThreadAtexitCount);
