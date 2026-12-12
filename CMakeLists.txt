@@ -1354,6 +1354,11 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-readback-only)
 	add_test(NAME compute_meta_clear_classification
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compute-meta-clear-only)
+	add_test(NAME native_indirect_dispatch
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --native-indirect-only)
+	# Devices with few per-stage descriptors (MoltenVK) cannot create the 132-record material pipeline.
+	set_tests_properties(native_indirect_dispatch PROPERTIES
+		SKIP_REGULAR_EXPRESSION "NativeIndirectDispatch +skipped")
 	add_test(NAME buffer_cache_dirty_gc
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
 	# The case checks page-granular fault publication; the default readback window publishes

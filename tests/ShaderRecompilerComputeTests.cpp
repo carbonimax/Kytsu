@@ -15754,8 +15754,41 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // The limit check pipeline creation applies, on hand-made bindings: storage buffers count as
+  // buffers and resources, samplers only as samplers, and a count equal to a limit fits.
+  static void CheckDescriptorStageExcess() {
+    constexpr const char *name = "DescriptorStageExcess";
+    vk::PhysicalDeviceLimits limits{};
+    limits.maxPerStageDescriptorStorageBuffers = 31;
+    limits.maxPerStageResources = 287;
+    limits.maxPerStageDescriptorSamplers = 16;
+    const auto compute = vk::ShaderStageFlagBits::eCompute;
+    const std::array fits{
+        vk::DescriptorSetLayoutBinding{0, vk::DescriptorType::eStorageBuffer, 30, compute},
+        vk::DescriptorSetLayoutBinding{1, vk::DescriptorType::eStorageBuffer, 1, compute},
+        vk::DescriptorSetLayoutBinding{2, vk::DescriptorType::eSampler, 16, compute}};
+    Require(name, "counts at the limits", !FindDescriptorStageExcess(fits, limits).has_value(),
+            "a layout exactly at the per-stage limits was refused");
+    const std::array material{
+        vk::DescriptorSetLayoutBinding{0, vk::DescriptorType::eStorageBuffer, 132, compute},
+        vk::DescriptorSetLayoutBinding{1, vk::DescriptorType::eStorageBuffer, 2, compute}};
+    const auto excess = FindDescriptorStageExcess(material, limits);
+    Require(name, "storage buffers over the limit",
+            excess.has_value() && excess->stage == 5u && excess->buffers == 132u &&
+                excess->resources == 132u && excess->samplers == 0u,
+            "the first compute binding over 31 storage buffers was not reported");
+    const std::array two_stages{
+        vk::DescriptorSetLayoutBinding{0, vk::DescriptorType::eStorageBuffer, 31, compute},
+        vk::DescriptorSetLayoutBinding{1, vk::DescriptorType::eStorageBuffer, 31,
+                                       vk::ShaderStageFlagBits::eVertex}};
+    Require(name, "per-stage counts", !FindDescriptorStageExcess(two_stages, limits).has_value(),
+            "bindings of two stages were summed into one stage");
+  }
+
   void CheckNativeIndirectDispatch() {
+    CheckDescriptorStageExcess();
     constexpr const char *name = "NativeIndirectDispatch";
+    std::string skip_reason;
     constexpr uintptr_t base = 0x0000000204600000ull;
     constexpr uint64_t allocation_size = 0x100000;
     constexpr uint64_t case_size = 0x10000;
@@ -16377,6 +16410,18 @@ public:
                     bindings.descriptor_counts[static_cast<size_t>(
                         ShaderRecompiler::IR::DescriptorBindingKind::ShaderData)] == 1u,
                 "large binding-prefix data did not use the existing shader-data buffer");
+        // Pipeline creation stops the emulator on a device with fewer per-stage descriptors
+        // (MoltenVK: 31 storage buffers); the remaining cases still run there.
+        std::vector<vk::DescriptorSetLayoutBinding> layout;
+        AddLayoutBindings(layout, *input.stage.program, vk::ShaderStageFlagBits::eCompute);
+        const auto &limits = m_runtime_context.GetPhysicalDeviceProperties().limits;
+        if (const auto excess = FindDescriptorStageExcess(layout, limits)) {
+          skip_reason = "material case needs buffers=" + std::to_string(excess->buffers) + "/" +
+              std::to_string(limits.maxPerStageDescriptorStorageBuffers) + " resources=" +
+              std::to_string(excess->resources) + "/" + std::to_string(limits.maxPerStageResources) +
+              " per stage";
+          break;
+        }
         processor.DispatchDirect(material_groups, 1, 1, 0x41u |
             (wave == 32u ? 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT : 0u));
         for (u32 row = 1; row < material_rows; ++row)
@@ -16475,6 +16520,10 @@ public:
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(
                 direct_offset, allocation_size) == 0,
             "indirect argument allocation release failed");
+    if (!skip_reason.empty()) {
+      std::printf("[gpu]     %-32s skipped (%s)\n", name, skip_reason.c_str());
+      return;
+    }
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
