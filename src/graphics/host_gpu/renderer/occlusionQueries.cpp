@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace Libs::Graphics {
 
@@ -61,11 +62,22 @@ void OcclusionQueries::PublishDumps() {
 			const auto first = static_cast<uint32_t>(read % QUERY_COUNT);
 			const auto count =
 			    static_cast<uint32_t>(std::min<uint64_t>(last - read, QUERY_COUNT - first));
-			RequireVulkanSuccess(
-			    m_device.getQueryPoolResults(m_pool, first, count, count * sizeof(uint64_t),
-				                             m_results.data() + first, sizeof(uint64_t),
-				                             vk::QueryResultFlagBits::e64),
-			    "vkGetQueryPoolResults");
+			// A query can still be unavailable after the wait: NotReady is not an error here.
+			m_pairs.resize(uint64_t {count} * 2u);
+			const auto result = m_device.getQueryPoolResults(
+			    m_pool, first, count, m_pairs.size() * sizeof(uint64_t), m_pairs.data(),
+			    2u * sizeof(uint64_t),
+			    vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWithAvailability);
+			if (result != vk::Result::eNotReady) {
+				RequireVulkanSuccess(result, "vkGetQueryPoolResults");
+			}
+			const auto unavailable = TakeQueryResults(m_pairs.data(), count, m_results.data() + first);
+			if (unavailable != 0 && m_unavailable_logged < 20u) {
+				m_unavailable_logged++;
+				std::printf("OcclusionQueries: %u of %u query results not ready after the wait; "
+				            "counted as visible\n",
+				            unavailable, count);
+			}
 			m_device.resetQueryPool(m_pool, first, count);
 			read += count;
 		}

@@ -91,6 +91,17 @@ bool EopFlushEnabled() {
 	return enabled;
 }
 
+// KYTY_FLIP_GC=1 (default 0): age the caches at flips when no suspend point came since the previous
+// flip (FlipGcPolicy). Off by default: a title with irregular suspend points (several in one flip
+// interval, none in the next) would age its caches faster than today.
+static bool FlipGcEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_FLIP_GC");
+		return value != nullptr && std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
 uint64_t EopNowNs() {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                 std::chrono::steady_clock::now().time_since_epoch())
@@ -1149,6 +1160,7 @@ bool GuestGpu::Process(Submission& submission) {
 			PerfStats::Add(PerfStats::Counter::Frames, 1);
 			// Age caches at the frame boundary, not once per command list.
 			m_renderer.RunGarbageCollector();
+			m_flip_gc.SuspendPoint();
 			cp.BufferFlush();
 			cp.Reset();
 			if (GpuCapture::Enabled()) CaptureBoundary(true);
@@ -1160,6 +1172,11 @@ bool GuestGpu::Process(Submission& submission) {
 
 	// KYTY_REPROTECT_BATCH: nothing batched outlives a slice (the guest may resume at its end).
 	FlushBatchedUploads();
+	// A flip without a suspend point since the previous one: age the caches once its list is done.
+	if (complete && submission.type != SubmissionType::SuspendPoint && m_flip_gc.Take() &&
+	    FlipGcEnabled()) {
+		m_renderer.RunGarbageCollector();
+	}
 	return complete;
 }
 
@@ -2126,6 +2143,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 		LOGF("CommandProcessor::Flip()\n");
 	}
 	m_renderer.GetOcclusionQueries().Publish();
+	NoteFlipForGc();
 	if (!m_renderer.HasVideoOut()) return;
 
 	auto& command = CurrentBuffer();
@@ -2136,7 +2154,14 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	GetScheduler().Flush();
 }
 
+void CommandProcessor::NoteFlipForGc() {
+	if (m_renderer.GetGpu().m_flip_gc.Flip()) {
+		PerfStats::Add(PerfStats::Counter::FlipsNoSuspend, 1);
+	}
+}
+
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+	NoteFlipForGc();
 	auto& command = CurrentBuffer();
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
 	GetScheduler().DeferPriorityOperation(

@@ -52589,12 +52589,15 @@ void CheckFiniteInlineSamplerPhi(VulkanHarness &vulkan) {
   auto compiled = CompileCase(test, vulkan.SubgroupSize());
   std::set<u32> nonuniform_ids;
   std::vector<std::pair<u32, u32>> sampled_ids;
+  std::map<u32, u32> load_pointers; // load result -> pointer
   for (size_t offset = 5; offset < compiled.spirv.size();) {
     const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
     if (static_cast<spv::Op>(words[0] & 0xffffu) == spv::OpDecorate &&
         words[2] == spv::DecorationNonUniform) nonuniform_ids.insert(words[1]);
     if (static_cast<spv::Op>(words[0] & 0xffffu) == spv::OpSampledImage)
       sampled_ids.emplace_back(words[2], words[4]);
+    if (static_cast<spv::Op>(words[0] & 0xffffu) == spv::OpLoad)
+      load_pointers.emplace(words[2], words[3]);
     offset += words.size();
   }
   Require(test.name, "dynamic sampler decorations", sampled_ids.size() >= 2 &&
@@ -52602,6 +52605,13 @@ void CheckFiniteInlineSamplerPhi(VulkanHarness &vulkan) {
                 return nonuniform_ids.contains(ids.first) && nonuniform_ids.contains(ids.second);
               }),
           "fetched sampler or sampled image lost its NonUniform decoration");
+  // Vulkan takes NonUniform from the access chain too, not only from the loaded descriptor.
+  Require(test.name, "dynamic sampler pointer decorations",
+          std::ranges::all_of(sampled_ids, [&](const auto &ids) {
+            const auto load = load_pointers.find(ids.second);
+            return load != load_pointers.end() && nonuniform_ids.contains(load->second);
+          }),
+          "a dynamically indexed sampler's access chain lacks its NonUniform decoration");
   const auto &samplers = compiled.program.info.samplers;
   u32 roots = 0;
   for (const auto &root : samplers) {

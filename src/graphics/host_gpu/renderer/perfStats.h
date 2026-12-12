@@ -156,6 +156,7 @@ enum class Counter : uint32_t {
 	AsyncBlockPasses,    // aliased-target passes
 	AsyncBlockCap,       // skipped for ASYNC_PIPELINE_SKIP_FRAMES guest frames, still queued
 	AsyncBlockNotRedrawn, // a target with no real draw in an earlier, recent guest frame (new, or drawn once then sampled)
+	FlipsNoSuspend,      // flips with no suspend point since the previous flip (FlipGcPolicy)
 	StagingWriteNs,      // guest bytes written into the upload staging ring (any thread)
 	StagingWriteBytes,
 	StagingWriteCount,

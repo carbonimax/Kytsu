@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/flipGcPolicy.h"
 
 #include <array>
 #include <atomic>
@@ -118,6 +119,7 @@ private:
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;
 
 	std::atomic_int m_done_num = 0;
+	FlipGcPolicy    m_flip_gc; // GPU thread
 	std::jthread    m_thread;
 
 	friend class CommandProcessor;
