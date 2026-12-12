@@ -1687,6 +1687,8 @@ struct TestCase {
   std::vector<u32> expected_gds;
   std::vector<std::pair<std::string, size_t>> decoded_counts;
   std::vector<std::pair<std::string, size_t>> ir_counts;
+  // Occurrences of a text in the disassembled SPIR-V.
+  std::vector<std::pair<std::string, size_t>> spirv_counts;
   u32 expected_mip_descriptors = 0;
   std::optional<std::vector<u32>> expected_buffer_resources;
   size_t max_spirv_words = 0;
@@ -2363,7 +2365,7 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
     Fail(test.name, "SPIR-V emission",
          "no Device-scope relaxed OpAtomicLoad through a PhysicalStorageBuffer pointer");
   }
-  if (test.required_spirv.empty() && test.forbidden_spirv.empty()) {
+  if (test.required_spirv.empty() && test.forbidden_spirv.empty() && test.spirv_counts.empty()) {
     return;
   }
 
@@ -2385,6 +2387,12 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
            std::string("found forbidden text: ") + forbidden);
     }
   }
+  for (const auto &[needle, expected] : test.spirv_counts) {
+    size_t actual = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) actual++;
+    Require(test.name, "SPIR-V disassembly", actual == expected,
+            needle + " count=" + std::to_string(actual) + ", expected=" + std::to_string(expected));
+  }
 }
 
 bool g_host_denorm_preserve_f32 = false;
@@ -2399,6 +2407,11 @@ bool g_host_dpp_quad_ops = false;
 // emulator.
 const bool g_host_nonwritable_buffers = [] {
   const char *value = std::getenv("KYTY_SPV_NONWRITABLE");
+  return value == nullptr || value[0] != '0';
+}();
+// The emitter's KYTY_FLAT_PAGE_ONCE (on unless 0).
+const bool g_flat_page_once = [] {
+  const char *value = std::getenv("KYTY_FLAT_PAGE_ONCE");
   return value == nullptr || value[0] != '0';
 }();
 // Profile::exec_branches of every compiled case: the device gate, or KYTY_EXEC_BRANCHES.
@@ -3044,6 +3057,197 @@ public:
                      vk::ImageUsageFlagBits::eTransferDst;
     }
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // An image that cannot be allocated takes the memory of idle images (their GPU writes
+  // published first) instead of stopping. Own process only (--image-allocation-pressure-only):
+  // the image backing pool is global, and this test uses a second, capped allocator.
+  void CheckImageAllocationPressure() {
+    constexpr const char *name = "ImageAllocationPressure";
+    constexpr uintptr_t base = 0x0000000230000000ull;
+    constexpr uint32_t width = 1024;
+    constexpr uint32_t height = 2048;
+    constexpr uint64_t image_size = uint64_t{width} * height * sizeof(uint32_t);
+    constexpr uint32_t small_extent = 16;
+    constexpr uint64_t small_bytes = uint64_t{small_extent} * small_extent * sizeof(uint32_t);
+    constexpr uint64_t small_offset = image_size * 2;
+    constexpr uint64_t size = image_size * 4;
+    constexpr VkDeviceSize slack = 256ull << 20;
+    constexpr VkDeviceSize hole = 1ull << 20;
+    constexpr uint32_t written = 0x5a3c5a3cu;
+    constexpr uint32_t stale = 0;
+    constexpr uint64_t edge_page = small_offset + TRACKER_PAGE_SIZE;
+    constexpr uint64_t edge_offset = edge_page + TRACKER_PAGE_SIZE / 2;
+    constexpr uint32_t edge_extent = 32;
+    constexpr uint64_t edge_bytes = uint64_t{edge_extent} * edge_extent * sizeof(uint32_t);
+    constexpr uint32_t guest_edge = 0x11223344u;
+    constexpr uint64_t paired_page = edge_page + 2 * TRACKER_PAGE_SIZE;
+    constexpr uint64_t paired_offset = paired_page + TRACKER_PAGE_SIZE / 2;
+    constexpr uint32_t guest_paired = 0x55667788u;
+    constexpr auto earlier_publication = std::chrono::milliseconds(200);
+    EnsureRuntimeContext();
+    VmaBudget runtime[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(m_runtime_context.allocator, runtime);
+    std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> limits{};
+    for (uint32_t heap = 0; heap < m_memory_properties.memoryHeapCount; ++heap) {
+      limits[heap] = std::min(runtime[heap].statistics.blockBytes + slack,
+                              m_memory_properties.memoryHeaps[heap].size);
+    }
+    GraphicContext graphics;
+    InitRuntimeContext(graphics, limits.data());
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "pressure test allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "pressure test mapping failed");
+    std::vector<VmaAllocation> fillers;
+    {
+      RenderContext context(graphics);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      const auto fill = [&](VkDeviceSize margin) {
+        for (uint32_t type = 0; type < m_memory_properties.memoryTypeCount; ++type) {
+          const VkMemoryRequirements requirements{hole, 1, 1u << type};
+          const VmaAllocationCreateInfo create{.flags = VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT};
+          for (VmaAllocation filler{}; vmaAllocateMemory(graphics.allocator, &requirements, &create,
+                                                         &filler, nullptr) == VK_SUCCESS;) {
+            fillers.push_back(filler);
+          }
+        }
+        for (uint32_t type = 0; type < m_memory_properties.memoryTypeCount; ++type) {
+          VmaBudget used[VK_MAX_MEMORY_HEAPS]{};
+          vmaGetHeapBudgets(graphics.allocator, used);
+          const auto heap = m_memory_properties.memoryTypes[type].heapIndex;
+          const auto free = limits[heap] - used[heap].statistics.blockBytes;
+          if (free <= margin) {
+            continue;
+          }
+          const VkMemoryRequirements requirements{free - margin, 1, 1u << type};
+          const VmaAllocationCreateInfo create{.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT};
+          if (VmaAllocation filler{}; vmaAllocateMemory(graphics.allocator, &requirements, &create,
+                                                        &filler, nullptr) == VK_SUCCESS) {
+            fillers.push_back(filler);
+          }
+        }
+      };
+      fill(image_size * 2);
+      auto small_desc = MakeLinearDesc(base + small_offset, small_bytes, vk::Format::eR8G8B8A8Unorm,
+                                       Prospero::BufferFormat::k8_8_8_8UNorm,
+                                       Prospero::ImageType::kColor2D,
+                                       {small_extent, small_extent, 1}, 1, 4, 1);
+      const auto small_image = cache.FindImage(small_desc);
+      Require(name, "written small image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + small_offset, small_bytes,
+                                         written),
+              "failed to write the small image the allocation retires");
+      LibKernel::Memory::WriteBacking(base + small_offset, &stale, sizeof(stale));
+      auto edge_desc = MakeLinearDesc(base + edge_offset, edge_bytes, vk::Format::eR8G8B8A8Unorm,
+                                      Prospero::BufferFormat::k8_8_8_8UNorm,
+                                      Prospero::ImageType::kColor2D,
+                                      {edge_extent, edge_extent, 1}, 1, 4, 1);
+      const auto edge_image = cache.FindImage(edge_desc);
+      Require(name, "written edge image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + edge_offset, edge_bytes,
+                                         written),
+              "failed to write the edge image the allocation retires");
+      auto paired_desc = edge_desc;
+      paired_desc.info.data.address = base + paired_offset;
+      const auto paired_image = cache.FindImage(paired_desc);
+      Require(name, "written paired edge image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + paired_offset, edge_bytes,
+                                         written),
+              "failed to write the paired edge image the allocation retires");
+      auto desc = MakeLinearDesc(base, image_size, vk::Format::eR8G8B8A8Unorm,
+                                 Prospero::BufferFormat::k8_8_8_8UNorm,
+                                 Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
+      const auto idle = cache.FindImage(desc);
+      Require(name, "written image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base, image_size, written),
+              "failed to write the image the allocation retires");
+      LibKernel::Memory::WriteBacking(base, &stale, sizeof(stale));
+      VmaAllocationInfo allocation{};
+      vmaGetAllocationInfo(graphics.allocator, cache.GetImage(idle).backing.allocation,
+                           &allocation);
+      fill(allocation.size / 2);
+      const auto requirements =
+          graphics.device.getImageMemoryRequirements(cache.GetImage(idle).backing.image);
+      VmaBudget filled[VK_MAX_MEMORY_HEAPS]{};
+      vmaGetHeapBudgets(graphics.allocator, filled);
+      bool pressured = true;
+      for (uint32_t type = 0; type < m_memory_properties.memoryTypeCount; ++type) {
+        const auto heap = m_memory_properties.memoryTypes[type].heapIndex;
+        if ((requirements.memoryTypeBits & (1u << type)) != 0 &&
+            limits[heap] - filled[heap].statistics.blockBytes >= requirements.size) {
+          pressured = false;
+        }
+      }
+      Require(name, "allocation pressure", pressured,
+              "the fill left room for another image, so the test cannot check a release");
+      cache.InvalidateMemory(base + small_offset + small_bytes, sizeof(stale));
+      Require(name, "maybe-dirty small image", cache.GetImage(small_image).IsMaybeCpuDirty(),
+              "a CPU write next to the small image did not leave it maybe-dirty");
+      cache.InvalidateMemory(base + edge_page, sizeof(stale));
+      LibKernel::Memory::WriteBacking(base + edge_offset, &guest_edge, sizeof(guest_edge));
+      Require(name, "edge image keeps its tail tracked",
+              !cache.GetImage(edge_image).IsMaybeCpuDirty(),
+              "a CPU write beside the edge image's head left it maybe-dirty");
+      cache.InvalidateMemory(base + paired_page, sizeof(stale));
+      LibKernel::Memory::WriteBacking(base + paired_offset, &guest_paired, sizeof(guest_paired));
+      cache.InvalidateMemory(base + paired_offset + edge_bytes, sizeof(stale));
+      Require(name, "maybe-dirty paired edge image", cache.GetImage(paired_image).IsMaybeCpuDirty(),
+              "CPU writes beside both edges of the paired image did not leave it maybe-dirty");
+      TextureCacheTestAccess::SkipFrames(cache, 1);
+      scheduler.DeferPriorityOperation(
+          [earlier_publication] { std::this_thread::sleep_for(earlier_publication); });
+      desc.info.data.address += image_size;
+      const auto created = cache.FindImage(desc);
+      uint32_t published = 0;
+      LibKernel::Memory::TryReadBacking(base, &published, sizeof(published));
+      uint32_t published_small = 0;
+      LibKernel::Memory::TryReadBacking(base + small_offset, &published_small,
+                                        sizeof(published_small));
+      Require(name, "retired idle image",
+              created && cache.GetImage(created).backing.image != nullptr &&
+                  !TextureCacheTestAccess::Contains(cache, idle),
+              "the new image did not take the memory of the idle one");
+      Require(name, "published GPU write", published == written,
+              "an image was released before its GPU write reached guest memory");
+      Require(name, "retired small image", !TextureCacheTestAccess::Contains(cache, small_image),
+              "the small image was not released");
+      Require(name, "published maybe-dirty GPU write", published_small == written,
+              "a maybe-dirty image was released without its GPU write");
+      uint32_t edge_word = 0;
+      LibKernel::Memory::TryReadBacking(base + edge_offset, &edge_word, sizeof(edge_word));
+      Require(name, "retired edge image", !TextureCacheTestAccess::Contains(cache, edge_image),
+              "the image with a guest write on its untracked edge was not released");
+      Require(name, "guest write on an untracked edge", edge_word == guest_edge,
+              "an idle image was written back over a guest write to its untracked edge");
+      uint32_t paired_word = 0;
+      LibKernel::Memory::TryReadBacking(base + paired_offset, &paired_word, sizeof(paired_word));
+      Require(name, "retired paired edge image",
+              !TextureCacheTestAccess::Contains(cache, paired_image),
+              "the image with guest writes beside both edges was not released");
+      Require(name, "guest write before the other edge", paired_word == guest_paired,
+              "a maybe-dirty image was written back over a guest write to its edge");
+      for (const auto filler : fillers) {
+        vmaFreeMemory(graphics.allocator, filler);
+      }
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    // Also gives the pooled backings of this allocator back (KYTY_IMAGE_BACKING_POOL).
+    graphics.DestroyAllocator();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "pressure test release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // The video-out layer shader converts PQ and linear-nit main-bus frames for an SDR swapchain.
@@ -15569,6 +15773,9 @@ public:
         DispatchCase{{1, 1, 0}, 0x41u, 0},
         DispatchCase{{3, 1, 1}, 0x41u, 12, true},
         DispatchCase{{8, 1, 1}, 0x61u, 8},
+        // GPU-written thread counts: a partial last group, and an empty axis.
+        DispatchCase{{7, 1, 1}, 0x61u, 7},
+        DispatchCase{{0, 1, 1}, 0x61u, 0},
     };
 
     // Separate DWORD descriptors preserve two owners until the indirect argument
@@ -15730,6 +15937,11 @@ public:
         // The writers' trailing barriers already cover indirect argument reads.
         Require(name, "no argument barrier", RecordedCommandCounter::indirect_barriers == 0,
                 "the indirect dispatch recorded its own argument barrier");
+        if (test.mode != 0x41u && DispatchThreadsGpuEnabled()) {
+          Require(name, "asynchronous thread-count dispatch", scheduler.CurrentTick() == tick,
+                  "KYTY_DISPATCH_THREADS_GPU: thread-count arguments caused a host submission "
+                  "or readback");
+        }
         if (test.mode == 0x41u) {
           Require(name, "asynchronous indirect dispatch", scheduler.CurrentTick() == tick,
                   "workgroup-count arguments caused a host submission or readback");
@@ -28807,43 +29019,50 @@ private:
               return false;
             }),
             "failed to install the production guest-memory fault route");
-    m_runtime_context.instance = m_instance;
-    m_runtime_context.physical_device = m_physical_device;
-    m_runtime_context.device = m_device;
+    InitRuntimeContext(m_runtime_context, nullptr);
+    m_renderer = std::make_unique<RenderContext>(m_runtime_context);
+  }
+
+  // The runtime context of EnsureRuntimeContext; heap_size_limits (one per heap, or null)
+  // caps the allocator, for allocation-pressure tests.
+  void InitRuntimeContext(GraphicContext &context, const VkDeviceSize *heap_size_limits) {
+    context.instance = m_instance;
+    context.physical_device = m_physical_device;
+    context.device = m_device;
     m_physical_device.getProperties(
-        &m_runtime_context.physical_device_properties);
-    m_runtime_context.physical_device_memory_properties = m_memory_properties;
-    m_runtime_context.queue_family = m_queue_family;
-    m_runtime_context.queue = m_queue;
-    m_runtime_context.shader_image_int64_atomics_enabled = m_image_int64_atomics_enabled;
-    m_runtime_context.null_descriptor_enabled = m_null_descriptor_enabled;
-    m_runtime_context.maintenance8_enabled = m_maintenance8_enabled;
-    m_runtime_context.r8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8Srgb);
-    m_runtime_context.r8g8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8G8Srgb);
-    m_runtime_context.stencil_copy_via_buffer =
-        ResolveStencilCopyViaBuffer(m_runtime_context);
+        &context.physical_device_properties);
+    context.physical_device_memory_properties = m_memory_properties;
+    context.queue_family = m_queue_family;
+    context.queue = m_queue;
+    context.shader_image_int64_atomics_enabled = m_image_int64_atomics_enabled;
+    context.null_descriptor_enabled = m_null_descriptor_enabled;
+    context.maintenance8_enabled = m_maintenance8_enabled;
+    context.r8_srgb_views = context.SamplesFiltered(vk::Format::eR8Srgb);
+    context.r8g8_srgb_views = context.SamplesFiltered(vk::Format::eR8G8Srgb);
+    context.stencil_copy_via_buffer =
+        ResolveStencilCopyViaBuffer(context);
     // Only the full mode requires and enables minLod, together with maintenance8.
-    m_runtime_context.image_view_min_lod_enabled = m_image_view_min_lod_enabled;
-    m_runtime_context.shader_resource_min_lod_enabled = m_resource_min_lod_enabled;
-    m_runtime_context.conditional_rendering_enabled = m_conditional_rendering_enabled;
-    m_runtime_context.draw_parameters_enabled = m_draw_parameters_enabled;
+    context.image_view_min_lod_enabled = m_image_view_min_lod_enabled;
+    context.shader_resource_min_lod_enabled = m_resource_min_lod_enabled;
+    context.conditional_rendering_enabled = m_conditional_rendering_enabled;
+    context.draw_parameters_enabled = m_draw_parameters_enabled;
     if (m_mesh_task_enabled) {
       vk::PhysicalDeviceProperties2 mesh_properties{};
-      mesh_properties.pNext = &m_runtime_context.mesh_shader_properties;
+      mesh_properties.pNext = &context.mesh_shader_properties;
       m_physical_device.getProperties2(&mesh_properties);
-      m_runtime_context.mesh_shader_enabled = true;
-      m_runtime_context.task_shader_enabled = true;
+      context.mesh_shader_enabled = true;
+      context.task_shader_enabled = true;
       // Mesh programs size their host workgroups from the subgroup size.
-      m_runtime_context.subgroup_size = SubgroupSize();
+      context.subgroup_size = SubgroupSize();
     }
     if (m_mode == Mode::MinLodFallback) {
-      m_runtime_context.subgroup_size = SubgroupSize();
-      Require("ImageMinLodFallback", "subgroup", m_runtime_context.subgroup_size == 32 || m_runtime_context.subgroup_size == 64, "missing GPU qualification: production bindings require a 32- or 64-lane subgroup");
+      context.subgroup_size = SubgroupSize();
+      Require("ImageMinLodFallback", "subgroup", context.subgroup_size == 32 || context.subgroup_size == 64, "missing GPU qualification: production bindings require a 32- or 64-lane subgroup");
     }
-    m_runtime_context.sampler_filter_minmax_enabled = m_sampler_filter_minmax;
-    m_runtime_context.attachment_feedback_loop_enabled = m_rasterization_supported;
-    m_runtime_context.attachment_feedback_loop_dynamic = m_feedback_loop_dynamic;
-    m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
+    context.sampler_filter_minmax_enabled = m_sampler_filter_minmax;
+    context.attachment_feedback_loop_enabled = m_rasterization_supported;
+    context.attachment_feedback_loop_dynamic = m_feedback_loop_dynamic;
+    context.provoking_vertex_last_enabled = m_rasterization_supported;
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
         .format = vk::Format::eBc1RgbaUnormBlock,
         .type = vk::ImageType::e2D,
@@ -28853,14 +29072,14 @@ private:
     };
     const auto block_texel_view_props =
         m_physical_device.getImageFormatProperties2(block_texel_view_info);
-    m_runtime_context.supports_block_texel_view =
+    context.supports_block_texel_view =
         block_texel_view_props.result == vk::Result::eSuccess;
 
     vk::PhysicalDeviceDriverProperties driver{};
     vk::PhysicalDeviceProperties2 driver_query{};
     driver_query.pNext = &driver;
     m_physical_device.getProperties2(&driver_query);
-    SetReleasePolicy(m_runtime_context, driver.driverID);
+    SetReleasePolicy(context, driver.driverID);
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr =
@@ -28875,11 +29094,11 @@ private:
     allocator_info.pVulkanFunctions = &functions;
     allocator_info.vulkanApiVersion = VK_API_VERSION_1_3;
     allocator_info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    allocator_info.pHeapSizeLimit = heap_size_limits;
     RequireVk("VulkanHarness", "runtime context",
               static_cast<vk::Result>(vmaCreateAllocator(
-                  &allocator_info, &m_runtime_context.allocator)),
+                  &allocator_info, &context.allocator)),
               "vmaCreateAllocator");
-    m_renderer = std::make_unique<RenderContext>(m_runtime_context);
   }
 
   void Init(Mode mode) {
@@ -46731,6 +46950,112 @@ TestCase GlobalLoadFaultsKeepEveryPageOfAWord() {
   return test;
 }
 
+// FLAT/GLOBAL loads of 2 to 4 dwords at a run-time address, in one page or across a page end.
+// Guest page 0 of the window is backed at byte backing[0] of the buffer and page 1 at backing[1],
+// which does not follow page 0: a word read through the wrong page's lookup reads the 0xee filler.
+// An unbacked page reads zero and records its fault. By default a load looks up its first page
+// once, and the next page once when its words run into it; with KYTY_FLAT_PAGE_ONCE=0 each dword
+// looks up its word and, unaligned, the next one.
+enum class FlatPages { SamePage, Crossing, FirstPageOnly, SecondPageOnly, EndsAtPageEnd };
+
+TestCase FlatLoadPages(FlatPages kind) {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32 Page = BufferCache::CACHING_PAGESIZE;
+  constexpr u32 NoBacking = UINT32_MAX;
+  static_assert((BufferCache::PageIndex(GuestBase) & 31u) == 0);
+  struct Load {
+    u32 offset;
+    u32 dwords;
+  };
+  std::vector<Load> loads;
+  std::array<u32, 2> backing{0, NoBacking};
+  u32 buffer_bytes = Page;
+  TestCase test;
+  switch (kind) {
+  case FlatPages::SamePage:
+    test.name = "FlatLoadPagesSamePage";
+    loads = {{64, 4}, {65, 3}, {66, 2}, {67, 4}};
+    test.fault_free_address = GuestBase;
+    break;
+  case FlatPages::Crossing:
+    test.name = "FlatLoadPagesCrossing";
+    backing = {0, Page + 128};
+    buffer_bytes = Page + 256;
+    loads = {{Page - 8, 4}, {Page - 6, 4}, {Page - 1, 3}, {Page - 4, 2}};
+    test.fault_free_address = GuestBase;
+    break;
+  case FlatPages::FirstPageOnly:
+    test.name = "FlatLoadPagesFirstPageOnly";
+    loads = {{Page - 8, 4}, {Page - 6, 2}, {Page - 12, 3}};
+    test.fault_address = GuestBase + Page;
+    break;
+  case FlatPages::SecondPageOnly:
+    test.name = "FlatLoadPagesSecondPageOnly";
+    backing = {NoBacking, 256};
+    loads = {{Page - 8, 4}, {Page - 3, 2}, {64, 4}};
+    test.fault_address = GuestBase;
+    break;
+  case FlatPages::EndsAtPageEnd:
+    // Aligned loads that end exactly at the page end never touch the unbacked next page.
+    test.name = "FlatLoadPagesEndsAtPageEnd";
+    loads = {{Page - 16, 4}, {Page - 8, 2}, {Page - 12, 3}};
+    test.fault_free_address = GuestBase;
+    break;
+  }
+  const auto guest_byte = [](u32 offset) { return static_cast<uint8_t>(offset * 7u + 0x31u); };
+  test.initial.assign(buffer_bytes / 4u, 0xeeeeeeeeu);
+  auto *bytes = reinterpret_cast<uint8_t *>(test.initial.data());
+  for (u32 page = 0; page < 2u; page++) {
+    if (backing[page] == NoBacking) continue;
+    test.bda_mappings.push_back({GuestBase + page * Page, backing[page]});
+    for (u32 at = 0; at < Page && backing[page] + at < buffer_bytes; at++)
+      bytes[backing[page] + at] = guest_byte(page * Page + at);
+  }
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_ADD_NC_U32, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  auto &code = test.code;
+  AppendSMovLiteral(&code, 0, static_cast<u32>(GuestBase));
+  AppendSMovLiteral(&code, 1, static_cast<u32>(GuestBase >> 32u));
+  u32 vdst = 1;
+  for (const auto &load : loads) {
+    // v20 = v0 (the thread id, 0) + offset: a run-time address, so no page test folds away.
+    AppendVMovLiteral(&code, 21, load.offset);
+    code.push_back(EncodeVop2(0x25, 20, Vgpr(21), 0));
+    const auto opcode = load.dwords == 2u   ? O::FLAT_LOAD_DWORDX2
+                        : load.dwords == 3u ? O::FLAT_LOAD_DWORDX3
+                                            : O::FLAT_LOAD_DWORDX4;
+    code.push_back(EncodeFlat0(load.dwords == 2u ? 0x0d : load.dwords == 3u ? 0x0f : 0x0e, 2, 0));
+    code.push_back(EncodeFlat1(vdst, 0, 0, 20));
+    if (std::find(test.opcodes.begin(), test.opcodes.end(), opcode) == test.opcodes.end())
+      test.opcodes.push_back(opcode);
+    for (u32 dword = 0; dword < load.dwords; dword++) {
+      u32 value = 0;
+      for (u32 byte = 0; byte < 4u; byte++) {
+        const u32 offset = load.offset + 4u * dword + byte;
+        if (backing[offset / Page] != NoBacking) value |= u32{guest_byte(offset)} << (8u * byte);
+      }
+      test.expected.push_back(value);
+    }
+    vdst += load.dwords;
+  }
+  for (u32 reg = 1; reg < vdst; reg++) AppendStoreVgpr(&code, reg, reg - 1u);
+  AppendEnd(&code);
+  // Two lookups per load (the second one only runs across a page end), or two per dword.
+  test.spirv_counts = {
+      {" OpFunctionCall ", 2u * (g_flat_page_once ? static_cast<u32>(loads.size()) : vdst - 1u)}};
+  test.compute_info.threads_num[0] = 1;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 32;
+  test.has_compute_info = true;
+  return test;
+}
+
+constexpr std::array AllFlatPages{FlatPages::SamePage, FlatPages::Crossing,
+                                  FlatPages::FirstPageOnly, FlatPages::SecondPageOnly,
+                                  FlatPages::EndsAtPageEnd};
+
 TestCase FlatSegmentIgnoresSaddrAndMasksOffsetMsb() {
   using O = ShaderOpcode;
 
@@ -55402,6 +55727,66 @@ void CheckSigned16ImageStore(VulkanHarness &vulkan) {
   std::printf("[compute] %-32s ok\n", "Signed16ImageAndBufferStore");
 }
 
+void CheckSigned16x2ImageStore(VulkanHarness &vulkan) {
+  constexpr std::array<int32_t, 8> values{INT32_MIN, -32769, -32768, -1, 0, 32767, 32768, INT32_MAX};
+  for (const u32 wave : {32u, 64u}) {
+    TestCase test;
+    test.name = "Signed16x2ImageStore";
+    const u32 width = wave - 2u;
+    test.user_data = MakeStorageTextureData(Prospero::BufferFormat::k16_16SInt);
+    test.user_data[1] |= ((width - 1u) & 3u) << 30u;
+    test.user_data[2] = ((width - 1u) >> 2u) | (1u << 14u);
+    test.has_user_data = test.has_compute_info = true;
+    test.image_descriptor_swizzle = DstSel(4, 5, 0, 1);
+    const std::array<u32, 4> descriptor{0x1000u, 8u << 16u, wave, 0x5204u};
+    std::copy(descriptor.begin(), descriptor.end(), test.user_data.begin() + 8u);
+    test.storage_buffer_ranges = {{0u, wave * 8u}};
+    test.compute_info.wave_size = wave;
+    test.compute_info.threads_num[0] = wave;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+    test.compute_info.thread_ids_num = 1u;
+    test.compute_info.lds_size_dwords = 0u;
+    test.initial.resize(wave * 2u);
+    std::vector<u32> pixels(width * 2u, 0x13572468u), expected = pixels;
+    for (u32 lane = 0; lane < wave; ++lane) {
+      const auto x = values[(lane / 2u) % values.size()];
+      const auto y = values[(lane / 2u + 4u) % values.size()];
+      test.initial[lane * 2u] = u32(x);
+      test.initial[lane * 2u + 1u] = u32(y);
+      const u32 encoded_x = uint16_t(std::clamp(x, -32768, 32767));
+      const u32 encoded_y = uint16_t(std::clamp(y, -32768, 32767));
+      const u32 encoded = encoded_x | (encoded_y << 16u);
+      if (lane < width) {
+        expected[lane] = encoded;
+        if (lane & 1u) expected[width + lane] = encoded;
+      }
+    }
+    auto &code = test.code;
+    code = {EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(4, 2, 0),
+            EncodeMubuf0(0x0c, 4, true, false), EncodeMubuf1(5, 2, 0),
+            EncodeSopp(0x0c, 0), EncodeVop1(0x01, 20, Vgpr(0))};
+    AppendVMovU32(&code, 21, 0u);
+    code.insert(code.end(), {EncodeMimg0(0x08, 0x3), EncodeMimg1(4, 20)});
+    AppendVMovU32(&code, 21, 1u);
+    AppendSMovLiteral(&code, 126, 0xaaaaaaaau);
+    AppendSMovLiteral(&code, 127, wave == 64u ? 0xaaaaaaaau : 0u);
+    code.insert(code.end(), {EncodeMimg0(0x08, 0x3), EncodeMimg1(4, 20)});
+    AppendEnd(&code);
+    test.opcodes = {ShaderOpcode::IMAGE_STORE};
+    const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+    auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size());
+    auto image = vulkan.CreateImage2D(test.name, width, 2u, vk::Format::eR16G16Sint,
+        vk::ImageUsageFlagBits::eStorage, pixels, 1u, vk::ImageLayout::eGeneral,
+        vk::Format::eR16G16Uint);
+    vulkan.Dispatch(test, compiled, buffer, nullptr, nullptr, nullptr, &image);
+    CompareWords(test, "signed two-channel image saturation, masked lanes and OOB", expected,
+                 vulkan.ReadImage(test.name, &image));
+    vulkan.DestroyImage(&image);
+    vulkan.DestroyBuffer(&buffer);
+  }
+  std::printf("[compute] %-32s ok\n", "Signed16x2ImageStore");
+}
+
 TestCase ImageStoreR32SintUsesRawUintView() {
   using O = ShaderOpcode;
 
@@ -58011,6 +58396,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(FlatStoreSlcCaptured);
   AddCase(FlatLoadVariants);
   AddCase(FlatSubdwordLoadsApplyByteOffset);
+  for (const auto kind : AllFlatPages) cases.push_back(FlatLoadPages(kind));
   cases.push_back(GlobalLoadShortD16Captured(32));
   cases.push_back(GlobalLoadShortD16Captured(64));
   cases.push_back(GlobalLoadShortD16Captured(32, true));
@@ -66080,6 +66466,21 @@ int main(int argc, char **argv) {
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--flat-page-once-only") == 0) {
+    // Multi-dword FLAT loads (KYTY_FLAT_PAGE_ONCE) and the other FLAT/GLOBAL load cases.
+    VulkanHarness vulkan;
+    for (const auto kind : AllFlatPages) RunCase(&vulkan, FlatLoadPages(kind));
+    RunCase(&vulkan, FlatLoadVariants());
+    RunCase(&vulkan, FlatSubdwordLoadsApplyByteOffset());
+    RunCase(&vulkan, FlatLoadDlcCaptured(32));
+    RunCase(&vulkan, FlatLoadDlcCaptured(64));
+    RunCase(&vulkan, FlatVirtualAddressRebasesGuestAllocation());
+    RunCase(&vulkan, GlobalSignedImmediateRebasesBeforeSaddr());
+    RunCase(&vulkan, GlobalLoadRecordsUnbackedPage());
+    RunCase(&vulkan, GlobalLoadFaultsKeepEveryPageOfAWord());
+    RunCase(&vulkan, FlatSegmentIgnoresSaddrAndMasksOffsetMsb());
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--atomic-barrier-only") == 0) {
     // Profile::single_wave_atomic_barrier: the fence after atomics follows the switch, and an atomic
     // then a read of the same dword gives the atomic's result either way.
@@ -66714,6 +67115,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageLoadSintUsesSignedSampledImage<true>());
     vulkan.CheckPackedTextureComponents();
     CheckSigned16ImageStore(vulkan);
+    CheckSigned16x2ImageStore(vulkan);
     vulkan.CheckBgra16Readback();
     RunCase(&vulkan, ImageLoadPackedUintUnpacksAndSwizzles());
     RunCase(&vulkan, ImageLoadPackedUnorm<false, false>());
@@ -67192,6 +67594,11 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--compute-derivatives-only") == 0) {
     CheckComputeDerivativesDevice();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--image-allocation-pressure-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckImageAllocationPressure();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--video-out-only") == 0) {
@@ -67819,6 +68226,7 @@ int main(int argc, char **argv) {
   CheckRectListShaders();
   CheckShaderStore();
   CheckSigned16ImageStore(vulkan);
+  CheckSigned16x2ImageStore(vulkan);
   CheckBoundedFormattedBufferCopy(vulkan);
   CheckIndirectBufferStore(vulkan);
   CheckBoundedRecordBufferAccess(vulkan);

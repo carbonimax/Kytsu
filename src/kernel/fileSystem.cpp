@@ -1989,7 +1989,19 @@ int KYTY_SYSV_ABI KernelCheckReachability(const char* path) {
 
 	auto real_name = g_mount_points->ResolvePath(mounted_path);
 
-	return Common::File::GetInfo(real_name) ? OK : KERNEL_ERROR_ENOENT;
+	const auto info = Common::File::GetInfo(real_name);
+	// A title's directory iterator only opens the directory when this call fails for the
+	// trailing-slash path, and its caller ignores a failed first step: returning OK left the
+	// iterator handle uninitialised and crashed the next step. Unverified against hardware.
+	if (info && !info->is_file && mounted_path.size() > 1 && mounted_path.back() == '/') {
+		static std::atomic_bool warned = false;
+		if (!warned.exchange(true, std::memory_order_relaxed)) {
+			Log::WriteToConsoleAndLog("Note: CheckReachability reports a directory path ending with '/' as unreachable: " +
+			                          mounted_path + "\n");
+		}
+		return KERNEL_ERROR_ENOENT;
+	}
+	return info ? OK : KERNEL_ERROR_ENOENT;
 }
 
 // On Windows only the write bits matter: they set or clear the read-only attribute.

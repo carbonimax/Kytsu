@@ -1200,7 +1200,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		}
 		const auto raw_sint_format = RawSignedStorageFormat(base, format);
 		const bool raw_sint_storage = raw_sint_format != Prospero::BufferFormat::kInvalid;
-		if (raw_sint_format == Prospero::BufferFormat::k16UInt) image.conversion_format = format;
+		if (raw_sint_storage && raw_sint_format != Prospero::BufferFormat::k32UInt)
+			image.conversion_format = format;
 		// An unconverted storage view applies its swizzle only to stores, which drop the channels
 		// its format lacks, so a swizzle that only fills those is the identity. Indirect table
 		// candidates keep theirs: a table with filtered accesses requires equal swizzles.
@@ -2161,17 +2162,18 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	}
 	SrtReadCapture capture {runtime, reads};
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
+	snapshot.workgroup_counts = false;
+	for (uint32_t source = 0; source < program.descriptor_sources.size() && !snapshot.workgroup_counts;
+	     ++source) {
+		snapshot.workgroup_counts = WalkedActive(program, source) &&
+		                            uses_workgroup_count(program.descriptor_sources[source]);
+	}
 	std::array<uint32_t, 3> workgroup_counts {};
-	if (runtime.indirect_args_address != 0u) {
-		for (uint32_t source = 0; source < program.descriptor_sources.size(); ++source) {
-			if (!WalkedActive(program, source) ||
-			    !uses_workgroup_count(program.descriptor_sources[source])) continue;
-			if ((runtime.indirect_args_address & 3u) != 0u ||
-			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
-			               observed, workgroup_counts)) return false;
-			observed.workgroup_counts = workgroup_counts;
-			break;
-		}
+	if (runtime.indirect_args_address != 0u && snapshot.workgroup_counts) {
+		if ((runtime.indirect_args_address & 3u) != 0u ||
+		    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
+		               observed, workgroup_counts)) return false;
+		observed.workgroup_counts = workgroup_counts;
 	}
 	snapshot.uniform_fill = {};
 	const auto& fill = program.uniform_fill;
