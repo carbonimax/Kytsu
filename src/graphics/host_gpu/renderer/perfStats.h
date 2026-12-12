@@ -250,6 +250,7 @@ enum class Counter : uint32_t {
 	BvBindDiffs,
 	BvBindMisses,  // plain-read slots the memo could not keep (key or epoch changed, or not stored)
 	BvBindRaced,   // of checked: differed, but the CPU-dirty epoch moved during the lookup itself
+	EmptyDispatches, // compute dispatches whose program is a lone s_endpgm (still recorded)
 	Count
 };
 

@@ -58,6 +58,11 @@ void MasterSemaphore::Refresh() {
 		ReportSemaphoreFailure("Refresh", result, m_gpu_tick.load(std::memory_order_acquire));
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (counter == UINT64_MAX) {
+		// Some drivers set timeline semaphores to their maximum on a lost device: keep the last
+		// real tick, so no wait passes falsely and the next one reports the loss.
+		return;
+	}
 
 	auto known = m_gpu_tick.load(std::memory_order_acquire);
 	while (known < counter &&

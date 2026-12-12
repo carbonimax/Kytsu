@@ -331,7 +331,7 @@ void MaybeReport() noexcept {
 	            ") dispatch=%.0fms(%" PRIu64 ") programs=%.0fms(%" PRIu64 ") srt=%.0fms recompile=%.0fms(%" PRIu64
 	            ") gfx_pipe=%.0fms(%" PRIu64 ",hit=%" PRIu64 "/%.0fms,miss=%" PRIu64 "/%.0fms) cs_pipe=%.0fms(%" PRIu64
 	            ") wait_gpu_thread=%.0fms(%" PRIu64 ") wait_other=%.0fms(%" PRIu64 ") side_reads=%.0fms(%" PRIu64
-	            ") submits=%.0f/s idle_submits=%.0f/s\n",
+	            ") submits=%.0f/s idle_submits=%.0f/s empty_dispatches=%" PRIu64 "\n",
 	            local.tm_hour, local.tm_min, local.tm_sec, seconds,
 	            static_cast<double>(n(Counter::Frames)) / seconds, 100.0 * ms(Counter::GpuBusyNs) / wall_ms,
 	            ms(Counter::DrawNs), n(Counter::DrawCount), ms(Counter::DispatchNs), n(Counter::DispatchCount),
@@ -342,7 +342,7 @@ void MaybeReport() noexcept {
 	            ms(Counter::WaitGpuThreadNs), n(Counter::WaitGpuThreadCount), ms(Counter::WaitOtherNs),
 	            n(Counter::WaitOtherCount), ms(Counter::SideReadNs), n(Counter::SideReadCount),
 	            static_cast<double>(n(Counter::Submits)) / seconds,
-	            static_cast<double>(n(Counter::IdleSubmits)) / seconds);
+	            static_cast<double>(n(Counter::IdleSubmits)) / seconds, n(Counter::EmptyDispatches));
 	std::printf("PERF staging %.1fs: write=%.1fms bytes=%.1fMB copies=%" PRIu64 "\n", seconds,
 	            ms(Counter::StagingWriteNs), static_cast<double>(n(Counter::StagingWriteBytes)) / 1048576.0,
 	            n(Counter::StagingWriteCount));
