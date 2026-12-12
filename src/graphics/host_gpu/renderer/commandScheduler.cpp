@@ -639,7 +639,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 
 	if (result != vk::Result::eSuccess) {
 		graphics.ReportDeviceLost(result, "vkQueueSubmit");
-		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), tick);
+		// Submits run in order: the work that lost the device can be older than this tick. Refresh
+		// would exit on a lost device, so report the last tick already confirmed.
+		EXIT("vkQueueSubmit failed: %s, tick=%" PRIu64 ", last completed tick=%" PRIu64 "\n",
+		     vk::to_string(result).c_str(), tick, m_master.KnownGpuTick());
 	}
 
 	m_command.m_buffer = nullptr;
