@@ -7480,6 +7480,56 @@ void TestSrtWalkReuse() {
         "other user data validated the last walk");
 }
 
+// KYTY_SRT_PREFETCH_LAST=2 (ctest srt_walk_prefetch): a walk with other user data prefetches the
+// lines of the plan's last walk, counts the overlap, and reads and returns the same as without it.
+void TestSrtWalkPrefetch() {
+  Check(WalkReuseMode() == 1u && WalkPrefetchMode() == 2u,
+        "srt_walk_prefetch needs KYTY_SRT_WALK_REUSE=1 and KYTY_SRT_PREFETCH_LAST=2");
+  Fixture fixture;
+  const auto base = fixture.Address(fixture.UserData(0), fixture.UserData(1), 4);
+  MemoryInfo scalar;
+  scalar.kind = ResourceKind::ScalarAddress;
+  scalar.offset = 4;
+  const auto read0 = fixture.Emit(ValueOpcode::LoadAddressU32, {base, Value(0u), Value(0u), Value(true)},
+                                  fixture.AddMemory(scalar, 4));
+  const auto descriptor0 = fixture.Buffer({read0, Value(0u), Value(64u), Value(0u)}, 12);
+  MemoryInfo buffer;
+  buffer.kind = ResourceKind::Buffer;
+  fixture.Emit(ValueOpcode::LoadBufferU32, {descriptor0, Value(0u), Value(0u), Value(0u), Value(true)},
+               fixture.AddMemory(buffer, 12));
+  fixture.PlanAndTrack();
+
+  std::array<uint32_t, 2> user_data{0x1000u, 0u};
+  TestMemory memory;
+  memory.words[1] = 0xdeadbeefu;
+  memory.words[2] = 0x2468aceu;
+  SrtRuntime runtime{.user_data = user_data};
+  FakeGuestMemory fake(ReadTestMemory, &memory);
+  auto plan = ExtractResourcePlan(fixture.program);
+  DescriptorValue descriptor;
+  std::vector<uint32_t> flat;
+  const uint32_t request = fixture.program.info.buffers[0].source;
+  const auto refresh = [&] { return WalkSrt(plan, runtime, flat, nullptr) && WalkedDescriptor(plan, request, descriptor); };
+  Check(refresh() && descriptor.dwords[0] == 0xdeadbeefu, "first walk");
+  EnableWalkStats();
+  (void)TakeWalkStats();
+  memory.reads = 0;
+  user_data[0] = 0x1004u; // loads 0x1008: the line of the last walk's 0x1004
+  Check(refresh() && descriptor.dwords[0] == 0x2468aceu && memory.reads == 1, "prefetching walk");
+  auto stats = TakeWalkStats();
+  Check(stats.prefetch_walks == 1u && stats.prefetch_lines == 1u && stats.prefetch_new_lines == 1u &&
+            stats.prefetch_hits == 1u,
+        "the overlap with the last walk's line was not counted");
+  memory.reads = 0;
+  memory.base = 0x1040u; // the test memory moves to the next line
+  memory.words[1] = 0x13579bdu;
+  user_data[0] = 0x1040u; // loads 0x1044: another line
+  Check(refresh() && descriptor.dwords[0] == 0x13579bdu && memory.reads == 1, "walk on another line");
+  stats = TakeWalkStats();
+  Check(stats.prefetch_walks == 1u && stats.prefetch_new_lines == 1u && stats.prefetch_hits == 0u,
+        "a line the last walk did not load was counted as prefetched");
+}
+
 void TestDeepScalarReadChain() {
   // Each scalar read takes its buffer base from the previous one, and the consumer's block
   // comes first, so planning reaches the whole chain from its last read. It must not
@@ -11558,6 +11608,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--walk-reuse-only") {
       TestSrtWalkReuse();
       std::printf("srt walk reuse tests passed\n");
+      return 0;
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--walk-prefetch-only") {
+      TestSrtWalkPrefetch();
+      std::printf("srt walk prefetch tests passed\n");
       return 0;
     }
     const auto Run = [](const char *name, auto test) {

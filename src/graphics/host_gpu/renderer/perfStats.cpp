@@ -143,6 +143,7 @@ void MarkGpuThread() noexcept {
 	if (Enabled()) {
 		ShaderRecompiler::IR::EnableWalkStats();
 	}
+	ShaderRecompiler::IR::SetWalkPrefetchOff([]() noexcept { return AbOff("srt_prefetch_last"); });
 }
 
 bool IsGpuThread() noexcept {
@@ -470,6 +471,11 @@ void MaybeReport() noexcept {
 		            walk.fault_reads, walk.protected_calls, static_cast<double>(walk.protected_ns) / 1e6,
 		            walk.protected_synced, walk.protected_evictions, walk.reuse_hits, walk.reuse_checks,
 		            static_cast<double>(walk.reuse_ns) / 1e6, walk.reuse_diffs);
+		if (walk.prefetch_walks != 0) {
+			std::printf("PERF srtprefetch %.1fs: walks=%" PRIu64 " lines=%" PRIu64 " walked_lines=%" PRIu64
+			            " prefetched_hits=%" PRIu64 "\n",
+			            seconds, walk.prefetch_walks, walk.prefetch_lines, walk.prefetch_new_lines, walk.prefetch_hits);
+		}
 	}
 	if (n(Counter::AsyncSkipped) + n(Counter::AsyncBlockWrites) + n(Counter::AsyncBlockDepthOnly) +
 	        n(Counter::AsyncBlockQuery) + n(Counter::AsyncBlockPasses) + n(Counter::AsyncBlockCap) +

@@ -90,7 +90,18 @@ struct WalkStats {
 	// KYTY_SRT_WALK_REUSE: walks whose inputs matched the plan's last walk (checks), of which every
 	// guest load still read the same value (hits); validation time; verify-mode mismatches.
 	uint64_t reuse_checks = 0, reuse_hits = 0, reuse_ns = 0, reuse_diffs = 0;
+	// KYTY_SRT_PREFETCH_LAST=2: walks that prefetched, their distinct prefetched lines, the distinct
+	// lines the walk then loaded, and how many of those were prefetched.
+	uint64_t prefetch_walks = 0, prefetch_lines = 0, prefetch_new_lines = 0, prefetch_hits = 0;
 };
+// KYTY_SRT_PREFETCH_LAST (default 0; needs KYTY_SRT_WALK_REUSE): a walk whose inputs differ from the
+// plan's last walk first prefetches the 64-byte lines that walk loaded (its recorded addresses), so the
+// walk's dependent loads find them in cache. A prefetch is a hint: it never faults and changes no
+// result. 2 = prefetch and count the overlap (WalkStats::prefetch_*).
+[[nodiscard]] uint32_t WalkPrefetchMode() noexcept;
+// In-session comparison (KYTY_AB_FLAG): true skips the prefetch of this walk. Null (the default) never.
+using WalkPrefetchOff = bool (*)() noexcept;
+void SetWalkPrefetchOff(WalkPrefetchOff off) noexcept;
 // KYTY_SRT_WALK_REUSE (default 1; x86-64 walker; 0 = off): a walk whose user data and shader base equal the
 // plan's last walk, and whose recorded guest loads all still read the recorded values (loaded the
 // way the walker loads them: protected-page list, backing reads, fault handling), is not run again:

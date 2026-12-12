@@ -207,6 +207,12 @@ std::atomic<uint64_t> g_reuse_hits {0};
 std::atomic<uint64_t> g_reuse_ns {0};
 std::atomic<uint64_t> g_reuse_diffs {0};
 
+std::atomic<WalkPrefetchOff> g_prefetch_off {nullptr};
+std::atomic<uint64_t>        g_prefetch_walks {0};
+std::atomic<uint64_t>        g_prefetch_lines {0};
+std::atomic<uint64_t>        g_prefetch_new_lines {0};
+std::atomic<uint64_t>        g_prefetch_hits {0};
+
 #if KYTY_SRT_X86_WALKER
 bool ProtectedLoadsEnabled() {
 	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
@@ -1625,7 +1631,29 @@ uint32_t WalkReuseMode() noexcept {
 	return mode;
 }
 
+uint32_t WalkPrefetchMode() noexcept {
+	static std::atomic<int64_t> mode_once {Common::OnceUnset};
+	const auto mode = static_cast<uint32_t>(Common::Once(mode_once, [] {
+		const char* value = std::getenv("KYTY_SRT_PREFETCH_LAST");
+		return value != nullptr ? static_cast<uint32_t>(std::clamp(std::atoi(value), 0, 2)) : 0u;
+	}));
+	return mode;
+}
+
+void SetWalkPrefetchOff(WalkPrefetchOff off) noexcept {
+	g_prefetch_off.store(off, std::memory_order_relaxed);
+}
+
 namespace {
+
+// Sorted distinct 64-byte lines of `count` recorded loads (one address every 2 entries).
+void LoadLines(const uint64_t* captures, size_t count, std::vector<uint64_t>& lines) {
+	lines.resize(count);
+	for (size_t i = 0; i < count; ++i)
+		lines[i] = captures[i * 2u] >> 6u;
+	std::sort(lines.begin(), lines.end());
+	lines.erase(std::unique(lines.begin(), lines.end()), lines.end());
+}
 
 // KYTY_SRT_WALK_REUSE: compares the (address, value) pairs a walk recorded with what the walker
 // would load now, loading exactly as it does (LoadGuest), so the exception handler treats these
@@ -1709,7 +1737,8 @@ bool WalkSrtOnce(const ResourcePlan& plan, const SrtRuntime& runtime, std::vecto
 	// Verify mode: the memo's scratch and flat result, compared with the walk below.
 	std::vector<uint64_t> memo_scratch;
 	bool                  verify = false;
-	if (reuse != 0 && MemoInputsMatch(plan, runtime)) {
+	const bool inputs_match = reuse != 0 && MemoInputsMatch(plan, runtime);
+	if (inputs_match) {
 		const auto start = std::chrono::steady_clock::now();
 		const bool hold  = MemoLoadsHold(plan);
 		if (timed) {
@@ -1738,6 +1767,26 @@ bool WalkSrtOnce(const ResourcePlan& plan, const SrtRuntime& runtime, std::vecto
 			                    plan.srt_scratch.begin() + plan.srt_captures / 8u + 2u * plan.srt_memo_loads);
 		}
 	}
+	// KYTY_SRT_PREFETCH_LAST: only when the inputs differ (a matching walk has just read those loads).
+	thread_local std::vector<uint64_t> prefetched;
+	bool                               counted = false;
+	if (!inputs_match && reuse != 0 && plan.srt_memo_loads != UINT32_MAX && WalkPrefetchMode() != 0) {
+		if (const auto off = g_prefetch_off.load(std::memory_order_relaxed); off == nullptr || !off()) {
+			const auto* last_captures = plan.srt_scratch.data() + plan.srt_captures / 8u;
+			uint64_t    last_line     = UINT64_MAX;
+			for (uint32_t load = 0; load < plan.srt_memo_loads; ++load) {
+				const uint64_t address = last_captures[load * 2u];
+				if ((address >> 6u) != last_line) {
+					last_line = address >> 6u;
+					__builtin_prefetch(reinterpret_cast<const void*>(address));
+				}
+			}
+			if (WalkPrefetchMode() == 2u && timed) {
+				LoadLines(last_captures, plan.srt_memo_loads, prefetched);
+				counted = true;
+			}
+		}
+	}
 	plan.srt_memo_loads = UINT32_MAX;
 	flat.assign(plan.srt_reads.size(), 0u);
 	const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
@@ -1754,6 +1803,17 @@ bool WalkSrtOnce(const ResourcePlan& plan, const SrtRuntime& runtime, std::vecto
 	}
 	if (end == nullptr) return false;
 	const auto* captures = plan.srt_scratch.data() + plan.srt_captures / 8u;
+	if (counted) {
+		thread_local std::vector<uint64_t> walked;
+		LoadLines(captures, static_cast<size_t>(end - captures) / 2u, walked);
+		uint64_t hits = 0;
+		for (const auto line : walked)
+			hits += std::binary_search(prefetched.begin(), prefetched.end(), line) ? 1u : 0u;
+		g_prefetch_walks.fetch_add(1, std::memory_order_relaxed);
+		g_prefetch_lines.fetch_add(prefetched.size(), std::memory_order_relaxed);
+		g_prefetch_new_lines.fetch_add(walked.size(), std::memory_order_relaxed);
+		g_prefetch_hits.fetch_add(hits, std::memory_order_relaxed);
+	}
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
 		// Reuse modes record (address, value) pairs, so captures advance by `stride`.
@@ -1899,7 +1959,11 @@ WalkStats TakeWalkStats() noexcept {
 	        .reuse_checks = g_reuse_checks.exchange(0, std::memory_order_relaxed),
 	        .reuse_hits   = g_reuse_hits.exchange(0, std::memory_order_relaxed),
 	        .reuse_ns     = g_reuse_ns.exchange(0, std::memory_order_relaxed),
-	        .reuse_diffs  = g_reuse_diffs.exchange(0, std::memory_order_relaxed)};
+	        .reuse_diffs  = g_reuse_diffs.exchange(0, std::memory_order_relaxed),
+	        .prefetch_walks     = g_prefetch_walks.exchange(0, std::memory_order_relaxed),
+	        .prefetch_lines     = g_prefetch_lines.exchange(0, std::memory_order_relaxed),
+	        .prefetch_new_lines = g_prefetch_new_lines.exchange(0, std::memory_order_relaxed),
+	        .prefetch_hits      = g_prefetch_hits.exchange(0, std::memory_order_relaxed)};
 }
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {
