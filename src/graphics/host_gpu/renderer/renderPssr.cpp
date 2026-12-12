@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cmdRecord.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -25,6 +26,7 @@ struct PssrParameters {
 	uint32_t input_size[2];
 	uint32_t output_size[2];
 	uint32_t output_channels[4];
+	uint32_t opaque_alpha;
 };
 
 struct MotionParameters {
@@ -33,7 +35,8 @@ struct MotionParameters {
 	float    scale[2];
 	float    offset[2];
 };
-static_assert(sizeof(MotionParameters) == sizeof(PssrParameters)); // one pipeline layout
+// One pipeline layout: its push range, sizeof(PssrParameters), covers both.
+static_assert(sizeof(MotionParameters) <= sizeof(PssrParameters));
 
 constexpr uint32_t PSSR_QUERY_PAIRS = 64;
 
@@ -261,24 +264,38 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		        descriptor.Type() == Prospero::ImageType::kColor2DArray) &&
 		       descriptor.TileMode() != Prospero::TileMode::kDepth;
 	};
+	// The packet does not say which library wrote it: Psml_mfsr2 marks its requests, whose
+	// textures pass its own check; the legacy builder's output contract is narrower.
+	const auto is_legacy_output = [](const ShaderTextureResource& descriptor) {
+		return descriptor.Format() == Prospero::BufferFormat::k11_11_10Float &&
+		       descriptor.TileMode() == Prospero::TileMode::kStandard256B &&
+		       descriptor.BaseLevel() == 0 && descriptor.LastLevel() == 0 &&
+		       descriptor.MaxMip() == 0 && descriptor.BaseArray5() == 0 && descriptor.Depth() == 0;
+	};
+	const bool from_mfsr2   = (request.flags & Pssr::kFromMfsr2) != 0;
+	const bool contract_met = from_mfsr2 ? Pssr::IsMfsr2Texture(input_descriptor) &&
+	                                           Pssr::IsMfsr2Texture(output_descriptor)
+	                                     : is_legacy_output(output_descriptor);
 	EXIT_IF(!is_2d(input_descriptor) || !is_2d(output_descriptor) ||
-	        !Pssr::IsColorFormat(input_descriptor.Format()) ||
-	        output_descriptor.Format() != Prospero::BufferFormat::k11_11_10Float ||
-	        output_descriptor.TileMode() != Prospero::TileMode::kStandard256B ||
-	        output_descriptor.BaseLevel() != 0 || output_descriptor.LastLevel() != 0 ||
-	        output_descriptor.MaxMip() != 0 || output_descriptor.BaseArray5() != 0 ||
-	        output_descriptor.Depth() != 0 || request.width == 0 || request.height == 0);
+	        !Pssr::IsColorFormat(input_descriptor.Format()) || !contract_met ||
+	        request.width == 0 || request.height == 0);
 	const auto input_width = std::max(1u, (input_descriptor.Width5() + 1u) >>
 	                                         input_descriptor.BaseLevel());
 	const auto input_height = std::max(1u, (input_descriptor.Height5() + 1u) >>
 	                                          input_descriptor.BaseLevel());
 	EXIT_IF(request.width > input_width || request.height > input_height);
+	// Mfsr2 outputs get an opaque alpha, as the FidelityFX upscalers write it.
 	PssrParameters parameters {{request.width, request.height},
 	                           {output_descriptor.Width5() + 1u, output_descriptor.Height5() + 1u},
-	                           {4, 4, 4, 4}};
-	for (uint32_t component = 0; component < 3; ++component) {
+	                           {4, 4, 4, 4},
+	                           from_mfsr2};
+	// The output channel order follows the format's host layout.
+	const auto host_to_storage =
+	    TextureGetSurfaceFormatInfo(output_descriptor.Format()).host_to_storage;
+	for (uint32_t component = 0; component < 4; ++component) {
 		for (uint32_t source = 0; source < 4; ++source) {
-			if (GetDstSel(output_descriptor.DstSelXYZW(), source) == 4u + component) {
+			if (GetDstSel(output_descriptor.DstSelXYZW(), source) ==
+			    4u + host_to_storage.Map(component)) {
 				parameters.output_channels[component] = source;
 				break;
 			}
@@ -296,6 +313,7 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 		std::copy_n(words, 8, value.dwords.begin());
 		value.dword_count = 8;
 		auto binding = ResolveTexture(resource, value);
+		EXIT_IF(!binding.image_id);
 		binding.desc.view_info.level_count = 1;
 		binding.desc.view_info.min_lod = 0;
 		return binding;
@@ -311,8 +329,12 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	const std::array<const uint32_t*, 3>         dlss_words {request.depth, request.motion,
 	                                                         request.exposure};
 	std::array<std::optional<TextureBinding>, 3> dlss_bindings;
-	if (Upscaler::Enabled() && Dlss::Accepts(request) && parameters.output_channels[0] == 0 &&
-	    parameters.output_channels[1] == 1 && parameters.output_channels[2] == 2) {
+	// Only the linear path is known to write an opaque alpha.
+	const bool output_has_alpha =
+	    output_descriptor.Format() == Prospero::BufferFormat::k16_16_16_16Float;
+	if (!output_has_alpha && Upscaler::Enabled() && Dlss::Accepts(request) &&
+	    parameters.output_channels[0] == 0 && parameters.output_channels[1] == 1 &&
+	    parameters.output_channels[2] == 2) {
 		for (size_t i = 0; i < dlss_words.size(); ++i) {
 			ShaderTextureResource descriptor {};
 			std::copy_n(dlss_words[i], 8, descriptor.fields);

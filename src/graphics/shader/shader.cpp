@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstdio>
 #include <cstdlib>
@@ -357,6 +358,15 @@ static void ShaderSetPixelInputLayout(uint32_t ps_input_ena, uint32_t ps_input_a
 	ps_info.ps_pos_w      = (active_inputs & 0x00000800u) != 0;
 	ps_info.ps_front_face = (active_inputs & 0x00001000u) != 0;
 	ps_info.ps_ancillary  = (active_inputs & 0x00002000u) != 0;
+	ps_info.ps_sample_coverage_input = (active_inputs & 0x00004000u) != 0;
+	ps_info.ps_pos_fixed_pt          = (active_inputs & 0x00008000u) != 0;
+	if (ps_info.ps_sample_coverage_input) {
+		static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+		if (!logged.test_and_set(std::memory_order_relaxed)) {
+			LOGF("ShaderSetPixelInputLayout(): SPI_PS_INPUT_ENA.SAMPLE_COVERAGE is reserved but "
+			     "not implemented yet; the register reads as zero\n");
+		}
+	}
 }
 
 static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserSgprInfo& user_sgpr,
@@ -518,6 +528,16 @@ static void ShaderGetStaticInputInfoCS(const HW::ComputeShaderInfo& regs,
 	info.workgroup_register = regs.cs_regs.user_sgpr;
 }
 
+// Only a merged LS+HS program carries VGPRs, so fused programs keep their keys.
+static void AppendTessellationCarry(const ShaderTessellationInputInfo& tess,
+                                    std::vector<uint32_t>&             key) {
+	if (tess.carried_count == 0) return;
+	key.push_back(tess.carried_count);
+	for (const auto& carry: tess.Carried()) {
+		key.insert(key.end(), {uint32_t {carry.vgpr}, uint32_t {carry.offset}});
+	}
+}
+
 void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t>& key) {
 	EXIT_IF(info.resources_num < 0 || info.resources_num > ShaderVertexInputInfo::RES_MAX);
 	key.clear();
@@ -578,6 +598,7 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 			key.insert(key.end(), {tess.input_control_points, tess.output_control_points,
 			                       tess.ls_stride, tess.hs_stride, tess.patch_base,
 			                       tess.patch_size, tess.domain});
+			AppendTessellationCarry(tess, key);
 			break;
 		case ShaderType::TessellationEvaluation:
 			key.insert(key.end(), {tess.output_control_points, tess.hs_stride, tess.patch_base,
@@ -615,7 +636,9 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(static_cast<uint32_t>(info.ps_pos_w));
 	key.push_back(static_cast<uint32_t>(info.ps_front_face));
 	key.push_back(static_cast<uint32_t>(info.ps_front_face_all_bits));
-	key.push_back(static_cast<uint32_t>(info.ps_ancillary));
+	key.push_back(static_cast<uint32_t>(info.ps_ancillary) |
+	              (static_cast<uint32_t>(info.ps_sample_coverage_input) << 1u) |
+	              (static_cast<uint32_t>(info.ps_pos_fixed_pt) << 2u));
 	key.push_back(static_cast<uint32_t>(info.ps_no_perspective));
 	key.push_back(static_cast<uint32_t>(info.parameter_mode));
 	key.push_back(static_cast<uint32_t>(info.ps_depth_export_enable));
@@ -692,6 +715,7 @@ void BuildStageTranslationKey(const ShaderVertexInputInfo& info, std::vector<uin
 		key.insert(key.end(), {tess.output_control_points, tess.ls_stride, tess.hs_stride,
 		                       tess.patch_base, tess.patch_size, tess.domain, tess.partitioning,
 		                       tess.output_topology});
+		AppendTessellationCarry(tess, key);
 	}
 	for (int i = 0; i < info.resources_num; i++) {
 		const auto& resource    = info.resources[i];
@@ -717,7 +741,9 @@ void BuildStageTranslationKey(const ShaderPixelInputInfo& info, std::vector<uint
 	              (static_cast<uint32_t>(info.ps_pos_z) << 2u) |
 	              (static_cast<uint32_t>(info.ps_pos_w) << 3u) |
 	              (static_cast<uint32_t>(info.ps_front_face) << 4u) |
-	              (static_cast<uint32_t>(info.ps_ancillary) << 5u));
+	              (static_cast<uint32_t>(info.ps_ancillary) << 5u) |
+	              (static_cast<uint32_t>(info.ps_sample_coverage_input) << 6u) |
+	              (static_cast<uint32_t>(info.ps_pos_fixed_pt) << 7u));
 }
 
 void BuildStageTranslationKey(const ShaderComputeInputInfo& info, std::vector<uint32_t>& key) {
@@ -869,28 +895,63 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 	return params;
 }
 
+struct MergedHullSplit {
+	ShaderRecompiler::MergedHullHalves halves;
+	uint64_t                           local_hash   = 0;
+	uint64_t                           control_hash = 0;
+};
+
+// The halves outlive the draw: ShaderParams::code points into them.
+static const MergedHullSplit& ShaderSplitMergedHull(std::span<const uint32_t> code, uint64_t hash) {
+	static std::mutex                                    mutex;
+	static std::unordered_map<uint64_t, MergedHullSplit> splits;
+	std::scoped_lock                                     lock(mutex);
+	const auto [entry, inserted] = splits.try_emplace(hash);
+	auto& split                  = entry->second;
+	if (inserted) {
+		split.halves = ShaderRecompiler::SplitMergedHullProgram(code);
+		split.local_hash =
+		    XXH3_64bits(split.halves.local.data(), split.halves.local.size() * sizeof(uint32_t));
+		split.control_hash = XXH3_64bits(split.halves.control.data(),
+		                                 split.halves.control.size() * sizeof(uint32_t));
+	}
+	return split;
+}
+
 std::array<ShaderParams, 3>
 PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context& context,
                             std::array<ShaderVertexInputInfo, 3>& input_info) {
 	const auto& sh        = context.GetShaderRegisters();
 	const auto [local, local_hash] = ShaderGetMappedData(regs.ls_regs.data_addr, "ShaderGetInputInfoLS():");
-	const auto [control, control_hash] = ShaderGetMappedData(regs.hs_regs.data_addr, "ShaderGetInputInfoHS():");
+	// A merged LS+HS program (one kHs binary) is split here into the two fused halves.
+	const bool merged          = local.type == Prospero::ShaderBinaryType::kHs;
+	const auto control_address = merged ? regs.ls_regs.data_addr : regs.hs_regs.data_addr;
+	const auto [control, control_hash] =
+	    merged ? ShaderMapEntry {local, local_hash}
+	           : ShaderGetMappedData(control_address, "ShaderGetInputInfoHS():");
 	const auto [evaluation, evaluation_hash] = ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoTES():");
-	EXIT_NOT_IMPLEMENTED(local.type != Prospero::ShaderBinaryType::kHsFront ||
-	                     control.type != Prospero::ShaderBinaryType::kHsBack ||
+	EXIT_NOT_IMPLEMENTED((!merged && (local.type != Prospero::ShaderBinaryType::kHsFront ||
+	                                  control.type != Prospero::ShaderBinaryType::kHsBack)) ||
 	                     evaluation.type != Prospero::ShaderBinaryType::kGs);
 	const auto stages = context.GetShaderStages();
 	EXIT_NOT_IMPLEMENTED((stages & 0x4u) == 0);
-	EXIT_IF(regs.hs_regs.user_data_addr == 0);
+	EXIT_IF(!merged && regs.hs_regs.user_data_addr == 0);
 
 	const auto local_users      = std::span(regs.hs_user_sgpr.value, regs.hs_regs.rsrc2.user_sgpr);
 	const auto evaluation_users = std::span(regs.gs_user_sgpr.value, regs.gs_regs.rsrc2.user_sgpr);
 	std::array<ShaderParams, 3> params {
 	    GetShaderParams(regs.ls_regs.data_addr, local_hash, local_users, local),
-	    GetShaderParams(regs.hs_regs.data_addr, control_hash, local_users, control, 8u),
+	    GetShaderParams(control_address, control_hash, local_users, control, 8u),
 	    GetShaderParams(regs.es_regs.data_addr, evaluation_hash, evaluation_users,
 	                    evaluation),
 	};
+	if (merged) {
+		const auto& split = ShaderSplitMergedHull(params[0].code, local_hash);
+		params[0].code    = split.halves.local;
+		params[0].hash    = split.local_hash;
+		params[1].code    = split.halves.control;
+		params[1].hash    = split.control_hash;
+	}
 	// The fused HS back half receives its separate user-data address in s0:s1.
 	// RDNA2 reserves s0:s7 before the native HS user SGPRs.
 	params[1].user_data[0] = static_cast<uint32_t>(regs.hs_regs.user_data_addr);
@@ -932,7 +993,7 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 		auto [entry, inserted] = g_tess_layouts.try_emplace(XXH3_64bits(key, sizeof(key)), tess);
 		if (inserted) {
 			ShaderRecompiler::AnalyzeTessellationPrograms(params[0].code, params[1].code,
-			                                              entry->second);
+			                                              entry->second, merged);
 		}
 		tess = entry->second;
 	}
@@ -1030,6 +1091,8 @@ void ShaderDbgDumpInputInfo(const ShaderPixelInputInfo& info) {
 	     "\t ps_front_face        = %s\n"
 	     "\t ps_front_face_all_bits = %s\n"
 	     "\t ps_ancillary         = %s\n"
+	     "\t ps_sample_coverage_input = %s\n"
+	     "\t ps_pos_fixed_pt      = %s\n"
 	     "\t ps_sample_shading    = %s\n"
 	     "\t ps_no_perspective    = %s\n"
 	     "\t ps_pixel_kill_enable = %s\n"
@@ -1042,6 +1105,7 @@ void ShaderDbgDumpInputInfo(const ShaderPixelInputInfo& info) {
 	     info.ps_pos_y ? "true" : "false", info.ps_pos_z ? "true" : "false",
 	     info.ps_pos_w ? "true" : "false", info.ps_front_face ? "true" : "false",
 	     info.ps_front_face_all_bits ? "true" : "false", info.ps_ancillary ? "true" : "false",
+	     info.ps_sample_coverage_input ? "true" : "false", info.ps_pos_fixed_pt ? "true" : "false",
 	     info.ps_sample_shading ? "true" : "false", info.ps_no_perspective ? "true" : "false",
 	     info.ps_pixel_kill_enable ? "true" : "false", info.ps_early_z ? "true" : "false",
 	     info.ps_early_late_z ? "true" : "false", info.lds_size_dwords);

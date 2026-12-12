@@ -379,7 +379,9 @@ void Report(double seconds) {
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	m_gfx_cp = std::make_unique<CommandProcessor>(renderer, 0);
-	m_thread = std::jthread(ThreadRun, this);
+	// Translation recurses along the shader's structure: give it the same room on every host
+	// (default thread stacks are 1 MiB on Windows, 512 KiB on macOS, 8 MiB on Linux).
+	m_thread = std::jthread([this] { Common::RunWithStack(size_t {64} << 20u, ThreadRun, this); });
 }
 
 GuestGpu::~GuestGpu() {

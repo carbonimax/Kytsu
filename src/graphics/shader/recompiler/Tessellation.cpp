@@ -11,6 +11,10 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
+#include <map>
+#include <optional>
+#include <set>
 #include <unordered_map>
 #include <utility>
 
@@ -26,8 +30,9 @@ struct TessellationAddress {
 	bool operator==(const TessellationAddress&) const = default;
 };
 
-// Reflects the LS output stride, or the HS output stride and patch constant range.
-void ReflectTessellationLayout(const Decoder::Program& program, bool local,
+// Reflects the LS output stride, or the HS output stride and patch constant range. With carry,
+// the LS half of a merged LS+HS program also lists the VGPRs its HS half reads from it.
+void ReflectTessellationLayout(const Decoder::Program& program, bool local, bool carry,
                                ShaderTessellationInputInfo& info) {
 	// Registers tracks the VGPRs, then the scalar codes through TTMP15 (VCC at 106/107).
 	constexpr uint32_t scalars = IR::NumScalarRegs;
@@ -105,6 +110,16 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 	};
 
 	uint32_t stride = 0, patch_begin = UINT32_MAX, patch_end = 0;
+	struct LocalStore {
+		uint32_t data   = 0;
+		uint32_t dwords = 0;
+		uint32_t offset = 0;
+	};
+	std::map<uint32_t, LocalStore> local_stores;
+	const auto                     plain_local_store = [](Opcode opcode) {
+		return opcode == Opcode::DS_WRITE_B32 || opcode == Opcode::DS_WRITE_B64 ||
+		       opcode == Opcode::DS_WRITE_B96 || opcode == Opcode::DS_WRITE_B128;
+	};
 	for (bool repeat = true; repeat;) {
 		repeat    = false;
 		registers = entry;
@@ -139,6 +154,11 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 					EXIT_NOT_IMPLEMENTED((address.coefficient & 3u) != 0u ||
 					                     (stride != 0u && stride != address.coefficient));
 					stride = address.coefficient;
+					if (carry && local && plain_local_store(inst.opcode) &&
+					    inst.src1.kind == OperandKind::Vgpr) {
+						local_stores[inst.pc] = {inst.src1.reg, inst.data_dwords,
+						                         address.constant + inst.offset};
+					}
 				} else if (control_store) {
 					// Other HS outputs are patch constants; later patches sit lower in the ring.
 					const auto begin = address.constant + inst.offset;
@@ -163,6 +183,13 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 			const auto third = read(inst.src2);
 			Address    value;
 			switch (inst.opcode) {
+				case Opcode::V_SWAP_B32:
+					// The source register receives the old destination value.
+					if (inst.src0.kind == OperandKind::Vgpr && inst.src0.reg < IR::NumVectorRegs) {
+						value = lhs;
+						registers[inst.src0.reg] = registers.at(inst.dst.reg);
+					}
+					break;
 				case Opcode::V_BFE_U32:
 					if (lhs.kind == Kind::PackedControlPoint && rhs.kind == Kind::Affine &&
 					    rhs.coefficient == 0u && third.kind == Kind::Affine &&
@@ -214,6 +241,136 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local,
 	}
 	EXIT_NOT_IMPLEMENTED(!joins.empty() || stride == 0u);
 	(local ? info.ls_stride : info.hs_stride) = stride;
+	if (local && carry) {
+		// A merged LS+HS program hands the HS part the VGPRs its LS part left. The HS half runs
+		// alone here, so an LS register the LS part stored, in every lane, to its own control
+		// point (and never changed or overwrote after) is read back from there.
+		constexpr uint32_t HullEntryVgprs  = 2;
+		constexpr uint32_t WideDestination = 2;
+		constexpr uint32_t ExecCode        = 126;
+		constexpr uint32_t AllLanes        = UINT32_MAX;
+		struct Mask {
+			bool               full = false;
+			std::set<uint32_t> saved;
+		};
+		const auto meet = [](const Mask& lhs, const Mask& rhs) {
+			Mask result {lhs.full && rhs.full, {}};
+			std::ranges::set_intersection(lhs.saved, rhs.saved,
+			                              std::inserter(result.saved, result.saved.end()));
+			return result;
+		};
+		const auto&              code    = program.instructions;
+		const auto               handoff = code.back().pc;
+		const auto               guard   = std::ranges::find_if(code, [&](const Instruction& inst) {
+			return inst.opcode == Opcode::S_CBRANCH_EXECZ && inst.branch_target == handoff;
+		});
+		std::map<uint32_t, Mask> pending;
+		std::optional<Mask>      mask = Mask {guard == code.end(), {}};
+		std::set<uint32_t>       covered;
+		uint32_t                 skipped      = 0;
+		bool                     unstructured = false;
+		for (const auto& inst: code) {
+			if (auto join = pending.extract(inst.pc))
+				mask = mask ? meet(*mask, join.mapped()) : join.mapped();
+			if (guard != code.end() && inst.pc == guard->pc) {
+				mask = Mask {true, {}};
+				continue;
+			}
+			if (!mask) continue;
+			if (IsDsWriteOpcode(inst.opcode) && mask->full && inst.pc >= skipped)
+				covered.insert(inst.pc);
+			unstructured |= (inst.pc != handoff && (inst.opcode == Opcode::S_SETPC_B64 ||
+			                                        inst.opcode == Opcode::S_SWAPPC_B64)) ||
+			                (IsDirectBranch(inst.opcode) && inst.branch_target <= inst.pc);
+			if (IsDirectBranch(inst.opcode)) {
+				if (inst.opcode != Opcode::S_CBRANCH_EXECZ || !mask->full)
+					skipped = std::max(skipped, inst.branch_target);
+				if (auto [target, inserted] = pending.try_emplace(inst.branch_target, *mask);
+				    !inserted)
+					target->second = meet(target->second, *mask);
+			}
+			if (inst.opcode == Opcode::S_BRANCH || inst.opcode == Opcode::S_ENDPGM) {
+				mask.reset();
+				continue;
+			}
+			const auto saved = [&](const Operand& operand) {
+				uint32_t source = 0;
+				return CFG::ScalarOperandCode(operand, source) && mask->saved.contains(source);
+			};
+			const bool saveexec    = inst.opcode == Opcode::S_AND_SAVEEXEC_B32 ||
+			                         inst.opcode == Opcode::S_AND_SAVEEXEC_B64 ||
+			                         inst.opcode == Opcode::S_ANDN1_SAVEEXEC_B32 ||
+			                         inst.opcode == Opcode::S_ANDN1_SAVEEXEC_B64 ||
+			                         inst.opcode == Opcode::S_ORN2_SAVEEXEC_B32 ||
+			                         inst.opcode == Opcode::S_ORN2_SAVEEXEC_B64;
+			uint32_t   destination = 0;
+			const bool scalar_dst  = CFG::ScalarOperandCode(inst.dst, destination);
+			const bool exec_dst =
+			    scalar_dst && (destination == ExecCode || destination == ExecCode + 1u);
+			const bool to_exec =
+			    exec_dst && destination == ExecCode && inst.data_dwords == WideDestination;
+			const bool restores =
+			    to_exec &&
+			    ((inst.opcode == Opcode::S_MOV_B64 &&
+			      ((inst.src0.kind == OperandKind::IntegerInlineConstant &&
+			        inst.src0.value == AllLanes) ||
+			       saved(inst.src0))) ||
+			     (inst.opcode == Opcode::S_OR_B64 && (saved(inst.src0) || saved(inst.src1))));
+			const bool saves = mask->full && inst.data_dwords == WideDestination &&
+			                   (saveexec || (inst.opcode == Opcode::S_MOV_B64 &&
+			                                 inst.src0.kind == OperandKind::ExecLo));
+			std::erase_if(mask->saved, [&](uint32_t saved_code) {
+				return CFG::MayWriteScalarRegister(inst, saved_code, 64u) ||
+				       CFG::MayWriteScalarRegister(inst, saved_code + 1u, 64u);
+			});
+			if (saves && scalar_dst && !exec_dst) mask->saved.insert(destination);
+			if (restores) {
+				mask->full = true;
+			} else if (saveexec || CFG::MayWriteScalarRegister(inst, ExecCode, 64u) ||
+			           CFG::MayWriteScalarRegister(inst, ExecCode + 1u, 64u)) {
+				mask->full = false;
+			}
+		}
+		if (unstructured) covered.clear();
+		std::map<uint32_t, uint32_t> carried;
+		for (const auto& [pc, store]: local_stores) {
+			if (!covered.contains(pc)) continue;
+			const auto overwritten = [&](uint32_t reg) {
+				return std::ranges::any_of(program.instructions, [&](const Instruction& inst) {
+					return inst.pc > pc && !IsDsWriteOpcode(inst.opcode) &&
+					       (inst.opcode == Opcode::V_MOVRELD_B32 ||
+					        (inst.dst.kind == OperandKind::Vgpr && inst.dst.reg <= reg &&
+					         reg < inst.dst.reg + std::max(inst.data_dwords, WideDestination)) ||
+					        (inst.opcode == Opcode::V_SWAP_B32 &&
+					         inst.src0.kind == OperandKind::Vgpr && inst.src0.reg == reg));
+				});
+			};
+			const auto clobbered = [&](uint32_t offset) {
+				return std::ranges::any_of(code, [&](const Instruction& inst) {
+					if (inst.pc <= pc || !IsDsWriteOpcode(inst.opcode)) return false;
+					const auto other = local_stores.find(inst.pc);
+					if (other == local_stores.end()) return true;
+					const auto end = other->second.offset + 4u * other->second.dwords;
+					return end > stride || (other->second.offset < offset + 4u && offset < end);
+				});
+			};
+			for (uint32_t index = 0; index < store.dwords; index++) {
+				const auto reg    = store.data + index;
+				const auto offset = store.offset + 4u * index;
+				if (reg >= HullEntryVgprs && reg < IR::NumVectorRegs && offset + 4u <= stride &&
+				    !overwritten(reg) && !clobbered(offset))
+					carried[reg] = offset;
+			}
+		}
+		EXIT_NOT_IMPLEMENTED(carried.size() > ShaderTessellationInputInfo::CarriedMax ||
+		                     (!carried.empty() && carried.rbegin()->second > UINT16_MAX));
+		info.carried       = {};
+		info.carried_count = 0;
+		for (const auto& [vgpr, offset]: carried) {
+			info.carried[info.carried_count++] = {static_cast<uint16_t>(vgpr),
+			                                      static_cast<uint16_t>(offset)};
+		}
+	}
 	if (patch_end != 0u) {
 		EXIT_NOT_IMPLEMENTED(patch_begin < stride * control_points);
 		info.patch_base = patch_begin;
@@ -275,13 +432,58 @@ IR::Value ActiveAddress(IR::Block& block, IR::Block::iterator before, IR::Value 
 
 } // namespace
 
+MergedHullHalves SplitMergedHullProgram(std::span<const uint32_t> code) {
+	using Decoder::Opcode;
+	constexpr uint32_t MergedStageHandoff = 0xbe802006u;
+	constexpr uint32_t WordBytes          = sizeof(uint32_t);
+	Decoder::Program   program;
+	Decoder::DecodeProgram(code, program);
+	const auto& instructions = program.instructions;
+	const auto  guard = std::ranges::find_if(instructions, [](const Decoder::Instruction& inst) {
+		return Decoder::IsDirectBranch(inst.opcode) || inst.opcode == Opcode::S_ENDPGM;
+	});
+	if (guard == instructions.end() || guard->opcode != Opcode::S_CBRANCH_EXECZ ||
+	    guard->branch_target <= guard->pc) {
+		EXIT("merged LS+HS program has no EXEC guard before its LS part\n");
+	}
+	const auto  join         = guard->branch_target;
+	const auto& last         = instructions.back();
+	const auto  end          = last.pc + last.word_count * WordBytes;
+	const auto  crosses_join = [join](const Decoder::Instruction& inst) {
+		const bool local = inst.pc < join;
+		return inst.opcode == Opcode::S_GETPC_B64 || inst.opcode == Opcode::S_SETPC_B64 ||
+		       inst.opcode == Opcode::S_SWAPPC_B64 || (local && inst.opcode == Opcode::S_ENDPGM) ||
+		       (Decoder::IsDirectBranch(inst.opcode) &&
+		        (local ? inst.branch_target > join : inst.branch_target < join));
+	};
+	const auto resets_exec = [join](const Decoder::Instruction& inst) {
+		return inst.pc == join && inst.opcode == Opcode::S_MOV_B64 &&
+		       inst.dst.kind == Decoder::OperandKind::ExecLo &&
+		       inst.src0.kind == Decoder::OperandKind::IntegerInlineConstant &&
+		       inst.src0.signed_val == -1;
+	};
+	if (std::ranges::none_of(instructions, resets_exec) ||
+	    std::ranges::any_of(instructions, crosses_join)) {
+		EXIT("merged LS+HS program cannot be split at 0x%x\n", join);
+	}
+	const auto       prologue     = code.first(guard->pc / WordBytes);
+	const auto       local_part   = code.first(join / WordBytes);
+	const auto       control_part = code.subspan(join / WordBytes, (end - join) / WordBytes);
+	MergedHullHalves halves;
+	halves.local.assign(local_part.begin(), local_part.end());
+	halves.local.push_back(MergedStageHandoff);
+	halves.control.assign(prologue.begin(), prologue.end());
+	halves.control.insert(halves.control.end(), control_part.begin(), control_part.end());
+	return halves;
+}
+
 void AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<const uint32_t> control,
-                                 ShaderTessellationInputInfo& info) {
+                                 ShaderTessellationInputInfo& info, bool merged) {
 	const auto       local_program = Decoder::DecodeFrontProgram(local);
 	Decoder::Program control_program;
 	Decoder::DecodeProgram(control, control_program);
-	ReflectTessellationLayout(local_program, true, info);
-	ReflectTessellationLayout(control_program, false, info);
+	ReflectTessellationLayout(local_program, true, merged, info);
+	ReflectTessellationLayout(control_program, false, false, info);
 	LOGF("Tessellation interface: input_cp=%u output_cp=%u ls_stride=%u hs_stride=%u "
 	     "patch_base=0x%x patch_size=%u\n",
 	     info.input_control_points, info.output_control_points, info.ls_stride, info.hs_stride,

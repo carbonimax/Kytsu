@@ -1341,6 +1341,7 @@ private:
 						current.indirect_descriptor->table_immediate = 0u;
 					}
 					current.indirect_descriptor->table_scalar |= descriptor.indirect_descriptor->table_scalar;
+					current.indirect_descriptor->table_large |= descriptor.indirect_descriptor->table_large;
 					current.indirect_descriptor->selector_nonnegative &=
 					    descriptor.indirect_descriptor->selector_nonnegative;
 					current.indirect_descriptor->table_record_bytes = std::max(
@@ -4356,6 +4357,14 @@ private:
 		}
 		if (table_source.dword_count != 4u || table_offset != 0u || table_immediate != 0u || indexed)
 			return false;
+		// A bounded table V# supplies every reachable descriptor without reading the GPU key,
+		// as for loads. Used when the key is not a bounded loop-selected material value.
+		const auto scalar_table = [&] {
+			if (plan.split_offsets) return false;
+			indirect.table_scalar = true;
+			indirect.table_large  = true;
+			return finish();
+		};
 		const auto* lane_read = key.Resolve().TryInstruction();
 		if (lane_read == nullptr || lane_read->GetOpcode() != ValueOpcode::ReadFirstLane)
 			return false;
@@ -4363,7 +4372,7 @@ private:
 		for (const auto& use: handle.Uses()) {
 			const auto value =
 			    UniformizedMaterialValue(key, *use.user, use.user->Arg(use.user->NumArgs() - 1u));
-			if (!value || (selected && *selected != *value)) return false;
+			if (!value || (selected && *selected != *value)) return scalar_table();
 			selected = value;
 		}
 		if (!selected) return false;
@@ -4371,7 +4380,8 @@ private:
 		const auto* read = IndexedMaterialRead(selected->value.Resolve().TryInstruction(),
 		                                       selected->active, selector);
 		if (read == nullptr || !MakeRuntimeTableSource(*read, material_source) ||
-		    !BoundedSelectedIndex(read->Arg(1), read->Arg(4), indirect)) return false;
+		    !BoundedSelectedIndex(read->Arg(1), read->Arg(4), indirect))
+			return scalar_table();
 		selector.source = InternSource(material_source);
 		indirect.selector = std::move(selector);
 		return finish();

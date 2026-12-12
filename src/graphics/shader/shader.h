@@ -136,6 +136,14 @@ struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
 	}
 };
 
+// A VGPR the LS part of a merged LS+HS program leaves to its HS part, at an LS output offset.
+struct ShaderTessellationCarry {
+	uint16_t vgpr   = 0;
+	uint16_t offset = 0;
+
+	bool operator==(const ShaderTessellationCarry&) const = default;
+};
+
 struct ShaderTessellationInputInfo {
 	uint32_t input_control_points  = 0;
 	uint32_t output_control_points = 0;
@@ -146,6 +154,15 @@ struct ShaderTessellationInputInfo {
 	uint32_t domain                = 0;
 	uint32_t partitioning          = 0;
 	uint32_t output_topology       = 0;
+
+	// Fixed size: the draw state that holds this info is compared and copied bytewise.
+	static constexpr uint32_t                        CarriedMax    = 16;
+	uint32_t                                         carried_count = 0;
+	std::array<ShaderTessellationCarry, CarriedMax> carried {};
+
+	[[nodiscard]] std::span<const ShaderTessellationCarry> Carried() const {
+		return std::span(carried).first(carried_count);
+	}
 };
 
 struct ShaderPixelInputInfo;
@@ -242,6 +259,10 @@ struct ShaderPixelInputInfo {
 	bool                                           ps_front_face                = false;
 	bool                                           ps_front_face_all_bits       = false;
 	bool                                           ps_ancillary                 = false;
+	// SPI_PS_INPUT_ENA.SAMPLE_COVERAGE_ENA reserves a VGPR the recompiler does not fill yet.
+	bool                                           ps_sample_coverage_input     = false;
+	// SPI_PS_INPUT_ENA.POS_FIXED_PT_ENA delivers the integer pixel position packed with y above x.
+	bool                                           ps_pos_fixed_pt              = false;
 	bool                                           ps_no_perspective            = false;
 	ShaderPixelParameterMode                       parameter_mode = ShaderPixelParameterMode::FirstVertex;
 	bool                                           ps_pixel_kill_enable         = false;
@@ -261,7 +282,9 @@ struct ShaderPixelInputInfo {
 	bool                                           ps_early_late_z              = false;
 	ShaderStageRuntime                             stage;
 
-	bool HasPositionInput() const { return ps_pos_x || ps_pos_y || ps_pos_z || ps_pos_w; }
+	bool HasPositionInput() const {
+		return ps_pos_x || ps_pos_y || ps_pos_z || ps_pos_w || ps_pos_fixed_pt;
+	}
 };
 
 union ShaderStageInputInfo {

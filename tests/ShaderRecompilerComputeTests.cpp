@@ -1722,6 +1722,10 @@ struct GraphicsCase {
   u32 width = 1;
   std::vector<u32> object_ids;
   u32 height = 1;
+  // SPI_PS_INPUT_ENA bits 14 and 15 and the first VGPR that follows the barycentrics.
+  bool pixel_sample_coverage_input = false;
+  bool pixel_pos_fixed_pt = false;
+  u32 pixel_system_input_base = 2;
   std::vector<u32> gds_initial;
   std::vector<u32> expected_gds;
   u32 pixel_lds_dwords = 0;
@@ -2672,7 +2676,9 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   pixel_info.ps_front_face_all_bits = test.pixel_front_face_all_bits;
   pixel_info.ps_pos_w = test.pixel_position_w;
   pixel_info.ps_depth_export_enable = test.pixel_depth_export;
-  pixel_info.ps_system_input_base = 2;
+  pixel_info.ps_system_input_base = test.pixel_system_input_base;
+  pixel_info.ps_sample_coverage_input = test.pixel_sample_coverage_input;
+  pixel_info.ps_pos_fixed_pt = test.pixel_pos_fixed_pt;
   pixel_info.ps_perspective_sample_vgpr = test.pixel_perspective_sample_vgpr;
   pixel_info.ps_perspective_centroid_vgpr = test.pixel_perspective_centroid_vgpr;
   // As the renderer sets it from the AA config: single-sample centroid reuses center barycentrics.
@@ -9849,6 +9855,55 @@ public:
                   copy_destination.backing.state.layout ==
                       vk::ImageLayout::eTransferDstOptimal,
               "Image::Resolve did not retain the single-sample copy path");
+      ImageInfo convert_source_info = resolve_source_info;
+      convert_source_info.pixel_format = vk::Format::eR8G8B8A8Srgb;
+      convert_source_info.guest_format = Prospero::BufferFormat::k8_8_8_8Srgb;
+      ImageInfo convert_destination_info = resolve_destination_info;
+      convert_destination_info.pixel_format = vk::Format::eA2B10G10R10UnormPack32;
+      convert_destination_info.guest_format = Prospero::BufferFormat::k10_10_10_2UNorm;
+      Libs::Graphics::Image convert_source(m_runtime_context, scheduler,
+                                           convert_source_info);
+      Libs::Graphics::Image convert_destination(m_runtime_context, scheduler,
+                                                convert_destination_info);
+      const auto convert_command = scheduler.Current().Handle();
+      convert_source.Transit(vk::ImageLayout::eTransferDstOptimal,
+                             vk::AccessFlagBits2::eTransferWrite, {}, convert_command);
+      const vk::ClearColorValue convert_clear{std::array<float, 4>{0.5f, 0.0f, 1.0f, 1.0f}};
+      const vk::ImageSubresourceRange convert_range{vk::ImageAspectFlagBits::eColor, 0, 1, 0,
+                                                    1};
+      convert_command.clearColorImage(convert_source.backing.image,
+                                      vk::ImageLayout::eTransferDstOptimal, &convert_clear, 1,
+                                      &convert_range);
+      convert_destination.Resolve(convert_source, {}, {});
+      constexpr uint32_t convert_texels = 4 * 4;
+      auto convert_readback =
+          CreateHostBuffer(name, convert_texels * sizeof(uint32_t),
+                           vk::BufferUsageFlagBits::eTransferDst, {});
+      vk::BufferImageCopy convert_region{};
+      convert_region.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+      convert_region.imageExtent = convert_destination_info.extent;
+      convert_destination.Download(std::span{&convert_region, 1}, convert_readback.buffer, 0,
+                                   convert_readback.size);
+      HostReadBarrier(convert_readback.buffer, convert_readback.size,
+                      vk::PipelineStageFlagBits::eTransfer,
+                      vk::AccessFlagBits::eTransferWrite);
+      scheduler.Finish();
+      constexpr uint32_t unorm10_max = 0x3ffu;
+      constexpr uint32_t linear_half_low = 500u;
+      constexpr uint32_t linear_half_high = 525u;
+      const auto convert_words = ReadBuffer(name, convert_readback, convert_texels);
+      Require(name, "MSAA resolve into another color format",
+              std::ranges::all_of(convert_words,
+                                  [](uint32_t word) {
+                                    const uint32_t red = word & unorm10_max;
+                                    return red >= linear_half_low && red <= linear_half_high &&
+                                           ((word >> 10u) & unorm10_max) == 0 &&
+                                           ((word >> 20u) & unorm10_max) == unorm10_max &&
+                                           (word >> 30u) == 3u;
+                                  }),
+              "Image::Resolve did not write the linear resolved samples in the destination format");
+      DestroyBuffer(&convert_readback);
+
 
       const std::array<uint16_t, 2> multisample_source{0x4000u, 0xc000u};
       std::memcpy(memory + 0x2000, &multisample_source,
@@ -13706,6 +13761,96 @@ public:
 
   // A sampled sRGB texture views as sRGB, or as UNorm when a paired sampler skips degamma; an
   // 8 sRGB texture views as sRGB only where the device filters R8_SRGB.
+  // A texture with no mapped byte binds nothing; one with a mapped byte still resolves.
+  void CheckUnmappedTexture() {
+    constexpr const char *name = "UnmappedTexture";
+    constexpr uint64_t address = 0x600;
+    constexpr uint64_t size = 0x10000;
+    constexpr std::array<u32, 8> words{0x00000006u, 0xcaf00000u, 0x001fc01fu, 0xd0970324u,
+                                       0x00000000u, 0x00700070u, 0x00000000u, 0x00000000u};
+    EnsureRuntimeContext();
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      ShaderRecompiler::IR::DescriptorValue value{};
+      value.dword_count = 8;
+      std::copy(words.begin(), words.end(), value.dwords.begin());
+      ShaderRecompiler::IR::ImageResource resource{};
+      resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      resource.numeric_class = Prospero::TextureNumericClass::Float;
+      resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      resource.read = true;
+      const auto binding = RenderExecutorTestAccess::ResolveTexture(
+          context.GetRenderExecutor(), resource, value);
+      Require(name, "unmapped texture",
+              !binding.image_id && !context.GetTextureCache().IsRegionRegistered(address, size),
+              "a texture with no mapped byte was resolved");
+      scheduler.Finish();
+    }
+    constexpr uintptr_t partly_mapped_base = 0x0000000205020000ull;
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0,
+                &direct_offset) == 0,
+            "texture allocation failed");
+    void *mapped = reinterpret_cast<void *>(partly_mapped_base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10,
+                                                          direct_offset, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(partly_mapped_base),
+            "texture mapping failed");
+    std::memset(mapped, 0, size);
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      program.stage = ShaderType::Pixel;
+      auto &resource = program.info.images.emplace_back();
+      resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      resource.numeric_class = Prospero::TextureNumericClass::Float;
+      resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      resource.read = true;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      auto &value = snapshot.images.emplace_back();
+      value.dword_count = 8;
+      std::copy(words.begin(), words.end(), value.dwords.begin());
+      value.dwords[0] = static_cast<u32>(partly_mapped_base >> 8u);
+      ShaderStageRuntime runtime{&program, &snapshot};
+      PreparedBindings bindings;
+      auto &executor = context.GetRenderExecutor();
+      executor.PrepareBindings(runtime, bindings);
+      Require(name, "bound before map", !bindings.images[0].image_id,
+              "a texture bound before its mapping was resolved");
+      context.MapMemory(partly_mapped_base, size / 2);
+      executor.PrepareBindings(runtime, bindings);
+      const auto &binding = bindings.images[0];
+      Require(name, "partly mapped texture",
+              binding.image_id &&
+                  context.GetTextureCache().FindTexture(binding.image_id, binding.desc),
+              "a texture with a mapped byte was bound as null");
+      // Not checked here: a texture unmapped after it was bound. Its description stays
+      // memoized (mapping independent), so it resolves again as before this check.
+      context.UnmapMemory(partly_mapped_base, size / 2);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      scheduler.Finish();
+    }
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(partly_mapped_base, size) == 0,
+            "texture mapping release failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, size) == 0,
+            "texture allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckSampledSrgbViews() {
     constexpr const char *name = "SampledSrgbViews";
     constexpr uintptr_t base = 0x0000000205000000ull;
@@ -23890,6 +24035,28 @@ public:
               scheduler.Current(), 1, 1, 1, 0x41u),
           "an aliased scalar load was consumed as a uniform image clear");
       stencil_source = clean_source;
+      auto &stencil_image = stencil_snapshot.images[0];
+      const auto mapped_image = stencil_image;
+      stencil_image.dwords[0] = 0x6u;
+      stencil_image.dwords[1] &= 0xffffff00u;
+      Require(name, "stencil fill unmapped image",
+          !RenderExecutorTestAccess::TryConsumeComputeFill(executor, stencil_compute,
+              scheduler.Current(), 1, 1, 1, 0x41u),
+          "a texture with no mapped byte was consumed as a uniform image clear");
+      {
+        RenderContext fresh(m_runtime_context);
+        HW::Context fresh_registers{};
+        HW::UserConfig fresh_user_config{};
+        HW::Shader fresh_shaders{};
+        auto &fresh_scheduler = fresh.GetCommandScheduler();
+        fresh_scheduler.Begin(fresh_registers, fresh_user_config, fresh_shaders);
+        Require(name, "stencil fill unmapped image on an empty cache",
+                !RenderExecutorTestAccess::TryConsumeComputeFill(fresh.GetRenderExecutor(),
+                    stencil_compute, fresh_scheduler.Current(), 1, 1, 1, 0x41u),
+                "a texture with no mapped byte reached the image of an empty cache");
+        fresh_scheduler.Finish();
+      }
+      stencil_image = mapped_image;
       Require(name, "stencil IMAGE_STORE clear",
           RenderExecutorTestAccess::TryConsumeComputeFill(executor, stencil_compute,
               scheduler.Current(), 1, 1, 1, 0x41u),
@@ -38312,6 +38479,60 @@ TestCase Vop1MoveRelWindowDescriptor() {
   test.compute_info.thread_ids_num = 1;
   test.has_compute_info = true;
   return test;
+}
+
+// V_SWAP_B32 v1, v2 on a four-lane wave. exec_mask picks the lanes that run the
+// instruction, and use_move replaces it with V_MOV_B32 v1, v2 as the baseline
+// for the one-way copy.
+TestCase Vop1SwapProgram(const char *name, u32 exec_mask, bool use_move,
+                         std::vector<u32> expected) {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovU32(&code, 1, 17);
+  AppendVMovU32(&code, 2, 34);
+  code.push_back(EncodeSMovB32(126, InlineU32(exec_mask)));
+  code.push_back(use_move ? EncodeVop1(0x01, 1, Vgpr(2))
+                          : EncodeVop1(0x65, 1, Vgpr(2)));
+  code.push_back(EncodeSMovB32(126, InlineU32(15)));
+  AppendStoreVgprAtLaneDwordOffset(&code, 1, 0, 0);
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, 4);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = name;
+  test.code = code;
+  test.expected = std::move(expected);
+  test.opcodes = {O::V_MOV_B32,
+                  O::S_MOV_B32,
+                  use_move ? O::V_MOV_B32 : O::V_SWAP_B32,
+                  O::V_LSHLREV_B32,
+                  O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 4;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  return test;
+}
+
+// All lanes swap, so v1 holds the old v2 and v2 holds the old v1.
+TestCase Vop1SwapAllLanes() {
+  return Vop1SwapProgram("Vop1SwapAllLanes", 15, false,
+                         {34, 34, 34, 34, 17, 17, 17, 17});
+}
+
+// Lanes 0 and 2 swap. Lanes 1 and 3 keep both registers.
+TestCase Vop1SwapPartialExec() {
+  return Vop1SwapProgram("Vop1SwapPartialExec", 5, false,
+                         {34, 17, 34, 17, 17, 34, 17, 34});
+}
+
+// The same lanes with a plain move. Only v1 changes, so v2 stays as it was.
+TestCase Vop1SwapBaselineMove() {
+  return Vop1SwapProgram("Vop1SwapBaselineMove", 5, true,
+                         {34, 17, 34, 17, 34, 34, 34, 34});
 }
 
 TestCase CubeIdCapturedNegationAndOutputScale() {
@@ -57058,6 +57279,101 @@ GraphicsCase GraphicsAncillarySampleId() {
   return test;
 }
 
+// Reads the two halves of a POS_FIXED_PT register with V_CVT_F32_U32 SDWA word selects.
+// The y half lands in v8 and the x half in v9, clear of the input VGPRs.
+void AppendFixedPtHalfReadout(std::vector<u32> *code, u32 packed_vgpr) {
+  constexpr u32 v_cvt_f32_u32 = 0x06;
+  constexpr u32 sdwa_marker_src = 0xf9;
+  constexpr u32 sdwa_dword = 6;
+  constexpr u32 sdwa_word0 = 4;
+  constexpr u32 sdwa_word1 = 5;
+  code->push_back(EncodeVop1(v_cvt_f32_u32, 8, sdwa_marker_src));
+  code->push_back(EncodeVop1Sdwa(packed_vgpr, sdwa_dword, 0, sdwa_word1));
+  code->push_back(EncodeVop1(v_cvt_f32_u32, 9, sdwa_marker_src));
+  code->push_back(EncodeVop1Sdwa(packed_vgpr, sdwa_dword, 0, sdwa_word0));
+}
+
+// Each pixel exports its decoded x and y plus a layer value and one. Pixels are read back
+// layer by layer and row by row, so every pixel has a distinct expected position.
+void AppendFixedPtExpectedPixels(GraphicsCase *test, bool positions_present) {
+  for (u32 layer = 0; layer < test->layers; ++layer) {
+    for (u32 y = 0; y < test->height; ++y) {
+      for (u32 x = 0; x < test->width; ++x) {
+        const float shown_x = positions_present ? static_cast<float>(x) : 0.0f;
+        const float shown_y = positions_present ? static_cast<float>(y) : 0.0f;
+        test->expected_pixel.insert(
+            test->expected_pixel.end(),
+            {std::bit_cast<u32>(shown_x), std::bit_cast<u32>(shown_y),
+             std::bit_cast<u32>(static_cast<float>(layer)), 0x3f800000u});
+      }
+    }
+  }
+}
+
+// SPI_PS_INPUT_ENA = 0x8080 puts the line stipple in v0 and POS_FIXED_PT in v1. Clearing
+// bit 15 leaves v1 unwritten, so the same shader must then see no pixel positions.
+GraphicsCase GraphicsPosFixedPt(bool enabled) {
+  GraphicsCase test;
+  test.name = enabled ? "GraphicsPosFixedPt" : "GraphicsPosFixedPtDisabled";
+  test.pixel_pos_fixed_pt = enabled;
+  test.pixel_system_input_base = 1;
+  test.width = 5;
+  test.height = 3;
+  AppendFixedPtHalfReadout(&test.fragment_code, 1);
+  AppendVMovLiteral(&test.fragment_code, 2, 0);
+  AppendVMovLiteral(&test.fragment_code, 3, 0x3f800000u);
+  test.fragment_code.push_back(EncodeExp0(0x00, 0xf));
+  test.fragment_code.push_back(EncodeExp1(9, 8, 2, 3));
+  AppendEnd(&test.fragment_code);
+  test.opcodes = {ShaderOpcode::V_CVT_F32_U32, ShaderOpcode::V_MOV_B32, ShaderOpcode::EXP,
+                  ShaderOpcode::S_ENDPGM};
+  AppendFixedPtExpectedPixels(&test, enabled);
+  return test;
+}
+
+// POS_FIXED_PT follows every enabled input VGPR before it in ENA bit order. The line
+// stipple takes v0, ancillary and sample coverage each take one more when enabled.
+GraphicsCase GraphicsPosFixedPtLayout(bool ancillary, bool sample_coverage,
+                                      bool front_face = false) {
+  GraphicsCase test;
+  // Case names are static strings because GraphicsCase keeps a const char pointer.
+  test.name = front_face ? "GraphicsPosFixedPtAfterAllSystemInputs"
+              : ancillary && sample_coverage ? "GraphicsPosFixedPtAfterAncillaryAndCoverage"
+              : ancillary                    ? "GraphicsPosFixedPtAfterAncillary"
+                                             : "GraphicsPosFixedPtAfterSampleCoverage";
+  test.pixel_front_face = front_face;
+  test.pixel_ancillary = ancillary;
+  test.pixel_sample_coverage_input = sample_coverage;
+  test.pixel_pos_fixed_pt = true;
+  test.pixel_system_input_base = 1;
+  test.width = 3;
+  test.height = 2;
+  test.layers = ancillary ? 2 : 1;
+  // The front face precedes the ancillary, so the ancillary shifts up by one with it.
+  const u32 ancillary_vgpr = 1u + (front_face ? 1u : 0u);
+  const u32 packed_vgpr = ancillary_vgpr + (ancillary ? 1u : 0u) + (sample_coverage ? 1u : 0u);
+  AppendFixedPtHalfReadout(&test.fragment_code, packed_vgpr);
+  if (ancillary) {
+    // The layer is bits 16..26 of ancillary, which follows the line stipple and front face.
+    AppendVop3(&test.fragment_code, 0x148, 6, Vgpr(ancillary_vgpr), InlineU32(16),
+               InlineU32(11));
+    test.fragment_code.push_back(EncodeVop1(0x06, 2, Vgpr(6)));
+  } else {
+    AppendVMovLiteral(&test.fragment_code, 2, 0);
+  }
+  AppendVMovLiteral(&test.fragment_code, 3, 0x3f800000u);
+  test.fragment_code.push_back(EncodeExp0(0x00, 0xf));
+  test.fragment_code.push_back(EncodeExp1(9, 8, 2, 3));
+  AppendEnd(&test.fragment_code);
+  test.opcodes = {ShaderOpcode::V_CVT_F32_U32, ShaderOpcode::V_MOV_B32, ShaderOpcode::EXP,
+                  ShaderOpcode::S_ENDPGM};
+  if (ancillary) {
+    test.opcodes.push_back(ShaderOpcode::V_BFE_U32);
+  }
+  AppendFixedPtExpectedPixels(&test, true);
+  return test;
+}
+
 // SPI_BARYC_CNTL[24] selects all-bits mode for uint/bool S_FRONT_FACE;
 // float S_FRONT_FACE and __getSpecialVgprFloat(__v_front_face) leave it clear.
 GraphicsCase GraphicsFrontFaceBits(bool reversed, bool all_bits) {
@@ -58153,6 +58469,9 @@ std::vector<TestCase> MakeCases() {
   AddCase(Vop1MoveRelSourceWaterfall);
   for (const auto variant : first_lane_indexes) cases.push_back(Vop1MoveRelFirstLaneIndex(variant));
   AddCase(Vop1MoveRelDestination);
+  AddCase(Vop1SwapAllLanes);
+  AddCase(Vop1SwapPartialExec);
+  AddCase(Vop1SwapBaselineMove);
   AddCase(Vop1MoveRelDestinationSkipsLaneSpill);
   AddCase(VectorFloatSpecialOps);
   AddCase(CubeIdCapturedNegationAndOutputScale);
@@ -58630,6 +58949,12 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsAncillaryLayer(false),
       GraphicsAncillaryLayer(true),
       GraphicsAncillarySampleId(),
+      GraphicsPosFixedPt(true),
+      GraphicsPosFixedPt(false),
+      GraphicsPosFixedPtLayout(true, false),
+      GraphicsPosFixedPtLayout(false, true),
+      GraphicsPosFixedPtLayout(true, true),
+      GraphicsPosFixedPtLayout(true, true, true),
       GraphicsFrontFaceBits(false, false),
       GraphicsFrontFaceBits(true, false),
       GraphicsFrontFaceBits(false, true),
@@ -58993,6 +59318,7 @@ void CheckPs5GameExampleImageClearRuntimeShape() {
 struct TessellationStage {
   // Immediate byte addresses of the lowered accesses, per attribute kind.
   std::map<ShaderRecompiler::IR::TessellationAttribute, std::set<u32>> addresses;
+  std::set<u32> control_input_offsets;
   std::string assembly;
 };
 
@@ -59015,6 +59341,16 @@ TessellationStage CompileTessellationStage(const char *name, const std::vector<u
           inst.Arg(1).IsImmediate()) {
         result.addresses[static_cast<IR::TessellationAttribute>(inst.Arg(0).U32())].insert(
             inst.Arg(1).U32());
+      }
+      if (inst.GetOpcode() == IR::ValueOpcode::GetTessellationAttribute &&
+          inst.Arg(0).U32() == static_cast<u32>(IR::TessellationAttribute::ControlInput) &&
+          !inst.Arg(1).IsImmediate()) {
+        const auto *address = inst.Arg(1).Resolve().TryInstruction();
+        if (address != nullptr && address->GetOpcode() == IR::ValueOpcode::IAdd32 &&
+            (address->Arg(0).IsImmediate() || address->Arg(1).IsImmediate())) {
+          result.control_input_offsets.insert(
+              address->Arg(address->Arg(1).IsImmediate() ? 1 : 0).U32());
+        }
       }
     }
   }
@@ -59088,9 +59424,74 @@ void SetTessellationLayout(const char *value) {
 #endif
 }
 
+struct MergedHull {
+  std::vector<u32> code;
+  size_t prologue_words = 0;
+};
+
+MergedHull MergedHullProgram(const std::vector<u32> &local, const std::vector<u32> &control) {
+  constexpr u32 ExecAll = 0xbefe04c1u;
+  constexpr u32 HandoffWords = 2;
+  constexpr u32 LaneIndexWords = 4;
+  MergedHull merged{{ExecAll}};
+  auto &code = merged.code;
+  code.insert(code.end(), control.begin(), control.begin() + LaneIndexWords);
+  AppendSMovLiteral(&code, 100, 0x4e6f7265u);
+  code.insert(code.end(), {0x9380ff03u, 0x00080000u, EncodeVopc(0xd4, 0, 0)});
+  merged.prologue_words = code.size();
+  code.push_back(0);
+  code.insert(code.end(), local.begin(), local.end() - HandoffWords);
+  code[merged.prologue_words] =
+      EncodeSopp(0x08, static_cast<u32>(code.size() - merged.prologue_words - 1));
+  code.push_back(ExecAll);
+  code.insert(code.end(), control.begin() + LaneIndexWords, control.end());
+  return merged;
+}
+
+std::array<std::vector<u32>, 2> PrepareMergedHullHalves(const std::vector<u32> &merged,
+                                                        const std::vector<u32> &evaluation,
+                                                        const std::vector<u32> &stale_back,
+                                                        u32 control_points, u32 tf_param) {
+  static ShaderUserData user_data{};
+  for (const auto &[code, type] : {std::pair{&merged, Prospero::ShaderBinaryType::kHs},
+                                   std::pair{&evaluation, Prospero::ShaderBinaryType::kGs},
+                                   std::pair{&stale_back, Prospero::ShaderBinaryType::kHsBack}}) {
+    if (!code->empty()) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+                        {.type = type, .user_data = &user_data,
+                         .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+    }
+  }
+  HW::VertexShaderInfo regs{};
+  regs.ls_regs.data_addr = reinterpret_cast<uint64_t>(merged.data());
+  regs.hs_regs.data_addr = reinterpret_cast<uint64_t>(stale_back.data());
+  regs.es_regs.data_addr = reinterpret_cast<uint64_t>(evaluation.data());
+  HW::Context context;
+  context.SetLsHsConfig((control_points << 14u) | (control_points << 8u) | 1u);
+  context.SetTfParam(tf_param);
+  context.SetShaderStages(0x0200210du);
+  std::array<ShaderVertexInputInfo, 3> info;
+  const auto params = PrepareTessellationPrograms(regs, context, info);
+  return {std::vector<u32>(params[0].code.begin(), params[0].code.end()),
+          std::vector<u32>(params[1].code.begin(), params[1].code.end())};
+}
+
+enum class TessellationCarry { None, Plain, Predicated, Clobbered, Overwritten };
+
 void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u32 domain = 1,
-                              u32 output_topology = 2, u32 partitioning = 2) {
+                              u32 output_topology = 2, u32 partitioning = 2, bool merged = false,
+                              TessellationCarry mode = TessellationCarry::None) {
   using namespace ShaderRecompiler;
+  constexpr u32 SavedMask = 4;
+  constexpr u32 ClobberVgpr = 1;
+  constexpr u32 VccCode = 106;
+  constexpr u32 ExecCode = 126;
+  const bool carry = mode != TessellationCarry::None;
+  // Only a merged LS+HS program carries VGPRs; fused halves keep their translation.
+  const bool carried = mode == TessellationCarry::Plain && merged;
+  constexpr u32 CarriedVgpr = 12;
+  constexpr u32 CarriedOffset = 8;
+  constexpr u32 CarriedValue = 0x3f800000u;
   const bool quad = domain == 2;
   const u32 control_points = quad ? 4 : 3;
   const bool multiplied_stride = hs_stride == 112;
@@ -59105,6 +59506,28 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   local.push_back(ls_stride);
   local.push_back(EncodeDs0(0x0e, (3u << 8u) | 1u));
   local.push_back(EncodeDs1Ex(0, 5, 2, local_address));
+  if (carry) {
+    const auto store_carried = [&] {
+      local.push_back(EncodeDs0(0x0d, CarriedOffset));
+      local.push_back(EncodeDs1Ex(0, 0, CarriedVgpr, local_address));
+    };
+    AppendVMovLiteral(&local, CarriedVgpr, CarriedValue);
+    local.push_back(EncodeSop1(0x24, SavedMask, VccCode));
+    if (mode == TessellationCarry::Predicated) {
+      store_carried();
+    }
+    local.push_back(EncodeSop1(0x04, ExecCode, SavedMask));
+    if (mode != TessellationCarry::Predicated) {
+      store_carried();
+    }
+    if (mode == TessellationCarry::Clobbered) {
+      local.push_back(EncodeDs0(0x0d, CarriedOffset));
+      local.push_back(EncodeDs1Ex(0, 0, ClobberVgpr, local_address));
+    }
+    if (mode == TessellationCarry::Overwritten) {
+      AppendVMovLiteral(&local, CarriedVgpr, ~CarriedValue);
+    }
+  }
   local.push_back(EncodeSop1(0x20, 0, 6));
   local.push_back(0xffffffffu); // Shader footer is not executable after LS handoff.
 
@@ -59154,6 +59577,10 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   // Keep the control-point-dependent value and the last written dword live.
   control.push_back(EncodeMubuf0(0x1c, hs_stride - 8));
   control.push_back(EncodeMubuf1(0, 2, output_address, 2));
+  if (carry) {
+    control.push_back(EncodeMubuf0(0x1c, hs_stride - 4));
+    control.push_back(EncodeMubuf1(CarriedVgpr, 2, output_address, 2));
+  }
   // The game reuses previously written data VGPRs for CP0-only ring addresses.
   AppendVMovLiteral(&control, 4, 0x42280000u);
   AppendVMovLiteral(&control, 5, 0x422c0000u);
@@ -59189,12 +59616,32 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
   evaluation.push_back(EncodeExp1(5, 6, 10, 12));
   AppendEnd(&evaluation);
 
+  if (merged) {
+    const auto program = MergedHullProgram(local, control);
+    const auto halves = PrepareMergedHullHalves(
+        program.code, evaluation, quad ? control : std::vector<u32>{}, control_points,
+        domain | (partitioning << 2u) | (output_topology << 5u));
+    Require(name, "merged prologue in both halves",
+            std::ranges::all_of(halves,
+                                [&](const std::vector<u32> &half) {
+                                  return half.size() > program.prologue_words &&
+                                         std::equal(program.code.begin(),
+                                                    program.code.begin() +
+                                                        static_cast<std::ptrdiff_t>(
+                                                            program.prologue_words),
+                                                    half.begin());
+                                }),
+            "a half of the merged LS+HS program lost the prologue that both parts run after");
+    local = halves[0];
+    control = halves[1];
+  }
+
   ShaderTessellationInputInfo tess{.input_control_points = control_points,
                                   .output_control_points = control_points,
                                   .domain = domain,
                                   .partitioning = partitioning,
                                   .output_topology = output_topology};
-  AnalyzeTessellationPrograms(local, control, tess);
+  AnalyzeTessellationPrograms(local, control, tess, merged);
   Require(name, "decoded interface",
           tess.ls_stride == ls_stride && tess.hs_stride == hs_stride,
           "captured LS and HS address arithmetic must produce distinct strides");
@@ -59243,8 +59690,18 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
                   std::set<u32>{0} &&
               InterfaceLocations(array_hs.assembly, "Output", points).empty(),
           "KYTY_TESS_HS_MODEL=0 must keep one array of arrays");
-  Require(name, "separate DS offsets", ls.addresses[Attribute::LocalOutput] == std::set<u32>{4, 12},
+  Require(name, "separate DS offsets",
+          ls.addresses[Attribute::LocalOutput] ==
+              (carry ? std::set<u32>{4, CarriedOffset, 12} : std::set<u32>{4, 12}),
           "DS_WRITE2 must preserve both independently encoded offsets");
+  Require(name, "merged LS register carry",
+          std::vector(tess.Carried().begin(), tess.Carried().end()) ==
+              (carried ? std::vector<ShaderTessellationCarry>{{CarriedVgpr, CarriedOffset}}
+                       : std::vector<ShaderTessellationCarry>{}),
+          "only an LS register stored to its own control point is carried into the HS");
+  Require(name, "carried control input",
+          hs.control_input_offsets.contains(CarriedOffset) == carried,
+          "the HS must read a carried LS register from its own control point");
   Require(name, "offchip component addressing",
           ds.addresses[Attribute::EvaluationInput] == std::set<u32>{28, 2 * hs_stride + 28},
           "TES control point and component offsets must survive lowering");
@@ -59563,6 +60020,19 @@ void CheckTessellationPrograms() {
   CheckTessellationProgram("TessellationCounterclockwiseQuads", 36, 128, 2, 3);
   CheckTessellationProgram("TessellationFractionalEvenQuads", 36, 128, 2, 2, 3);
   CheckTessellationProgram("TessellationMaskedControlPoint", 32, 256, 2);
+  CheckTessellationProgram("TessellationMergedHull", 124, 128, 1, 2, 2, true);
+  CheckTessellationProgram("TessellationMergedHullQuads", 36, 128, 2, 2, 2, true);
+  CheckTessellationProgram("TessellationMergedHullCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Plain);
+  CheckTessellationProgram("TessellationMergedHullPredicatedCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Predicated);
+  CheckTessellationProgram("TessellationMergedHullClobberedCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Clobbered);
+  CheckTessellationProgram("TessellationMergedHullOverwrittenCarry", 124, 128, 1, 2, 2, true,
+                           TessellationCarry::Overwritten);
+  // Fused LS/HS halves never carry, so their keys and modules stay as they were.
+  CheckTessellationProgram("TessellationFusedHullNoCarry", 124, 128, 1, 2, 2, false,
+                           TessellationCarry::Plain);
   CheckTessellationPatchConstants();
   CheckTessellationSingleControlPoint();
 }
@@ -65504,6 +65974,120 @@ void CheckHmd2() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+void CheckPresentArrayLayer() {
+  namespace EventQueue = LibKernel::EventQueue;
+  constexpr const char *name = "PresentArrayLayer";
+  struct BufferAttribute {
+    uint32_t reserved0;
+    uint32_t tiling_mode;
+    uint32_t aspect_ratio;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pitch_in_pixel;
+    uint64_t option;
+    uint64_t pixel_format;
+    uint64_t dcc_cb_register_clear_color;
+    uint32_t dcc_control;
+    uint32_t pad0;
+    uint64_t reserved1[3];
+  };
+  struct Buffers {
+    const void *data;
+    const void *metadata;
+    const void *reserved[2];
+  };
+  constexpr uint32_t extent = 128;
+  constexpr uint32_t layers = 2;
+  constexpr uint64_t r8g8b8a8_srgb = 0x8000000022000000ull;
+  constexpr uint64_t surface_size = 0x40000;
+  Config::Load({.printf_direction = Config::LogDirection::Silent});
+  Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO),
+          "SDL video init failed");
+  WindowContext window;
+  window.graphic_ctx.screen_width = extent;
+  window.graphic_ctx.screen_height = extent;
+  window.window = SDL_CreateWindow(name, extent, extent,
+                                   SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+  Require(name, "window", window.window != nullptr,
+          "hidden Vulkan window failed");
+  window.CreateVulkan();
+  auto &video_out = VideoOut::VideoOutInit(extent, extent, *window.presenter);
+  auto &renderer = *window.render_context;
+  renderer.InitializeGpu(&video_out);
+
+  int64_t surface_offset = -1;
+  void *surface = nullptr;
+  Require(name, "surface memory",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), surface_size,
+              0x10000, 0, &surface_offset) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(
+                  &surface, surface_size, 0x3, 0, surface_offset, 0x10000) == 0,
+          "the surface mapping failed");
+  const auto surface_base = reinterpret_cast<uint64_t>(surface);
+  renderer.MapMemory(surface_base, surface_size);
+  auto desc = VulkanHarness::MakeLinearDesc(
+      surface_base, 0, vk::Format::eR8G8B8A8Srgb,
+      Prospero::BufferFormat::k8_8_8_8Srgb, Prospero::ImageType::kColor2D,
+      {extent, extent, 1}, layers, 4, 1);
+  desc.info.tile_mode = Prospero::TileMode::kRenderTarget;
+  desc.info.pitch = 0;
+  desc.info.UpdateSize();
+  desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+  desc.type = TextureCache::BindingType::RenderTarget;
+  const uint64_t layer_size = desc.info.data.size / layers;
+  Require(name, "layer size",
+          desc.info.data.size <= surface_size && layer_size % 0x10000 == 0,
+          "a layer of the array image does not start on a video-out boundary");
+
+  const int handle = VideoOut::VideoOutOpen(255, 0, 0, nullptr);
+  EventQueue::KernelEqueue flips = EventQueue::KERNEL_EQUEUE_INVALID;
+  BufferAttribute attribute{};
+  attribute.width = extent;
+  attribute.height = extent;
+  attribute.pixel_format = r8g8b8a8_srgb;
+  const std::array<Buffers, layers> buffers{
+      Buffers{surface, nullptr, {nullptr, nullptr}},
+      Buffers{reinterpret_cast<const void *>(surface_base + layer_size), nullptr,
+              {nullptr, nullptr}}};
+  Require(name, "setup",
+          handle > 0 && EventQueue::KernelCreateEqueue(&flips, "flips") == 0 &&
+              VideoOut::VideoOutAddFlipEvent(flips, handle, nullptr) == 0 &&
+              VideoOut::VideoOutRegisterBuffers2(
+                  handle, 0, 0, reinterpret_cast<const VideoOut::VideoOutBuffers *>(buffers.data()), layers,
+                  reinterpret_cast<const VideoOut::VideoOutBufferAttribute2 *>(&attribute), 0,
+                  nullptr) == 0,
+          "video-out setup failed");
+
+  bool cached = false;
+  renderer.GetGpu().SendCommandSync([&] {
+    auto &texture_cache = renderer.GetTextureCache();
+    const auto image = texture_cache.FindImage(desc);
+    cached = image && texture_cache.GetImage(image).info.resources.layers == layers;
+  });
+  Require(name, "array image", cached,
+          "the two-layer image at the video-out address was not cached");
+
+  for (int buffer = 0; buffer < static_cast<int>(layers); ++buffer) {
+    EventQueue::KernelEvent event{};
+    int count = 0;
+    LibKernel::KernelUseconds timeout = 2'000'000;
+    Require(name, buffer == 0 ? "flip of layer 0" : "flip of layer 1",
+            VideoOut::VideoOutSubmitFlip(handle, buffer, 1, 0) == 0 &&
+                EventQueue::KernelWaitEqueue(flips, &event, 1, &count, &timeout) == 0 &&
+                count == 1,
+            "the flip of a buffer on a layer of an array image did not complete");
+  }
+
+  renderer.GetGpu().WaitForIdle();
+  Require(name, "close", VideoOut::VideoOutClose(handle) == 0,
+          "video-out close failed");
+  EventQueue::KernelDeleteEqueue(flips);
+  renderer.ShutdownGpu();
+  VideoOut::VideoOutShutdown();
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 // A flip rate is the shortest flip interval, counted from the last flip.
 void CheckFlipRate() {
   namespace EventQueue = LibKernel::EventQueue;
@@ -66973,6 +67557,12 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageSamplePacked8<false, true>());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--unmapped-texture-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckUnmappedTexture();
+    vulkan.CheckRenderExecutorStencilBindingDiscovery();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--srgb-texture-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, ImageSampleSrgb8_8<0>());
@@ -67320,6 +67910,16 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, SiblingSharedExitKeepsCapturedConditions());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--ps-pos-fixed-pt-only") == 0) {
+    VulkanHarness vulkan;
+    RunGraphicsCase(&vulkan, GraphicsPosFixedPt(true));
+    RunGraphicsCase(&vulkan, GraphicsPosFixedPt(false));
+    RunGraphicsCase(&vulkan, GraphicsPosFixedPtLayout(true, false));
+    RunGraphicsCase(&vulkan, GraphicsPosFixedPtLayout(false, true));
+    RunGraphicsCase(&vulkan, GraphicsPosFixedPtLayout(true, true));
+    RunGraphicsCase(&vulkan, GraphicsPosFixedPtLayout(true, true, true));
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--front-face-only") == 0) {
     CheckPixelFrontFaceModes();
     VulkanHarness vulkan;
@@ -67586,6 +68186,10 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--flip-rate-only") == 0) {
     CheckFlipRate();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--present-array-layer-only") == 0) {
+    CheckPresentArrayLayer();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--hmd2-only") == 0) {
@@ -68059,6 +68663,13 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorStandardTileDiscovery();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--vop1-swap-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, Vop1SwapAllLanes());
+    RunCase(&vulkan, Vop1SwapPartialExec());
+    RunCase(&vulkan, Vop1SwapBaselineMove());
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--rt1d-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorColorDiscovery();
@@ -68298,6 +68909,7 @@ int main(int argc, char **argv) {
     vulkan.CheckDepthBitsCopy();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();
+    vulkan.CheckUnmappedTexture();
     vulkan.CheckMsaaStorageClear();
     vulkan.CheckRenderExecutorColorStandardTileDiscovery();
     vulkan.CheckRenderExecutorColorDepthTileDiscovery();

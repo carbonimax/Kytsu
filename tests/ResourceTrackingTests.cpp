@@ -8612,6 +8612,96 @@ void TestPackedMaterialBufferStore() {
   Check(materialize(), "a zero-stride store ending before the key was considered overlapping");
 }
 
+// A waterfall store whose key is an unbounded lane value takes every descriptor of its bounded
+// table V#. A table past MaxIndirectDescriptorProbes rows is scanned in bulk and cached.
+void TestUnboundedKeyBufferStoreTable() {
+  namespace CFG = Libs::Graphics::ShaderRecompiler::CFG;
+  Fixture f;
+  const auto table = f.Buffer({f.UserData(0), f.UserData(1), f.UserData(2), f.UserData(3)});
+  const auto values = f.Buffer({f.UserData(4), f.UserData(5), f.UserData(6), f.UserData(7)});
+  const auto lane = f.Emit(ValueOpcode::LaneId);
+  const auto active = f.Emit(ValueOpcode::ULessThan32, {lane, Value(16u)});
+  const auto loaded = f.Emit(ValueOpcode::LoadBufferU32, {values, lane, Value(0u), Value(0u), active},
+      f.AddMemory({.kind = ResourceKind::Buffer, .offset = 52u, .idxen = true}, 0x900u));
+  auto* body = f.AddBlock();
+  auto* exit = f.AddBlock();
+  f.block->AddBranch(body);
+  f.block->AddBranch(exit);
+  f.block->terminator = {.kind = CFG::TerminatorKind::ConditionalBranch, .true_block = body, .false_block = exit};
+  f.block->SetCondition(f.Emit(ValueOpcode::ConditionRef, {active}, CFG::BranchCondition::ExecNonZero));
+  f.block = body;
+  const auto key = f.Emit(ValueOpcode::ReadFirstLane, {loaded, active});
+  const auto equal = f.Emit(ValueOpcode::IEqual32, {key, loaded});
+  const auto writing = f.Emit(ValueOpcode::LogicalAnd, {active, equal});
+  const auto offset = f.Emit(ValueOpcode::ShiftLeftLogical32, {key, Value(4u)});
+  std::array<Value, 4> descriptor;
+  for (uint32_t i = 0; i < descriptor.size(); ++i)
+    descriptor[i] = f.Emit(ValueOpcode::ReadConstBuffer, {table, offset},
+        f.AddMemory({.kind = ResourceKind::ScalarBuffer, .offset = i * 4u,
+                     .component_index = i, .component_count = 4u}, 0x910u));
+  const auto address = f.Emit(ValueOpcode::ShiftLeftLogical32, {lane, Value(2u)});
+  f.Emit(ValueOpcode::StoreBufferU32, {f.Buffer(descriptor), Value(0u), address, Value(0u), loaded, writing},
+         f.AddMemory({.kind = ResourceKind::Buffer, .offen = true}, 0x93cu));
+  f.PlanAndTrack();
+  auto plan = ExtractResourcePlan(f.program);
+  uint32_t root = UINT32_MAX;
+  for (uint32_t resource = 0; resource < plan.info.buffers.size(); ++resource) {
+    const auto& indirect = plan.descriptor_sources[plan.info.buffers[resource].source].indirect_descriptor;
+    if (indirect) root = resource;
+  }
+  Check(root != UINT32_MAX, "an unbounded waterfall key did not make an indirect store");
+  const auto& indirect = *plan.descriptor_sources[plan.info.buffers[root].source].indirect_descriptor;
+  Check(indirect.table_scalar && indirect.table_large && !indirect.selector &&
+            indirect.table_stride == 16u,
+        "an unbounded waterfall store did not take its bounded table V#");
+
+  constexpr uint32_t rows = 131072u;
+  LinearTestMemory memory;
+  memory.words.resize(0x2000u / 4u + rows * 4u);
+  const auto table_base = static_cast<uint32_t>(memory.base) + 0x1000u;
+  std::array<uint32_t, 8> data{table_base, 0u, rows * 16u, 0x14204u,
+                               static_cast<uint32_t>(memory.base), 4u << 16u, 64u, 0x14204u};
+  SrtRuntime runtime{.user_data = data, .userdata = &memory, .read_specialization_memory = ReadLinearTestMemory};
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  const auto materialize = [&] {
+    snapshot = {};
+    specialization = {};
+    return MaterializeResources(plan, runtime, snapshot, specialization);
+  };
+  const auto row_word = [&](uint32_t row) { return (table_base - memory.base) / 4u + row * 4u; };
+  // Byte-addressed record, and a stride-4 record array with OOB_SELECT 0 (raw bounds after this).
+  const std::array<uint32_t, 4> raw{0x100000u, 1u << 16u, 64u, 0x30014204u};
+  const std::array<uint32_t, 4> records{0x200000u, 4u << 16u, 97200u, 0x14204u};
+  std::copy(raw.begin(), raw.end(), memory.words.begin() + row_word(5u));
+  std::copy(records.begin(), records.end(), memory.words.begin() + row_word(100000u));
+  const auto children = [&] {
+    std::vector<std::array<uint32_t, 4>> found;
+    for (size_t i = plan.info.buffers.size(); i < snapshot.buffers.size(); ++i)
+      found.push_back({snapshot.buffers[i].dwords[0], snapshot.buffers[i].dwords[1],
+                       snapshot.buffers[i].dwords[2], snapshot.buffers[i].dwords[3]});
+    return found;
+  };
+  const std::array<uint32_t, 4> normalized{0x200000u, 1u << 16u, 4u * 97200u, 0x30014204u};
+  Check(materialize() && children() == std::vector{raw, normalized} && plan.scan_cache.size() == 1u,
+        "a table past the probe limit lost a descriptor or its cached scan");
+  const auto mapping = snapshot.flattened_srt;
+  Check(materialize() && children() == std::vector{raw, normalized} &&
+            snapshot.flattened_srt == mapping && plan.scan_cache.size() == 1u,
+        "the cached scan of an unchanged table gave other descriptors");
+  memory.words[row_word(5u)] = 0x300000u;
+  Check(materialize() && children().size() == 2u && children()[0][0] == 0x300000u &&
+            plan.scan_cache.size() == 1u,
+        "a changed table replayed its stale cached scan");
+  // Tables within the probe limit keep the row-by-row scan and no cache.
+  plan.scan_cache.clear();
+  data[2] = 65536u * 16u;
+  memory.words[row_word(100000u)] = 0u;
+  std::copy(records.begin(), records.end(), memory.words.begin() + row_word(70u));
+  Check(materialize() && children().size() == 2u && plan.scan_cache.empty(),
+        "a table within the probe limit took the bulk scan");
+}
+
 void TestGpuSelectedFormattedRecordStore() {
   namespace Prospero = Libs::Graphics::Prospero;
   enum class Prefix { None, Forward, Reversed, Lane, TwoAxes };
@@ -11628,6 +11718,7 @@ int main(int argc, char **argv) {
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
     Run("packed material buffer store", TestPackedMaterialBufferStore);
+    Run("unbounded key buffer store table", TestUnboundedKeyBufferStoreTable);
     Run("GPU-selected formatted record store", TestGpuSelectedFormattedRecordStore);
     Run("finite buffer selection", TestFiniteBufferSelection);
     Run("guarded carried buffer key", TestGuardedCarriedBufferKey);

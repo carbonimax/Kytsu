@@ -1024,6 +1024,12 @@ static bool ResolveTextureDesc(const RenderContext& context,
 	if (resource.heap && !context.IsMapped(address, desc.info.data.size)) {
 		return false;
 	}
+	// A texture with no mapped byte binds nothing (one was seen at 0x600, misaligned).
+	// shortcut: a description memoized while mapped keeps resolving after an unmap, as before;
+	// check again on memo hits if a game samples a texture after unmapping it.
+	if (desc.info.data.size != 0 && !context.IsAnyMapped(address, desc.info.data.size)) {
+		return false;
+	}
 	const auto alignment = desc.info.DataAlignment();
 	EXIT_NOT_IMPLEMENTED(desc.info.data.size == 0 || alignment == 0 ||
 	                     (address & (static_cast<uint64_t>(alignment) - 1u)) != 0);
@@ -1636,6 +1642,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
 			BindImage(images[i].image_id,
 			          images[i].desc.type == TextureCache::BindingType::Storage);
+			if (!images[i].image_id) continue;
 		}
 		auto& binding = images[i];
 		binding.mip_views.clear();

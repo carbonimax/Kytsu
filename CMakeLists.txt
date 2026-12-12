@@ -1311,6 +1311,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-only)
 	add_test(NAME video_out_flip_rate
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-rate-only)
+	add_test(NAME video_out_array_layer
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-array-layer-only)
 	add_test(NAME pm4_reset_queue
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --reset-queue-only)
 	add_test(NAME image_allocation_pressure
@@ -1321,6 +1323,10 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-bits-only)
 	add_test(NAME srgb_texture
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srgb-texture-only)
+	add_test(NAME unmapped_texture
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --unmapped-texture-only)
+	add_test(NAME ps_pos_fixed_pt
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --ps-pos-fixed-pt-only)
 	add_test(NAME resolve_inplace_new_context
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --resolve-inplace-only)
 	set_tests_properties(resolve_inplace_new_context PROPERTIES ENVIRONMENT KYTY_RESOLVE_INPLACE=1)
@@ -1370,6 +1376,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
 	set_tests_properties(buffer_cache_unmap_range_verify PROPERTIES
 		ENVIRONMENT "KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0;KYTY_UNMAP_RANGE_WAIT=2")
+	add_test(NAME vop1_swap
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --vop1-swap-only)
 	add_test(NAME color_render_target_1d
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
 
