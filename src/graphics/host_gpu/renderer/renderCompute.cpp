@@ -47,6 +47,13 @@
 #include <vector>
 
 namespace Libs::Graphics {
+// KYTY_PERF_STATS=1: counts dispatches whose program starts with s_endpgm (they are still recorded).
+static void NoteEmptyProgram(uint64_t code_addr) {
+	if (PerfStats::Enabled() && (*reinterpret_cast<const uint32_t*>(code_addr) & 0xFFFF0000u) == 0xBF810000u) {
+		PerfStats::Add(PerfStats::Counter::EmptyDispatches, 1);
+	}
+}
+
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                  GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
 	for (uint32_t i = 0; i < sources.size(); ++i) {
@@ -584,6 +591,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 		return;
 	}
 	const ImportShaderScope import_scope(m_context.GetBufferCache(), sh_ctx.GetCs().cs_regs.data_addr);
+	NoteEmptyProgram(sh_ctx.GetCs().cs_regs.data_addr);
 
 	constexpr uint32_t DISPATCH_INITIATOR_BASE_BITS     = 0x41u;
 	constexpr uint32_t DISPATCH_INITIATOR_MODIFIER_BITS = 0xa038u;
@@ -934,6 +942,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer,
 		return true;
 	}
 	const ImportShaderScope import_scope(m_context.GetBufferCache(), cs_regs.cs_regs.data_addr);
+	NoteEmptyProgram(cs_regs.cs_regs.data_addr);
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;
 	input_info.dispatch_thread_dimensions = threads;
