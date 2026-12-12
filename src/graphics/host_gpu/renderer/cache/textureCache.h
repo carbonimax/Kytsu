@@ -19,6 +19,7 @@
 #include <bitset>
 #include <map>
 #include <mutex>
+#include <span>
 #include <type_traits>
 #include <unordered_set>
 #include <vector>
@@ -130,6 +131,8 @@ public:
 	                                    uint8_t reason = RefreshProf::HostWrite);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
 	                                           uint8_t reason = RefreshProf::GpuStorage);
+	// CP copies and fills: every image the write overlaps, not only one based at `address`.
+	void               PrepareBufferWrite(uint64_t address, uint64_t size, uint8_t reason);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
@@ -138,6 +141,14 @@ public:
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
 	[[nodiscard]] bool ClearMeta(uint64_t address);
+	// One bound buffer of a compute dispatch that may be a metadata clear.
+	struct MetaClearTarget {
+		uint64_t address = 0;
+		bool     written = false;
+	};
+	// Marks every written target's metadata cleared only if every written target is metadata and
+	// no read-only one is, and at least one is written; otherwise changes nothing.
+	[[nodiscard]] bool ClearMetaSurfaces(std::span<const MetaClearTarget> targets);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
