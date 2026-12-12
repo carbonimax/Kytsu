@@ -1702,6 +1702,8 @@ struct TestCase {
   std::vector<u32> expected_gds;
   std::vector<std::pair<std::string, size_t>> decoded_counts;
   std::vector<std::pair<std::string, size_t>> ir_counts;
+  // Occurrences of a text in the disassembled SPIR-V.
+  std::vector<std::pair<std::string, size_t>> spirv_counts;
   u32 expected_mip_descriptors = 0;
   std::optional<std::vector<u32>> expected_buffer_resources;
   size_t max_spirv_words = 0;
@@ -1737,6 +1739,7 @@ struct GraphicsCase {
   u32 height = 1;
   std::vector<u32> gds_initial;
   std::vector<u32> expected_gds;
+  u32 pixel_lds_dwords = 0;
 };
 
 struct GraphicsResult {
@@ -2377,7 +2380,7 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
     Fail(test.name, "SPIR-V emission",
          "no Device-scope relaxed OpAtomicLoad through a PhysicalStorageBuffer pointer");
   }
-  if (test.required_spirv.empty() && test.forbidden_spirv.empty()) {
+  if (test.required_spirv.empty() && test.forbidden_spirv.empty() && test.spirv_counts.empty()) {
     return;
   }
 
@@ -2399,6 +2402,12 @@ void CheckSpirvEmission(const TestCase &test, const std::vector<u32> &spirv) {
            std::string("found forbidden text: ") + forbidden);
     }
   }
+  for (const auto &[needle, expected] : test.spirv_counts) {
+    size_t actual = 0;
+    for (auto at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) actual++;
+    Require(test.name, "SPIR-V disassembly", actual == expected,
+            needle + " count=" + std::to_string(actual) + ", expected=" + std::to_string(expected));
+  }
 }
 
 bool g_host_denorm_preserve_f32 = false;
@@ -2415,6 +2424,11 @@ const bool g_host_nonwritable_buffers = [] {
   const char *value = std::getenv("KYTY_SPV_NONWRITABLE");
   return value == nullptr || value[0] != '0';
 }();
+// The emitter's KYTY_FLAT_PAGE_ONCE (on unless 0).
+const bool g_flat_page_once = [] {
+  const char *value = std::getenv("KYTY_FLAT_PAGE_ONCE");
+  return value == nullptr || value[0] != '0';
+}();
 // Profile::exec_branches of every compiled case: the device gate, or KYTY_EXEC_BRANCHES.
 bool g_host_exec_branches = false;
 // Profile::single_wave_atomic_barrier of every compiled case: off unless KYTY_PS_ATOMIC_BARRIER=1, as
@@ -2423,7 +2437,7 @@ const bool g_host_single_wave_atomic_barrier = [] {
   const char *value = std::getenv("KYTY_PS_ATOMIC_BARRIER");
   return value != nullptr && value[0] != '\0' && value[0] != '0';
 }();
-// Profile::const_read_alias of every compiled case: KYTY_CONST_READ_ALIAS=1 (off by default).
+// Profile::const_read_alias of every compiled case: on unless KYTY_CONST_READ_ALIAS=0.
 bool g_host_const_read_alias = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
@@ -2680,6 +2694,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   pixel_info.ps_single_sample = test.samples == vk::SampleCountFlagBits::e1;
   pixel_info.custom_interpolation_mask = test.pixel_custom_interpolation_mask;
   pixel_info.object_primitive_id = !test.object_ids.empty();
+  pixel_info.lds_size_dwords = test.pixel_lds_dwords;
   for (u32 i = 0; i < std::size(pixel_info.interpolator_settings); i++) {
     pixel_info.interpolator_settings[i] = i;
   }
@@ -3057,6 +3072,197 @@ public:
                      vk::ImageUsageFlagBits::eTransferDst;
     }
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // An image that cannot be allocated takes the memory of idle images (their GPU writes
+  // published first) instead of stopping. Own process only (--image-allocation-pressure-only):
+  // the image backing pool is global, and this test uses a second, capped allocator.
+  void CheckImageAllocationPressure() {
+    constexpr const char *name = "ImageAllocationPressure";
+    constexpr uintptr_t base = 0x0000000230000000ull;
+    constexpr uint32_t width = 1024;
+    constexpr uint32_t height = 2048;
+    constexpr uint64_t image_size = uint64_t{width} * height * sizeof(uint32_t);
+    constexpr uint32_t small_extent = 16;
+    constexpr uint64_t small_bytes = uint64_t{small_extent} * small_extent * sizeof(uint32_t);
+    constexpr uint64_t small_offset = image_size * 2;
+    constexpr uint64_t size = image_size * 4;
+    constexpr VkDeviceSize slack = 256ull << 20;
+    constexpr VkDeviceSize hole = 1ull << 20;
+    constexpr uint32_t written = 0x5a3c5a3cu;
+    constexpr uint32_t stale = 0;
+    constexpr uint64_t edge_page = small_offset + TRACKER_PAGE_SIZE;
+    constexpr uint64_t edge_offset = edge_page + TRACKER_PAGE_SIZE / 2;
+    constexpr uint32_t edge_extent = 32;
+    constexpr uint64_t edge_bytes = uint64_t{edge_extent} * edge_extent * sizeof(uint32_t);
+    constexpr uint32_t guest_edge = 0x11223344u;
+    constexpr uint64_t paired_page = edge_page + 2 * TRACKER_PAGE_SIZE;
+    constexpr uint64_t paired_offset = paired_page + TRACKER_PAGE_SIZE / 2;
+    constexpr uint32_t guest_paired = 0x55667788u;
+    constexpr auto earlier_publication = std::chrono::milliseconds(200);
+    EnsureRuntimeContext();
+    VmaBudget runtime[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(m_runtime_context.allocator, runtime);
+    std::array<VkDeviceSize, VK_MAX_MEMORY_HEAPS> limits{};
+    for (uint32_t heap = 0; heap < m_memory_properties.memoryHeapCount; ++heap) {
+      limits[heap] = std::min(runtime[heap].statistics.blockBytes + slack,
+                              m_memory_properties.memoryHeaps[heap].size);
+    }
+    GraphicContext graphics;
+    InitRuntimeContext(graphics, limits.data());
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "pressure test allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "pressure test mapping failed");
+    std::vector<VmaAllocation> fillers;
+    {
+      RenderContext context(graphics);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      const auto fill = [&](VkDeviceSize margin) {
+        for (uint32_t type = 0; type < m_memory_properties.memoryTypeCount; ++type) {
+          const VkMemoryRequirements requirements{hole, 1, 1u << type};
+          const VmaAllocationCreateInfo create{.flags = VMA_ALLOCATION_CREATE_NEVER_ALLOCATE_BIT};
+          for (VmaAllocation filler{}; vmaAllocateMemory(graphics.allocator, &requirements, &create,
+                                                         &filler, nullptr) == VK_SUCCESS;) {
+            fillers.push_back(filler);
+          }
+        }
+        for (uint32_t type = 0; type < m_memory_properties.memoryTypeCount; ++type) {
+          VmaBudget used[VK_MAX_MEMORY_HEAPS]{};
+          vmaGetHeapBudgets(graphics.allocator, used);
+          const auto heap = m_memory_properties.memoryTypes[type].heapIndex;
+          const auto free = limits[heap] - used[heap].statistics.blockBytes;
+          if (free <= margin) {
+            continue;
+          }
+          const VkMemoryRequirements requirements{free - margin, 1, 1u << type};
+          const VmaAllocationCreateInfo create{.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT};
+          if (VmaAllocation filler{}; vmaAllocateMemory(graphics.allocator, &requirements, &create,
+                                                        &filler, nullptr) == VK_SUCCESS) {
+            fillers.push_back(filler);
+          }
+        }
+      };
+      fill(image_size * 2);
+      auto small_desc = MakeLinearDesc(base + small_offset, small_bytes, vk::Format::eR8G8B8A8Unorm,
+                                       Prospero::BufferFormat::k8_8_8_8UNorm,
+                                       Prospero::ImageType::kColor2D,
+                                       {small_extent, small_extent, 1}, 1, 4, 1);
+      const auto small_image = cache.FindImage(small_desc);
+      Require(name, "written small image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + small_offset, small_bytes,
+                                         written),
+              "failed to write the small image the allocation retires");
+      LibKernel::Memory::WriteBacking(base + small_offset, &stale, sizeof(stale));
+      auto edge_desc = MakeLinearDesc(base + edge_offset, edge_bytes, vk::Format::eR8G8B8A8Unorm,
+                                      Prospero::BufferFormat::k8_8_8_8UNorm,
+                                      Prospero::ImageType::kColor2D,
+                                      {edge_extent, edge_extent, 1}, 1, 4, 1);
+      const auto edge_image = cache.FindImage(edge_desc);
+      Require(name, "written edge image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + edge_offset, edge_bytes,
+                                         written),
+              "failed to write the edge image the allocation retires");
+      auto paired_desc = edge_desc;
+      paired_desc.info.data.address = base + paired_offset;
+      const auto paired_image = cache.FindImage(paired_desc);
+      Require(name, "written paired edge image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base + paired_offset, edge_bytes,
+                                         written),
+              "failed to write the paired edge image the allocation retires");
+      auto desc = MakeLinearDesc(base, image_size, vk::Format::eR8G8B8A8Unorm,
+                                 Prospero::BufferFormat::k8_8_8_8UNorm,
+                                 Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
+      const auto idle = cache.FindImage(desc);
+      Require(name, "written image",
+              cache.ClearImageFromBuffer(scheduler.Current(), base, image_size, written),
+              "failed to write the image the allocation retires");
+      LibKernel::Memory::WriteBacking(base, &stale, sizeof(stale));
+      VmaAllocationInfo allocation{};
+      vmaGetAllocationInfo(graphics.allocator, cache.GetImage(idle).backing.allocation,
+                           &allocation);
+      fill(allocation.size / 2);
+      const auto requirements =
+          graphics.device.getImageMemoryRequirements(cache.GetImage(idle).backing.image);
+      VmaBudget filled[VK_MAX_MEMORY_HEAPS]{};
+      vmaGetHeapBudgets(graphics.allocator, filled);
+      bool pressured = true;
+      for (uint32_t type = 0; type < m_memory_properties.memoryTypeCount; ++type) {
+        const auto heap = m_memory_properties.memoryTypes[type].heapIndex;
+        if ((requirements.memoryTypeBits & (1u << type)) != 0 &&
+            limits[heap] - filled[heap].statistics.blockBytes >= requirements.size) {
+          pressured = false;
+        }
+      }
+      Require(name, "allocation pressure", pressured,
+              "the fill left room for another image, so the test cannot check a release");
+      cache.InvalidateMemory(base + small_offset + small_bytes, sizeof(stale));
+      Require(name, "maybe-dirty small image", cache.GetImage(small_image).IsMaybeCpuDirty(),
+              "a CPU write next to the small image did not leave it maybe-dirty");
+      cache.InvalidateMemory(base + edge_page, sizeof(stale));
+      LibKernel::Memory::WriteBacking(base + edge_offset, &guest_edge, sizeof(guest_edge));
+      Require(name, "edge image keeps its tail tracked",
+              !cache.GetImage(edge_image).IsMaybeCpuDirty(),
+              "a CPU write beside the edge image's head left it maybe-dirty");
+      cache.InvalidateMemory(base + paired_page, sizeof(stale));
+      LibKernel::Memory::WriteBacking(base + paired_offset, &guest_paired, sizeof(guest_paired));
+      cache.InvalidateMemory(base + paired_offset + edge_bytes, sizeof(stale));
+      Require(name, "maybe-dirty paired edge image", cache.GetImage(paired_image).IsMaybeCpuDirty(),
+              "CPU writes beside both edges of the paired image did not leave it maybe-dirty");
+      TextureCacheTestAccess::SkipFrames(cache, 1);
+      scheduler.DeferPriorityOperation(
+          [earlier_publication] { std::this_thread::sleep_for(earlier_publication); });
+      desc.info.data.address += image_size;
+      const auto created = cache.FindImage(desc);
+      uint32_t published = 0;
+      LibKernel::Memory::TryReadBacking(base, &published, sizeof(published));
+      uint32_t published_small = 0;
+      LibKernel::Memory::TryReadBacking(base + small_offset, &published_small,
+                                        sizeof(published_small));
+      Require(name, "retired idle image",
+              created && cache.GetImage(created).backing.image != nullptr &&
+                  !TextureCacheTestAccess::Contains(cache, idle),
+              "the new image did not take the memory of the idle one");
+      Require(name, "published GPU write", published == written,
+              "an image was released before its GPU write reached guest memory");
+      Require(name, "retired small image", !TextureCacheTestAccess::Contains(cache, small_image),
+              "the small image was not released");
+      Require(name, "published maybe-dirty GPU write", published_small == written,
+              "a maybe-dirty image was released without its GPU write");
+      uint32_t edge_word = 0;
+      LibKernel::Memory::TryReadBacking(base + edge_offset, &edge_word, sizeof(edge_word));
+      Require(name, "retired edge image", !TextureCacheTestAccess::Contains(cache, edge_image),
+              "the image with a guest write on its untracked edge was not released");
+      Require(name, "guest write on an untracked edge", edge_word == guest_edge,
+              "an idle image was written back over a guest write to its untracked edge");
+      uint32_t paired_word = 0;
+      LibKernel::Memory::TryReadBacking(base + paired_offset, &paired_word, sizeof(paired_word));
+      Require(name, "retired paired edge image",
+              !TextureCacheTestAccess::Contains(cache, paired_image),
+              "the image with guest writes beside both edges was not released");
+      Require(name, "guest write before the other edge", paired_word == guest_paired,
+              "a maybe-dirty image was written back over a guest write to its edge");
+      for (const auto filler : fillers) {
+        vmaFreeMemory(graphics.allocator, filler);
+      }
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    // Also gives the pooled backings of this allocator back (KYTY_IMAGE_BACKING_POOL).
+    graphics.DestroyAllocator();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "pressure test release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // The video-out layer shader converts PQ and linear-nit main-bus frames for an SDR swapchain.
@@ -5807,14 +6013,105 @@ public:
       if (unmap_wait != 0) {
         // A binding of the cached buffer in the command buffer being recorded (a small CPU-dirty read
         // through ObtainBuffer would take the stream ring instead): the unmap submits it and waits for it.
-        (void)cache.ObtainBufferForImage(index_begin + 0x100, sizeof(uint32_t));
-        const auto bound_tick = scheduler.CurrentTick();
+        // Twice: the same binding in the next command buffer is noted again (no stale skip).
+        for (int pass = 0; pass < 2; pass++) {
+          (void)cache.ObtainBufferForImage(index_begin + 0x100, sizeof(uint32_t));
+          const auto bound_tick = scheduler.CurrentTick();
+          resources.UnmapMemory(index_begin, index_page);
+          Require(name, "scoped unmap of a bound range",
+                  scheduler.CurrentTick() == bound_tick + 1 + verify_finish &&
+                      scheduler.IsFree(bound_tick) &&
+                      !resources.IsMapped(index_begin, index_page),
+                  "unmapping a range bound by recorded work did not submit and wait for it");
+          resources.MapMemory(index_begin, index_page);
+        }
+
+        // Priority-operation ranges: the running operation and a queued one are both seen, a range
+        // next to them is not.
+        const uint64_t run_begin = index_begin + 0x100;
+        const uint64_t queued_begin = index_begin + 2 * index_page;
+        std::atomic<bool> op_running{false};
+        std::atomic<bool> op_release{false};
+        scheduler.DeferPriorityOperation(
+            [&] {
+              op_running = true;
+              while (!op_release) {
+                std::this_thread::yield();
+              }
+            },
+            run_begin, run_begin + 4);
+        scheduler.Flush();
+        while (!op_running) {
+          std::this_thread::yield();
+        }
+        scheduler.DeferPriorityOperation([] {}, queued_begin, queued_begin + 4);
+        const bool active_seen =
+            scheduler.HasPendingPriorityOperations(run_begin + 3, 1) &&
+            scheduler.HasPendingPriorityOperations(index_begin, index_page);
+        const bool queued_seen =
+            scheduler.HasPendingPriorityOperations(queued_begin, 1) &&
+            scheduler.HasPendingPriorityOperations(queued_begin - 1, 2);
+        const bool others_unseen =
+            !scheduler.HasPendingPriorityOperations(run_begin + 4, queued_begin - run_begin - 4) &&
+            !scheduler.HasPendingPriorityOperations(run_begin - 1, 1) &&
+            !scheduler.HasPendingPriorityOperations(queued_begin + 4, index_page) &&
+            !scheduler.HasPendingPriorityOperations(run_begin, 0);
+        op_release = true;
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        // An operation without guest range (flips, interrupts) matches nothing.
+        scheduler.DeferPriorityOperation([] {}, 0, 0);
+        const bool empty_unseen = scheduler.HasPendingPriorityOperations() &&
+                                  !scheduler.HasPendingPriorityOperations(0, UINT64_MAX);
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        Require(name, "priority operation ranges",
+                active_seen && queued_seen && others_unseen && empty_unseen &&
+                    !scheduler.HasPendingPriorityOperations(index_begin, index_span),
+                "running or queued priority-operation ranges were missed, or unrelated ones matched");
+
+        // An unmap next to a pending ranged operation does not wait for it; an unmap over it finishes.
+        std::atomic<bool> next_ran{false};
+        std::atomic<bool> over_ran{false};
+        scheduler.DeferPriorityOperation([&] { next_ran = true; }, index_begin + index_page,
+                                         index_begin + index_page + 4);
+        const auto next_tick = scheduler.CurrentTick();
         resources.UnmapMemory(index_begin, index_page);
-        Require(name, "scoped unmap of a bound range",
-                scheduler.CurrentTick() == bound_tick + 1 + verify_finish &&
-                    scheduler.IsFree(bound_tick) &&
+        Require(name, "unmap next to a deferred range",
+                scheduler.CurrentTick() == next_tick + verify_finish &&
+                    (verify_finish != 0 || (!next_ran &&
+                        scheduler.HasPendingPriorityOperations(index_begin + index_page, 4))) &&
                     !resources.IsMapped(index_begin, index_page),
-                "unmapping a range bound by recorded work did not submit and wait for it");
+                "unmapping next to a pending ranged operation waited for it");
+        resources.MapMemory(index_begin, index_page);
+        scheduler.DeferPriorityOperation([&] { over_ran = true; }, run_begin, run_begin + 4);
+        const auto over_tick = scheduler.CurrentTick();
+        resources.UnmapMemory(index_begin, index_page);
+        Require(name, "unmap over a deferred range",
+                scheduler.CurrentTick() == over_tick + 1 && over_ran && next_ran &&
+                    !scheduler.HasPendingPriorityOperations() &&
+                    !resources.IsMapped(index_begin, index_page),
+                "unmapping over a pending ranged operation did not finish it first");
+        resources.MapMemory(index_begin, index_page);
+
+        // Device-address work (PrepareBda) may reach any range: a cached range nothing bound since
+        // then still waits for that tick.
+        // Earlier synchronizations queued by the fixture run first, so the measured one submits nothing.
+        (void)cache.FindBuffer(index_begin + 0x100, sizeof(uint32_t));
+        for (int sync = 0; sync < 4 && (sync == 0 || cache.HasPendingBdaSync()); sync++) {
+          resources.PrepareBda();
+          scheduler.Finish();
+          scheduler.DrainPriorityOperations();
+        }
+        const bool bda_registered =
+            cache.IsRegionRegistered(index_begin, index_page) && !cache.HasPendingBdaSync();
+        const auto bda_tick = scheduler.CurrentTick();
+        resources.PrepareBda();
+        resources.UnmapMemory(index_begin, index_page);
+        Require(name, "unmap after device-address work",
+                bda_registered && scheduler.CurrentTick() == bda_tick + 1 + verify_finish &&
+                    scheduler.IsFree(bda_tick) && !resources.IsMapped(index_begin, index_page),
+                "unmapping after device-address work did not wait for it");
         resources.MapMemory(index_begin, index_page);
       }
       const auto index_bridge =
@@ -12960,7 +13257,7 @@ public:
   void CheckBcAliasWriteOrder() {
     constexpr const char *name = "BcAliasWriteOrder";
     const char *mode = std::getenv("KYTY_TEXCACHE_OVERLAP_INVALIDATE");
-    if (mode == nullptr || std::strtol(mode, nullptr, 10) == 0) {
+    if (mode != nullptr && std::strtol(mode, nullptr, 10) == 0) {
       std::printf("[host]    %-32s skipped (KYTY_TEXCACHE_OVERLAP_INVALIDATE off)\n", name);
       return;
     }
@@ -15176,6 +15473,157 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Two-entry function table selected by a lane-derived index: the linked dispatcher must
+  // choose each target at runtime, and the chosen target plus its result stay visible in the
+  // output buffer. A direct literal-target call is the control.
+  void CheckMultiTargetTableCall() {
+    constexpr const char *name = "MultiTargetTableCall";
+    constexpr uintptr_t base = 0x0000000205800000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr auto table = base + 0x100;
+    constexpr auto first = base + 0x1000;
+    constexpr auto second = base + 0x2000;
+    constexpr auto output = base + 0x4000;
+
+    // Each leaf reports its own low address (the selected target) and a result dword.
+    const std::array<u32, 4> leaf_a{EncodeSMovB32(20, InlineU32(41)), EncodeSMovB32(21, 255),
+                                    static_cast<u32>(first), EncodeSop1(0x21, 125, 14)};
+    // 73 is outside the inline-constant range, so it needs an explicit literal move.
+    const std::array<u32, 5> leaf_b{EncodeSMovB32(20, 255), 73u, EncodeSMovB32(21, 255),
+                                    static_cast<u32>(second), EncodeSop1(0x21, 125, 14)};
+
+    const auto append_stores = [](std::vector<u32> &code) {
+      code.push_back(EncodeVop1(0x01, 1, 20)); // v_mov_b32 v1, s20
+      code.push_back(EncodeMubuf0(0x1c, 0, false, false));
+      code.push_back(EncodeMubuf1(1, 0, 0));
+      code.push_back(EncodeVop1(0x01, 2, 21)); // v_mov_b32 v2, s21
+      code.push_back(EncodeMubuf0(0x1c, 4, false, false));
+      code.push_back(EncodeMubuf1(2, 0, 0));
+    };
+    // s20 = (lane's v0) * 16 selects the table entry; s[4:7] is the table descriptor.
+    const auto make_table_caller = [&](u32 lane) {
+      std::vector<u32> code;
+      AppendVop3(&code, 0x360u, 20, Vgpr(0), InlineU32(lane)); // v_readlane_b32 s20, v0, lane
+      code.push_back(EncodeSop2(0x1e, 20, 20, 132));           // s_lshl_b32 s20, s20, 4
+      code.push_back(EncodeSmem0(0x09, 14, 2));
+      code.push_back(EncodeSmem1(0, 20)); // s_buffer_load_dwordx2 s14, s[4:7], s20
+      code.push_back(0xbf8cc07fu);        // s_waitcnt
+      code.push_back(0xbf130e80u);        // s_cmp_lg_u64 0, s14
+      code.push_back(EncodeSopp(0x04, 1)); // s_cbranch_scc0 skip
+      code.push_back(0xbe8e210eu);        // s_swappc_b64 s14, s14
+      append_stores(code);
+      AppendEnd(&code);
+      return code;
+    };
+    const auto make_direct_caller = [&] {
+      std::vector<u32> code;
+      code.push_back(EncodeSMovB32(14, 255));
+      code.push_back(static_cast<u32>(first));
+      code.push_back(EncodeSMovB32(15, 255));
+      code.push_back(static_cast<u32>(first >> 32u));
+      code.push_back(0xbe8e210eu); // s_swappc_b64 s14, s14
+      append_stores(code);
+      AppendEnd(&code);
+      return code;
+    };
+
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "table fixture allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 &&
+        mapped == reinterpret_cast<void *>(base), "table fixture mapping failed");
+    std::memset(mapped, 0, size);
+    LibKernel::Memory::WriteBacking(first, leaf_a.data(), sizeof(leaf_a));
+    LibKernel::Memory::WriteBacking(second, leaf_b.data(), sizeof(leaf_b));
+    const uint64_t entry_a = first, entry_b = second;
+    LibKernel::Memory::WriteBacking(table, &entry_a, sizeof(entry_a));
+    LibKernel::Memory::WriteBacking(table + 16, &entry_b, sizeof(entry_b));
+
+    // The pipeline only links function-table calls when the option is on.
+    EnsureConfigInitialized();
+    Config::ConfigOptions config;
+    config.printf_direction     = Config::LogDirection::Silent;
+    config.function_table_calls = true;
+    Config::Load(config);
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &shaders = processor.GetShCtx();
+      ShaderBufferResource out{};
+      out.UpdateAddress48(output);
+      out.fields[2] = 8;
+      out.fields[3] = DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      const ShaderBufferResource table_desc{{static_cast<u32>(table),
+          static_cast<u32>(table >> 32u) | (16u << 16u), 2, 0x5204u}};
+      struct Case {
+        std::vector<u32> code;
+        u32 threads;
+        u32 expected_result;
+        uint64_t expected_target;
+        const char *label;
+      };
+      const std::array<Case, 3> cases{{
+          {make_table_caller(0), 2, 41, first, "table entry 0"},
+          {make_table_caller(1), 2, 73, second, "table entry 1"},
+          {make_direct_caller(), 1, 41, first, "direct call"},
+      }};
+      for (const auto &test : cases) {
+        ShaderMapUserData(reinterpret_cast<uint64_t>(test.code.data()),
+            {.type = Prospero::ShaderBinaryType::kCs,
+             .code_size_bytes = static_cast<u32>(test.code.size() * sizeof(u32))});
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(test.code.data()),
+                             .num_thread_x = test.threads,
+                             .num_thread_y = 1,
+                             .num_thread_z = 1,
+                             .wave_size = 64,
+                             .user_sgpr = 8});
+        for (u32 i = 0; i < 4; ++i) {
+          shaders.SetCsUserSgpr(i, out.fields[i]);
+          shaders.SetCsUserSgpr(i + 4, table_desc.fields[i]);
+        }
+        Require(name, "reset output", context.InvalidateMemory(output, 8),
+                "table output escaped mapped memory");
+        std::array<u32, 2> zero{};
+        LibKernel::Memory::WriteBacking(output, zero.data(), sizeof(zero));
+        ShaderComputeInputInfo input{};
+        const auto program = context.GetPipelineCache().GetComputeProgram(
+            shaders.GetCs(), input);
+        Require(name, "link", static_cast<bool>(program), "function table dispatch was skipped");
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        cache.ReadMemory(output, 8);
+        std::array<u32, 2> actual{};
+        const bool read_ok =
+            LibKernel::Memory::TryReadBacking(output, actual.data(), sizeof(actual));
+        Require(name, test.label,
+                read_ok && actual[0] == test.expected_result &&
+                    actual[1] == static_cast<u32>(test.expected_target),
+                std::string(test.label) + " result=" + std::to_string(actual[0]) +
+                    " target=" + std::to_string(actual[1]));
+      }
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    config.function_table_calls = false;
+    Config::Load(config);
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "table fixture release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckScalarLeafCall() {
     constexpr const char* name = "ScalarLeafCall";
     constexpr uintptr_t base = 0x0000000204800000ull;
@@ -15664,6 +16112,9 @@ public:
         DispatchCase{{1, 1, 0}, 0x41u, 0},
         DispatchCase{{3, 1, 1}, 0x41u, 12, true},
         DispatchCase{{8, 1, 1}, 0x61u, 8},
+        // GPU-written thread counts: a partial last group, and an empty axis.
+        DispatchCase{{7, 1, 1}, 0x61u, 7},
+        DispatchCase{{0, 1, 1}, 0x61u, 0},
     };
 
     // Separate DWORD descriptors preserve two owners until the indirect argument
@@ -15825,6 +16276,11 @@ public:
         // The writers' trailing barriers already cover indirect argument reads.
         Require(name, "no argument barrier", RecordedCommandCounter::indirect_barriers == 0,
                 "the indirect dispatch recorded its own argument barrier");
+        if (test.mode != 0x41u && DispatchThreadsGpuEnabled()) {
+          Require(name, "asynchronous thread-count dispatch", scheduler.CurrentTick() == tick,
+                  "KYTY_DISPATCH_THREADS_GPU: thread-count arguments caused a host submission "
+                  "or readback");
+        }
         if (test.mode == 0x41u) {
           Require(name, "asynchronous indirect dispatch", scheduler.CurrentTick() == tick,
                   "workgroup-count arguments caused a host submission or readback");
@@ -28902,43 +29358,50 @@ private:
               return false;
             }),
             "failed to install the production guest-memory fault route");
-    m_runtime_context.instance = m_instance;
-    m_runtime_context.physical_device = m_physical_device;
-    m_runtime_context.device = m_device;
+    InitRuntimeContext(m_runtime_context, nullptr);
+    m_renderer = std::make_unique<RenderContext>(m_runtime_context);
+  }
+
+  // The runtime context of EnsureRuntimeContext; heap_size_limits (one per heap, or null)
+  // caps the allocator, for allocation-pressure tests.
+  void InitRuntimeContext(GraphicContext &context, const VkDeviceSize *heap_size_limits) {
+    context.instance = m_instance;
+    context.physical_device = m_physical_device;
+    context.device = m_device;
     m_physical_device.getProperties(
-        &m_runtime_context.physical_device_properties);
-    m_runtime_context.physical_device_memory_properties = m_memory_properties;
-    m_runtime_context.queue_family = m_queue_family;
-    m_runtime_context.queue = m_queue;
-    m_runtime_context.shader_image_int64_atomics_enabled = m_image_int64_atomics_enabled;
-    m_runtime_context.null_descriptor_enabled = m_null_descriptor_enabled;
-    m_runtime_context.maintenance8_enabled = m_maintenance8_enabled;
-    m_runtime_context.r8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8Srgb);
-    m_runtime_context.r8g8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8G8Srgb);
-    m_runtime_context.stencil_copy_via_buffer =
-        ResolveStencilCopyViaBuffer(m_runtime_context);
+        &context.physical_device_properties);
+    context.physical_device_memory_properties = m_memory_properties;
+    context.queue_family = m_queue_family;
+    context.queue = m_queue;
+    context.shader_image_int64_atomics_enabled = m_image_int64_atomics_enabled;
+    context.null_descriptor_enabled = m_null_descriptor_enabled;
+    context.maintenance8_enabled = m_maintenance8_enabled;
+    context.r8_srgb_views = context.SamplesFiltered(vk::Format::eR8Srgb);
+    context.r8g8_srgb_views = context.SamplesFiltered(vk::Format::eR8G8Srgb);
+    context.stencil_copy_via_buffer =
+        ResolveStencilCopyViaBuffer(context);
     // Only the full mode requires and enables minLod, together with maintenance8.
-    m_runtime_context.image_view_min_lod_enabled = m_image_view_min_lod_enabled;
-    m_runtime_context.shader_resource_min_lod_enabled = m_resource_min_lod_enabled;
-    m_runtime_context.conditional_rendering_enabled = m_conditional_rendering_enabled;
-    m_runtime_context.draw_parameters_enabled = m_draw_parameters_enabled;
+    context.image_view_min_lod_enabled = m_image_view_min_lod_enabled;
+    context.shader_resource_min_lod_enabled = m_resource_min_lod_enabled;
+    context.conditional_rendering_enabled = m_conditional_rendering_enabled;
+    context.draw_parameters_enabled = m_draw_parameters_enabled;
     if (m_mesh_task_enabled) {
       vk::PhysicalDeviceProperties2 mesh_properties{};
-      mesh_properties.pNext = &m_runtime_context.mesh_shader_properties;
+      mesh_properties.pNext = &context.mesh_shader_properties;
       m_physical_device.getProperties2(&mesh_properties);
-      m_runtime_context.mesh_shader_enabled = true;
-      m_runtime_context.task_shader_enabled = true;
+      context.mesh_shader_enabled = true;
+      context.task_shader_enabled = true;
       // Mesh programs size their host workgroups from the subgroup size.
-      m_runtime_context.subgroup_size = SubgroupSize();
+      context.subgroup_size = SubgroupSize();
     }
     if (m_mode == Mode::MinLodFallback) {
-      m_runtime_context.subgroup_size = SubgroupSize();
-      Require("ImageMinLodFallback", "subgroup", m_runtime_context.subgroup_size == 32 || m_runtime_context.subgroup_size == 64, "missing GPU qualification: production bindings require a 32- or 64-lane subgroup");
+      context.subgroup_size = SubgroupSize();
+      Require("ImageMinLodFallback", "subgroup", context.subgroup_size == 32 || context.subgroup_size == 64, "missing GPU qualification: production bindings require a 32- or 64-lane subgroup");
     }
-    m_runtime_context.sampler_filter_minmax_enabled = m_sampler_filter_minmax;
-    m_runtime_context.attachment_feedback_loop_enabled = m_rasterization_supported;
-    m_runtime_context.attachment_feedback_loop_dynamic = m_feedback_loop_dynamic;
-    m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
+    context.sampler_filter_minmax_enabled = m_sampler_filter_minmax;
+    context.attachment_feedback_loop_enabled = m_rasterization_supported;
+    context.attachment_feedback_loop_dynamic = m_feedback_loop_dynamic;
+    context.provoking_vertex_last_enabled = m_rasterization_supported;
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
         .format = vk::Format::eBc1RgbaUnormBlock,
         .type = vk::ImageType::e2D,
@@ -28948,14 +29411,14 @@ private:
     };
     const auto block_texel_view_props =
         m_physical_device.getImageFormatProperties2(block_texel_view_info);
-    m_runtime_context.supports_block_texel_view =
+    context.supports_block_texel_view =
         block_texel_view_props.result == vk::Result::eSuccess;
 
     vk::PhysicalDeviceDriverProperties driver{};
     vk::PhysicalDeviceProperties2 driver_query{};
     driver_query.pNext = &driver;
     m_physical_device.getProperties2(&driver_query);
-    SetReleasePolicy(m_runtime_context, driver.driverID);
+    SetReleasePolicy(context, driver.driverID);
 
     VmaVulkanFunctions functions{};
     functions.vkGetInstanceProcAddr =
@@ -28970,11 +29433,11 @@ private:
     allocator_info.pVulkanFunctions = &functions;
     allocator_info.vulkanApiVersion = VK_API_VERSION_1_3;
     allocator_info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    allocator_info.pHeapSizeLimit = heap_size_limits;
     RequireVk("VulkanHarness", "runtime context",
               static_cast<vk::Result>(vmaCreateAllocator(
-                  &allocator_info, &m_runtime_context.allocator)),
+                  &allocator_info, &context.allocator)),
               "vmaCreateAllocator");
-    m_renderer = std::make_unique<RenderContext>(m_runtime_context);
   }
 
   void Init(Mode mode) {
@@ -29138,7 +29601,7 @@ private:
       g_host_dpp_quad_ops = dpp_quad_ops == nullptr || dpp_quad_ops[0] != '0';
       // The production gate of the per-lane EXEC branches (vulkanWindow.cpp).
       const char *const_read_alias = std::getenv("KYTY_CONST_READ_ALIAS");
-      g_host_const_read_alias = const_read_alias != nullptr && const_read_alias[0] == '1';
+      g_host_const_read_alias = const_read_alias == nullptr || const_read_alias[0] != '0';
       const char *exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
       g_host_exec_branches = exec_branches != nullptr && exec_branches[0] != '\0'
                                  ? exec_branches[0] != '0'
@@ -36429,6 +36892,41 @@ TestCase CvtPkrtzF16F32RuntimeEdges() {
   return test;
 }
 
+TestCase Vop3OutputModifierFlushesNegativeZero() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovLiteral(&code, 0, 0x80000000u);
+  AppendVMovLiteral(&code, 1, 0x3f800000u);
+  AppendVMovLiteral(&code, 2, 0xbf000000u);
+  AppendVMovLiteral(&code, 3, 0x80800000u);
+  AppendVMovLiteral(&code, 4, 0x40000000u);
+  AppendVMovLiteral(&code, 5, 0x3f000000u);
+  AppendVop3(&code, 0x108, 10, Vgpr(0), Vgpr(1), 0, 0, 0, false, 1);
+  AppendVop3(&code, 0x103, 11, Vgpr(0), Vgpr(0), 0, 0, 0, false, 3);
+  AppendVop3(&code, 0x108, 12, Vgpr(2), Vgpr(1), 0, 0, 0, false, 2);
+  AppendVop3(&code, 0x108, 13, Vgpr(0), Vgpr(1));
+  code.push_back(EncodeVop2(0x08, 14, 249, 1));
+  code.push_back(EncodeVop2Sdwa(0, 6, 0, 6, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1));
+  AppendVop3(&code, 0x108, 15, Vgpr(3), Vgpr(1), 0, 0, 0, false, 3);
+  code.push_back(EncodeVop2(0x08, 17, Vgpr(3), 5));
+  code.push_back(EncodeVop2(0x1d, 15, Vgpr(17), 15));
+  code.insert(code.end(), {EncodeVop2(0x1b, 15, 255, 15), 0x80000000u});
+  AppendVop3(&code, 0x108, 16, Vgpr(4), Vgpr(1), 0, 0, 0, true, 3);
+  for (u32 dst = 10; dst <= 16; dst++) {
+    AppendStoreVgpr(&code, dst, dst - 10);
+  }
+  AppendEnd(&code);
+
+  return {"Vop3OutputModifierFlushesNegativeZero",
+          code,
+          {},
+          {0x00000000u, 0x00000000u, 0xc0000000u, 0x80000000u, 0x00000000u,
+           0x00000000u, 0x3f800000u},
+          {O::V_MOV_B32, O::V_MUL_F32, O::V_ADD_F32, O::V_XOR_B32, O::V_AND_B32,
+           O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
+}
+
 TestCase CvtPkrtzF16F32SdwaAndOutputModifiers() {
   using O = ShaderOpcode;
 
@@ -40122,6 +40620,51 @@ std::vector<TestCase> ExecBranchCases() {
     cases.push_back(std::move(test));
   }
   return cases;
+}
+
+// Values of an outer EXEC region read only in a nested one, through arithmetic and stores.
+TestCase VectorNestedExecForwardsSelects() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "VectorNestedExecForwardsSelects";
+  auto &code = test.code;
+  code.push_back(EncodeVop1(0x01, 20, Vgpr(0)));         // v20 = lane
+  AppendVMovU32(&code, 2, 1000);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(20), 2));      // v1 = lane + 1000
+  AppendVMovU32(&code, 3, 7);
+  code.push_back(EncodeVopc(0xc4, InlineU32(40), 20));   // vcc = 40 > lane
+  code.push_back(EncodeSop1(0x24, 8, 106));              // s_and_saveexec_b64 s[8:9], vcc
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(1), 1));       // v1 = v1 + v1
+  code.push_back(EncodeVop2(0x1d, 3, Vgpr(1), 3));       // v3 = v1 ^ v3
+  code.push_back(EncodeVopc(0xc4, InlineU32(3), 20));    // vcc = 3 > lane
+  code.push_back(EncodeSop1(0x24, 10, 106));             // s_and_saveexec_b64 s[10:11], vcc
+  code.push_back(EncodeVop2(0x25, 2, Vgpr(3), 2));       // v2 = v3 + v2
+  AppendStoreVgprAtLaneDwordOffset(&code, 3, 20, 64);
+  code.push_back(EncodeSop1(0x04, 126, 8));              // s_mov_b64 exec, s[8:9]
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 0);
+  AppendEnd(&code);
+  test.initial.assign(128, 0xdeadbeefu);
+  test.expected = test.initial;
+  for (u32 lane = 0; lane < 64; ++lane) {
+    const u32 v3 = ((lane + 1000) * 2) ^ 7;
+    test.expected[lane] = lane < 3 ? v3 + 1000 : 1000;
+    if (lane < 3) test.expected[64 + lane] = v3;
+  }
+  test.compute_info.wave_size = 64;
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  // KYTY_EXEC_SELECT_DEMAND (default on): only v2, read outside the nested region, keeps its EXEC select.
+  const char *demand = std::getenv("KYTY_EXEC_SELECT_DEMAND");
+  const bool forwarded = demand == nullptr || std::strcmp(demand, "0") != 0;
+  if (const char *forward = std::getenv("KYTY_EXEC_SELECT_FORWARD");
+      forward == nullptr || std::strcmp(forward, "0") != 0)
+    test.ir_counts = {{" = SelectU32 ", forwarded ? 1u : 3u}};
+  test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B64,
+                  O::V_XOR_B32, O::S_MOV_B64, O::V_LSHLREV_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
 }
 
 TestCase VectorF64WideningConversions() {
@@ -46745,6 +47288,112 @@ TestCase GlobalLoadFaultsKeepEveryPageOfAWord() {
   test.has_compute_info = true;
   return test;
 }
+
+// FLAT/GLOBAL loads of 2 to 4 dwords at a run-time address, in one page or across a page end.
+// Guest page 0 of the window is backed at byte backing[0] of the buffer and page 1 at backing[1],
+// which does not follow page 0: a word read through the wrong page's lookup reads the 0xee filler.
+// An unbacked page reads zero and records its fault. By default a load looks up its first page
+// once, and the next page once when its words run into it; with KYTY_FLAT_PAGE_ONCE=0 each dword
+// looks up its word and, unaligned, the next one.
+enum class FlatPages { SamePage, Crossing, FirstPageOnly, SecondPageOnly, EndsAtPageEnd };
+
+TestCase FlatLoadPages(FlatPages kind) {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32 Page = BufferCache::CACHING_PAGESIZE;
+  constexpr u32 NoBacking = UINT32_MAX;
+  static_assert((BufferCache::PageIndex(GuestBase) & 31u) == 0);
+  struct Load {
+    u32 offset;
+    u32 dwords;
+  };
+  std::vector<Load> loads;
+  std::array<u32, 2> backing{0, NoBacking};
+  u32 buffer_bytes = Page;
+  TestCase test;
+  switch (kind) {
+  case FlatPages::SamePage:
+    test.name = "FlatLoadPagesSamePage";
+    loads = {{64, 4}, {65, 3}, {66, 2}, {67, 4}};
+    test.fault_free_address = GuestBase;
+    break;
+  case FlatPages::Crossing:
+    test.name = "FlatLoadPagesCrossing";
+    backing = {0, Page + 128};
+    buffer_bytes = Page + 256;
+    loads = {{Page - 8, 4}, {Page - 6, 4}, {Page - 1, 3}, {Page - 4, 2}};
+    test.fault_free_address = GuestBase;
+    break;
+  case FlatPages::FirstPageOnly:
+    test.name = "FlatLoadPagesFirstPageOnly";
+    loads = {{Page - 8, 4}, {Page - 6, 2}, {Page - 12, 3}};
+    test.fault_address = GuestBase + Page;
+    break;
+  case FlatPages::SecondPageOnly:
+    test.name = "FlatLoadPagesSecondPageOnly";
+    backing = {NoBacking, 256};
+    loads = {{Page - 8, 4}, {Page - 3, 2}, {64, 4}};
+    test.fault_address = GuestBase;
+    break;
+  case FlatPages::EndsAtPageEnd:
+    // Aligned loads that end exactly at the page end never touch the unbacked next page.
+    test.name = "FlatLoadPagesEndsAtPageEnd";
+    loads = {{Page - 16, 4}, {Page - 8, 2}, {Page - 12, 3}};
+    test.fault_free_address = GuestBase;
+    break;
+  }
+  const auto guest_byte = [](u32 offset) { return static_cast<uint8_t>(offset * 7u + 0x31u); };
+  test.initial.assign(buffer_bytes / 4u, 0xeeeeeeeeu);
+  auto *bytes = reinterpret_cast<uint8_t *>(test.initial.data());
+  for (u32 page = 0; page < 2u; page++) {
+    if (backing[page] == NoBacking) continue;
+    test.bda_mappings.push_back({GuestBase + page * Page, backing[page]});
+    for (u32 at = 0; at < Page && backing[page] + at < buffer_bytes; at++)
+      bytes[backing[page] + at] = guest_byte(page * Page + at);
+  }
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_ADD_NC_U32, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  auto &code = test.code;
+  AppendSMovLiteral(&code, 0, static_cast<u32>(GuestBase));
+  AppendSMovLiteral(&code, 1, static_cast<u32>(GuestBase >> 32u));
+  u32 vdst = 1;
+  for (const auto &load : loads) {
+    // v20 = v0 (the thread id, 0) + offset: a run-time address, so no page test folds away.
+    AppendVMovLiteral(&code, 21, load.offset);
+    code.push_back(EncodeVop2(0x25, 20, Vgpr(21), 0));
+    const auto opcode = load.dwords == 2u   ? O::FLAT_LOAD_DWORDX2
+                        : load.dwords == 3u ? O::FLAT_LOAD_DWORDX3
+                                            : O::FLAT_LOAD_DWORDX4;
+    code.push_back(EncodeFlat0(load.dwords == 2u ? 0x0d : load.dwords == 3u ? 0x0f : 0x0e, 2, 0));
+    code.push_back(EncodeFlat1(vdst, 0, 0, 20));
+    if (std::find(test.opcodes.begin(), test.opcodes.end(), opcode) == test.opcodes.end())
+      test.opcodes.push_back(opcode);
+    for (u32 dword = 0; dword < load.dwords; dword++) {
+      u32 value = 0;
+      for (u32 byte = 0; byte < 4u; byte++) {
+        const u32 offset = load.offset + 4u * dword + byte;
+        if (backing[offset / Page] != NoBacking) value |= u32{guest_byte(offset)} << (8u * byte);
+      }
+      test.expected.push_back(value);
+    }
+    vdst += load.dwords;
+  }
+  for (u32 reg = 1; reg < vdst; reg++) AppendStoreVgpr(&code, reg, reg - 1u);
+  AppendEnd(&code);
+  // Two lookups per load (the second one only runs across a page end), or two per dword.
+  test.spirv_counts = {
+      {" OpFunctionCall ", 2u * (g_flat_page_once ? static_cast<u32>(loads.size()) : vdst - 1u)}};
+  test.compute_info.threads_num[0] = 1;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 32;
+  test.has_compute_info = true;
+  return test;
+}
+
+constexpr std::array AllFlatPages{FlatPages::SamePage, FlatPages::Crossing,
+                                  FlatPages::FirstPageOnly, FlatPages::SecondPageOnly,
+                                  FlatPages::EndsAtPageEnd};
 
 TestCase FlatSegmentIgnoresSaddrAndMasksOffsetMsb() {
   using O = ShaderOpcode;
@@ -55250,6 +55899,38 @@ TestCase ImageStoreBgraUsesInverseSwizzle() {
   return test;
 }
 
+// The host keeps 10_11_11 float as B10G11R11 with X and Z swapped; a sampled view maps them
+// back, so a storage store must swap them too: (1, 0.5, 2) puts Z = 2 in the host's low 11 bits.
+TestCase ImageStore10_11_11FloatSwapsXz() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  AppendVMovU32(&code, 20, 1);
+  AppendVMovU32(&code, 21, 2);
+  AppendVMovU32(&code, 22, 0);
+  AppendVMovLiteral(&code, 0, 0x3f800000u);
+  AppendVMovLiteral(&code, 1, 0x3f000000u);
+  AppendVMovLiteral(&code, 2, 0x40000000u);
+  code.push_back(EncodeMimg0(0x08, 0x7));
+  code.push_back(EncodeMimg1(0, 20));
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "ImageStore10_11_11FloatSwapsXz";
+  test.code = code;
+  test.opcodes = {O::V_MOV_B32, O::IMAGE_STORE, O::S_ENDPGM};
+  test.has_user_data = true;
+  test.user_data[0] = 0x1000u;
+  test.user_data[1] = static_cast<uint32_t>(Prospero::BufferFormat::k10_11_11Float) << 20u;
+  test.storage_image_format = vk::Format::eB10G11R11UfloatPack32;
+  test.storage_image_dwords_per_pixel = 1;
+  test.storage_image_rgba = std::vector<u32>(16, 0);
+  test.expected_storage_image_rgba = std::vector<u32>(16, 0);
+  // Host R (bits 0-10) = 2.0, G = 0.5, B (bits 22-31) = 1.0.
+  test.expected_storage_image_rgba[2 * 4 + 1] = 0x400u | (0x380u << 11u) | (0x1e0u << 22u);
+  return test;
+}
+
 TestCase ImageStoreYzwxUsesInverseSwizzle() {
   using O = ShaderOpcode;
 
@@ -55383,6 +56064,66 @@ void CheckSigned16ImageStore(VulkanHarness &vulkan) {
     }
   }
   std::printf("[compute] %-32s ok\n", "Signed16ImageAndBufferStore");
+}
+
+void CheckSigned16x2ImageStore(VulkanHarness &vulkan) {
+  constexpr std::array<int32_t, 8> values{INT32_MIN, -32769, -32768, -1, 0, 32767, 32768, INT32_MAX};
+  for (const u32 wave : {32u, 64u}) {
+    TestCase test;
+    test.name = "Signed16x2ImageStore";
+    const u32 width = wave - 2u;
+    test.user_data = MakeStorageTextureData(Prospero::BufferFormat::k16_16SInt);
+    test.user_data[1] |= ((width - 1u) & 3u) << 30u;
+    test.user_data[2] = ((width - 1u) >> 2u) | (1u << 14u);
+    test.has_user_data = test.has_compute_info = true;
+    test.image_descriptor_swizzle = DstSel(4, 5, 0, 1);
+    const std::array<u32, 4> descriptor{0x1000u, 8u << 16u, wave, 0x5204u};
+    std::copy(descriptor.begin(), descriptor.end(), test.user_data.begin() + 8u);
+    test.storage_buffer_ranges = {{0u, wave * 8u}};
+    test.compute_info.wave_size = wave;
+    test.compute_info.threads_num[0] = wave;
+    test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+    test.compute_info.thread_ids_num = 1u;
+    test.compute_info.lds_size_dwords = 0u;
+    test.initial.resize(wave * 2u);
+    std::vector<u32> pixels(width * 2u, 0x13572468u), expected = pixels;
+    for (u32 lane = 0; lane < wave; ++lane) {
+      const auto x = values[(lane / 2u) % values.size()];
+      const auto y = values[(lane / 2u + 4u) % values.size()];
+      test.initial[lane * 2u] = u32(x);
+      test.initial[lane * 2u + 1u] = u32(y);
+      const u32 encoded_x = uint16_t(std::clamp(x, -32768, 32767));
+      const u32 encoded_y = uint16_t(std::clamp(y, -32768, 32767));
+      const u32 encoded = encoded_x | (encoded_y << 16u);
+      if (lane < width) {
+        expected[lane] = encoded;
+        if (lane & 1u) expected[width + lane] = encoded;
+      }
+    }
+    auto &code = test.code;
+    code = {EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(4, 2, 0),
+            EncodeMubuf0(0x0c, 4, true, false), EncodeMubuf1(5, 2, 0),
+            EncodeSopp(0x0c, 0), EncodeVop1(0x01, 20, Vgpr(0))};
+    AppendVMovU32(&code, 21, 0u);
+    code.insert(code.end(), {EncodeMimg0(0x08, 0x3), EncodeMimg1(4, 20)});
+    AppendVMovU32(&code, 21, 1u);
+    AppendSMovLiteral(&code, 126, 0xaaaaaaaau);
+    AppendSMovLiteral(&code, 127, wave == 64u ? 0xaaaaaaaau : 0u);
+    code.insert(code.end(), {EncodeMimg0(0x08, 0x3), EncodeMimg1(4, 20)});
+    AppendEnd(&code);
+    test.opcodes = {ShaderOpcode::IMAGE_STORE};
+    const auto compiled = CompileCase(test, vulkan.SubgroupSize());
+    auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size());
+    auto image = vulkan.CreateImage2D(test.name, width, 2u, vk::Format::eR16G16Sint,
+        vk::ImageUsageFlagBits::eStorage, pixels, 1u, vk::ImageLayout::eGeneral,
+        vk::Format::eR16G16Uint);
+    vulkan.Dispatch(test, compiled, buffer, nullptr, nullptr, nullptr, &image);
+    CompareWords(test, "signed two-channel image saturation, masked lanes and OOB", expected,
+                 vulkan.ReadImage(test.name, &image));
+    vulkan.DestroyImage(&image);
+    vulkan.DestroyBuffer(&buffer);
+  }
+  std::printf("[compute] %-32s ok\n", "Signed16x2ImageStore");
 }
 
 TestCase ImageStoreR32SintUsesRawUintView() {
@@ -56781,6 +57522,60 @@ GraphicsCase GraphicsDsAddtidScratchExport() {
            O::DS_READ_ADDTID_B32, O::EXP, O::S_ENDPGM}};
 }
 
+// Two lane slots, rewritten and read back by every pixel of a quad grid.
+GraphicsCase GraphicsDsAddtidLaneSlots() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  code.push_back(EncodeSMovB32(124, InlineU32(0)));
+  AppendVMovLiteral(&code, 0, 0x3f000000u); // 0.5
+  AppendVMovLiteral(&code, 1, 0x3e800000u); // 0.25
+  code.push_back(EncodeDs0(0xb0, 0)); // ds_write_addtid_b32 v1
+  code.push_back(EncodeDs1(0, 1, 0));
+  code.push_back(EncodeDs0(0xb0, 256)); // ds_write_addtid_b32 v1 offset:256
+  code.push_back(EncodeDs1(0, 1, 0));
+  code.push_back(EncodeDs0(0xb0, 0)); // ds_write_addtid_b32 v0
+  code.push_back(EncodeDs1(0, 0, 0));
+  code.push_back(EncodeDs0(0xb1, 0)); // ds_read_addtid_b32 v4
+  code.push_back(EncodeDs1(4, 0, 0));
+  code.push_back(EncodeDs0(0xb1, 256)); // ds_read_addtid_b32 v5 offset:256
+  code.push_back(EncodeDs1(5, 0, 0));
+  code.push_back(EncodeExp0(0x00, 0xf));
+  code.push_back(EncodeExp1(4, 5, 4, 5));
+  AppendEnd(&code);
+
+  GraphicsCase test{"GraphicsDsAddtidLaneSlots",
+                    code,
+                    {},
+                    {O::S_MOV_B32, O::V_MOV_B32, O::DS_WRITE_ADDTID_B32,
+                     O::DS_READ_ADDTID_B32, O::EXP, O::S_ENDPGM}};
+  test.width = test.height = 8;
+  test.pixel_lds_dwords = 128;
+  for (u32 i = 0; i < test.width * test.height * 2; i++)
+    test.expected_pixel.insert(test.expected_pixel.end(), {0x3f000000u, 0x3e800000u});
+  return test;
+}
+
+// KYTY_SHADER_OPT_LANE_SLOTS=1: the private LDS array is indexed with constants.
+void CheckAddtidLaneSlots() {
+  using ShaderRecompiler::IR::ValueOpcode;
+  const auto test = GraphicsDsAddtidLaneSlots();
+  const bool folded = (ShaderRecompiler::IR::ShaderOptimizationsFromEnvironment() &
+                       ShaderRecompiler::IR::ShaderOptPrivateLaneSlots) != 0;
+  u32 accesses = 0;
+  const auto compiled = CompileFragmentCase(test);
+  for (const auto *block : compiled.program.blocks)
+    for (const auto &inst : *block) {
+      if (inst.GetOpcode() != ValueOpcode::LoadSharedU32 &&
+          inst.GetOpcode() != ValueOpcode::WriteSharedU32)
+        continue;
+      accesses++;
+      Require(test.name, "lane slots", inst.Arg(0).Resolve().IsImmediate() == folded,
+              "the lane slots did not follow the switch");
+    }
+  Require(test.name, "lane slots", accesses == 5, "unexpected LDS accesses");
+}
+
 GraphicsCase GraphicsDsAppendHelperQuad() {
   using O = ShaderOpcode;
   std::vector<u32> code;
@@ -57633,6 +58428,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(CvtPkrtzF16F32SubnormalRoundsTowardZero);
   AddCase(CvtPkrtzF16F32RuntimeEdges);
   AddCase(CvtPkrtzF16F32SdwaAndOutputModifiers);
+  AddCase(Vop3OutputModifierFlushesNegativeZero);
   AddCase(PackedMinMaxF16NanAndSignedZeroEdges);
   AddCase(VectorMinMaxF16Ops);
   AddCase(VectorCvtF16U16ByteSource);
@@ -57733,6 +58529,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorFractF64CapturedChainRuntimeExec);
   AddCase(VectorExecRegionForwardsSelects);
   for (auto &test : ExecBranchCases()) cases.push_back(std::move(test));
+  AddCase(VectorNestedExecForwardsSelects);
   for (auto &test : ConstReadAliasCases()) cases.push_back(std::move(test));
   AddCase(VectorF64ModesModifiersAndExec);
   AddCase(VectorF64WideningConversions);
@@ -57938,6 +58735,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(FlatStoreSlcCaptured);
   AddCase(FlatLoadVariants);
   AddCase(FlatSubdwordLoadsApplyByteOffset);
+  for (const auto kind : AllFlatPages) cases.push_back(FlatLoadPages(kind));
   cases.push_back(GlobalLoadShortD16Captured(32));
   cases.push_back(GlobalLoadShortD16Captured(64));
   cases.push_back(GlobalLoadShortD16Captured(32, true));
@@ -58117,6 +58915,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(ImageStoreRgbOneUsesInverseSwizzle);
   AddCase(ImageStoreDuplicateSelectorUsesInverseSwizzle);
   AddCase(ImageStoreBgraUsesInverseSwizzle);
+  AddCase(ImageStore10_11_11FloatSwapsXz);
   AddCase(ImageStoreYzwxUsesInverseSwizzle);
   AddCase(ImageStoreR32FloatUsesFormatlessStorageImage);
   AddCase(ImageStoreR32SintUsesRawUintView);
@@ -58176,6 +58975,7 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsFrontFaceBits(true, true),
       GraphicsFlatInterpolatorExport(),
       GraphicsDsAddtidScratchExport(),
+      GraphicsDsAddtidLaneSlots(),
       GraphicsDsAppendSkipsHelperLanes(false),
       GraphicsDsAppendSkipsHelperLanes(true),
       GraphicsDsOrderedCountSkipsHelperLanes(),
@@ -65694,6 +66494,47 @@ void CheckTessellationWaveSizes(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// KYTY_INDIRECT_DRAW_GPU on a tessellated draw: the packet patches the record's bases into HS
+// user data 12/13 (s20/s21 of the LS), so a local shader of GPU-read records loads both from
+// Vulkan's bases instead of user data, and its index VGPRs v2/v5 exclude them.
+void CheckTessellationIndirectBases() {
+  using namespace ShaderRecompiler;
+  constexpr const char *name = "TessellationIndirectBases";
+  // v2 += s20, v5 += s21, then the LDS store of CheckTessellationWaveSizes keeps both live.
+  const std::vector<u32> local{EncodeVop2(0x25, 2, 20, 2), EncodeVop2(0x25, 5, 21, 5),
+                               EncodeVop2(0x0b, 21, 255u, 3), 16u,
+                               EncodeDs0(0x0e, (3u << 8u) | 1u), EncodeDs1Ex(0, 5, 2, 21),
+                               EncodeSop1(0x20, 0, 6), 0xffffffffu};
+  const std::array<u32, 14> user_data{};
+  for (const bool indirect : {false, true}) {
+    ShaderVertexInputInfo vertex{};
+    vertex.logical_stage = ShaderType::Local;
+    vertex.tess = {.input_control_points = 3, .output_control_points = 3, .ls_stride = 16,
+                   .hs_stride = 16};
+    vertex.indirect_draw = indirect;
+    vertex.indirect_offsets = indirect ? ShaderIndirectOffsets{12, 13} : ShaderIndirectOffsets{};
+    CompileOptions options{.stage = ShaderType::Local};
+    options.user_data_base = 8;
+    options.user_data = user_data;
+    options.input_info.vertex = &vertex;
+    auto compiled = CompileProgram(TranslateProgram(local, options), options, {});
+    ValidateSpirv(name, compiled.spirv);
+    const auto &info = compiled.program.info;
+    const auto reads = [&](u32 reg) {
+      return std::ranges::find(info.user_data_registers, reg) != info.user_data_registers.end();
+    };
+    const auto input = [&](IR::StageInputKind kind) {
+      return std::ranges::any_of(info.inputs, [&](const auto &in) { return in.kind == kind; });
+    };
+    Require(name, indirect ? "GPU-read records" : "CPU-patched user data",
+            reads(20) != indirect && reads(21) != indirect &&
+                input(IR::StageInputKind::BaseVertex) == indirect &&
+                input(IR::StageInputKind::BaseInstance) == indirect,
+            "the local shader did not take its patched bases from Vulkan only for GPU records");
+  }
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 #include "HardwareTableTests.inc"
 
 // A buffer atomic without a returned value (GLC=0), then a load of the same dword, in a single-wave
@@ -65860,6 +66701,7 @@ int main(int argc, char **argv) {
     if (name == "mad32x16") RunCase(&vulkan, Vop3Mad32x16());
     else if (name == "negative-offset") RunCase(&vulkan, BufferNegativeDynamicOffsetReadsZero());
     else if (name == "div-f32") RunCase(&vulkan, DivideF32Precise());
+    else if (name == "omod-negative-zero") RunCase(&vulkan, Vop3OutputModifierFlushesNegativeZero());
     else if (name == "ds-minmax") {
       RunCase(&vulkan, DsFloatMinMaxClasses(false));
       RunCase(&vulkan, DsFloatMinMaxClasses(true));
@@ -65963,6 +66805,21 @@ int main(int argc, char **argv) {
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--flat-page-once-only") == 0) {
+    // Multi-dword FLAT loads (KYTY_FLAT_PAGE_ONCE) and the other FLAT/GLOBAL load cases.
+    VulkanHarness vulkan;
+    for (const auto kind : AllFlatPages) RunCase(&vulkan, FlatLoadPages(kind));
+    RunCase(&vulkan, FlatLoadVariants());
+    RunCase(&vulkan, FlatSubdwordLoadsApplyByteOffset());
+    RunCase(&vulkan, FlatLoadDlcCaptured(32));
+    RunCase(&vulkan, FlatLoadDlcCaptured(64));
+    RunCase(&vulkan, FlatVirtualAddressRebasesGuestAllocation());
+    RunCase(&vulkan, GlobalSignedImmediateRebasesBeforeSaddr());
+    RunCase(&vulkan, GlobalLoadRecordsUnbackedPage());
+    RunCase(&vulkan, GlobalLoadFaultsKeepEveryPageOfAWord());
+    RunCase(&vulkan, FlatSegmentIgnoresSaddrAndMasksOffsetMsb());
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--atomic-barrier-only") == 0) {
     // Profile::single_wave_atomic_barrier: the fence after atomics follows the switch, and an atomic
     // then a read of the same dword gives the atomic's result either way.
@@ -66054,9 +66911,16 @@ int main(int argc, char **argv) {
     for (const auto &test : ExecBranchCases()) RunCase(&vulkan, test);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--lane-slots-only") == 0) {
+    VulkanHarness vulkan;
+    CheckAddtidLaneSlots();
+    RunGraphicsCase(&vulkan, GraphicsDsAddtidLaneSlots());
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--exec-select-forward-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, VectorExecRegionForwardsSelects());
+    RunCase(&vulkan, VectorNestedExecForwardsSelects());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--compare-select-fold-only") == 0) {
@@ -66343,6 +67207,7 @@ int main(int argc, char **argv) {
     CheckTessellationPrograms();
     CheckEmbeddedFetchVertexOffset();
     CheckTessellationWaveSizes(vulkan);
+    CheckTessellationIndirectBases();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--cmpx-eq-u16-only") == 0) {
@@ -66589,6 +67454,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageLoadSintUsesSignedSampledImage<true>());
     vulkan.CheckPackedTextureComponents();
     CheckSigned16ImageStore(vulkan);
+    CheckSigned16x2ImageStore(vulkan);
     vulkan.CheckBgra16Readback();
     RunCase(&vulkan, ImageLoadPackedUintUnpacksAndSwizzles());
     RunCase(&vulkan, ImageLoadPackedUnorm<false, false>());
@@ -67044,6 +67910,11 @@ int main(int argc, char **argv) {
     vulkan.CheckScalarLeafCall();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--multi-target-table-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckMultiTargetTableCall();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--wait-until-safe-for-rendering-only") == 0) {
     CheckWaitUntilSafeForRendering();
     return 0;
@@ -67064,6 +67935,11 @@ int main(int argc, char **argv) {
     CheckComputeDerivativesDevice();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--image-allocation-pressure-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckImageAllocationPressure();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--video-out-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckVideoOutHdr10ToSdr();
@@ -67073,6 +67949,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckGpuCommandLane();
     vulkan.CheckScalarLeafCall();
+    vulkan.CheckMultiTargetTableCall();
     CheckAgcSystemTable(vulkan.RuntimeRenderer());
     CheckPm4IndirectControlFlow(vulkan.RuntimeRenderer());
     CheckPm4WaitResume(vulkan.RuntimeRenderer());
@@ -67565,6 +68442,11 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageStoreBgraUsesInverseSwizzle());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--storage-10-11-11-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, ImageStore10_11_11FloatSwapsXz());
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--storage-mip-host-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
@@ -67686,6 +68568,7 @@ int main(int argc, char **argv) {
   CheckRectListShaders();
   CheckShaderStore();
   CheckSigned16ImageStore(vulkan);
+  CheckSigned16x2ImageStore(vulkan);
   CheckBoundedFormattedBufferCopy(vulkan);
   CheckIndirectBufferStore(vulkan);
   CheckBoundedRecordBufferAccess(vulkan);
@@ -67728,6 +68611,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
+  CheckTessellationIndirectBases();
   vulkan.CheckOrderedDispatch();
   vulkan.CheckZeroStrideBufferBinding();
   RunStorageBoundsTests(vulkan);
@@ -67783,6 +68667,7 @@ int main(int argc, char **argv) {
   vulkan.CheckGpuSuspendPoint();
   vulkan.CheckGpuCommandLane();
   vulkan.CheckScalarLeafCall();
+  vulkan.CheckMultiTargetTableCall();
   // Last: its window installs global GPU resources.
   CheckWaitUntilSafeForRendering();
   if (skipped_device_checks) {

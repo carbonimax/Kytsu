@@ -14,6 +14,7 @@
 #include "graphics/shader/recompiler/ir/passes/ExecBranches.h"
 #include "graphics/shader/recompiler/ir/passes/LaunchedLaneFolding.h"
 #include "graphics/shader/recompiler/ir/passes/MovRelPruning.h"
+#include "graphics/shader/recompiler/ir/passes/PrivateLaneSlots.h"
 #include "graphics/shader/recompiler/ir/passes/RayQueryTraversal.h"
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -659,7 +660,8 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	// With real vertex subgroups every invocation of a wave64 vertex shader is a launched lane.
 	if ((options.optimizations & IR::ShaderOptLaunchedLanes) != 0 &&
 	    options.host_features.vertex_subgroups) {
-		if (const auto folded = IR::FoldLaunchedLaneTests(ir); folded != 0) {
+		const bool from_64 = (options.optimizations & IR::ShaderOptLaunchedLanes64) != 0;
+		if (const auto folded = IR::FoldLaunchedLaneTests(ir, from_64); folded != 0) {
 			LOGF("%s launched-lane folding: tests=%" PRIu32 "\n", GetDumpLabel(options), folded);
 		}
 	}
@@ -695,6 +697,15 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 static bool ExecSelectForwarding() {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_EXEC_SELECT_FORWARD");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+// KYTY_EXEC_SELECT_DEMAND also runs ForwardDemandedSelects (default on, =0 turns it off). Read once.
+static bool DemandedSelectForwarding() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_EXEC_SELECT_DEMAND");
 		return value == nullptr || std::strcmp(value, "0") != 0;
 	}();
 	return enabled;
@@ -760,10 +771,24 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			LOGF("%s exec branches: regions=%" PRIu32 "\n", GetDumpLabel(options), converted);
 		}
 	}
+	if ((options.optimizations & IR::ShaderOptPrivateLaneSlots) != 0 &&
+	    (ir.stage == ShaderType::Pixel || ir.stage == ShaderType::Vertex)) {
+		const auto& input      = options.input_info;
+		const auto  lds_dwords = ir.stage == ShaderType::Pixel
+		                             ? (input.pixel != nullptr ? input.pixel->lds_size_dwords : 0u)
+		                             : (input.vertex != nullptr ? input.vertex->lds_size_dwords : 0u);
+		if (const auto folded = IR::FoldPrivateLaneSlots(ir, lds_dwords); folded != 0) {
+			IR::EliminateDeadCode(ir.blocks);
+			LOGF("%s private lane slots: accesses=%" PRIu32 "\n", GetDumpLabel(options), folded);
+		}
+	}
 	// After the ray query matcher, so that it sees the same IR with or without this pass.
 	if (ExecSelectForwarding()) {
 		IR::ForwardGuardedSelects(ir.blocks);
 		IR::EliminateDeadCode(ir.blocks);
+		if (DemandedSelectForwarding()) {
+			IR::ForwardDemandedSelects(ir.blocks);
+		}
 	}
 
 	IR::CollectShaderInfo(ir, options.input_info, options.host_features.buffer_int64_atomics);

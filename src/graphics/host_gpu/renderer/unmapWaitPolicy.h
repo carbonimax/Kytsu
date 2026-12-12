@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 
-// KYTY_UNMAP_RANGE_WAIT (default 0): a guest unmap of a range that a cached buffer covers waits only
+// KYTY_UNMAP_RANGE_WAIT (default 1, =0 waits for all GPU work as before): a guest unmap of a range that a cached buffer covers waits only
 // for the GPU work that used the range, instead of finishing the whole queue (RenderContext::UnmapMemory).
 // It falls back to the full finish whenever the range has state that work outside the use ticks could
 // still change: images or image-heap tables on it, imported buffers, GPU-written bytes (their readback
@@ -50,11 +50,11 @@ struct Decision {
 	return {Reason::Scoped, std::min(s.use_tick, s.current_tick)};
 }
 
-// 0, 1 or 2 (any other value: 0).
+// 0, 1 or 2 (unset: 1; any other value: 0).
 [[nodiscard]] inline int Mode() noexcept {
 	static const int mode = [] {
 		const char* value = std::getenv("KYTY_UNMAP_RANGE_WAIT");
-		const auto  v     = value != nullptr ? std::strtol(value, nullptr, 10) : 0;
+		const auto  v     = value != nullptr ? std::strtol(value, nullptr, 10) : 1;
 		return v == 1 || v == 2 ? static_cast<int>(v) : 0;
 	}();
 	return mode;

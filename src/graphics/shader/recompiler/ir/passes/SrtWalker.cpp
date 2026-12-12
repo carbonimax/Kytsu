@@ -182,6 +182,7 @@ const uint8_t* Scratch(const ResourcePlan& plan) {
 }
 
 thread_local const Xbyak::CodeGenerator* t_running_walker = nullptr;
+std::atomic<WalkHazardHook>               g_walk_hazard_hook {nullptr};
 
 std::atomic<bool>     g_walk_stats {false};
 std::atomic<uint64_t> g_walks {0};
@@ -1695,8 +1696,11 @@ void LogReuseMismatch(const ResourcePlan& plan, const char* what, size_t index, 
 
 } // namespace
 
-bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
-             std::vector<std::pair<uint64_t, uint64_t>>* reads) {
+namespace {
+
+// One walk; `redo` is set when the hazard hook asks for another (nothing of this one is kept).
+bool WalkSrtOnce(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
+                 std::vector<std::pair<uint64_t, uint64_t>>* reads, bool& redo) {
 	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 	const bool     timed  = g_walk_stats.load(std::memory_order_relaxed);
@@ -1719,6 +1723,12 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 				const auto* captures = plan.srt_scratch.data() + plan.srt_captures / 8u;
 				for (uint32_t load = 0; load < plan.srt_memo_loads; ++load)
 					reads->emplace_back(captures[load * 2u], sizeof(uint32_t));
+			}
+			if (const auto hazard = g_walk_hazard_hook.load(std::memory_order_relaxed);
+			    hazard != nullptr &&
+			    hazard(plan.srt_scratch.data() + plan.srt_captures / 8u, plan.srt_memo_loads, 2u)) {
+				redo = true;
+				return false;
 			}
 			return true;
 		}
@@ -1754,6 +1764,11 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 		for (size_t i = 0; i < count; ++i)
 			out[i] = {captures[i * stride], uint64_t {sizeof(uint32_t)}};
 	}
+	if (const auto hazard = g_walk_hazard_hook.load(std::memory_order_relaxed);
+	    hazard != nullptr && hazard(captures, static_cast<size_t>(end - captures) / stride, stride)) {
+		redo = true; // srt_memo_loads was reset above: no memo of this walk is kept
+		return false;
+	}
 	if (reuse != 0) {
 		const auto loads = static_cast<uint32_t>((end - captures) / 2);
 		if (verify) {
@@ -1787,6 +1802,23 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 		}
 	}
 	return true;
+}
+
+} // namespace
+
+bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
+             std::vector<std::pair<uint64_t, uint64_t>>* reads) {
+	const size_t first = reads != nullptr ? reads->size() : 0;
+	for (;;) {
+		bool       redo = false;
+		const bool ok   = WalkSrtOnce(plan, runtime, flat, reads, redo);
+		if (!redo) return ok;
+		if (reads != nullptr) reads->resize(first);
+	}
+}
+
+void SetWalkHazardHook(WalkHazardHook hook) noexcept {
+	g_walk_hazard_hook.store(hook, std::memory_order_relaxed);
 }
 
 bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result) {

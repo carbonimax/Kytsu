@@ -470,6 +470,7 @@ add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
 add_gpu_blit_shader(gpu_pssr_motion gpu_pssr_motion.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
 add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
+add_gpu_blit_shader(gpu_dispatch_threads gpu_dispatch_threads.comp)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
 add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
@@ -697,6 +698,11 @@ add_executable(image_heap_policy_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(image_heap_policy_tests common)
 target_include_directories(image_heap_policy_tests PRIVATE ${inc_headers})
+
+add_executable(cp_pending_writes_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/CpPendingWritesTests.cpp"
+)
+target_include_directories(cp_pending_writes_tests PRIVATE ${inc_headers})
 
 add_executable(async_pipeline_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/AsyncPipelinePolicyTests.cpp"
@@ -1156,6 +1162,7 @@ if(BUILD_TESTING)
 	add_test(NAME unmap_wait_policy COMMAND $<TARGET_FILE:unmap_wait_policy_tests>)
 	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
 	add_test(NAME async_pipeline_policy COMMAND $<TARGET_FILE:async_pipeline_policy_tests>)
+	add_test(NAME cp_pending_writes COMMAND $<TARGET_FILE:cp_pending_writes_tests>)
 	add_test(NAME tess_pretranslate_policy COMMAND $<TARGET_FILE:tess_pretranslate_policy_tests>)
 	add_test(NAME staging_memory_policy COMMAND $<TARGET_FILE:staging_memory_policy_tests>)
 	add_test(NAME recorder_host_copy COMMAND $<TARGET_FILE:recorder_host_copy_tests>)
@@ -1207,12 +1214,17 @@ if(BUILD_TESTING)
 	add_test(NAME shader_recompiler_dpp_quad_ops_off COMMAND ${CMAKE_COMMAND} -E env KYTY_DPP_QUAD_OPS=0 $<TARGET_FILE:shader_recompiler_compute_tests> --dpp-quad-only)
 	add_test(NAME shader_recompiler_nonwritable COMMAND ${CMAKE_COMMAND} -E env KYTY_SPV_NONWRITABLE=1 $<TARGET_FILE:shader_recompiler_compute_tests> --nonwritable-only)
 	add_test(NAME shader_recompiler_nonwritable_off COMMAND ${CMAKE_COMMAND} -E env KYTY_SPV_NONWRITABLE=0 $<TARGET_FILE:shader_recompiler_compute_tests> --nonwritable-only)
+	add_test(NAME shader_recompiler_flat_page_once COMMAND ${CMAKE_COMMAND} -E env KYTY_FLAT_PAGE_ONCE=1 $<TARGET_FILE:shader_recompiler_compute_tests> --flat-page-once-only)
+	add_test(NAME shader_recompiler_flat_page_once_off COMMAND ${CMAKE_COMMAND} -E env KYTY_FLAT_PAGE_ONCE=0 $<TARGET_FILE:shader_recompiler_compute_tests> --flat-page-once-only)
 	add_test(NAME shader_recompiler_atomic_barrier COMMAND ${CMAKE_COMMAND} -E env KYTY_PS_ATOMIC_BARRIER=1 $<TARGET_FILE:shader_recompiler_compute_tests> --atomic-barrier-only)
 	add_test(NAME shader_recompiler_atomic_barrier_off COMMAND ${CMAKE_COMMAND} -E env KYTY_PS_ATOMIC_BARRIER=0 $<TARGET_FILE:shader_recompiler_compute_tests> --atomic-barrier-only)
 	set_tests_properties(shader_recompiler_movrel_array PROPERTIES ENVIRONMENT KYTY_MOVREL_ARRAY=1)
-	add_test(NAME shader_recompiler_exec_select_forward COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --exec-select-forward-only)
+	add_test(NAME shader_recompiler_exec_select_forward COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_SELECT_DEMAND=0 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-select-forward-only)
 	add_test(NAME shader_recompiler_exec_branches COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_BRANCHES=1 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-branches-only)
 	add_test(NAME shader_recompiler_exec_branches_off COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_BRANCHES=0 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-branches-only)
+	add_test(NAME shader_recompiler_exec_select_demand COMMAND ${CMAKE_COMMAND} -E env KYTY_EXEC_SELECT_DEMAND=1 $<TARGET_FILE:shader_recompiler_compute_tests> --exec-select-forward-only)
+	add_test(NAME shader_recompiler_lane_slots COMMAND ${CMAKE_COMMAND} -E env KYTY_SHADER_OPT_LANE_SLOTS=0 $<TARGET_FILE:shader_recompiler_compute_tests> --lane-slots-only)
+	add_test(NAME shader_recompiler_lane_slots_on COMMAND ${CMAKE_COMMAND} -E env KYTY_SHADER_OPT_LANE_SLOTS=1 $<TARGET_FILE:shader_recompiler_compute_tests> --lane-slots-only)
 	add_test(NAME shader_recompiler_const_read_alias COMMAND ${CMAKE_COMMAND} -E env KYTY_CONST_READ_ALIAS=1 $<TARGET_FILE:shader_recompiler_compute_tests> --const-read-alias-only)
 	add_test(NAME shader_recompiler_const_read_alias_off COMMAND ${CMAKE_COMMAND} -E env KYTY_CONST_READ_ALIAS=0 $<TARGET_FILE:shader_recompiler_compute_tests> --const-read-alias-only)
 	add_test(NAME shader_recompiler_compare_select_fold COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compare-select-fold-only)
@@ -1227,6 +1239,7 @@ if(BUILD_TESTING)
 	add_test(NAME shader_recompiler_f16_store_rtz COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-float16-store-only)
 	set_tests_properties(shader_recompiler_f16_store_rtz PROPERTIES ENVIRONMENT KYTY_F16_STORE_RTZ=1)
 	add_test(NAME shader_recompiler_hw_sincos COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --hw-table-only sincos)
+	add_test(NAME shader_recompiler_omod_negative_zero COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --fork-correctness-only omod-negative-zero)
 	add_test(NAME shader_recompiler_helper_quad
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --ds-append-helper-quad-only)
 	add_test(NAME shader_recompiler_tessellation
@@ -1303,6 +1316,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-rate-only)
 	add_test(NAME pm4_reset_queue
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --reset-queue-only)
+	add_test(NAME image_allocation_pressure
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-allocation-pressure-only)
 	add_test(NAME video_out_hdr10_to_sdr
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --video-out-only)
 	add_test(NAME depth_bits
@@ -1348,7 +1363,7 @@ if(BUILD_TESTING)
 	# whole 256 KiB windows by design (BufferCache::ReadFaultMemory).
 	# Its residency checks set the memory thresholds themselves, so idle collection stays off.
 	set_tests_properties(buffer_cache_dirty_gc PROPERTIES ENVIRONMENT
-		"KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0")
+		"KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0;KYTY_UNMAP_RANGE_WAIT=0")
 	# KYTY_UNMAP_RANGE_WAIT: the same case with scoped unmap waits, and with their verification.
 	add_test(NAME buffer_cache_unmap_range_wait
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
@@ -1365,7 +1380,7 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
 	add_test(NAME texture_cache_htile_clear
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
-	# Raw/BC alias write order, opt-in (read once): also runs the cache flow with the switch on.
+	# Raw/BC alias write order (default on, read once): runs the cache flow with the switch set explicitly.
 	add_test(NAME texture_cache_bc_alias_order
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --bc-alias-order-only)
 	set_tests_properties(texture_cache_bc_alias_order PROPERTIES
@@ -1418,6 +1433,7 @@ if(BUILD_TESTING)
 		unmap_wait_policy_tests
 		image_heap_policy_tests
 		async_pipeline_policy_tests
+		cp_pending_writes_tests
 		tess_pretranslate_policy_tests
 		staging_memory_policy_tests
 		recorder_host_copy_tests

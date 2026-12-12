@@ -78,7 +78,7 @@ struct Profile {
 	// invalidations; RDNA atomics carry no fence of their own. The emulator leaves it out unless
 	// KYTY_PS_ATOMIC_BARRIER=1.
 	bool single_wave_atomic_barrier = true;
-	// KYTY_CONST_READ_ALIAS=1: a program that writes guest buffers reads its guest scalar loads through
+	// KYTY_CONST_READ_ALIAS (default on, =0 turns it off): a program that writes guest buffers reads its guest scalar loads through
 	// a NonWritable view of the same binding, so the AMD driver loads them through the scalar cache
 	// instead of vector registers. The guest's scalar loads do not see the program's own writes either
 	// (scalar data cache) unless it runs S_DCACHE_INV, which keeps the plain path, as do coherent

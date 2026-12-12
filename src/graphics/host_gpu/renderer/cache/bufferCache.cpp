@@ -1100,8 +1100,20 @@ void BufferCache::NoteUse(uint64_t vaddr, uint64_t size) {
 	// the command that uses it (a stream-ring wrap) moves the command one tick later. Reads of a cached
 	// buffer cannot see an unmap (the buffer outlives it, later uploads are queued behind), writes make
 	// the range GPU-modified, which keeps the full finish; exact ticks would need a note per recorded command.
-	const auto tick = m_scheduler.CurrentTick();
-	for (auto chunk = vaddr >> 16; chunk <= (vaddr + size - 1) >> 16; chunk++) {
+	// Memoised binds (descriptors.cpp, kept binding) and stream-ring reads skip this note: they keep an
+	// older tick, which is safe for the same reason (reads of a buffer copy or of the ring).
+	// Rule for new code: any deferred guest write at command retirement must mark GpuModified or post a
+	// ranged priority operation, else the scoped unmap wait does not see it.
+	const auto tick  = m_scheduler.CurrentTick();
+	const auto first = vaddr >> 16;
+	const auto last  = (vaddr + size - 1) >> 16;
+	if (tick == m_use_tick && first >= m_use_first && last <= m_use_last) {
+		return;
+	}
+	m_use_first = first;
+	m_use_last  = last;
+	m_use_tick  = tick;
+	for (auto chunk = first; chunk <= last; chunk++) {
 		if (decltype(m_use_ticks)::IsValidPage(chunk)) {
 			m_use_ticks[chunk] = tick;
 		}
@@ -3640,13 +3652,15 @@ void NoteCpWrite(uint64_t address, uint64_t size) {
 }
 
 void DrainPending() {
+	// g_issued and g_pending belong to the GPU thread (an unmap during shutdown runs on the caller's thread).
+	if (!PerfStats::IsGpuThread()) {
+		return;
+	}
 	if (g_issued == g_done.load(std::memory_order_acquire)) {
 		g_pending.Clear();
 		return;
 	}
-	if (PerfStats::IsGpuThread()) {
-		Drain(g_signal_drains);
-	}
+	Drain(g_signal_drains);
 }
 
 void Report(double seconds, uint64_t frames) {
@@ -3820,6 +3834,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			std::lock_guard ranges_lock(m_gpu_ranges_mutex);
 			m_gpu_modified_ranges.Add(vaddr, size);
 		}
+		CpPipeline::NoteBoundWrite(vaddr, size);
 		ForgetColorMetadataChecks(vaddr, size);
 		NoteBufferWrite(vaddr, size);
 	}
@@ -3910,6 +3925,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
 		LateRead::NoteBackingWrite(dst_vaddr, size, true);
+		m_memory_tracker.MarkRegionAsCpuModified(dst_vaddr, size);
 		return;
 	}
 
@@ -3987,6 +4003,8 @@ bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 }
 
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size, bool wait_eager) {
+	// KYTY_QUEUE_WRITER_DRAWS: a queued writer draw covering the range binds (marks) it first.
+	(void)CpPipeline::ReadHazard(vaddr, size);
 	// Dirty bytes only exist on GPU-dirty tracker pages; the page bits are cheaper to test.
 	if (GuestGpu::IsGpuThread() && !m_memory_tracker.MaybeGpuModifiedOnGpuThread(vaddr, size)) {
 		return false;

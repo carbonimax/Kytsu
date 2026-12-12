@@ -1210,7 +1210,8 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		}
 		const auto raw_sint_format = RawSignedStorageFormat(base, format);
 		const bool raw_sint_storage = raw_sint_format != Prospero::BufferFormat::kInvalid;
-		if (raw_sint_format == Prospero::BufferFormat::k16UInt) image.conversion_format = format;
+		if (raw_sint_storage && raw_sint_format != Prospero::BufferFormat::k32UInt)
+			image.conversion_format = format;
 		// An unconverted storage view applies its swizzle only to stores, which drop the channels
 		// its format lacks, so a swizzle that only fills those is the identity. Indirect table
 		// candidates keep theirs: a table with filtered accesses requires equal swizzles.
@@ -1220,6 +1221,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		                 swizzle != FormatFillSwizzle(format)))) {
 			image.shader_swizzle = swizzle;
 		}
+		// shortcut: 10_11_11 only; the other formats the host keeps swapped (5_6_5, 5_5_5_1,
+		// 1_5_5_5, 4_4_4_4, 2_10_10_10) need the same once a title writes them through storage.
+		image.storage_swaps_xz = storage && format == Prospero::BufferFormat::k10_11_11Float;
 		image.numeric_class = Prospero::SampledTextureNumericClass(
 		    depth_bits ? Prospero::BufferFormat::k16UNorm
 		               : Prospero::RemapTextureFormat(CompareFormat(base, format)));
@@ -1352,6 +1356,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 				image.mip_count         = image_class.mip_count;
 				image.conversion_format = image_class.conversion_format;
 				image.shader_swizzle    = image_class.shader_swizzle;
+				image.storage_swaps_xz  = image_class.storage_swaps_xz;
 				image.cube              = image_class.cube;
 			}
 			const bool same_coordinates = image.dimension == image_class.dimension &&
@@ -1365,6 +1370,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			if ((!same_coordinates && !(is_2d(image.dimension) && is_2d(image_class.dimension)) &&
 			     !unfiltered_coordinates && !prefix_coordinates) ||
 			    image.conversion_format != image_class.conversion_format ||
+			    image.storage_swaps_xz != image_class.storage_swaps_xz ||
 			    (!storage_swizzle && image.shader_swizzle != image_class.shader_swizzle)) {
 				return SpecializationFail(
 				    fmt::format("indirect image table at pc 0x{:08x} has incompatible candidates",
@@ -2132,9 +2138,14 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	return plan;
 }
 
-bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot, ResourceSpecialization& specialization, bool emulate_image_min_lod) {
+bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot, ResourceSpecialization& specialization, bool emulate_image_min_lod, bool* retry) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
-	if (!program.resource_tracking_complete) return false;
+	if (!program.resource_tracking_complete) {
+		// A table-linked call adds captured reads, so an incomplete plan can come from a global
+		// store into the table. Skip this dispatch; the next refresh re-reads it and re-links.
+		if (retry != nullptr && !program.call_table_reads.empty()) *retry = true;
+		return false;
+	}
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
@@ -2161,17 +2172,18 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	}
 	SrtReadCapture capture {runtime, reads};
 	auto observed = capture_reads ? capture.ObservedRuntime() : runtime;
+	snapshot.workgroup_counts = false;
+	for (uint32_t source = 0; source < program.descriptor_sources.size() && !snapshot.workgroup_counts;
+	     ++source) {
+		snapshot.workgroup_counts = WalkedActive(program, source) &&
+		                            uses_workgroup_count(program.descriptor_sources[source]);
+	}
 	std::array<uint32_t, 3> workgroup_counts {};
-	if (runtime.indirect_args_address != 0u) {
-		for (uint32_t source = 0; source < program.descriptor_sources.size(); ++source) {
-			if (!WalkedActive(program, source) ||
-			    !uses_workgroup_count(program.descriptor_sources[source])) continue;
-			if ((runtime.indirect_args_address & 3u) != 0u ||
-			    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
-			               observed, workgroup_counts)) return false;
-			observed.workgroup_counts = workgroup_counts;
-			break;
-		}
+	if (runtime.indirect_args_address != 0u && snapshot.workgroup_counts) {
+		if ((runtime.indirect_args_address & 3u) != 0u ||
+		    !ReadTable(runtime.indirect_args_address, sizeof(workgroup_counts), 0u,
+		               observed, workgroup_counts)) return false;
+		observed.workgroup_counts = workgroup_counts;
 	}
 	snapshot.uniform_fill = {};
 	const auto& fill = program.uniform_fill;
@@ -2265,12 +2277,22 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		buffer.null_fallback      = !runtime.null_descriptor_supported && (descriptor.Base48() == 0u || descriptor.GetSize() == 0u);
 	}
 	MaterialChains chains;
-	if (validate_buffer_keys) {
+	if (validate_buffer_keys || !program.call_table_reads.empty()) {
 		// Only the resolved destinations can write. Check after all indirect children exist.
 		for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 			const auto root = i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
 			const auto& resource = program.info.buffers[root];
-			if (resource.written && BufferWriteOverlaps(resource, snapshot.buffers[i], reads))
+			if (!resource.written) continue;
+			// A linked call resolves its target from the function table. A store into that range
+			// would make the shader run the refresh-time link instead of the target it loaded, so
+			// reject the dispatch; the next dispatch refreshes the table and re-links. The table is
+			// also part of "reads", so classify it before the non-retryable selection overlap.
+			if (!program.call_table_reads.empty() &&
+			    BufferWriteOverlaps(resource, snapshot.buffers[i], program.call_table_reads)) {
+				if (retry != nullptr) *retry = true;
+				return SpecializationFail("buffer write overlaps a captured call table");
+			}
+			if (validate_buffer_keys && BufferWriteOverlaps(resource, snapshot.buffers[i], reads))
 				return SpecializationFail("buffer write overlaps its descriptor selection");
 		}
 	}
@@ -2478,6 +2500,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		image.cube                       = source.cube;
 		image.sample_min_lod             = source.sample_min_lod;
 		image.view_min_level             = source.view_min_level;
+		image.storage_swaps_xz           = source.storage_swaps_xz;
 		image.null_fallback              = source.null_fallback;
 		image.skip_degamma               = source.skip_degamma;
 		image.manual_compare             = source.manual_compare;
@@ -2736,7 +2759,9 @@ void IoValues(Reader& reader, std::list<Inst>& values, ControlPhis& phis) {
 // Binds every plan field: one added later fails to compile here until it is stored or derived.
 template <class S, class P> void IoPlan(S& io, P& plan) {
 	auto& [stage, shader_hash, user_data_base, user_data_count, values, memory_info, descriptor_sources,
-	       selector_groups, control_flow, control_phis, srt_reads, source_reads, capture_specialization_reads,
+	       selector_groups, control_flow, control_phis, srt_reads, source_reads,
+	       // Not stored: programs with linked calls are never written to the shader store.
+	       call_table_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
 	       // Derived on load (the walker and its scratch), or GPU-thread walk state (KYTY_SRT_WALK_REUSE).
 	       srt_code, srt_user_data, srt_captures, srt_restart, srt_scratch, srt_memo_user_data,
