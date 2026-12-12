@@ -978,6 +978,43 @@ struct RenderRack {
 	}
 };
 
+void TestCustomModuleBufferRouting() {
+	constexpr uint32_t grain = 4;
+	RenderSystem       render(grain);
+	Ngs2CustomSubmixerRackOption option {};
+	auto&                      custom = option.custom_rack_option;
+	custom.rack_option.size            = sizeof(option);
+	custom.rack_option.max_voices      = 1;
+	custom.num_buffers                 = 4;
+	custom.num_modules                 = 3;
+	custom.module[0]                   = {nullptr, 0x15, 0, 0, 2}; // Bypassed gain.
+	custom.module[1]                   = {nullptr, 0x17, 2, 0, 3}; // Channel mixer.
+	custom.module[2]                   = {nullptr, 0x19, 3, 1, 1}; // FX replaces its side chain.
+	RenderRack rack(render.Internal(), 0x4002, custom.rack_option);
+	auto&      voice = rack.Voice();
+	voice.channels   = 1;
+	voice.state      = Ngs2VoicePlayState::Playing;
+	voice.modules[1].channel_matrix.resize(37 * 37);
+	voice.modules[1].channel_matrix[0] = 2.0f;
+	voice.modules[2].handler           = MultiplyBySideChain;
+	voice.modules[2].user_data[0]      = 7;
+	voice.modules[2].flags             = 1;
+
+	Fixture main(48000), side(48000);
+	main.voice.ports.push_back({&voice, 0, 1.0f, -1});
+	side.voice.ports.push_back({&voice, 1, 1.0f, -1});
+	const int16_t main_pcm = 8192, side_pcm = 24576;
+	main.Queue(&main_pcm, 1, 0);
+	side.Queue(&side_pcm, 1, 0);
+	Ngs2RenderVoice(voice, {&main.voice, &side.voice, &voice}, grain);
+	Check(voice.has_samples && voice.Buffer(0, grain)[3] == 0.25f &&
+	          voice.Buffer(2, grain)[3] == 0.25f && voice.Buffer(3, grain)[3] == 0.5f,
+	      "out-of-place modules did not route their results or overwrote a source buffer");
+	Check(voice.Buffer(1, grain)[3] == 0.375f && g_side_chain_flags == 1 &&
+	          voice.modules[2].flags == 0,
+	      "out-of-place user FX overwrote the side-chain input before processing");
+}
+
 void TestPcm16RenderOutput() {
 	RenderSystem render(4);
 	auto&        system = render.Internal();
@@ -3210,6 +3247,74 @@ void TestDeferredSamplerSetup() {
 	      "sampler did not play after deferred stream setup");
 }
 
+// A title clears a sampler with a zero waveform type and leaves the rest of the format
+// uninitialized; those bytes must not reject the setup or leak into the voice.
+void TestDeferredSamplerSetupIgnoresUninitializedFormat() {
+	Fixture f(48000);
+	struct Setup {
+		Ngs2VoiceParamHeader header {40, 0, 0x10000000};
+		Ngs2WaveformFormat   format;
+		uint32_t             flags = 0, reserved = 0;
+	} setup;
+	setup.format = {0, 0, 203026416, 0xbc653adf, 217248423, 3169728434};
+	Check(Ngs2VoiceControl(reinterpret_cast<uintptr_t>(&f.voice), &setup.header) == OK,
+	      "a deferred setup with uninitialized fields was rejected");
+	Check(f.voice.state == Ngs2VoicePlayState::Empty && f.voice.channels == 0 &&
+	          f.voice.sample_rate == 0 && f.voice.waveform_type == 0 &&
+	          f.voice.decoder == nullptr,
+	      "a deferred setup leaked uninitialized format fields");
+	setup.format = {0x12, 1, 48000};
+	Check(Ngs2VoiceControl(reinterpret_cast<uintptr_t>(&f.voice), &setup.header) == OK,
+	      "sampler setup after a deferred uninitialized format failed");
+	const int16_t pcm = 8192;
+	f.Queue(&pcm, 1, 0);
+	f.voice.SetEvent(1);
+	f.Render(4);
+	Check(f.voice.samples[3] == 0.25f,
+	      "sampler did not play after a deferred uninitialized format");
+}
+
+// A zero waveform type defers the setup; any other format must name a rate and channel count and
+// cannot ask for gapless frame trimming yet.
+void TestSamplerSetupGuard() {
+	const Ngs2WaveformFormat deferred {};
+	Check(Ngs2SamplerSetupIsDeferred(deferred) && !Ngs2SamplerSetupIsRejected(deferred),
+	      "an all-zero format was not deferred");
+
+	const Ngs2WaveformFormat pcm {0x12, 2, 48000};
+	Check(!Ngs2SamplerSetupIsDeferred(pcm) && !Ngs2SamplerSetupIsRejected(pcm),
+	      "a complete PCM format was rejected");
+
+	const Ngs2WaveformFormat configured {0x12, 2, 48000, 0x1234};
+	Check(!Ngs2SamplerSetupIsDeferred(configured) && !Ngs2SamplerSetupIsRejected(configured),
+	      "a configured format was treated as deferred");
+
+	const Ngs2WaveformFormat uninitialized {0, 0, 203026416, 0xbc653adf, 217248423,
+	                                        3169728434};
+	Check(Ngs2SamplerSetupIsDeferred(uninitialized) && !Ngs2SamplerSetupIsRejected(uninitialized),
+	      "a zero waveform type with uninitialized fields was not deferred");
+
+	const Ngs2WaveformFormat type_zero {0, 2, 48000};
+	Check(Ngs2SamplerSetupIsDeferred(type_zero) && !Ngs2SamplerSetupIsRejected(type_zero),
+	      "a zero waveform type with a channel count was not deferred");
+
+	struct Rejected {
+		Ngs2WaveformFormat format;
+		const char*        message;
+	};
+	const Rejected rejected[] = {
+	    {{0x12, 2, 48000, 0, 1, 0}, "a non-zero frame offset did not hit the guard"},
+	    {{0x12, 2, 48000, 0, 0, 1}, "a non-zero frame margin did not hit the guard"},
+	    {{0x12, 2, 0, 0}, "a zero sample rate did not hit the guard"},
+	    {{0x12, 0, 48000, 0}, "a zero channel count did not hit the guard"},
+	    {{0x40, 1, 24000, 0xfe4005f0, 0, 1}, "an ATRAC9 frame margin did not hit the guard"},
+	};
+	for (const auto& c: rejected) {
+		Check(!Ngs2SamplerSetupIsDeferred(c.format) && Ngs2SamplerSetupIsRejected(c.format),
+		      c.message);
+	}
+}
+
 void TestClearReopensClosedList() {
 	Fixture       f(48000);
 	const int16_t first = 8192, second = -16384;
@@ -3349,6 +3454,61 @@ void TestPortInfo() {
 	Check(info.matrix == 0 && info.volume == 0.5f && info.delay_samples == 0 && info.input == 1 &&
 	          info.dest == reinterpret_cast<uintptr_t>(&dest),
 	      "port info did not report the port routing and volume");
+}
+
+// The rack info reports the rack option and its live voices; a short buffer and a null address are
+// rejected, and the larger layout is zeroed past the current one.
+void TestRackInfo() {
+	RenderSystem render(4);
+	auto&        system = render.Internal();
+	Ngs2RackOptionUnion option {};
+	Ngs2FillDefaultRackOption(0x1000, &option);
+	option.common.max_voices         = 2;
+	option.sampler.max_channel_works = 3;
+	std::memcpy(option.common.name, "rack", 5);
+	RenderRack rack(system, 0x1000, option.common);
+	rack.Voice().state    = Ngs2VoicePlayState::Playing;
+	rack.Voice().channels = 2;
+
+	Ngs2RackInfo info {};
+	Check(Ngs2RackGetInfo(rack.handle, &info, sizeof(info)) == OK, "rack info failed");
+	Check(info.rack_handle == rack.handle &&
+	          info.system_handle == reinterpret_cast<uintptr_t>(&system) && info.rack_id == 0x1000 &&
+	          info.type == 1 && info.min_grain == 64 &&
+	          info.max_grain == option.common.max_grain_samples && info.max_voices == 2 &&
+	          info.max_channel_works == 3 && info.max_matrices == option.common.max_matrices &&
+	          info.max_ports == option.common.max_ports && info.state_flags == 1 &&
+	          info.active_voices == 1 && info.active_channel_works == 2,
+	      "rack info did not report the rack option and its live voices");
+	Check(std::strcmp(info.name, "rack") == 0, "rack info did not report the name");
+
+	alignas(Ngs2RackInfo) std::array<uint8_t, 232> extended;
+	extended.fill(0xa5);
+	Check(Ngs2RackGetInfo(rack.handle, reinterpret_cast<Ngs2RackInfo*>(extended.data()),
+	                      extended.size()) == OK,
+	      "rack info rejected the larger layout");
+	Check(AllBytes(extended.begin() + sizeof(Ngs2RackInfo), extended.end(), 0),
+	      "the larger layout was not zeroed");
+
+	// A custom-mastering rack reports the input limit it was created with.
+	Ngs2CustomMasteringRackOption mastering_option {};
+	auto&                         mastering = mastering_option.custom_rack_option;
+	mastering.rack_option.size       = sizeof(mastering_option);
+	mastering.rack_option.max_voices = 1;
+	mastering.num_buffers            = 1;
+	mastering_option.max_inputs      = 2;
+	RenderRack   mastering_rack(system, 0x4003, mastering.rack_option);
+	Ngs2RackInfo mastering_info {};
+	Check(Ngs2RackGetInfo(mastering_rack.handle, &mastering_info, sizeof(mastering_info)) == OK &&
+	          mastering_info.type == 4 && mastering_info.max_inputs == 2,
+	      "rack info did not report the custom mastering input limit");
+
+	Check(Ngs2RackGetInfo(rack.handle, &info, sizeof(info) - 1) == NGS2_ERROR_INVALID_OUT_SIZE,
+	      "a short rack info buffer was accepted");
+	Check(Ngs2RackGetInfo(0, &info, sizeof(info)) == NGS2_ERROR_INVALID_RACK_HANDLE,
+	      "an invalid rack handle was accepted");
+	Check(Ngs2RackGetInfo(rack.handle, nullptr, sizeof(info)) == NGS2_ERROR_INVALID_OUT_ADDRESS,
+	      "a null rack info address was accepted");
 }
 
 // Until the next render a played voice reads as in use with nothing played, also when it was
@@ -4446,10 +4606,13 @@ int main() {
 	TestCustomVoiceStateCapacity();
 	TestSubmixerSetupAndRouting();
 	TestCustomSideChainUserFx();
+	TestCustomModuleBufferRouting();
 	TestWaveformBlockGeometry();
 	TestResamplerStarvation();
 	TestSamplerReuseResetsRouting();
 	TestDeferredSamplerSetup();
+	TestDeferredSamplerSetupIgnoresUninitializedFormat();
+	TestSamplerSetupGuard();
 	TestLoopCallbacksAndExit(Ngs2RackType::Sampler);
 	TestLoopCallbacksAndExit(Ngs2RackType::CustomSampler);
 	TestAtrac9Looping();
@@ -4493,6 +4656,7 @@ int main() {
 	TestWaveformBlockAdditionErrors();
 	TestSetupQuery();
 	TestPortInfo();
+	TestRackInfo();
 	TestPlayStateBeforeRender();
 	TestIdleVoiceStateReadsZero();
 	TestSamplerVoiceStateSizes();

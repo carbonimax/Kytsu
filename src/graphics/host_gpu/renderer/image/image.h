@@ -58,6 +58,9 @@ public:
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 
+	// Destroys the views and the host image; safe to call again (the destructor does).
+	void ReleaseBacking();
+
 	[[nodiscard]] vk::ImageView FindView(const ImageViewInfo& view_info);
 	using Barriers = std::vector<vk::ImageMemoryBarrier2>;
 	[[nodiscard]] Barriers GetBarriers(vk::ImageLayout                      destination_layout,

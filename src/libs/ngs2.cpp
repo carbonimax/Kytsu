@@ -237,6 +237,33 @@ struct Ngs2SystemInfo {
 	uint32_t              num_grain_samples = 0;
 };
 
+struct Ngs2RackInfo {
+	char                  name[64]             = {};
+	uintptr_t             rack_handle          = 0;
+	Ngs2ContextBufferInfo buffer_info;
+	uintptr_t             system_handle        = 0;
+	uint32_t              type                 = 0;
+	uint32_t              rack_id              = 0;
+	uint32_t              uid                  = 0;
+	uint32_t              min_grain            = 0;
+	uint32_t              max_grain            = 0;
+	uint32_t              max_voices           = 0;
+	uint32_t              max_channel_works    = 0;
+	uint32_t              max_inputs           = 0;
+	uint32_t              max_matrices         = 0;
+	uint32_t              max_ports            = 0;
+	uint32_t              state_flags          = 0;
+	float                 last_process_ratio   = 0.0f;
+	uint64_t              last_process_tick    = 0;
+	uint64_t              render_count         = 0;
+	uint32_t              active_voices        = 0;
+	uint32_t              active_channel_works = 0;
+};
+static_assert(sizeof(Ngs2RackInfo) == 216);
+static_assert(offsetof(Ngs2RackInfo, max_voices) == 164);
+static_assert(offsetof(Ngs2RackInfo, render_count) == 200);
+static_assert(offsetof(Ngs2RackInfo, active_channel_works) == 212);
+
 struct Ngs2RenderBufferInfo {
 	void*    buffer        = nullptr;
 	size_t   buffer_size   = 0;
@@ -249,9 +276,22 @@ struct Ngs2WaveformFormat {
 	uint32_t num_channels  = 0;
 	uint32_t sample_rate   = 0;
 	uint32_t config_data   = 0;
-	uint32_t frame_margin  = 0;
 	uint32_t frame_offset  = 0;
+	uint32_t frame_margin  = 0;
 };
+
+// A zero waveform type means the game has not selected a format yet: clear the sampler and wait
+// for a later setup. The remaining fields are not part of that decision and may be uninitialized
+// in guest memory, so they must not be read here.
+[[nodiscard]] static bool Ngs2SamplerSetupIsDeferred(const Ngs2WaveformFormat& format) {
+	return format.waveform_type == 0;
+}
+
+[[nodiscard]] static bool Ngs2SamplerSetupIsRejected(const Ngs2WaveformFormat& format) {
+	return !Ngs2SamplerSetupIsDeferred(format) &&
+	       (format.frame_offset != 0 || format.frame_margin != 0 || format.sample_rate == 0 ||
+	        format.num_channels == 0);
+}
 
 struct Ngs2WaveformBlock {
 	uintptr_t data_offset      = 0;
@@ -488,9 +528,10 @@ static bool Ngs2RackIsCustom(Ngs2RackType type) {
 }
 
 struct Ngs2RackInternal {
-	Ngs2Internal*                        ngs  = nullptr;
-	Ngs2RackInternal*                    next = nullptr;
-	Ngs2RackType                         type = Ngs2RackType::Sampler;
+	Ngs2Internal*                        ngs     = nullptr;
+	Ngs2RackInternal*                    next    = nullptr;
+	Ngs2RackType                         type    = Ngs2RackType::Sampler;
+	uint32_t                             rack_id = 0;
 	Ngs2RackOptionUnion                  option;
 	Ngs2ContextBufferInfo                buffer_info;
 	Ngs2BufferAllocator                  allocator;
@@ -1163,17 +1204,21 @@ struct Ngs2VoiceInternal {
 	}
 
 	void SetupSampler(const Ngs2WaveformFormat& format) {
-		const bool deferred = format.waveform_type == 0 && format.num_channels == 0 &&
-		                      format.sample_rate == 0 && format.config_data == 0 &&
-		                      format.frame_margin == 0 && format.frame_offset == 0;
-		EXIT_NOT_IMPLEMENTED(!deferred &&
-		                     (format.frame_margin != 0 || format.frame_offset != 0 ||
-		                      format.sample_rate == 0 || format.num_channels == 0));
+		const bool deferred = Ngs2SamplerSetupIsDeferred(format);
+		const bool rejected = Ngs2SamplerSetupIsRejected(format);
+		if (rejected) {
+			Log::WriteToConsoleAndLog(fmt::sprintf(
+			    "error: NGS2 sampler setup rejected: waveform_type=0x%08x num_channels=%u "
+			    "sample_rate=%u config_data=0x%08x frame_offset=%u frame_margin=%u\n",
+			    format.waveform_type, format.num_channels, format.sample_rate,
+			    format.config_data, format.frame_offset, format.frame_margin));
+		}
+		EXIT_NOT_IMPLEMENTED(rejected);
 		ResetSetupState();
 		ClearWaveformBlocks();
-		channels        = format.num_channels;
-		waveform_type   = format.waveform_type;
-		sample_rate     = format.sample_rate;
+		channels        = deferred ? 0 : format.num_channels;
+		waveform_type   = deferred ? 0 : format.waveform_type;
+		sample_rate     = deferred ? 0 : format.sample_rate;
 		pitch_ratio     = 1.0f;
 		ResetResampler();
 		decoded_samples = 0;
@@ -1444,8 +1489,8 @@ static_assert(sizeof(Ngs2CustomMasteringVoiceState) == 16);
 static_assert(sizeof(Ngs2SamplerVoiceState) == 56);
 static_assert(sizeof(Ngs2CustomSamplerVoiceState) == 48);
 static_assert(sizeof(Ngs2WaveformFormat) == 24);
-static_assert(offsetof(Ngs2WaveformFormat, frame_margin) == 16 &&
-              offsetof(Ngs2WaveformFormat, frame_offset) == 20);
+static_assert(offsetof(Ngs2WaveformFormat, frame_offset) == 16 &&
+              offsetof(Ngs2WaveformFormat, frame_margin) == 20);
 static_assert(sizeof(Ngs2WaveformBlock) == 40);
 static_assert(sizeof(Ngs2WaveformInfo) == 232);
 
@@ -1854,17 +1899,19 @@ static void Ngs2InitModules(Ngs2RackInternal& rack) {
 	}
 	const auto& custom = rack.option.custom_sampler.custom_rack_option;
 	EXIT_NOT_IMPLEMENTED(custom.num_buffers == 0 || custom.num_buffers > 4 ||
-	                     rack.option.common.max_ports > 16);
+	                     custom.num_modules > std::size(custom.module) ||
+	                     rack.option.common.max_ports > std::size(custom.port));
 	for (uint32_t p = 0; p < rack.option.common.max_ports; ++p) {
 		EXIT_NOT_IMPLEMENTED(custom.port[p].source_buffer_id >= custom.num_buffers);
 	}
 	auto* voices = reinterpret_cast<Ngs2VoiceInternal*>(&rack + 1);
 	for (uint32_t m = 0; m < custom.num_modules; ++m) {
-		const auto& info = custom.module[m];
-		// Modules process their source buffer in place, so skipped modules pass audio through.
-		EXIT_NOT_IMPLEMENTED(info.source_buffer_id != info.dest_buffer_id ||
-		                     std::max(info.source_buffer_id, info.extra_buffer_id) >=
-		                         custom.num_buffers);
+		const auto& info    = custom.module[m];
+		const bool  output  = info.module_id == 0x1a && rack.type == Ngs2RackType::CustomMastering;
+		const bool  user_fx = info.module_id == 0x19 || info.module_id == 0x1f;
+		EXIT_NOT_IMPLEMENTED(info.source_buffer_id >= custom.num_buffers ||
+		                     (!output && info.dest_buffer_id >= custom.num_buffers) ||
+		                     (user_fx && info.extra_buffer_id >= custom.num_buffers));
 		if (info.module_id != 0x1f) {
 			continue;
 		}
@@ -1984,6 +2031,7 @@ int KYTY_SYSV_ABI Ngs2RackCreate(uintptr_t system_handle, uint32_t rack_id,
 	rack->allocator   = Ngs2BufferAllocator();
 	rack->buffer_info = *buffer_info;
 	rack->ngs         = ngs;
+	rack->rack_id     = rack_id;
 
 	{
 		Common::LockGuard racks_lock(g_racks_mutex);
@@ -2912,36 +2960,54 @@ static void Ngs2RenderVoice(Ngs2VoiceInternal& voice, const std::vector<Ngs2Voic
 			voice.has_samples = voice.reverb.Process(voice.samples, grain, voice.has_samples);
 		}
 		if (voice.has_samples) {
-			const auto& custom = voice.rack->option.custom_sampler.custom_rack_option;
-			const auto  rate   = voice.rack->ngs->option.sample_rate;
+			const auto& custom         = voice.rack->option.custom_sampler.custom_rack_option;
+			const auto  rate           = voice.rack->ngs->option.sample_rate;
+			const auto  buffer_samples = size_t(voice.channels) * grain;
 			for (size_t m = 0; m < voice.modules.size(); ++m) {
 				const auto& info   = custom.module[m];
 				auto&       module = voice.modules[m];
-				if (info.module_id == 0x17) {
-					voice.MixChannels(module.channel_matrix, info.source_buffer_id, grain);
+				// A custom mastering voice's Output module reads its buffer after the chain.
+				if (info.module_id == 0x1a && voice.rack->type == Ngs2RackType::CustomMastering) {
 					continue;
 				}
-				if (info.module_id != 0x19 && info.module_id != 0x1f) {
-					// A custom mastering voice's Output module is written after its chain.
-					const bool output = info.module_id == 0x1a &&
-					                    voice.rack->type == Ngs2RackType::CustomMastering;
-					if (!output && !module.render_warned) {
-						Log::WriteToConsoleAndLog(fmt::sprintf(
-						    "warning: NGS2 custom module 0x%02x at index %zu is ignored during render\n",
-						    info.module_id, m));
+				const bool user_fx = info.module_id == 0x19 || info.module_id == 0x1f;
+				const bool run_fx =
+				    user_fx && (info.module_id == 0x1f || module.handler != nullptr);
+				auto* samples = voice.Buffer(info.source_buffer_id, grain);
+				auto* dest    = voice.Buffer(info.dest_buffer_id, grain);
+				if (samples != dest) {
+					// Effects process the main channels in place. Keep the side chain intact
+					// until the callback returns when it shares the destination buffer.
+					if (run_fx && info.extra_buffer_id == info.dest_buffer_id) {
+						voice.mix_samples.assign(samples, samples + buffer_samples);
+						samples = voice.mix_samples.data();
+					} else {
+						std::copy_n(samples, buffer_samples, dest);
+						samples = dest;
+					}
+				}
+				if (info.module_id == 0x17) {
+					voice.MixChannels(module.channel_matrix, info.dest_buffer_id, grain);
+					continue;
+				}
+				if (!user_fx) {
+					if (!module.render_warned) {
+						Log::WriteToConsoleAndLog(
+						    fmt::sprintf("warning: NGS2 custom module 0x%02x at index %zu is "
+						                 "bypassed during render\n",
+						                 info.module_id, m));
 						module.render_warned = true;
 					}
 					continue;
 				}
-				if (info.module_id == 0x19 && module.handler == nullptr) {
+				if (!run_fx) {
 					continue;
 				}
-				// Handlers receive the source channels followed by the extra buffer's channels.
+				// Handlers receive the main channels followed by the side-chain channels.
 				std::vector<float*> channels(2 * size_t(voice.channels));
-				auto*               source = voice.Buffer(info.source_buffer_id, grain);
-				auto*               extra  = voice.Buffer(info.extra_buffer_id, grain);
+				auto*               extra = voice.Buffer(info.extra_buffer_id, grain);
 				for (uint32_t c = 0; c < voice.channels; ++c) {
-					channels[c]                  = source + c * grain;
+					channels[c]                  = samples + c * grain;
 					channels[voice.channels + c] = extra + c * grain;
 				}
 				if (info.module_id == 0x19) {
@@ -2963,6 +3029,9 @@ static void Ngs2RenderVoice(Ngs2VoiceInternal& voice, const std::vector<Ngs2Voic
 					                                   grain,
 					                                   rate};
 					EXIT_NOT_IMPLEMENTED(fx.process(&context) != OK);
+				}
+				if (samples != dest) {
+					std::copy_n(samples, buffer_samples, dest);
 				}
 				module.flags = 0;
 			}
@@ -3903,6 +3972,73 @@ int KYTY_SYSV_ABI Ngs2RackGetVoiceHandle(uintptr_t rack_handle, uint32_t voice_i
 
 	auto* voices = reinterpret_cast<Ngs2VoiceInternal*>(rack + 1);
 	*handle      = reinterpret_cast<uintptr_t>(voices + voice_id);
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI Ngs2RackGetInfo(uintptr_t rack_handle, Ngs2RackInfo* info, size_t info_size) {
+	PRINT_NAME();
+
+	// The current layout, and the larger one the same call also accepts; the extra bytes stay zero.
+	constexpr size_t RACK_INFO_SIZE          = sizeof(Ngs2RackInfo);
+	constexpr size_t RACK_INFO_SIZE_EXTENDED = 232;
+
+	if (info == nullptr) {
+		return NGS2_ERROR_INVALID_OUT_ADDRESS;
+	}
+	if (info_size != RACK_INFO_SIZE && info_size != RACK_INFO_SIZE_EXTENDED) {
+		return NGS2_ERROR_INVALID_OUT_SIZE;
+	}
+
+	auto* rack = Ngs2FindRack(rack_handle);
+	if (rack == nullptr) {
+		return NGS2_ERROR_INVALID_RACK_HANDLE;
+	}
+
+	Common::LockGuard lock(rack->ngs->mutex);
+
+	std::memset(info, 0, info_size);
+
+	std::memcpy(info->name, rack->option.common.name, sizeof(info->name));
+	info->rack_handle   = rack_handle;
+	info->buffer_info   = rack->buffer_info;
+	info->system_handle = reinterpret_cast<uintptr_t>(rack->ngs);
+	info->type          = rack->rack_id >> 12u;
+	info->rack_id       = rack->rack_id;
+	info->min_grain     = 64;
+	info->max_grain     = rack->option.common.max_grain_samples;
+	info->max_voices    = rack->option.common.max_voices;
+	info->max_matrices  = rack->option.common.max_matrices;
+	info->max_ports     = rack->option.common.max_ports;
+	info->state_flags   = 1;
+	info->render_count  = rack->ngs->render_count;
+
+	switch (rack->type) {
+		case Ngs2RackType::Sampler:
+			info->max_channel_works = rack->option.sampler.max_channel_works;
+			break;
+		case Ngs2RackType::CustomSampler:
+			info->max_channel_works = rack->option.custom_sampler.max_channel_works;
+			break;
+		case Ngs2RackType::Submixer:
+			info->max_inputs = rack->option.submixer.max_inputs;
+			break;
+		case Ngs2RackType::CustomSubmixer:
+			info->max_inputs = rack->option.custom_submixer.max_inputs;
+			break;
+		case Ngs2RackType::CustomMastering:
+			info->max_inputs = rack->option.custom_mastering.max_inputs;
+			break;
+		default: break;
+	}
+
+	auto* voices = reinterpret_cast<Ngs2VoiceInternal*>(rack + 1);
+	for (uint32_t i = 0; i < rack->option.common.max_voices; ++i) {
+		if (voices[i].state != Ngs2VoicePlayState::Empty) {
+			info->active_voices++;
+			info->active_channel_works += voices[i].channels;
+		}
+	}
 
 	return OK;
 }

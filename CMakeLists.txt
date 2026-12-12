@@ -467,6 +467,7 @@ add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
 add_gpu_blit_shader(gpu_pssr_motion gpu_pssr_motion.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
 add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
+add_gpu_blit_shader(gpu_dispatch_threads gpu_dispatch_threads.comp)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
 add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
@@ -1210,6 +1211,8 @@ if(BUILD_TESTING)
 	add_test(NAME shader_recompiler_dpp_quad_ops_off COMMAND ${CMAKE_COMMAND} -E env KYTY_DPP_QUAD_OPS=0 $<TARGET_FILE:shader_recompiler_compute_tests> --dpp-quad-only)
 	add_test(NAME shader_recompiler_nonwritable COMMAND ${CMAKE_COMMAND} -E env KYTY_SPV_NONWRITABLE=1 $<TARGET_FILE:shader_recompiler_compute_tests> --nonwritable-only)
 	add_test(NAME shader_recompiler_nonwritable_off COMMAND ${CMAKE_COMMAND} -E env KYTY_SPV_NONWRITABLE=0 $<TARGET_FILE:shader_recompiler_compute_tests> --nonwritable-only)
+	add_test(NAME shader_recompiler_flat_page_once COMMAND ${CMAKE_COMMAND} -E env KYTY_FLAT_PAGE_ONCE=1 $<TARGET_FILE:shader_recompiler_compute_tests> --flat-page-once-only)
+	add_test(NAME shader_recompiler_flat_page_once_off COMMAND ${CMAKE_COMMAND} -E env KYTY_FLAT_PAGE_ONCE=0 $<TARGET_FILE:shader_recompiler_compute_tests> --flat-page-once-only)
 	add_test(NAME shader_recompiler_atomic_barrier COMMAND ${CMAKE_COMMAND} -E env KYTY_PS_ATOMIC_BARRIER=1 $<TARGET_FILE:shader_recompiler_compute_tests> --atomic-barrier-only)
 	add_test(NAME shader_recompiler_atomic_barrier_off COMMAND ${CMAKE_COMMAND} -E env KYTY_PS_ATOMIC_BARRIER=0 $<TARGET_FILE:shader_recompiler_compute_tests> --atomic-barrier-only)
 	set_tests_properties(shader_recompiler_movrel_array PROPERTIES ENVIRONMENT KYTY_MOVREL_ARRAY=1)
@@ -1312,6 +1315,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-array-layer-only)
 	add_test(NAME pm4_reset_queue
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --reset-queue-only)
+	add_test(NAME image_allocation_pressure
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-allocation-pressure-only)
 	add_test(NAME video_out_hdr10_to_sdr
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --video-out-only)
 	add_test(NAME depth_bits

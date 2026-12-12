@@ -75,6 +75,9 @@ RenderExecutor::~RenderExecutor() {
 		graphics.DeleteImage(*m_pssr_motion);
 		delete m_pssr_motion;
 	}
+	device.destroyPipeline(m_threads_pipeline, nullptr);
+	device.destroyPipelineLayout(m_threads_pipeline_layout, nullptr);
+	device.destroyDescriptorSetLayout(m_threads_descriptor_layout, nullptr);
 	device.destroyQueryPool(m_pssr_queries, nullptr);
 	device.destroyPipeline(m_pssr_motion_pipeline, nullptr);
 	device.destroyPipeline(m_pssr_pipeline, nullptr);
