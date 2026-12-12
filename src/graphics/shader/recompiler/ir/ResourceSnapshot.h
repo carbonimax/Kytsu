@@ -38,6 +38,8 @@ struct ResourceSnapshot {
 	std::vector<uint32_t>        user_data;
 	std::vector<std::pair<uint64_t, uint64_t>> specialization_reads;
 	UniformFill                 uniform_fill;
+	// A walked descriptor count depends on the dispatch's workgroup counts.
+	bool                        workgroup_counts = false;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

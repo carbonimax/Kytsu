@@ -29,11 +29,14 @@ namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
 struct InputBinding : IR::StageInput {
 	uint32_t variable_id = 0;
+	// A raw parameter: an integer varying holding the guest's 32-bit words.
+	bool raw = false;
 };
 
 struct OutputBinding : IR::StageOutput {
 	uint32_t variable_id        = 0;
 	uint32_t mesh_data_variable = 0;
+	bool     raw                = false;
 };
 
 using ImageDimension = Decoder::ImageDimension;
@@ -187,6 +190,11 @@ struct EmitterState {
 	std::vector<uint32_t>      interface_variables;
 };
 
+// The last pre-rasterization stage writes this parameter location as an integer varying.
+[[nodiscard]] inline bool IsRawParameterOutput(const EmitterState& state, uint32_t location) {
+	return location < 32u && (state.input_info.vertex->raw_parameter_mask & (1u << location)) != 0u;
+}
+
 uint32_t TypeVoid(EmitterState& state);
 uint32_t TypeBool(EmitterState& state);
 uint32_t TypeBoolVector(EmitterState& state, uint32_t components);
@@ -290,6 +298,8 @@ struct ValueEmitContext {
 	EmitterState&                                                      state;
 	const std::unordered_map<const IR::Inst*, uint32_t>*               dispatcher_spills = nullptr;
 	std::unordered_map<const IR::Inst*, std::pair<uint32_t, uint32_t>> dispatcher_block_loads;
+	// Later dwords of a FLAT load already loaded with its first one (KYTY_FLAT_PAGE_ONCE).
+	std::unordered_map<const IR::Inst*, uint32_t>                      grouped_loads;
 	uint32_t                                                           scratch_u32_variable = 0;
 	ValueEmitContext*                                                  other_half = nullptr;
 	uint32_t                                                           half       = 0;

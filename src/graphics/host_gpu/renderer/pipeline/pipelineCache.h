@@ -218,9 +218,11 @@ public:
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
 	                         bool single_sample = false, const AliasedColorTargets* aliased = nullptr,
 	                         bool may_defer_tess = false);
-	// An empty program skips the dispatch.
+	// An empty program skips the dispatch. `shader_data_buffer`: the program's shader data goes to
+	// its buffer, never to push constants (the GPU writes the thread counts there).
 	ShaderProgram GetComputeProgram(const HW::ComputeShaderInfo& regs,
-	                                ShaderComputeInputInfo&      input_info);
+	                                ShaderComputeInputInfo&      input_info,
+	                                bool                         shader_data_buffer = false);
 
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state) {
 		return GetGraphicsPipeline(command, state, {state.color_info, state.color_count});

@@ -641,6 +641,12 @@
             <property name="text"><string>Accurate texture synchronization</string></property>
            </widget>
           </item>
+          <item>
+           <widget class="QCheckBox" name="checkBox_function_table_calls">
+            <property name="toolTip"><string>Experimental. Runs compute shaders that call functions through a table in GPU memory instead of skipping them. A table written by the GPU, or not uploaded yet, still skips the dispatch.</string></property>
+            <property name="text"><string>Function-table shader calls (experimental)</string></property>
+           </widget>
+          </item>
          </layout>
         </widget>
        </item>

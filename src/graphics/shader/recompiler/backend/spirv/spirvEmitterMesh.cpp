@@ -90,6 +90,8 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 		if (!MeshOutputIsConsumed(state, output)) {
 			continue;
 		}
+		output.raw = output.kind == IR::StageOutputKind::Parameter &&
+		             IsRawParameterOutput(state, output.location);
 		const bool clip = output.kind == IR::StageOutputKind::ClipDistance;
 		const bool cull = output.kind == IR::StageOutputKind::CullDistance;
 		auto& variable = clip ? state.clip_distance_variable
@@ -99,11 +101,12 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 			state.interface_variables.push_back(variable);
 			state.builder.AddName(variable, output.debug_name.c_str());
 		} else if (variable == 0) {
+			const auto interface_type = output.raw ? TypeU32Vector(state, 4) : type;
 			const auto element_type = clip || cull
 			                              ? state.builder.Type(spv::OpTypeArray, type,
 			                                                   ConstantU32(state, clip ? clip_distance_count
 			                                                                           : cull_distance_count))
-			                              : type;
+			                              : interface_type;
 			variable = MeshArray(state, spv::StorageClassOutput, element_type, mesh.max_vertices);
 			state.interface_variables.push_back(variable);
 			state.builder.AddName(variable, output.debug_name.c_str());
@@ -209,10 +212,13 @@ void EmitMeshEntryPoint(EmitterState& state) {
 				if (output.kind == IR::StageOutputKind::Layer || output.variable_id == 0) {
 					continue;
 				}
-				const auto type  = MeshOutputType(state, output.kind);
-				const auto value =
-				    MeshLoad(state, output.mesh_data_variable, spv::StorageClassPrivate, type,
-				             ConstantU32(state, half));
+				auto type  = MeshOutputType(state, output.kind);
+				auto value = MeshLoad(state, output.mesh_data_variable, spv::StorageClassPrivate,
+				                      type, ConstantU32(state, half));
+				if (output.raw) {
+					type  = TypeU32Vector(state, 4);
+					value = Unary(state, spv::OpBitcast, type, value);
+				}
 				uint32_t pointer;
 				if (output.kind == IR::StageOutputKind::ClipDistance ||
 				    output.kind == IR::StageOutputKind::CullDistance) {

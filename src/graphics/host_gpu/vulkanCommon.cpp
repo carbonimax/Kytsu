@@ -4,6 +4,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 
 #include <array>
+#include <atomic>
 
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
@@ -109,9 +110,21 @@ constexpr auto MakeFormatLookup() {
 
 constexpr auto kFormatLookup = MakeFormatLookup();
 
+std::atomic_bool g_rgb9e5_stand_in = false;
+
 } // namespace
 
+void SetRgb9e5StandIn(bool enabled) {
+	g_rgb9e5_stand_in.store(enabled, std::memory_order_relaxed);
+}
+
 vk::Format VulkanFormat(Prospero::BufferFormat guest_format) {
+	// A host that cannot render RGB9E5 gets B10G11R11, a renderable 32-bit HDR stand-in.
+	// Guest-uploaded RGB9E5 texel data then decodes wrong: add a shader-side pack if colors break.
+	if (guest_format == Prospero::BufferFormat::k9_9_9_5Float &&
+	    g_rgb9e5_stand_in.load(std::memory_order_relaxed)) {
+		return vk::Format::eB10G11R11UfloatPack32;
+	}
 	const auto index = static_cast<size_t>(guest_format);
 	return index < kFormatLookup.size() ? kFormatLookup[index] : vk::Format::eUndefined;
 }

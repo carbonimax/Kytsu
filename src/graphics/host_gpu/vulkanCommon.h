@@ -25,6 +25,7 @@
 namespace Libs::Graphics {
 
 vk::Format       VulkanFormat(Prospero::BufferFormat guest_format);
+void             SetRgb9e5StandIn(bool enabled);
 void             RequireVulkanSuccess(vk::Result result, const char* operation);
 vk::ShaderModule CompileSPV(std::span<const uint32_t> code, vk::Device device);
 vk::Pipeline     CreateComputePipeline(vk::Device device, std::span<const uint32_t> code,

@@ -160,6 +160,9 @@ struct ImageResource {
 	Prospero::BufferFormat        conversion_format = Prospero::BufferFormat::kInvalid;
 	uint32_t                      shader_swizzle    = ShaderImageIdentitySwizzle;
 	Prospero::BufferFormat        srgb_decode       = Prospero::BufferFormat::kInvalid;
+	// A storage view of 10_11_11 float, which the host keeps with X and Z swapped: stores swap them,
+	// as a sampled view's component mapping does for reads (storage images are only written).
+	bool                          storage_swaps_xz  = false;
 	bool                          read              = false;
 	bool                          written           = false;
 	bool                          atomic            = false;
@@ -210,6 +213,8 @@ RawSignedStorageFormat(const ImageResource& image, Prospero::BufferFormat format
 		return Prospero::BufferFormat::k32UInt;
 	if (format == Prospero::BufferFormat::k16SInt)
 		return Prospero::BufferFormat::k16UInt;
+	if (format == Prospero::BufferFormat::k16_16SInt)
+		return Prospero::BufferFormat::k16_16UInt;
 	return Prospero::BufferFormat::kInvalid;
 }
 
@@ -785,6 +790,9 @@ struct ResourcePlan {
 	std::unordered_map<const Inst*, std::vector<uint32_t>> control_phi_predecessors;
 	std::vector<SrtRead>                srt_reads;
 	std::vector<std::pair<uint64_t, uint64_t>> source_reads;
+	// Function-table ranges a linked call was resolved from. A write overlapping one of them
+	// makes the linked target stale, so the dispatch must be rejected.
+	std::vector<std::pair<uint64_t, uint64_t>> call_table_reads;
 	bool                                capture_specialization_reads = false;
 	bool                                srt_plan_complete          = false;
 	bool                                resource_tracking_complete = false;
