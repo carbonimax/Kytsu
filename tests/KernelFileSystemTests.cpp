@@ -39,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__linux__)
@@ -437,6 +438,84 @@ void TestPosixRename(const std::filesystem::path &root) {
   Check(rename("/savedata0/SDATA000.DAT", "/savedata0/POSIX001.DAT") == -1 &&
             *Libs::Posix::GetErrorAddr() == Libs::Posix::POSIX_ENOENT,
         "POSIX rename of a missing file reports ENOENT");
+}
+
+void TestChmod(const std::filesystem::path &temp_dir) {
+  namespace Kernel = Libs::LibKernel;
+  Loader::SymbolDatabase symbols;
+  Libs::InitLibKernel_1(&symbols);
+  const auto find = [&](const char *nid, const char *text) {
+    const auto *symbol = symbols.FindByNid(nid, Loader::SymbolType::Func);
+    Check(symbol != nullptr, text);
+    return symbol->vaddr;
+  };
+  using PathFn = int(KYTY_SYSV_ABI *)(const char *, uint32_t);
+  using FdFn = int(KYTY_SYSV_ABI *)(int, uint32_t);
+  const auto kernel_chmod = reinterpret_cast<PathFn>(find("fgIsQ10xYVA", "resolve sceKernelChmod"));
+  const auto posix_chmod = reinterpret_cast<PathFn>(find("z0dtnPxYgtg", "resolve posix chmod"));
+  const auto kernel_fchmod = reinterpret_cast<FdFn>(find("UtszJWHrDcA", "resolve sceKernelFchmod"));
+  const auto posix_fchmod = reinterpret_cast<FdFn>(find("n01yNbQO5W4", "resolve posix fchmod"));
+
+  const auto root = temp_dir / "chmod";
+  std::filesystem::create_directories(root / "sub_dir");
+  FileSystem::Mount(root, "/chmod_test");
+  FileSystem::Mount(root, "/chmod_ro", true);
+
+  Check(kernel_chmod(nullptr, 0777) == Kernel::KERNEL_ERROR_EFAULT, "chmod null path");
+  const std::string long_path(256, 'a');
+  Check(kernel_chmod(long_path.c_str(), 0777) == Kernel::KERNEL_ERROR_ENAMETOOLONG,
+        "chmod long path");
+  Check(kernel_chmod("/unmounted_point/file.txt", 0777) == Kernel::KERNEL_ERROR_ENOENT,
+        "chmod unmounted path");
+  Check(kernel_chmod("/chmod_test/missing.txt", 0777) == Kernel::KERNEL_ERROR_ENOENT,
+        "chmod missing file");
+
+  {
+    Common::File f;
+    Check(f.Create(root / "sample.txt"), "create chmod fixture");
+    const char text[] = "hello chmod";
+    f.Write(text, sizeof(text));
+  }
+  Check(kernel_chmod("/chmod_ro/sample.txt", 0444) == Kernel::KERNEL_ERROR_EROFS,
+        "chmod on a read-only mount");
+  Check(kernel_chmod("/chmod_test/sample.txt", 0644) == OK, "chmod file");
+  Check(posix_chmod(nullptr, 0777) == -1 &&
+            *Libs::Posix::GetErrorAddr() == Libs::Posix::POSIX_EFAULT,
+        "posix chmod null path");
+  Check(posix_chmod("/chmod_test/sample.txt", 0644) == 0, "posix chmod file");
+
+  FileSystem::FileStat sb {};
+  Check(FileSystem::KernelStat("/chmod_test/sample.txt", &sb) == OK && (sb.st_mode & 0777) == 0777,
+        "a writable file still reports 0777");
+  Check(kernel_chmod("/chmod_test/sample.txt", 0444) == OK &&
+            FileSystem::KernelStat("/chmod_test/sample.txt", &sb) == OK &&
+            (sb.st_mode & 0222) == 0 && (sb.st_mode & 0444) == 0444,
+        "stat shows a chmod to read-only");
+  Check(FileSystem::KernelStat("/chmod_ro/sample.txt", &sb) == OK && (sb.st_mode & 0777) == 0777,
+        "read-only mounts keep reporting 0777");
+  Check(kernel_chmod("/chmod_test/sample.txt", 0644) == OK &&
+            FileSystem::KernelStat("/chmod_test/sample.txt", &sb) == OK &&
+            (sb.st_mode & 0222) != 0,
+        "chmod back to writable");
+
+  Check(kernel_fchmod(-1, 0644) == Kernel::KERNEL_ERROR_EBADF, "fchmod invalid fd");
+  Check(posix_fchmod(-1, 0644) == -1 && *Libs::Posix::GetErrorAddr() == Libs::Posix::POSIX_EBADF,
+        "posix fchmod invalid fd");
+  const int fd = FileSystem::KernelOpen("/chmod_test/sample.txt", 0x0002, 0644);
+  Check(fd >= 0, "open chmod fixture");
+  Check(kernel_fchmod(fd, 0444) == OK && FileSystem::KernelStat("/chmod_test/sample.txt", &sb) == OK &&
+            (sb.st_mode & 0222) == 0,
+        "fchmod open file");
+  Check(posix_fchmod(fd, 0644) == 0, "posix fchmod open file");
+  Check(FileSystem::KernelClose(fd) == OK, "close chmod fixture");
+
+  const int dir_fd = FileSystem::KernelOpen("/chmod_test/sub_dir", 0x00020000, 0755);
+  Check(dir_fd >= 0, "open directory descriptor");
+  Check(kernel_fchmod(dir_fd, 0755) == OK, "fchmod directory descriptor");
+  Check(FileSystem::KernelClose(dir_fd) == OK, "close directory descriptor");
+
+  FileSystem::Umount("/chmod_ro");
+  FileSystem::Umount("/chmod_test");
 }
 
 void TestRandomDevices() {
@@ -935,6 +1014,88 @@ void TestStatTimes() {
             HasTestWriteTime(by_path) && HasTestWriteTime(by_fd),
         "stat and fstat report exact host file times");
   Check(FileSystem::KernelClose(fd) == OK, "close stat time fixture");
+}
+
+void TestUtimes() {
+  namespace Kernel = Libs::LibKernel;
+  Loader::SymbolDatabase symbols;
+  Libs::InitLibKernel_1(&symbols);
+  const auto* symbol = symbols.Find(
+      {"0Cq8ipKr9n0", "libkernel", "libkernel", Loader::SymbolType::Func});
+  Check(symbol != nullptr, "sceKernelUtimes export resolves");
+  const auto utimes = reinterpret_cast<int (KYTY_SYSV_ABI *)(
+      const char*, const Kernel::KernelTimeval *)>(symbol->vaddr);
+
+  constexpr char Path[] = "/savedata0/utimes-save.dat";
+  const int fd = FileSystem::KernelOpen(Path, 0x602, 0777);
+  Check(fd >= 3 && FileSystem::KernelClose(fd) == OK, "create utimes fixture");
+
+  const Kernel::KernelTimeval times[2] {{1600000000, 0}, {1700000000, 0}};
+  FileSystem::FileStat stat {};
+  Check(utimes(Path, times) == OK && FileSystem::KernelStat(Path, &stat) == OK &&
+            stat.st_atim.tv_sec == 1600000000 &&
+            stat.st_mtim.tv_sec == 1700000000,
+        "sceKernelUtimes sets access and modification times");
+
+  // A null times pointer must store the current time, in both fields, not an old value.
+  const auto now_seconds = [] {
+    return std::chrono::duration_cast<std::chrono::seconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+  };
+  const auto update_current = [&](const char* path, const char* text) {
+    const auto before = now_seconds();
+    Check(utimes(path, nullptr) == OK && FileSystem::KernelStat(path, &stat) == OK, text);
+    const auto after = now_seconds();
+    // Coarse filesystems may round down; allow two seconds on either side.
+    Check(stat.st_atim.tv_sec >= before - 2 && stat.st_atim.tv_sec <= after + 2 &&
+              stat.st_mtim.tv_sec >= before - 2 && stat.st_mtim.tv_sec <= after + 2,
+          text);
+  };
+
+  const Kernel::KernelTimeval precise[2] {{1600000000, 123456}, {1700000000, 654321}};
+  Check(utimes(Path, precise) == OK && FileSystem::KernelStat(Path, &stat) == OK &&
+            stat.st_atim.tv_sec == 1600000000 && stat.st_atim.tv_nsec == 123456000 &&
+            stat.st_mtim.tv_sec == 1700000000 && stat.st_mtim.tv_nsec == 654321000,
+        "sceKernelUtimes preserves microseconds");
+
+  constexpr char DirPath[] = "/savedata0/utimes-dir";
+  Check(FileSystem::KernelMkdir(DirPath, 0777) == OK, "create utimes directory fixture");
+  Check(utimes(DirPath, times) == OK && FileSystem::KernelStat(DirPath, &stat) == OK &&
+            stat.st_mtim.tv_sec == 1700000000,
+        "sceKernelUtimes updates directory times");
+  update_current(DirPath, "sceKernelUtimes without times updates directories");
+  Check(FileSystem::KernelRmdir(DirPath) == OK, "remove utimes directory fixture");
+
+  SetUnixWriteTime(FileSystem::GetRealFilename(Path), -500000000);
+  Check(FileSystem::KernelStat(Path, &stat) == OK && stat.st_mtim.tv_sec == -1 &&
+            stat.st_mtim.tv_nsec == 500000000,
+        "negative host times normalize the nanosecond field");
+  SetUnixWriteTime(FileSystem::GetRealFilename(Path), 1600000000000000000);
+  Check(FileSystem::KernelStat(Path, &stat) == OK &&
+            stat.st_mtim.tv_sec == 1600000000,
+        "reset utimes modification time");
+  update_current(Path, "sceKernelUtimes without times uses the current time");
+
+  const Kernel::KernelTimeval invalid[2] {{1700000000, -1}, {1700000000, 0}};
+  const Kernel::KernelTimeval invalid_high[2] {{1700000000, 1000000},
+                                                {1700000000, 0}};
+  Check(utimes(Path, invalid) == Kernel::KERNEL_ERROR_EINVAL &&
+            utimes(Path, invalid_high) == Kernel::KERNEL_ERROR_EINVAL,
+        "sceKernelUtimes rejects out-of-range microseconds");
+  Check(utimes(nullptr, nullptr) == Kernel::KERNEL_ERROR_EFAULT &&
+            utimes("", nullptr) == Kernel::KERNEL_ERROR_ENOENT &&
+            utimes("/unmapped/utimes.dat", nullptr) ==
+                Kernel::KERNEL_ERROR_ENOENT,
+        "sceKernelUtimes reports null, empty and unmapped paths");
+  const std::string separated =
+      "/savedata0/" + std::string(128, 'a') + "\\" + std::string(128, 'b');
+  Check(utimes(separated.c_str(), nullptr) == Kernel::KERNEL_ERROR_ENOENT,
+        "backslashes separate pathname components for the limit");
+  const std::string too_long = "/savedata0/" + std::string(1100, 'a');
+  Check(utimes(too_long.c_str(), nullptr) == Kernel::KERNEL_ERROR_ENAMETOOLONG,
+        "overlong guest pathnames are rejected");
+  Check(FileSystem::KernelUnlink(Path) == OK, "remove utimes fixture");
 }
 
 void TestFsync() {
@@ -1639,6 +1800,141 @@ void CheckUnicodePaths(const std::filesystem::path &root) {
         "close Unicode guest path");
 
   FileSystem::Umount("/app0");
+}
+
+void CheckHostFilenameEncoding() {
+  constexpr std::string_view SaveName =
+      "slot_Save Slot: Chapter One_0.dat";
+  Check(FileSystem::EncodeHostFilename(SaveName) ==
+            "slot_Save Slot%3A Chapter One_0.dat",
+        "encode ':' in a guest filename");
+  Check(FileSystem::EncodeHostFilename("<>:\"|?*\x01\x1f") ==
+            "%3C%3E%3A%22%7C%3F%2A%01%1F",
+        "encode every Windows-forbidden character");
+  Check(FileSystem::EncodeHostFilename("foo:bar") !=
+            FileSystem::EncodeHostFilename("foo_bar"),
+        "distinct guest names keep distinct host names");
+
+  Check(FileSystem::EncodeHostFilename("save%3A.dat") == "save%253A.dat" &&
+            FileSystem::EncodeHostFilename("x%3a") == "x%253a",
+        "escape a literal '%' that would read as an escape");
+  Check(FileSystem::EncodeHostFilename("save.") == "save%2E" &&
+            FileSystem::EncodeHostFilename("save:.") == "save%3A%2E" &&
+            FileSystem::EncodeHostFilename("dir. /a ") == "dir.%20/a%20" &&
+            FileSystem::EncodeHostFilename("...") == "..%2E",
+        "escape a trailing '.' or ' ' that Windows would strip");
+
+  for (const std::string_view name :
+       {std::string_view("dir/100%_done.dat"), std::string_view("50%off"),
+        std::string_view("asset-\xc3\xa9.bin"), std::string_view("a/../b/./c"),
+        std::string_view(".."), std::string_view("")}) {
+    Check(FileSystem::EncodeHostFilename(name) == name,
+          "valid host names keep their existing path");
+  }
+  for (const std::string_view name :
+       {std::string_view("%41"), std::string_view("end%3"),
+        std::string_view("end%"), std::string_view("%00"),
+        std::string_view("%zz")}) {
+    Check(FileSystem::DecodeHostFilename(name) == name,
+          "decode leaves non-escapes untouched");
+  }
+
+  // Every short name over an alphabet of escape fragments must round-trip, and
+  // no two names that differ beyond letter case (NTFS ignores case) may share a
+  // host name or leave a host component ending in '.' or ' '.
+  constexpr std::string_view Alphabet = "%3Aa2:. /";
+  std::vector<std::string> names{""};
+  for (size_t begin = 0, length = 1; length <= 4; length++) {
+    const size_t end = names.size();
+    for (size_t i = begin; i < end; i++) {
+      for (const char c : Alphabet) {
+        names.push_back(names[i] + c);
+      }
+    }
+    begin = end;
+  }
+  std::unordered_map<std::string, std::string> owners;
+  for (const auto &name : names) {
+    const auto host = FileSystem::EncodeHostFilename(name);
+    Check(FileSystem::DecodeHostFilename(host) == name,
+          "decode reverses encode for every short name");
+    for (const auto &component : Common::Split(host, "/")) {
+      Check(component == "." || component == ".." ||
+                (!component.ends_with('.') && !component.ends_with(' ')),
+            "no host component ends in '.' or ' '");
+    }
+    const auto [owner, inserted] =
+        owners.emplace(Common::ToLower(host), Common::ToLower(name));
+    Check(inserted || owner->second == Common::ToLower(name),
+          "distinct guest names never share a host name");
+  }
+}
+
+void CheckForbiddenGuestFilenames(const std::filesystem::path &root) {
+  constexpr char GuestPath[] =
+      "/savedata0/slot_Save Slot: Chapter One_0.dat";
+  constexpr std::string_view GuestName =
+      "slot_Save Slot: Chapter One_0.dat";
+  constexpr std::string_view Payload = "save-with-colon";
+
+  const auto directory = root / "forbidden-names";
+  Check(std::filesystem::create_directory(directory),
+        "create forbidden-name fixture directory");
+  FileSystem::Mount(directory, "/savedata0");
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  const auto host_file =
+      directory / "slot_Save Slot%3A Chapter One_0.dat";
+  Check(FileSystem::GetRealFilename(GuestPath) == host_file,
+        "resolve a forbidden guest name to its encoded host name");
+#endif
+
+  int fd = FileSystem::KernelOpen(GuestPath, 0x0201, 0666);
+  Check(fd >= 3, "create a save whose name contains ':'");
+  Check(FileSystem::KernelWrite(fd, Payload.data(), Payload.size()) ==
+            static_cast<int64_t>(Payload.size()),
+        "write a save whose name contains ':'");
+  Check(FileSystem::KernelClose(fd) == OK, "close the new save");
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  Check(std::filesystem::is_regular_file(host_file),
+        "save is stored under its encoded host name");
+#endif
+
+  fd = FileSystem::KernelOpen(GuestPath, 0, 0);
+  Check(fd >= 3, "reopen the save after it was closed");
+  std::array<char, 64> data{};
+  Check(FileSystem::KernelRead(fd, data.data(), data.size()) ==
+                static_cast<int64_t>(Payload.size()) &&
+            std::string_view(data.data(), Payload.size()) == Payload,
+        "reopened save keeps its contents");
+  Check(FileSystem::KernelClose(fd) == OK, "close the reopened save");
+
+  FileSystem::FileStat stat{};
+  Check(FileSystem::KernelStat(GuestPath, &stat) == OK &&
+            stat.st_size == static_cast<int64_t>(Payload.size()),
+        "stat a save whose name contains ':'");
+
+  fd = FileSystem::KernelOpen("/savedata0/", 0, 0);
+  Check(fd >= 3, "open the save directory");
+  std::array<char, 512> entries{};
+  const int size =
+      FileSystem::KernelGetdents(fd, entries.data(), entries.size());
+  Check(size > 0 && size <= entries.size(), "enumerate the save directory");
+  bool found = false;
+  for (int offset = 0; offset < size;) {
+    uint16_t length = 0;
+    std::memcpy(&length, entries.data() + offset + 4, sizeof(length));
+    const auto name_length = static_cast<uint8_t>(entries[offset + 7]);
+    if (std::string_view(entries.data() + offset + 8, name_length) ==
+        GuestName) {
+      found = true;
+    }
+    offset += length;
+  }
+  Check(found, "directory listing returns the guest name with ':'");
+  Check(FileSystem::KernelClose(fd) == OK, "close the save directory");
+
+  FileSystem::Umount("/savedata0");
 }
 
 void CheckUnicodeLogPath(const std::filesystem::path &root) {
@@ -3554,6 +3850,8 @@ int main(int argc, char** argv) {
   CheckArchiveMount(temporary.Path());
   CheckReadOnlyAppFolder(temporary.Path());
   CheckUnicodePaths(temporary.Path());
+  CheckHostFilenameEncoding();
+  CheckForbiddenGuestFilenames(temporary.Path());
   CheckUnicodeLogPath(temporary.Path());
   CheckDirectoryStream(temporary.Path());
   CheckAprPaths(temporary.Path());
@@ -3561,6 +3859,8 @@ int main(int argc, char** argv) {
   FileSystem::Mount(temporary.Path(), "/savedata0");
   TestSaveOpenVisibility();
   TestStatTimes();
+  TestUtimes();
+  TestChmod(temporary.Path());
   TestFsync();
   TestSaveTruncate();
   TestSaveWritev();

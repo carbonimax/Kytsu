@@ -6,6 +6,7 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -398,6 +399,10 @@ constexpr int SAVE_MODE_PROGRESS_BAR  = 5;
 constexpr int SAVE_RESULT_OK          = 0;
 constexpr int SAVE_BUTTON_ID_OK       = 1;
 
+constexpr int SAVE_DATA_DIALOG_ERROR_PARAM_INVALID = static_cast<int>(0x81360003u);
+
+constexpr size_t MAX_PROGRESS_BAR_TARGETS = 4;
+
 struct SaveDataDialogParam {
 	uint8_t  base_param[48];
 	int32_t  size;
@@ -415,18 +420,28 @@ struct SaveDataDialogParam {
 	void*    wizard_param;
 	uint8_t  reserved[16];
 };
+static_assert(sizeof(SaveDataDialogParam) == 152);
 
 struct SaveDataDirName {
 	char data[32];
 };
+static_assert(sizeof(SaveDataDirName) == 32);
 
 struct SaveDataDialogItems {
 	int32_t                user_id;
-	int32_t                pad0;
+	uint32_t               pad0;
 	const void*            title_id;
 	const SaveDataDirName* dir_names;
 	uint32_t               dir_names_num;
+	uint32_t               pad1;
+	const void*            new_item;
+	int32_t                focus_pos;
+	uint32_t               pad2;
+	const SaveDataDirName* focus_dir_name;
+	int32_t                item_style;
+	uint8_t                reserved[36];
 };
+static_assert(sizeof(SaveDataDialogItems) == 96);
 
 struct SaveDataDialogResult {
 	int32_t  mode;
@@ -438,33 +453,45 @@ struct SaveDataDialogResult {
 	void*    user_data;
 	uint8_t  reserved[32];
 };
+static_assert(sizeof(SaveDataDialogResult) == 72);
 
-static std::atomic<int> g_save_status         = SAVE_STATUS_NONE;
-static bool             g_save_running_polled = false;
-static int              g_save_mode           = 0;
-static void*            g_save_user_data      = nullptr;
-static char             g_save_dir_name[sizeof(SaveDataDirName::data)] {};
+// The title may poll the dialog from another thread than the one that opens it.
+static std::mutex g_save_dialog_mutex;
+static int        g_save_status         = SAVE_STATUS_NONE;
+static bool       g_save_running_polled = false;
+static int        g_save_mode           = 0;
+static void*      g_save_user_data      = nullptr;
+static char       g_save_dir_name[sizeof(SaveDataDirName::data)] {};
+static uint32_t   g_save_progress_bar[MAX_PROGRESS_BAR_TARGETS] {};
 
-int KYTY_SYSV_ABI SaveDataDialogInitialize() {
-	PRINT_NAME();
-
-	g_save_status         = SAVE_STATUS_INITIALIZED;
+static void ResetSaveDialog(int status) {
+	g_save_status         = status;
 	g_save_running_polled = false;
 	g_save_mode           = 0;
 	g_save_user_data      = nullptr;
 	g_save_dir_name[0]    = '\0';
+	std::fill(std::begin(g_save_progress_bar), std::end(g_save_progress_bar), 0u);
+}
+
+int KYTY_SYSV_ABI SaveDataDialogInitialize() {
+	PRINT_NAME();
+	std::scoped_lock lock(g_save_dialog_mutex);
+
+	ResetSaveDialog(SAVE_STATUS_INITIALIZED);
 
 	return OK;
 }
 
 int KYTY_SYSV_ABI SaveDataDialogGetStatus() {
 	PRINT_NAME();
+	std::scoped_lock lock(g_save_dialog_mutex);
 
 	return g_save_status;
 }
 
 int KYTY_SYSV_ABI SaveDataDialogUpdateStatus() {
 	PRINT_NAME();
+	std::scoped_lock lock(g_save_dialog_mutex);
 
 	// Some games require a RUNNING update before FINISHED. A progress bar has no button: it
 	// runs until the title closes it.
@@ -480,13 +507,20 @@ int KYTY_SYSV_ABI SaveDataDialogUpdateStatus() {
 
 int KYTY_SYSV_ABI SaveDataDialogGetResult(void* result) {
 	PRINT_NAME();
+	std::scoped_lock lock(g_save_dialog_mutex);
 
-	if (result != nullptr) {
+	if (result == nullptr) {
+		return SAVE_DATA_DIALOG_ERROR_PARAM_INVALID;
+	}
+	{
 		auto* r      = static_cast<SaveDataDialogResult*>(result);
 		r->mode      = g_save_mode;
 		r->result    = SAVE_RESULT_OK;
 		r->button_id = g_save_mode == SAVE_MODE_LIST ? 0 : SAVE_BUTTON_ID_OK;
+		r->pad0      = 0;
+		r->param     = nullptr;
 		r->user_data = g_save_user_data;
+		std::memset(r->reserved, 0, sizeof(r->reserved));
 		// An empty directory selects a new save. Clear the caller's output too,
 		// otherwise it can retain a directory from a previous dialog result.
 		if (r->dir_name != nullptr) {
@@ -500,12 +534,17 @@ int KYTY_SYSV_ABI SaveDataDialogGetResult(void* result) {
 
 int KYTY_SYSV_ABI SaveDataDialogOpen(const void* param) {
 	PRINT_NAME();
+	std::scoped_lock lock(g_save_dialog_mutex);
 
+	if (param == nullptr) {
+		return SAVE_DATA_DIALOG_ERROR_PARAM_INVALID;
+	}
 	const auto* p = static_cast<const SaveDataDialogParam*>(param);
-	if (p != nullptr) {
+	{
 		g_save_mode        = p->mode;
 		g_save_user_data   = p->user_data;
 		g_save_dir_name[0] = '\0';
+		std::fill(std::begin(g_save_progress_bar), std::end(g_save_progress_bar), 0u);
 		LOGF("\t size           = %d\n"
 		     "\t mode           = %d\n"
 		     "\t disp_type      = %d\n"
@@ -520,15 +559,27 @@ int KYTY_SYSV_ABI SaveDataDialogOpen(const void* param) {
 		     reinterpret_cast<uint64_t>(p->prog_bar_param),
 		     reinterpret_cast<uint64_t>(p->user_data));
 
+		// The focused directory wins, then the focused list entry, then the first named one.
 		const auto* items = static_cast<const SaveDataDialogItems*>(p->items);
-		if (items != nullptr && items->dir_names != nullptr) {
-			for (uint32_t i = 0; i < items->dir_names_num; i++) {
-				const auto* name = items->dir_names[i].data;
-				if (name[0] != '\0') {
-					std::snprintf(g_save_dir_name, sizeof(g_save_dir_name), "%s", name);
-					break;
+		const char* name  = nullptr;
+		if (items != nullptr && items->focus_dir_name != nullptr &&
+		    items->focus_dir_name->data[0] != '\0') {
+			name = items->focus_dir_name->data;
+		} else if (items != nullptr && items->dir_names != nullptr) {
+			if (items->focus_pos >= 0 &&
+			    static_cast<uint32_t>(items->focus_pos) < items->dir_names_num &&
+			    items->dir_names[items->focus_pos].data[0] != '\0') {
+				name = items->dir_names[items->focus_pos].data;
+			}
+			for (uint32_t i = 0; name == nullptr && i < items->dir_names_num; i++) {
+				if (items->dir_names[i].data[0] != '\0') {
+					name = items->dir_names[i].data;
 				}
 			}
+		}
+		if (name != nullptr) {
+			std::snprintf(g_save_dir_name, sizeof(g_save_dir_name), "%.*s",
+			              static_cast<int>(sizeof(SaveDataDirName::data)), name);
 		}
 	}
 
@@ -540,6 +591,7 @@ int KYTY_SYSV_ABI SaveDataDialogOpen(const void* param) {
 
 int KYTY_SYSV_ABI SaveDataDialogClose(const void* close_param) {
 	PRINT_NAME();
+	std::scoped_lock lock(g_save_dialog_mutex);
 
 	LOGF("\t close_param = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(close_param));
 
@@ -557,12 +609,9 @@ int KYTY_SYSV_ABI SaveDataDialogIsReadyToDisplay() {
 
 int KYTY_SYSV_ABI SaveDataDialogTerminate() {
 	PRINT_NAME();
+	std::scoped_lock lock(g_save_dialog_mutex);
 
-	g_save_status         = SAVE_STATUS_NONE;
-	g_save_running_polled = false;
-	g_save_mode           = 0;
-	g_save_user_data      = nullptr;
-	g_save_dir_name[0]    = '\0';
+	ResetSaveDialog(SAVE_STATUS_NONE);
 
 	return 0;
 }
@@ -574,6 +623,13 @@ int KYTY_SYSV_ABI SaveDataDialogProgressBarInc(int target, uint32_t delta) {
 	     "\t delta  = %u\n",
 	     target, delta);
 
+	if (target < 0 || static_cast<size_t>(target) >= MAX_PROGRESS_BAR_TARGETS) {
+		return SAVE_DATA_DIALOG_ERROR_PARAM_INVALID;
+	}
+	std::scoped_lock lock(g_save_dialog_mutex);
+	const uint64_t next         = uint64_t {g_save_progress_bar[target]} + delta;
+	g_save_progress_bar[target] = static_cast<uint32_t>(std::min<uint64_t>(next, 100u));
+
 	return OK;
 }
 
@@ -584,7 +640,21 @@ int KYTY_SYSV_ABI SaveDataDialogProgressBarSetValue(int target, uint32_t rate) {
 	     "\t rate   = %u\n",
 	     target, rate);
 
+	if (target < 0 || static_cast<size_t>(target) >= MAX_PROGRESS_BAR_TARGETS) {
+		return SAVE_DATA_DIALOG_ERROR_PARAM_INVALID;
+	}
+	std::scoped_lock lock(g_save_dialog_mutex);
+	g_save_progress_bar[target] = std::min(rate, 100u);
+
 	return OK;
+}
+
+uint32_t SaveDataDialogGetProgressBarValue(int target) {
+	if (target < 0 || static_cast<size_t>(target) >= MAX_PROGRESS_BAR_TARGETS) {
+		return 0;
+	}
+	std::scoped_lock lock(g_save_dialog_mutex);
+	return g_save_progress_bar[target];
 }
 
 } // namespace SaveDataDialog

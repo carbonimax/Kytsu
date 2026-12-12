@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <string>
+#include <string_view>
 
 namespace Libs::LibKernel::FileSystem {
 
@@ -69,6 +70,14 @@ bool IsUnrealCommandLinePath(const std::string& guest_path);
 // removed. With --unreal-screen-percentage, the game reads this text instead of the file's.
 std::string AppendUnrealScreenPercentage(std::string command_line, uint32_t percentage);
 
+// Guest names may contain characters that Windows rejects in filenames (for example ':') or
+// strips (a trailing '.' or ' ' in a path component). Those are stored on the host as %XX, and a
+// literal '%' is stored as %25 only where it would otherwise read as such an escape. The mapping
+// is one-to-one, and names without these cases keep their existing host path.
+std::string EncodeHostFilename(std::string_view guest_name);
+// Reverses EncodeHostFilename.
+std::string DecodeHostFilename(std::string_view host_name);
+
 int KYTY_SYSV_ABI     KernelOpen(const char* path, int flags, uint16_t mode);
 int KYTY_SYSV_ABI     KernelClose(int d);
 int KYTY_SYSV_ABI     KernelFcntl(int d, int command, int arg);
@@ -87,11 +96,14 @@ int KYTY_SYSV_ABI     KernelFtruncate(int d, int64_t length);
 int KYTY_SYSV_ABI     KernelFsync(int d);
 int KYTY_SYSV_ABI     KernelUnlink(const char* path);
 int KYTY_SYSV_ABI     KernelRename(const char* from, const char* to);
+int KYTY_SYSV_ABI     KernelUtimes(const char* path, const KernelTimeval* times);
 int KYTY_SYSV_ABI     KernelGetdirentries(int fd, char* buf, int nbytes, int64_t* basep);
 int KYTY_SYSV_ABI     KernelGetdents(int fd, char* buf, int nbytes);
 int KYTY_SYSV_ABI     KernelMkdir(const char* path, uint16_t mode);
 int KYTY_SYSV_ABI     KernelRmdir(const char* path);
 int KYTY_SYSV_ABI     KernelCheckReachability(const char* path);
+int KYTY_SYSV_ABI     KernelChmod(const char* path, uint32_t mode);
+int KYTY_SYSV_ABI     KernelFchmod(int fd, uint32_t mode);
 
 } // namespace Libs::LibKernel::FileSystem
 
