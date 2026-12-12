@@ -44,6 +44,7 @@ public:
 
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
 	static constexpr uint64_t CACHING_PAGESIZE  = uint64_t {1} << CACHING_PAGEBITS;
+	static constexpr uint64_t STREAM_LEAP_SIZE  = CACHING_PAGESIZE * 128;
 	static constexpr uint64_t CACHING_NUMPAGES  = (LOWER_ADDRESS_SIZE + LibKernel::Memory::kExtendedMemorySize) >> CACHING_PAGEBITS;
 	static constexpr uint64_t BDA_PAGETABLE_SIZE =
 	    CACHING_NUMPAGES * sizeof(vk::DeviceAddress);
@@ -96,6 +97,12 @@ public:
 	[[nodiscard]] bool     InvalidateCompletedWrite(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
+	// Largest request whose buffer stays within the device buffer limit after CreateBuffer's
+	// alignment and stream leaps.
+	[[nodiscard]] uint64_t MaxRequestSize() const noexcept;
+	// The part of a window larger than MaxRequestSize() that, merged with the cached buffers it
+	// overlaps, stays within it (the whole size for a smaller window); the same for equal calls.
+	[[nodiscard]] uint64_t FitWindow(uint64_t vaddr, uint64_t size);
 	// FindBuffer for a range shaders read through the BDA page table (faults, DMA bases): the
 	// buffer is kept by idle collection.
 	void                   FindBdaBuffer(uint64_t vaddr, uint64_t size);
@@ -348,7 +355,9 @@ private:
 	static_assert(CACHING_PAGESIZE == (uint64_t {1} << PageTable::kPageBits));
 	void WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source, uint64_t size);
 	void TouchBuffer(const Buffer& buffer);
-	[[nodiscard]] OverlapResult ResolveOverlaps(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] BufferMap::iterator FirstOverlap(uint64_t address);
+	[[nodiscard]] OverlapResult       ResolveOverlaps(uint64_t vaddr, uint64_t size,
+	                                                  bool allow_stream_leap);
 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size);
 	void                   Register(BufferId id);

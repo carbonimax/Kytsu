@@ -617,10 +617,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
 	comp_shader_stage_info.module = compute_module;
 	comp_shader_stage_info.pName  = "main";
-	const auto wave_size = compute.program.wave_size;
+	// A two-lane module (subgroup_size 32) run on 64-lane subgroups would read the wrong lanes.
+	const auto subgroup_size = compute.program.subgroup_size;
 	if (graphics.compute_subgroup_size_control_enabled &&
-	    wave_size >= graphics.min_subgroup_size && wave_size <= graphics.max_subgroup_size) {
-		comp_subgroup_size.requiredSubgroupSize = wave_size;
+	    subgroup_size >= graphics.min_subgroup_size && subgroup_size <= graphics.max_subgroup_size) {
+		comp_subgroup_size.requiredSubgroupSize = subgroup_size;
 		comp_shader_stage_info.pNext            = &comp_subgroup_size;
 	}
 
@@ -654,7 +655,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		EXIT("compute pipeline creation failed: result=%s (%d) module=0x%016" PRIx64 " shader=0x%016" PRIx64
 		     " wave=%u gds=%u image_heap=%u push_descriptors=%u\n",
 		     vk::to_string(result).c_str(), static_cast<int32_t>(result), compute.handle.id,
-		     compute.program.shader_hash, wave_size, compute.program.info.uses_gds ? 1u : 0u,
+		     compute.program.shader_hash, compute.program.wave_size, compute.program.info.uses_gds ? 1u : 0u,
 		     compute.program.info.uses_image_heap ? 1u : 0u, pipeline.uses_push_descriptors ? 1u : 0u);
 	}
 

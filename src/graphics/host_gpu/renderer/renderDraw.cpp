@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/meshSlices.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
@@ -820,6 +821,7 @@ struct VertexBufferRange {
 	uint64_t acquired_end;
 	Buffer*  buffer;
 	uint64_t offset;
+	bool     fitted = false; // acquired_end cut by the device buffer limit (FitWindow)
 
 	[[nodiscard]] uint64_t RequestedSize() const { return requested_end - base_address; }
 };
@@ -881,8 +883,10 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		// PPSA20298
 		// A vertex buffer the game names before the region is backed is not an error: on the
 		// hardware an unbacked range reads zero and drops writes, so binding nothing reproduces it.
-		const auto size =
+		const auto mapped =
 		    Libs::LibKernel::Memory::TryClampRangeSize(range.base_address, range.RequestedSize());
+		const auto size = cache.FitWindow(range.base_address, mapped);
+		range.fitted    = size < mapped;
 		if (size == 0) {
 			static std::atomic<uint32_t> reported = 0;
 			if (reported.fetch_add(1, std::memory_order_relaxed) < 8) {
@@ -920,12 +924,31 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 			continue;
 		}
 
+		// A slot of a range fitted to the device buffer limit may start past the cut.
 		const auto range = std::ranges::find_if(merged_ranges, [&](const VertexBufferRange& value) {
-			return vertex.addr >= value.base_address && vertex.addr < value.acquired_end;
+			return vertex.addr >= value.base_address &&
+			       vertex.addr < (value.fitted ? value.requested_end : value.acquired_end);
 		});
 		if (range == merged_ranges.end()) {
 			EXIT("vertex buffer address is outside the acquired range: addr=0x%016" PRIx64 "\n",
 			     vertex.addr);
+		}
+		// A slot crossing the cut of a range fitted to the device buffer limit gets its own fitted
+		// window (a range cut at the mapped end still cuts its slots there).
+		if (range->fitted && size > range->acquired_end - std::min(vertex.addr, range->acquired_end)) {
+			const auto fitted = cache.FitWindow(
+			    vertex.addr, Libs::LibKernel::Memory::TryClampRangeSize(vertex.addr, size));
+			if (fitted == 0) {
+				prepared.buffers[i] = cache.GetBuffer(NULL_BUFFER_ID).Handle();
+				prepared.offsets[i] = 0;
+				prepared.sizes[i]   = 0;
+				continue;
+			}
+			const auto [own_buffer, own_offset] = cache.ObtainBuffer(vertex.addr, fitted, false);
+			prepared.buffers[i]                 = own_buffer->Handle();
+			prepared.offsets[i]                 = own_offset;
+			prepared.sizes[i]                   = fitted;
+			continue;
 		}
 
 		prepared.buffers[i] = range->buffer->Handle();
@@ -1673,12 +1696,29 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	    })) {
 		const auto raster =
 		    render_sample_count(buffer.GetRegisters().GetAaConfig().msaa_num_samples);
+		// Every target was bound as an attachment; a dropped one must not stay marked, or a stage
+		// sampling it looks for an attachment layout this pass never sets.
+		std::array<ImageId, RENDER_COLOR_ATTACHMENTS_MAX + 1> unmarked {};
+		size_t                                                unmarked_count = 0;
+		for (const auto& color: colors) {
+			if (color.desc.info.samples != raster) unmarked[unmarked_count++] = color.image_id;
+		}
 		const auto dropped = std::ranges::remove_if(colors, [&](const RenderColorInfo& color) {
 			return color.desc.info.samples != raster;
 		});
 		state.color_count -= static_cast<uint32_t>(dropped.size());
 		if (state.depth_info.image_id && state.depth_info.desc.info.samples != raster) {
-			state.depth_info = {};
+			unmarked[unmarked_count++] = state.depth_info.image_id;
+			state.depth_info           = {};
+		}
+		const auto kept = std::span {state.color_info, state.color_count};
+		for (size_t i = 0; i < unmarked_count; i++) {
+			const auto id = unmarked[i];
+			if (state.depth_info.image_id == id ||
+			    std::ranges::any_of(kept, [&](const RenderColorInfo& c) { return c.image_id == id; })) {
+				continue;
+			}
+			m_context.GetTextureCache().GetImage(id).binding.is_target = false;
 		}
 		static std::atomic_bool logged = false;
 		if (!logged.exchange(true, std::memory_order_relaxed)) {
@@ -2030,13 +2070,6 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			return;
 		}
 		mesh_groups = (primitives - 1u) / mesh.primitives_per_group + 1u;
-		if (mesh_groups > limits.maxMeshWorkGroupCount[0] ||
-		    draw.instance_count > limits.maxMeshWorkGroupCount[1] ||
-		    static_cast<uint64_t>(mesh_groups) * draw.instance_count >
-		        limits.maxMeshWorkGroupTotalCount) {
-			EXIT("mesh draw exceeds host workgroup limits: %ux%u\n", mesh_groups,
-			     draw.instance_count);
-		}
 	}
 
 	// Mesh shaders read the original guest indices in whole DWORDs by device address. Their buffer
@@ -2308,7 +2341,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		if (mesh_task) {
 			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 		} else if (mesh_active) {
-			vk_buffer.drawMeshTasksEXT(mesh_groups, draw.instance_count, 1);
+			const MeshGridLimits grid {limits.maxMeshWorkGroupCount[0], limits.maxMeshWorkGroupCount[1],
+			                           limits.maxMeshWorkGroupTotalCount};
+			ForEachMeshSlice(mesh_groups, draw.instance_count, grid, [&](const MeshSlice& slice) {
+				if (slice.base_group != 0 || slice.base_instance != 0) {
+					const std::array<uint32_t, 2> bases {slice.base_group, slice.base_instance};
+					vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+					                        PushData::MeshBaseGroupDword * sizeof(uint32_t),
+					                        sizeof(bases), bases.data());
+				}
+				vk_buffer.drawMeshTasksEXT(slice.groups, slice.instances, 1);
+			});
 		} else if (args_buffer.first == nullptr) {
 			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
 		} else if (draw.indexed) {

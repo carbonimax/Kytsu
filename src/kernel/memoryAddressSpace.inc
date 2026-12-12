@@ -493,11 +493,16 @@ public:
 		QueryProtections(old.vaddr, left_size, old.mode, &protections);
 		QueryProtections(right_addr, right_size, old.mode, &protections);
 
-		// A partial unmap remaps the surviving parts: guest accesses wait for them
+		// A partial unmap remaps the surviving parts: guest accesses to them wait
 		// (WaitBackingRemap) and their GPU watch protections are restored.
 		const bool partial = left_size != 0 || right_size != 0;
-		if (partial) {
-			BeginBackingRemap(old.vaddr, old.size);
+		std::optional<TransientUnmapWindows::Scope> left_window;
+		std::optional<TransientUnmapWindows::Scope> right_window;
+		if (left_size != 0) {
+			left_window.emplace(old.vaddr, vaddr);
+		}
+		if (right_size != 0) {
+			right_window.emplace(right_addr, right_addr + right_size);
 		}
 		EXIT_IF(!UnmapViewPreservePlaceholder(reinterpret_cast<void*>(old.vaddr), old.size));
 		EXIT_IF(left_size != 0 && !SplitPlaceholder(old.vaddr, left_size));
@@ -512,7 +517,6 @@ public:
 		if (partial) {
 			RestoreBackingProtection(old.vaddr, left_size);
 			RestoreBackingProtection(right_addr, right_size);
-			EndBackingRemap();
 		}
 	}
 #endif

@@ -409,10 +409,14 @@ static_assert(static_cast<uint32_t>(DescriptorBindingKind::Count) == 58u);
 
 struct PushData {
 	static constexpr uint32_t DwordCount = 32;
-	static constexpr uint32_t MeshDrawDwordCount = 5;
+	// Direct mesh draws split past the host launch limits add a slice's base group and instance.
+	static constexpr uint32_t MeshBaseGroupDword    = 5;
+	static constexpr uint32_t MeshBaseInstanceDword = 6;
+	static constexpr uint32_t MeshDrawDwordCount    = 7;
 	// Indirect mesh draws read the draw parameters, then the record's first instance, from the
 	// task payload (gpu_mesh_indirect.task).
-	static constexpr uint32_t MeshTaskPayloadDwordCount = MeshDrawDwordCount + 1;
+	static constexpr uint32_t MeshTaskFirstInstanceDword = 5;
+	static constexpr uint32_t MeshTaskPayloadDwordCount  = MeshTaskFirstInstanceDword + 1;
 	static constexpr uint32_t NoStart    = UINT32_MAX;
 	std::array<uint32_t, DwordCount> dwords {};
 
@@ -749,6 +753,9 @@ struct CompiledShaderInfo {
 	bool       has_address_writes = false;
 	ShaderInfo info;
 	Bindings   bindings;
+	// Host subgroup size the module was compiled for: the guest wave size, or 32 when a wave64
+	// compute or mesh program runs two guest lanes per invocation.
+	uint32_t   subgroup_size = 64;
 };
 
 struct UniformFillPlan {

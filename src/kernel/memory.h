@@ -184,9 +184,11 @@ void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   PrepareGuestStack(uint64_t vaddr, uint64_t size, const char* owner, bool supplied);
 void                   ReleaseGuestStack(uint64_t vaddr);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
-// True when `vaddr` lies in a mapping being split by a partial unmap: the caller waited for the
-// surviving part to be mapped again and can retry the faulting access.
-[[nodiscard]] bool WaitBackingRemap(uint64_t vaddr) noexcept;
+// True when `vaddr` lies in a range the emulator was briefly remapping (the survivors of a partial
+// unmap, a MAP_FIXED over a mapping): the caller waited for it to be mapped again and can retry the
+// faulting access. False once the same page keeps faulting after that. recent: also a range mapped
+// again in the last second (a fault handled late); check it only after the GPU tracker declined.
+[[nodiscard]] bool WaitBackingRemap(uint64_t vaddr, bool recent = false) noexcept;
 // Platform-neutral entry point for host access faults that may come from GPU memory tracking
 // (pages write- or read-protected by the buffer/texture caches). Shared by every host fault handler.
 // - guest_vaddr: the faulting byte, in guest address space (a handler with a biased host mapping

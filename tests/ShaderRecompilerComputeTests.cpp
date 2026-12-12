@@ -206,6 +206,14 @@ static_assert(!HasPolicyDetileImage<TileManager>);
 static_assert(!HasPolicyTileImageBacking<TileManager>);
 static_assert(BlitHelper::ColorToMsDepthLayout ==
               vk::ImageLayout::eDepthStencilAttachmentOptimal);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR32Uint) ==
+              BlitHelper::FirstSampleClass::Uint);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR16G16Sint) ==
+              BlitHelper::FirstSampleClass::Sint);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR32Sfloat) ==
+              BlitHelper::FirstSampleClass::Float);
+static_assert(BlitHelper::FirstSampleClassOf(vk::Format::eR8G8B8A8Unorm) ==
+              BlitHelper::FirstSampleClass::Float);
 
 struct BufferCacheTestAccess {
   static_assert(std::same_as<decltype(BufferCache::m_slot_buffers),
@@ -276,6 +284,7 @@ struct RecordedCommandCounter {
   static inline uint32_t indirect_barriers = 0;
   static inline uint32_t copies = 0;
   static inline uint32_t image_copies = 0;
+  static inline std::vector<VkBuffer> copy_sources;
   static inline VertexBuffers vertex_buffers;
   static inline PFN_vkCmdPipelineBarrier pipeline_barrier = nullptr;
   static inline PFN_vkCmdCopyBuffer copy_buffer = nullptr;
@@ -285,6 +294,7 @@ struct RecordedCommandCounter {
   RecordedCommandCounter() {
     auto &dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
     barriers = indirect_barriers = copies = image_copies = 0;
+    copy_sources.clear();
     vertex_buffers = {};
     bind_vertex_buffers = std::exchange(
         dispatcher.vkCmdBindVertexBuffers2,
@@ -307,6 +317,7 @@ struct RecordedCommandCounter {
     });
     copy_buffer = std::exchange(dispatcher.vkCmdCopyBuffer, [](auto... args) {
       ++copies;
+      copy_sources.push_back(std::get<1>(std::tie(args...)));
       copy_buffer(args...);
     });
   }
@@ -396,6 +407,10 @@ struct TextureCacheTestAccess {
   // Suspend points that collect nothing.
   static void SkipFrames(TextureCache &cache, uint64_t frames) {
     cache.m_gc_tick += frames;
+  }
+
+  static uint64_t TotalUsedMemory(const TextureCache &cache) {
+    return cache.m_total_used_memory;
   }
 
   static std::unique_lock<TrackingSpinLock> Lock(TextureCache &cache) {
@@ -6958,6 +6973,75 @@ public:
       cache.ReadMemory(base + reacquire_disjoint_offset,
                        sizeof(reacquire_value));
 
+      // Windows above the device buffer limit (upstream KytyPS5 #2631).
+      {
+        constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+        constexpr uint64_t limit_pages = 4;
+        constexpr uint64_t capped_size = 8 * page;
+        auto &buffer_limit = m_runtime_context.max_buffer_size;
+        const auto original_buffer_limit = buffer_limit;
+        buffer_limit = 2 * (page + BufferCache::STREAM_LEAP_SIZE) + limit_pages * page;
+        const uint64_t free_window = base + 0x4000000 + 0x100;
+        Require(name, "window below the limit unchanged",
+                cache.FitWindow(free_window, 3 * page) == 3 * page &&
+                    cache.FitWindow(free_window, capped_size) == limit_pages * page,
+                "a window without cached overlaps was not capped at the request limit");
+
+        const uint64_t left_begin = base + 0x4100000;
+        const auto left = cache.FindBuffer(left_begin, 2 * page);
+        const uint64_t left_window = left_begin + page + 0x100;
+        const auto left_size = cache.FitWindow(left_window, capped_size);
+        const auto merged = cache.FindBuffer(left_window, left_size);
+        Require(name, "capped window merged within the limit",
+                left && left_size == left_begin + limit_pages * page - left_window &&
+                    cache.GetBuffer(merged).CpuAddress() == left_begin &&
+                    cache.GetBuffer(merged).Size() <= cache.MaxRequestSize() &&
+                    BufferCacheTestAccess::PageOwner(cache, left_begin) == merged,
+                "a capped window merged with a cached buffer above the device limit");
+        Require(name, "capped window keeps its merged buffer",
+                cache.FitWindow(left_window, capped_size) == left_size &&
+                    cache.FindBuffer(left_window, left_size) == merged,
+                "refitting a capped window created another buffer");
+
+        const uint64_t right_window = base + 0x4200000 + 0x100;
+        const uint64_t right_begin = base + 0x4200000 + 3 * page;
+        const auto right = cache.FindBuffer(right_begin, 2 * page);
+        const auto right_size = cache.FitWindow(right_window, capped_size);
+        const auto before_right = cache.FindBuffer(right_window, right_size);
+        Require(name, "capped window ends before a buffer it cannot merge",
+                right && right_size == right_begin - right_window && before_right != right &&
+                    BufferCacheTestAccess::PageOwner(cache, right_begin) == right,
+                "a capped window took a cached buffer past the device limit");
+
+        constexpr uint64_t stream_limit_pages = 32;
+        constexpr uint64_t stream_pages = 19;
+        constexpr uint64_t far_offset_pages = 64;
+        constexpr uint64_t far_pages = 256;
+        buffer_limit = 2 * (page + BufferCache::STREAM_LEAP_SIZE) + stream_limit_pages * page;
+        const uint64_t stream_begin = base + 0x4300000;
+        auto stream = cache.FindBuffer(stream_begin, 2 * page);
+        for (uint64_t grown_end = stream_begin + 2 * page;
+             grown_end < stream_begin + stream_pages * page; grown_end += page) {
+          stream = cache.FindBuffer(grown_end - 4, 8);
+        }
+        const uint64_t far_begin = stream_begin + far_offset_pages * page;
+        const auto far_buffer = cache.FindBuffer(far_begin, far_pages * page);
+        Require(name, "stream before a capped window",
+                cache.GetBuffer(stream).CpuAddress() == stream_begin &&
+                    cache.GetBuffer(stream).Size() == stream_pages * page &&
+                    cache.GetBuffer(stream).StreamScore() > 16 && far_buffer &&
+                    cache.GetBuffer(far_buffer).Size() < buffer_limit,
+                "the cached stream buffer did not reach the stream-leap score");
+        const uint64_t stream_window = stream_begin + page + 0x100;
+        const auto stream_size = cache.FitWindow(stream_window, 2 * stream_limit_pages * page);
+        const auto stream_merged = cache.FindBuffer(stream_window, stream_size);
+        Require(name, "capped window with a stream leap within the limit",
+                cache.GetBuffer(stream_merged).Size() <= buffer_limit &&
+                    BufferCacheTestAccess::PageOwner(cache, far_begin) == far_buffer,
+                "a stream leap merged a capped window into a buffer above the device limit");
+        buffer_limit = original_buffer_limit;
+      }
+
       resources.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     }
@@ -8101,6 +8185,113 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // A synchronization larger than the staging ring is staged in ring-sized parts, each copied from
+  // the ring (never from a one-time host buffer), and every dirty byte is staged exactly once.
+  void CheckStagingRingUploadCopies(const char *name, uint64_t ring_size,
+                                    std::initializer_list<uint64_t> rewritten_pages) {
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t page_words = page / sizeof(u32);
+    constexpr uint64_t tracker_words = TRACKER_PAGE_SIZE / sizeof(u32);
+    // The rewritten page indices assume 4 KiB tracker pages (16 KiB tracker pages: skipped).
+    if (std::ranges::any_of(rewritten_pages, [&](uint64_t index) {
+          return (index + 1) * TRACKER_PAGE_SIZE > 3 * page;
+        })) {
+      std::printf("[gpu]     %-32s skipped (tracker page size)\n", name);
+      return;
+    }
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), 3 * page, page, 0, &direct) ==
+                    0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, 3 * page, 0x3, 0, direct, page) ==
+                    0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    auto *words = static_cast<u32 *>(mapped);
+    for (uint64_t index = 0; index < 3 * page_words; ++index) {
+      words[index] = static_cast<u32>(index * 0x9e3779b9u + 1u);
+    }
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    BufferCacheTestAccess::SetUnusedStagingBufferSize(cache, ring_size);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, 3 * page);
+    const auto low = cache.FindBuffer(base, page);
+    const auto high = cache.FindBuffer(base + 2 * page, page);
+    const auto upload = [&](uint64_t dirty_bytes) {
+      {
+        const RecordedCommandCounter counter;
+        const auto staged =
+            Common::DebugCounters::Get(Common::DebugCounters::Counter::BufferUploadBytes);
+        context.PrepareBda();
+        (void)scheduler.Current().Handle(); // records copies an upload batch still holds
+        const auto ring =
+            static_cast<VkBuffer>(cache.GetUtilityBuffer(MemoryUsage::Upload).Handle());
+        Require(name, "staging ring",
+                !RecordedCommandCounter::copy_sources.empty() &&
+                    std::ranges::all_of(RecordedCommandCounter::copy_sources,
+                                        [&](VkBuffer source) { return source == ring; }),
+                "uploads larger than the staging ring were not copied from the ring");
+        Require(name, "staged bytes",
+                Common::DebugCounters::Get(Common::DebugCounters::Counter::BufferUploadBytes) ==
+                    staged + dirty_bytes,
+                "parts staged a dirty byte more than once or skipped one");
+      }
+      Require(name, "uploaded",
+              !cache.IsRegionCpuModified(base, page) &&
+                  !cache.IsRegionCpuModified(base + 2 * page, page),
+              "BDA synchronization left dirty bytes of the two buffers");
+    };
+    Common::DebugCounters::SetEnabled(true);
+    upload(2 * page);
+    for (const auto index : rewritten_pages) {
+      cache.InvalidateMemory(base + index * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+      for (uint64_t word = index * tracker_words; word < (index + 1) * tracker_words; ++word) {
+        words[word] = ~words[word];
+      }
+    }
+    if (rewritten_pages.size() != 0) {
+      upload(rewritten_pages.size() * TRACKER_PAGE_SIZE);
+    }
+    Common::DebugCounters::SetEnabled(false);
+    auto readback = CreateHostBuffer(name, 2 * page, vk::BufferUsageFlagBits::eTransferDst, {});
+    const vk::BufferCopy low_copy{cache.GetBuffer(low).Offset(base), 0, page};
+    const vk::BufferCopy high_copy{cache.GetBuffer(high).Offset(base + 2 * page), page, page};
+    scheduler.Current().Handle().copyBuffer(cache.GetBuffer(low).Handle(), readback.buffer, 1,
+                                            &low_copy);
+    scheduler.Current().Handle().copyBuffer(cache.GetBuffer(high).Handle(), readback.buffer, 1,
+                                            &high_copy);
+    vk::BufferMemoryBarrier barrier{};
+    barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = readback.buffer;
+    barrier.size = readback.size;
+    scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
+    scheduler.Finish();
+    std::vector<u32> expected(words, words + page_words);
+    expected.insert(expected.end(), words + 2 * page_words, words + 3 * page_words);
+    Require(name, "GPU contents", ReadBuffer(name, readback, 2 * page_words) == expected,
+            "bytes staged through the wrapping ring were stale or overwritten before their copy");
+    context.UnmapMemory(base, 3 * page);
+    scheduler.Finish();
+    DestroyBuffer(&readback);
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, 3 * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, 3 * page) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckLargeSparseImageUpload() {
     constexpr const char *name = "LargeSparseImageUpload";
     constexpr uint64_t size = 576ull << 20, ring_size = 512ull << 20, page = 0x10000;
@@ -8646,6 +8837,154 @@ public:
             vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &barrier,
             0, nullptr);
       };
+
+      constexpr uint64_t first_sample_offset = 0x2480000;
+      constexpr uint64_t first_sample_size = 0x10000;
+      auto ms_target = sampled;
+      ms_target.type = BindingType::RenderTarget;
+      ms_target.info.data = {base + first_sample_offset, first_sample_size};
+      ms_target.info.pixel_format = vk::Format::eR32Sfloat;
+      ms_target.info.guest_format = Prospero::BufferFormat::k32Float;
+      ms_target.info.extent = {4, 4, 1};
+      ms_target.info.pitch = 128;
+      ms_target.info.bytes_per_block = 4;
+      ms_target.info.samples = 4;
+      ms_target.info.resources.layers = 2;
+      ms_target.info.tile_mode = Prospero::TileMode::kRenderTarget;
+      ms_target.info.UpdateSize();
+      ms_target.view_info.format = ms_target.info.pixel_format;
+      ms_target.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      const auto ms_id = texture_cache.FindImage(ms_target);
+      (void)texture_cache.FindRenderTarget(ms_id, ms_target);
+      Require(name, "first-sample source image",
+              ms_id && texture_cache.GetImage(ms_id).info.samples == 4 &&
+                  texture_cache.GetImage(ms_id).info.resources.layers == 2,
+              "the multisampled array target kept four samples and two layers");
+      vk::ClearValue first_sample_clear{};
+      first_sample_clear.color.float32[0] = 0.25f;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), ms_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, first_sample_clear);
+      first_sample_clear.color.float32[0] = 0.75f;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), ms_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 1, 1}, first_sample_clear);
+
+      const auto read_first_sample = [&](uint32_t layer) {
+        std::vector<vk::BufferImageCopy> copies(1);
+        copies[0].imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, layer, 1};
+        copies[0].imageExtent = {4, 4, 1};
+        auto readback = CreateHostBuffer(name, 16 * sizeof(u32),
+                                         vk::BufferUsageFlagBits::eTransferDst,
+                                         std::vector<u32>(16));
+        texture_cache.GetImage(texture_cache.GetImage(ms_id).first_sample_id)
+            .Download(copies, readback.buffer, 0, readback.size);
+        HostReadBarrier(readback.buffer, readback.size, vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        const auto words = ReadBuffer(name, readback, 16);
+        DestroyBuffer(&readback);
+        return words;
+      };
+      auto first_sample_desc = ms_target;
+      first_sample_desc.type = BindingType::Texture;
+      first_sample_desc.view_info.base_layer = 1;
+      first_sample_desc.view_info.layer_count = 1;
+      first_sample_desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+      const auto layer_one_view =
+          texture_cache.FindFirstSampleTexture(ms_id, first_sample_desc);
+      const auto companion_id = texture_cache.GetImage(ms_id).first_sample_id;
+      Require(name, "first-sample companion",
+              layer_one_view != nullptr && companion_id &&
+                  texture_cache.GetImage(companion_id).info.samples == 1 &&
+                  texture_cache.GetImage(companion_id).info.extent == vk::Extent3D{4, 4, 1},
+              "a sampled multisampled layer did not get a one-sample companion");
+      const std::vector<u32> layer_one(16, std::bit_cast<u32>(0.75f));
+      Require(name, "first-sample layer copy", read_first_sample(1) == layer_one,
+              "sample 0 of layer 1 was not copied into the companion");
+      auto first_sample_zero_desc = first_sample_desc;
+      first_sample_zero_desc.view_info.base_layer = 0;
+      const auto layer_zero_view =
+          texture_cache.FindFirstSampleTexture(ms_id, first_sample_zero_desc);
+      const std::vector<u32> layer_zero(16, std::bit_cast<u32>(0.25f));
+      Require(name, "first-sample layer zero copy",
+              layer_zero_view != nullptr && read_first_sample(0) == layer_zero,
+              "sample 0 of layer 0 was not copied into the companion");
+      auto &sample0_source = texture_cache.GetImage(ms_id);
+      const auto sample0_saved_binding = sample0_source.binding;
+      sample0_source.binding.is_target = true;
+      sample0_source.binding.attachment_layout =
+          vk::ImageLayout::eColorAttachmentOptimal;
+      ShaderRecompiler::IR::ImageResource sample0_resource{};
+      sample0_resource.resource_class =
+          ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      sample0_resource.dimension =
+          ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      sample0_resource.read = true;
+      sample0_resource.heap = true;
+      ShaderRecompiler::IR::CompiledShaderInfo sample0_program{};
+      sample0_program.stage = ShaderType::Compute;
+      sample0_program.info.images.push_back(sample0_resource);
+      ShaderRecompiler::IR::ResourceSnapshot sample0_snapshot{};
+      ShaderStageRuntime sample0_runtime{&sample0_program, &sample0_snapshot};
+      PreparedBindings sample0_binding;
+      sample0_binding.runtime = &sample0_runtime;
+      sample0_binding.images.resize(1);
+      sample0_binding.images[0].image_id = ms_id;
+      sample0_binding.images[0].image_view = layer_zero_view;
+      sample0_binding.images[0].desc = first_sample_zero_desc;
+      sample0_binding.images[0].first_sample = true;
+      const auto sample0_pipeline = RenderExecutorTestAccess::CommitBindings(
+          context.GetRenderExecutor(), scheduler.Current(), sample0_binding);
+      Require(name, "first-sample companion layout",
+              sample0_binding.images[0].layout ==
+                  vk::ImageLayout::eShaderReadOnlyOptimal &&
+                  sample0_source.backing.state.layout ==
+                      vk::ImageLayout::eColorAttachmentOptimal,
+              "a first-sample descriptor carried the source image layout");
+      RenderExecutorTestAccess::DestroyDescriptorPipelines(
+          context.GetRenderExecutor(), std::span{&sample0_pipeline, 1});
+      sample0_source.binding = sample0_saved_binding;
+
+      constexpr uint64_t first_sample_charged_offset = 0x24a0000;
+      constexpr uint64_t first_sample_charged_size = 0x10000;
+      auto charged_target = ms_target;
+      charged_target.info.data = {base + first_sample_charged_offset,
+                                  first_sample_charged_size};
+      charged_target.info.resources.layers = 1;
+      charged_target.info.UpdateSize();
+      const auto charged_id = texture_cache.FindImage(charged_target);
+      (void)texture_cache.FindRenderTarget(charged_id, charged_target);
+      vk::ClearValue charged_clear{};
+      charged_clear.color.float32[0] = 0.5f;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), charged_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, charged_clear);
+      texture_cache.MarkGpuWritten(charged_id);
+      const auto charged_source = texture_cache.GetImage(charged_id).AccountedSize();
+      const auto charged_samples = texture_cache.GetImage(charged_id).info.samples;
+      const auto memory_before = TextureCacheTestAccess::TotalUsedMemory(texture_cache);
+      auto charged_desc = charged_target;
+      charged_desc.type = BindingType::Texture;
+      charged_desc.view_info.base_layer = 0;
+      charged_desc.view_info.layer_count = 1;
+      charged_desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+      (void)texture_cache.FindFirstSampleTexture(charged_id, charged_desc);
+      const auto charged_companion = texture_cache.GetImage(charged_id).first_sample_id;
+      const auto memory_charged = TextureCacheTestAccess::TotalUsedMemory(texture_cache);
+      const auto charged_companion_size =
+          charged_companion ? texture_cache.GetImage(charged_companion).AccountedSize() : 0;
+      Require(name, "first-sample memory charge",
+              charged_samples == 4 && charged_companion &&
+                  memory_charged - memory_before ==
+                      charged_companion_size / charged_samples,
+              "the companion's per-sample memory was not charged");
+      TextureCacheTestAccess::DeleteImage(texture_cache, charged_id);
+      scheduler.Finish();
+      const auto memory_released = TextureCacheTestAccess::TotalUsedMemory(texture_cache);
+      Require(name, "first-sample memory release",
+              memory_released == memory_before - charged_source,
+              "deleting the source did not release the companion's memory");
 
       constexpr uint64_t mip_layout_offset = 0x27f0000;
       std::vector<u32> mip_guest(0x2000 / sizeof(u32));
@@ -67982,6 +68321,9 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
     vulkan.CheckBdaSyncUploads();
+    vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", TRACKER_PAGE_SIZE, {});
+    vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", TRACKER_PAGE_SIZE * 3 / 2, {0, 2, 8, 9, 11});
+    vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", TRACKER_PAGE_SIZE * 3 / 2, {0, 1});
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
     return 0;
@@ -68277,6 +68619,9 @@ int main(int argc, char **argv) {
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();
+  vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", TRACKER_PAGE_SIZE, {});
+  vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", TRACKER_PAGE_SIZE * 3 / 2, {0, 2, 8, 9, 11});
+  vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", TRACKER_PAGE_SIZE * 3 / 2, {0, 1});
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();
   vulkan.CheckFaultBufferScan();

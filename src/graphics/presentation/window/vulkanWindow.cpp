@@ -738,8 +738,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 
 	vk::PhysicalDeviceSubgroupSizeControlProperties subgroup_size_control {};
 
+	vk::PhysicalDeviceMaintenance4Properties maintenance4 {};
+	maintenance4.pNext = &subgroup_size_control;
 	vk::PhysicalDeviceVulkan11Properties properties11 {};
-	properties11.pNext = &subgroup_size_control;
+	properties11.pNext = &maintenance4;
 
 	vk::PhysicalDeviceRobustness2PropertiesEXT robustness2_properties {};
 	robustness2_properties.pNext = &properties11;
@@ -754,6 +756,12 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	}
 	physical_device.getProperties2(&properties2);
 	EXIT_NOT_IMPLEMENTED(!(properties11.subgroupSupportedOperations & vk::SubgroupFeatureFlagBits::eVote));
+	// Both are core in Vulkan 1.3; a zero would be a driver bug, so it leaves the limit unset.
+	for (const auto limit: {maintenance4.maxBufferSize, properties11.maxMemoryAllocationSize}) {
+		if (limit != 0) {
+			graphics.max_buffer_size = std::min(graphics.max_buffer_size, limit);
+		}
+	}
 
 	// NONE would force one denorm mode on every float width (VUID-RuntimeSpirv-denormBehaviorIndependence-06290).
 	graphics.denorm_preserve_f32 =
