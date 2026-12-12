@@ -546,6 +546,7 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	              (info.indirect_draw ? 1u << 31u | uint32_t {info.indirect_offsets.vertex} << 8u |
 	                                        uint32_t {info.indirect_offsets.instance} << 16u
 	                                  : 0u));
+	key.push_back(info.raw_parameter_mask);
 	key.push_back(static_cast<uint32_t>(info.clip_space.enabled));
 	if (info.clip_space.enabled) {
 		for (const float value: info.clip_space.scale) {
