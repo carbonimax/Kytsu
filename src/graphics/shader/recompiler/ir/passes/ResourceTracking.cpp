@@ -4379,9 +4379,12 @@ private:
 		DescriptorSource::IndirectDescriptor::SelectorRead selector;
 		const auto* read = IndexedMaterialRead(selected->value.Resolve().TryInstruction(),
 		                                       selected->active, selector);
-		if (read == nullptr || !MakeRuntimeTableSource(*read, material_source) ||
+		if (read == nullptr) return scalar_table();
+		// A recognised material read still needs its own bound proof: an inclusive or wrapping
+		// loop bound is rejected, not widened to the whole table.
+		if (!MakeRuntimeTableSource(*read, material_source) ||
 		    !BoundedSelectedIndex(read->Arg(1), read->Arg(4), indirect))
-			return scalar_table();
+			return false;
 		selector.source = InternSource(material_source);
 		indirect.selector = std::move(selector);
 		return finish();

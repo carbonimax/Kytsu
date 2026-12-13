@@ -96,6 +96,26 @@ void ExpectFatal(Function function, const char *text) {
 }
 #endif
 
+// Runs on every host (no fork): a fatal check on a thread with a retire handler parks that
+// thread instead of ending the process (Common::SetFatalRetiresThread).
+std::atomic<int> g_fatal_thread_state {0}; // 0 running, 1 returned, 2 fatal
+template <typename Function>
+void ExpectFatalOnThread(Function function, const char *text) {
+  g_fatal_thread_state = 0;
+  std::thread([&function] {
+    Common::SetFatalRetiresThread([](std::string_view) { g_fatal_thread_state = 2; });
+    function();
+    Common::SetFatalRetiresThread(nullptr);
+    g_fatal_thread_state = 1;
+  }).detach();
+  // The thread uses the caller's locals until it parks or returns: wait for one of them.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+  while (g_fatal_thread_state.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  Check(g_fatal_thread_state.load() == 2, text);
+}
+
 ShaderRecompiler::CompileOptions MakeCompileOptions(ShaderType stage) {
   static const ShaderVertexInputInfo vertex{};
   static const ShaderPixelInputInfo pixel{};
@@ -10354,12 +10374,10 @@ void TestBoundedMaterialBufferStores(bool scalar_key) {
   Check(materialize(), "restored material batch failed to materialize");
   auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization);
   CheckSpirvBinaryValidates(result.spirv);
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   auto unbounded = code;
   unbounded[0x3cu / 4u] = EncodeSopc(0x0bu, 14u, 13u); // s_cmp_le_u32 admits wraparound.
-  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(unbounded, options); },
-              "material selection accepted an inclusive induction bound");
-#endif
+  ExpectFatalOnThread([&] { ShaderRecompiler::TranslateProgram(unbounded, options); },
+                      "material selection accepted an inclusive induction bound");
 }
 
 void TestNativeDescriptorProvenanceKeepsGpuSelection() {
