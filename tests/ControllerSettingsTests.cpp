@@ -805,6 +805,50 @@ void TestTouchWithoutClick() {
 	      "a host input touch did not press the touch pad button");
 }
 
+void TestLightBarSettings() {
+	Controller controller;
+	for (int player = 1; player < Config::MAX_PLAYERS; player++) {
+		Check(PadOpen(Config::GetPlayerUserId(player), 0, 0, nullptr) == player + 1,
+		      "a guest could not open its own pad port");
+		Connect(player + 1);
+	}
+
+	static constexpr uint8_t default_colors[Config::MAX_PLAYERS][3] = {
+	    {0, 0, 255}, {255, 0, 0}, {0, 255, 0}, {255, 0, 255}};
+
+	const PadLightBarParam custom {12, 34, 56, 0};
+	Check(PadSetLightBar(1, nullptr) == PAD_ERROR_INVALID_ARG, "PadSetLightBar accepted null param");
+	Check(PadSetLightBar(99, &custom) == PAD_ERROR_INVALID_HANDLE,
+	      "PadSetLightBar accepted invalid handle");
+	Check(PadResetLightBar(99) == PAD_ERROR_INVALID_HANDLE, "PadResetLightBar accepted invalid handle");
+
+	for (int player = 0; player < Config::MAX_PLAYERS; player++) {
+		const int              handle = player + 1;
+		const int              pad_id = player + 1;
+		const PadLightBarParam color {static_cast<uint8_t>(50 + player * 10),
+		                              static_cast<uint8_t>(60 + player * 10),
+		                              static_cast<uint8_t>(70 + player * 10), 0};
+		Check(PadSetLightBar(handle, &color) == OK &&
+		          pad_colors[pad_id] == std::array<Uint8, 3> {color.r, color.g, color.b},
+		      "PadSetLightBar set incorrect color for player");
+		Check(PadResetLightBar(handle) == OK &&
+		          pad_colors[pad_id] == std::array<Uint8, 3> {default_colors[player][0],
+		                                                      default_colors[player][1],
+		                                                      default_colors[player][2]},
+		      "PadResetLightBar did not restore default player color");
+	}
+
+	// Special ports (here without a device, so no color is observable) take their player's
+	// default color: the reset must accept their handles like scePadSetLightBar does.
+	for (int player = 0; player < 2; player++) {
+		const int special = PadOpen(Config::GetPlayerUserId(player), 2, 0, nullptr);
+		Check(special > Config::MAX_PLAYERS, "a special port did not open its own handle");
+		Check(PadSetLightBar(special, &custom) == OK && PadResetLightBar(special) == OK,
+		      "the light bar calls refused a special port handle");
+		Check(PadClose(special) == OK, "the special port did not close");
+	}
+}
+
 void TestVrControllerInformation() {
 	constexpr int                    left  = PAD_HANDLE_VR_LEFT;
 	constexpr int                    right = PAD_HANDLE_VR_LEFT + 1;
@@ -895,6 +939,7 @@ int main() {
 	TestTouchWithoutClick();
 	TestMultiplayerRouting();
 	TestDedicatedKeyboardOutputs();
+	TestLightBarSettings();
 	TestVrControllerInformation();
 	Config::Shutdown();
 	return 0;

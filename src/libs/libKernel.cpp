@@ -1874,16 +1874,30 @@ int KYTY_SYSV_ABI KernelRtldThreadAtexitDecrement(uint64_t* /*c*/) {
 	return 0;
 }
 
+// Number of CPU cores exposed to the guest, and the matching affinity mask.
+static constexpr uint32_t GUEST_CPU_COUNT = 13;
+static constexpr uint64_t GUEST_CPU_MASK  = (1ull << GUEST_CPU_COUNT) - 1;
+
 static uint64_t KYTY_SYSV_ABI KernelGetAvailableCpumask() {
 	PRINT_NAME();
 
-	return 0x1fff;
+	return GUEST_CPU_MASK;
 }
 
 static KYTY_SYSV_ABI int KernelGetCurrentCpu() {
 	PRINT_NAME();
 
-	return 0;
+	// KYTY_REAL_CURRENT_CPU=1: report the host CPU the thread runs on, folded into the guest
+	// range so it is always a bit of KernelGetAvailableCpumask(). Off: always core 0, as before.
+	static const bool real_cpu = [] {
+		const char* value = std::getenv("KYTY_REAL_CURRENT_CPU");
+		const bool  on    = value != nullptr && std::strcmp(value, "1") == 0;
+		if (on) {
+			::printf("Kernel: sceKernelGetCurrentCpu reports the host CPU (KYTY_REAL_CURRENT_CPU=1)\n");
+		}
+		return on;
+	}();
+	return real_cpu ? static_cast<int>(Common::Thread::GetCurrentCpu() % GUEST_CPU_COUNT) : 0;
 }
 
 int KYTY_SYSV_ABI clock_gettime(int clock_id, LibKernel::KernelTimespec* time) {
@@ -2076,6 +2090,18 @@ int KYTY_SYSV_ABI mkdir(const char* path, uint16_t mode) {
 	PRINT_NAME();
 
 	return POSIX_CALL(LibKernel::FileSystem::KernelMkdir(path, mode));
+}
+
+int KYTY_SYSV_ABI chmod(const char* path, uint32_t mode) {
+	PRINT_NAME();
+
+	return POSIX_CALL(LibKernel::FileSystem::KernelChmod(path, mode));
+}
+
+int KYTY_SYSV_ABI fchmod(int fd, uint32_t mode) {
+	PRINT_NAME();
+
+	return POSIX_CALL(LibKernel::FileSystem::KernelFchmod(fd, mode));
 }
 
 int KYTY_SYSV_ABI rmdir(const char* path) {
@@ -3157,12 +3183,6 @@ int32_t KYTY_SYSV_ABI FiberGetThreadFramePointerAddress(uint64_t* addr_frame_poi
 
 } // namespace Fiber
 
-int chmod(const char* path, int mode) {
-	PRINT_NAME();
-
-	return OK;
-}
-
 int KYTY_SYSV_ABI KernelAioInitializeImpl(void* param, int32_t size) {
 	PRINT_NAME();
 
@@ -3471,12 +3491,15 @@ LIB_DEFINE(InitLibKernel_1_FS) {
 	LIB_FUNC("WlyEA-sLDf0", FileSystem::KernelTruncate);
 	LIB_FUNC("AUXVxWeJU-A", FileSystem::KernelUnlink);
 	LIB_FUNC("52NcYU9+lEo", FileSystem::KernelRename);
+	LIB_FUNC("0Cq8ipKr9n0", FileSystem::KernelUtimes);
 	LIB_FUNC("taRWhTJFTgE", FileSystem::KernelGetdirentries);
 	LIB_FUNC("oib76F-12fk", FileSystem::KernelLseek);
 	LIB_FUNC("j2AIqSqJP0w", FileSystem::KernelGetdents);
 	LIB_FUNC("1-LFLmRFxxM", FileSystem::KernelMkdir);
 	LIB_FUNC("naInUjYt3so", FileSystem::KernelRmdir);
 	LIB_FUNC("uWyW3v98sU4", FileSystem::KernelCheckReachability);
+	LIB_FUNC("fgIsQ10xYVA", FileSystem::KernelChmod);
+	LIB_FUNC("UtszJWHrDcA", FileSystem::KernelFchmod);
 }
 
 LIB_DEFINE(InitLibKernel_1_Mem) {
@@ -3693,7 +3716,8 @@ LIB_DEFINE(InitLibKernel_1_Pthread) {
 	LIB_FUNC_POSIX_KERNEL("9eMlfusH4sU", Posix::flock);
 	LIB_FUNC_POSIX_KERNEL("mqQMh1zPPT8", Posix::fstat);
 
-	LIB_FUNC_POSIX_KERNEL("z0dtnPxYgtg", chmod);
+	LIB_FUNC_POSIX_KERNEL("z0dtnPxYgtg", Posix::chmod);
+	LIB_FUNC_POSIX_KERNEL("n01yNbQO5W4", Posix::fchmod);
 	LIB_FUNC_POSIX_KERNEL("VAzswvTOCzI", FileSystem::KernelUnlink);
 	LIB_FUNC("JGMio+21L4c", Posix::mkdir);
 	LIB_FUNC_POSIX_KERNEL("c7ZnT7V1B98", Posix::rmdir);
