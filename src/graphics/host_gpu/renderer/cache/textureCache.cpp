@@ -2738,8 +2738,10 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 		     !DecodePackedStencilClear(packed_clear, stencil_clear))) {
 			return false;
 		}
-		if (aspect == vk::ImageAspectFlagBits::eDepth && image.backing.format == vk::Format::eD16Unorm) {
+		if (aspect == vk::ImageAspectFlagBits::eDepth && image.backing.format == vk::Format::eD16Unorm &&
+		    clear.depthStencil.depth > 0.0f && clear.depthStencil.depth < 1.0f) {
 			// Quarter-LSB bias: the guest value comes back exact whether the driver rounds or truncates.
+			// 0 and 1 are already exact and stay so (drivers fast-clear only those).
 			clear.depthStencil.depth = std::min(1.0f, clear.depthStencil.depth + 0.25f / 65535.0f);
 		}
 		clear.depthStencil.stencil = stencil_clear;
