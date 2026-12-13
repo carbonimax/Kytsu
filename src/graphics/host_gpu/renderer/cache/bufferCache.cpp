@@ -3193,7 +3193,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 			return false;
 		}
 		NoteBufferWrite(vaddr, size);
-		const bool filled = SynchronizeBufferFromImage(buffer, vaddr, size);
+		const bool filled = SynchronizeBufferFromImage(buffer, image);
 		m_sync_other += filled ? 1 : 0;
 		return filled;
 	}
