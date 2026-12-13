@@ -30370,6 +30370,7 @@ private:
     context.attachment_feedback_loop_enabled = m_rasterization_supported;
     context.attachment_feedback_loop_dynamic = m_feedback_loop_dynamic;
     context.provoking_vertex_last_enabled = m_rasterization_supported;
+    context.fill_mode_non_solid_enabled = m_rasterization_supported;
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
         .format = vk::Format::eBc1RgbaUnormBlock,
         .type = vk::ImageType::e2D,
