@@ -1452,7 +1452,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		m_async_tess           = m_async && (async_tess == nullptr || std::strcmp(async_tess, "0") != 0);
 		if (m_async_tess) PipelineCacheLog("Pipeline async: tessellation draws skipped until created, no cap, depth-only too (KYTY_ASYNC_TESS)");
 		const char* ps_emit = std::getenv("KYTY_PS_EMIT_ASYNC");
-		m_ps_emit_async = m_async && ShaderPretranslate::Enabled() && ps_emit != nullptr && std::strcmp(ps_emit, "0") != 0;
+		m_ps_emit_async = m_async && ShaderPretranslate::Enabled() && (ps_emit == nullptr || std::strcmp(ps_emit, "0") != 0);
 		if (m_ps_emit_async) {
 			PipelineCacheLog("Pixel emission async: new pre-translated pixel permutations emitted by workers, "
 			                 "their draws skipped meanwhile (KYTY_PS_EMIT_ASYNC)");
