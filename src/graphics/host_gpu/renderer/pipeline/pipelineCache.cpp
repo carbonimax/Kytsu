@@ -342,12 +342,8 @@ struct PipelineCache::ProgramCache {
 		}
 		// Draw thread: true once emitted (here if no worker took it), false if its worker retired.
 		bool Wait() {
+			Run(); // no-op if a worker took it first; then wait for that worker to publish result
 			std::unique_lock lock(mutex);
-			if (state == 0) {
-				lock.unlock();
-				Run();
-				return true;
-			}
 			done.wait(lock, [this] { return state >= 2; });
 			return state == 2;
 		}
