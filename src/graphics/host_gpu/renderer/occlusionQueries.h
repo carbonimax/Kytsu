@@ -27,6 +27,19 @@ inline void WriteZPassCounters(volatile uint64_t* results, uint64_t samples, boo
 	}
 }
 
+// Host results read with availability: a (samples, available) pair per query. A query that never
+// ran (its draw was skipped or faulted) counts as visible, one sample, so the guest does not cull
+// what it measured. Returns how many were unavailable.
+inline uint32_t TakeQueryResults(const uint64_t* pairs, uint32_t count, uint64_t* results) {
+	uint32_t unavailable = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		const bool available = pairs[2u * i + 1u] != 0;
+		results[i]           = available ? pairs[2u * i] : 1u;
+		unavailable += available ? 0u : 1u;
+	}
+	return unavailable;
+}
+
 // The guest's z-pass counters from host occlusion queries: a draw counts its samples while a guest
 // query is open, and the dumps' counters are written before the guest can see the GPU ran them.
 class OcclusionQueries {
@@ -80,6 +93,8 @@ private:
 	uint64_t                 m_read      = 0;
 	uint64_t                 m_samples   = 0;
 	uint64_t                 m_uncounted = 0;
+	std::vector<uint64_t>    m_pairs;
+	uint32_t                 m_unavailable_logged = 0;
 };
 
 } // namespace Libs::Graphics

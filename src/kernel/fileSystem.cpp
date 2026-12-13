@@ -134,8 +134,10 @@ static void FillRandomBuffer(void* buf, size_t nbytes) {
 	auto*              out = reinterpret_cast<uint8_t*>(buf);
 	std::random_device random;
 
-	for (size_t i = 0; i < nbytes; i++) {
-		out[i] = static_cast<uint8_t>(random());
+	// All 32 bits of each draw, not 8: a draw can cost thousands of cycles (RDSEED on some hosts).
+	for (size_t i = 0; i < nbytes; i += 4) {
+		const uint32_t value = random();
+		std::memcpy(out + i, &value, std::min<size_t>(4, nbytes - i));
 	}
 }
 

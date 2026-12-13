@@ -47,9 +47,18 @@ void TestCounters() {
 	WriteZPassCounters(results.data() + 1, 150, false);
 	CHECK(Passed(results) == 8);
 }
+
+// A query the host never ran (unavailable after the wait) counts one sample instead of stopping.
+void TestUnavailableResults() {
+	const std::array<uint64_t, 6> pairs {7, 1, 123, 0, 0, 1};
+	std::array<uint64_t, 3>       results {};
+	CHECK(TakeQueryResults(pairs.data(), 3, results.data()) == 1);
+	CHECK(results[0] == 7 && results[1] == 1 && results[2] == 0);
+}
 } // namespace
 
 int main() {
 	TestCounters();
+	TestUnavailableResults();
 	std::puts("Occlusion query tests passed");
 }

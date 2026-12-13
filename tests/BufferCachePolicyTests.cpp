@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/flipGcPolicy.h"
 #include "graphics/host_gpu/renderer/cache/bufferCachePolicy.h"
 
 #include <cstdint>
@@ -75,11 +76,24 @@ void TestPendingRanges() {
 	Check(!queue.Pending(), "drained");
 }
 
+// Flips age the caches only when no suspend point came since the previous flip.
+void TestFlipGc() {
+	Libs::Graphics::FlipGcPolicy policy;
+	Check(!policy.Flip() && !policy.Take(), "first flip of a launch does not age");
+	policy.SuspendPoint();
+	Check(!policy.Flip() && !policy.Take(), "suspend point every frame: never ages at flips");
+	Check(policy.Flip(), "flip without a suspend point counts");
+	Check(policy.Take() && !policy.Take(), "ages once per such flip");
+	Check(policy.Flip(), "second flip without a suspend point counts");
+	policy.SuspendPoint();
+	Check(!policy.Take(), "a suspend point before the list is done ages there instead");
+}
 } // namespace
 
 int main() {
 	TestPlanGc();
 	TestPendingRanges();
+	TestFlipGc();
 	std::printf("BufferCachePolicyTests: ok\n");
 	return 0;
 }
