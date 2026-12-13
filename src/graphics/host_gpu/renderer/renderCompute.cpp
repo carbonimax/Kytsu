@@ -833,13 +833,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 }
 
 // Indirect dispatches whose arguments are thread counts read them on the CPU, which waits when
-// the GPU wrote them. KYTY_DISPATCH_THREADS_GPU=1 turns GPU-written thread counts into group
-// counts on the GPU instead (off by default).
+// the GPU wrote them. GPU-written thread counts become group counts on the GPU instead. Default
+// on; KYTY_DISPATCH_THREADS_GPU=0 restores the CPU read.
 bool DispatchThreadsGpuEnabled() {
 	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
 	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
 		const char* value = std::getenv("KYTY_DISPATCH_THREADS_GPU");
-		return value != nullptr && std::strcmp(value, "0") != 0;
+		return value == nullptr || std::strcmp(value, "0") != 0;
 	}));
 	return enabled;
 }
