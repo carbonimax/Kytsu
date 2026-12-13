@@ -205,7 +205,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_readback_storage_images(Config::ReadbackStorageImagesEnabled()),
       m_fill_clear_d16([] {
 	      const char* value = std::getenv("KYTY_FILL_CLEAR_D16");
-	      return value != nullptr && std::strcmp(value, "1") == 0;
+	      return value == nullptr || std::strcmp(value, "0") != 0;
       }()) {
 	if (m_graphics.CanReportMemoryUsage()) {
 		constexpr int64_t GiB = 1024ll * 1024 * 1024;
