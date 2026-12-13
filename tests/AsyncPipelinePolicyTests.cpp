@@ -129,6 +129,19 @@ int main() {
 	Check(PsEmitDecide(true, true, emit, 52) == PsEmitPending::Finish, "an emitted permutation was not finished");
 	Check(PsEmitDecide(true, false, emit, 10'000) == PsEmitPending::Finish, "an emitted permutation waited");
 
+	// KYTY_PS_PREP_ASYNC: the worker's plan only for a program without a linked source; the worker's write
+	// flag while the program is packed (the program is not read), the program's own otherwise.
+	using Libs::Graphics::PsPrepTakesWorkerPlan;
+	using Libs::Graphics::PsPrepWrites;
+	Check(PsPrepTakesWorkerPlan(true, false), "a worker's plan was not taken");
+	Check(!PsPrepTakesWorkerPlan(true, true), "a worker's plan replaced the plan of a linked source");
+	Check(!PsPrepTakesWorkerPlan(false, false), "a missing worker plan was taken");
+	int reads = 0;
+	const auto program_writes = [&reads] { reads++; return true; };
+	Check(!PsPrepWrites(true, false, program_writes) && reads == 0, "a packed program was read for its writes");
+	Check(PsPrepWrites(true, true, program_writes) && reads == 0, "a worker's write flag was ignored");
+	Check(PsPrepWrites(false, false, program_writes) && reads == 1, "the program's own writes were not read");
+
 	std::puts("AsyncPipelinePolicyTests: all cases passed");
 	return 0;
 }

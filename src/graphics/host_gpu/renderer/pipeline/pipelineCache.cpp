@@ -313,6 +313,11 @@ struct PipelineCache::ProgramCache {
 		ShaderRecompiler::CompileOptions             options;
 		ShaderRecompiler::TranslateResult            translated;
 		ShaderRecompiler::CompileResult              result;
+		// KYTY_PS_PREP_ASYNC: `translated` still packed; the worker keeps only the compiled info of
+		// result.program and releases its IR.
+		ShaderRecompiler::IR::PackedProgram                     packed;
+		bool                                                    prep = false;
+		std::optional<ShaderRecompiler::IR::CompiledShaderInfo> compiled;
 		// KYTY_COMPILE_LOG: the queuing miss's start, class, translation key and draw-thread times.
 		char     diag_class = 0;
 		bool     diag_seen  = false;
@@ -330,7 +335,12 @@ struct PipelineCache::ProgramCache {
 			}
 			options.input_info.pixel = &info;
 			options.user_data        = user_data;
+			ShaderPretranslate::Unpack(translated, packed);
 			result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization, push_data);
+			if (prep) {
+				compiled.emplace(std::move(result.program).TakeCompiledInfo());
+				result.program = ShaderRecompiler::IR::Program();
+			}
 			std::scoped_lock lock(mutex);
 			state = 2;
 			done.notify_all();
@@ -576,7 +586,8 @@ struct PipelineCache::ProgramCache {
 	                               ShaderRecompiler::IR::PushData::Window push_data,
 	                               std::span<const uint32_t> function_code,
 	                               std::vector<uint32_t>*    spirv,
-	                               ShaderRecompiler::CompileResult* emitted = nullptr) {
+	                               ShaderRecompiler::CompileResult* emitted = nullptr,
+	                               std::optional<ShaderRecompiler::IR::CompiledShaderInfo>* compiled = nullptr) {
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 		                                         Common::DebugCounters::Counter::ShaderCompileNs,
 		                                         Common::DebugCounters::Peak::ShaderCompileNs);
@@ -585,14 +596,17 @@ struct PipelineCache::ProgramCache {
 		                                 : ShaderRecompiler::CompileProgram(std::move(translated), options,
 		                                                                    specialization, push_data);
 		if (diag_log) diag_emit_us = PerfStats::SteadyUs() - emit_begin;
+		// KYTY_PS_PREP_ASYNC: the worker took the compiled info of the emitted program and released its IR.
+		auto info = compiled != nullptr && compiled->has_value() ? std::move(**compiled)
+		                                                         : std::move(result.program).TakeCompiledInfo();
 		if (options.stage == ShaderType::Pixel) {
 			// Pixel waves run in 64-lane amdvlk subgroups with no required size: record the guest
 			// wave size and cross-lane use of every pixel shader.
 			LOGF("PS lanes: hash=0x%016" PRIx64 " wave=%u shuffle=%d ballot=%d lid=%d\n",
-			     options.shader_hash, result.program.wave_size,
-			     result.program.info.subgroup_shuffle ? 1 : 0,
-			     result.program.info.subgroup_ballot ? 1 : 0,
-			     result.program.info.subgroup_local_invocation_id ? 1 : 0);
+			     options.shader_hash, info.wave_size,
+			     info.info.subgroup_shuffle ? 1 : 0,
+			     info.info.subgroup_ballot ? 1 : 0,
+			     info.info.subgroup_local_invocation_id ? 1 : 0);
 		}
 		if (!ValidateShaderSpirv(options.dump_label, options.shader_hash, result.spirv,
 		                         options.profile->maintenance8)) {
@@ -617,7 +631,7 @@ struct PipelineCache::ProgramCache {
 		}
 		Permutation permutation {
 		    .handle         = {.module = module},
-		    .program        = std::move(result.program).TakeCompiledInfo(),
+		    .program        = std::move(info),
 		    .specialization = std::move(specialization),
 		    .function_code  = {function_code.begin(), function_code.end()},
 		};
@@ -888,6 +902,10 @@ struct PipelineCache::ProgramCache {
 		// KYTY_SHADER_PRETRANSLATE: a pixel program without calls may have been translated by a
 		// worker since its registration; only the per-draw specialization (emission) is left.
 		std::optional<ShaderRecompiler::TranslateResult> verify_local;
+		// KYTY_PS_PREP_ASYNC: a taken pixel program left packed, with the worker's plan and write flag.
+		ShaderPretranslate::TakenPixel taken;
+		bool                           ps_prep = false;
+		const auto                     unpack  = [&] { ShaderPretranslate::Unpack(translated, taken.packed); };
 		if (ShaderPretranslate::Enabled() && options.stage == ShaderType::Pixel &&
 		    params.back_code.empty() &&
 		    (entry == programs.end() || entry->second.call_source == nullptr)) {
@@ -895,14 +913,22 @@ struct PipelineCache::ProgramCache {
 			AppendProgramTranslationKey(pretranslate_words, options.stage, params.user_data_count,
 			                            params.code.size(), params.back_code.size(), options.wave_size,
 			                            options.user_data_base);
+			ps_prep       = ShaderPretranslate::PrepEnabled() && !PerfStats::AbOff("ps_prep_async");
 			pretranslated = ShaderPretranslate::Take(params.hash, pretranslate_words, params.code,
-			                                         translated);
+			                                         translated, ps_prep ? &taken : nullptr);
+			ps_prep       = ps_prep && pretranslated;
 			if (!pretranslated && options.user_data_base == 0) {
 				ShaderPretranslate::Remember(params.hash, pretranslate_words, params.code,
 				                             *options.input_info.pixel, params.user_data_count);
 			}
 		}
 		if (pretranslated && ShaderPretranslate::VerifyEnabled()) {
+			unpack();
+			if (taken.plan) {
+				const auto local = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+				ShaderPretranslate::NotePlanVerify(ShaderRecompiler::IR::SaveResourcePlan(local) ==
+				                                   ShaderRecompiler::IR::SaveResourcePlan(*taken.plan));
+			}
 			verify_local = ShaderRecompiler::TranslateProgram(params.code, options);
 			const bool equal = ShaderRecompiler::IR::ProgramToString(verify_local->program) ==
 			                   ShaderRecompiler::IR::ProgramToString(translated.program);
@@ -965,7 +991,9 @@ struct PipelineCache::ProgramCache {
 		};
 		if (entry == programs.end()) {
 			auto retained = !source.calls.empty() ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source)) : nullptr;
-			auto plan     = extract_plan(retained.get());
+			// KYTY_PS_PREP_ASYNC: a pretranslated program has no retained source; its worker extracted the plan.
+			auto plan = PsPrepTakesWorkerPlan(taken.plan.has_value(), retained != nullptr)
+			                ? std::move(*taken.plan) : (unpack(), extract_plan(retained.get()));
 			entry = programs.try_emplace(lookup_key, std::move(plan), std::move(retained)).first;
 			bool retry = false;
 			if (!ShaderRecompiler::IR::MaterializeResources(
@@ -977,6 +1005,7 @@ struct PipelineCache::ProgramCache {
 			}
 			CaptureSrtReads(entry->second.resource_plan, runtime, entry->second.resources);
 		} else if (source_changed) {
+			unpack();
 			entry->second.resource_plan = extract_plan(entry->second.call_source.get());
 			if (const auto* permutation = entry->second.FindPermutation<true>(runtime, push_data, !graphics.image_view_min_lod_enabled)) {
 				return bind(*permutation);
@@ -986,7 +1015,10 @@ struct PipelineCache::ProgramCache {
 		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
 			// KYTY_PS_EMIT_ASYNC: a worker emits it; the draw is skipped meanwhile (GetGraphicsPrograms).
 			if (ps_defer != nullptr && pretranslated && entry->second.call_source == nullptr &&
-			    !ShaderPretranslate::VerifyEnabled() && !ProgramWritesAnything(translated.program) && MayDeferPixel()) {
+			    !ShaderPretranslate::VerifyEnabled() &&
+			    !PsPrepWrites(ps_prep, taken.writes,
+			                  [&] { return ShaderPretranslate::ProgramWritesAnything(translated.program); }) &&
+			    MayDeferPixel()) {
 				auto job            = std::make_shared<PendingEmission>();
 				job->specialization = entry->second.specialization;
 				job->push_data      = push_data;
@@ -1000,6 +1032,8 @@ struct PipelineCache::ProgramCache {
 				job->options.back_code        = {};
 				job->options.input_info.pixel = nullptr;
 				job->translated               = std::move(translated);
+				job->packed                   = std::move(taken.packed);
+				job->prep                     = ps_prep;
 				(void)AsyncPipelineMaySkip(job->first_skip, ps_defer->frame);
 				if (diag_log) {
 					job->diag_begin_us   = diag_begin;
@@ -1015,9 +1049,11 @@ struct PipelineCache::ProgramCache {
 					ps_deferred = true;
 					return {};
 				}
-				translated = std::move(job->translated); // pretranslation stopped
+				translated   = std::move(job->translated); // pretranslation stopped
+				taken.packed = std::move(job->packed);
 			}
 		}
+		unpack(); // emitted here
 		if (verify_local) {
 			// Emitted from the GPU thread's own translation with the same specialization.
 			const auto check = ShaderRecompiler::CompileProgram(
@@ -1095,13 +1131,6 @@ struct PipelineCache::ProgramCache {
 		            counts[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
 	}
 
-	// KYTY_PS_EMIT_ASYNC: whether the translated program writes memory (StageWritesAnything before
-	// emission, whose dead-code passes only remove writes).
-	static bool ProgramWritesAnything(const ShaderRecompiler::IR::Program& program) {
-		const auto written = [](const auto& resource) { return resource.written || resource.atomic; };
-		return program.has_address_writes || std::ranges::any_of(program.info.buffers, written) ||
-		       std::ranges::any_of(program.info.images, written);
-	}
 
 	// KYTY_PS_EMIT_ASYNC: vertex and mesh codes compiled or loaded, by stage and hash: true if one writes memory.
 	static uint64_t VertexCodeKey(ShaderType stage, uint64_t hash) {
@@ -1130,7 +1159,7 @@ struct PipelineCache::ProgramCache {
 		const bool  store_module = store != nullptr;
 		source.permutations.push_back(CompilePermutation(
 		    stage_name, lookup_key, options, {}, source.specialization, push_data,
-		    source.FunctionCode(), store_module ? &store_spirv : nullptr, &job.result));
+		    source.FunctionCode(), store_module ? &store_spirv : nullptr, &job.result, &job.compiled));
 		if (store_module) {
 			StoreModule(source, input_info, params, options);
 		}

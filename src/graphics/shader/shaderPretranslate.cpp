@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ProgramPack.h"
+#include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shaderCompiler.h"
 
 #include <algorithm>
@@ -78,6 +79,10 @@ struct Job {
 	uint32_t              refills         = 0; // background translations of this key after a use
 	ShaderRecompiler::TranslateResult result; // result.program is empty when packed
 	ShaderRecompiler::IR::PackedProgram packed;
+	// KYTY_PS_PREP_ASYNC: the plan of a key's first translation (its program entry is new), and whether the
+	// program writes memory.
+	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
+	bool                                              writes = true;
 	// KYTY_TESS_PRETRANSLATE jobs (LS, HS or DS): the draw thread's inputs, copied.
 	struct Tess {
 		ShaderVertexInputInfo            vertex;
@@ -96,6 +101,8 @@ struct Stats {
 	    queued_at_use {0}, remembered {0},
 	    code_changed {0}, evicted {0}, refills {0}, worker_us {0}, verified {0}, verify_diffs {0}, packed {0},
 	    unpacked_bytes {0}, packed_bytes {0}, pack_us {0}, unpack_us {0};
+	// KYTY_PS_PREP_ASYNC: plans extracted by workers, taken with the program, takes left packed, verify.
+	std::atomic<uint64_t> plans {0}, plan_us {0}, plans_taken {0}, lazy_taken {0}, plan_verified {0}, plan_diffs {0};
 	// KYTY_TESS_PRETRANSLATE: TakeTess outcomes; `tess_writes`: taken stages that write memory.
 	std::atomic<uint64_t> tess_queued {0}, tess_pending {0}, tess_taken {0}, tess_inline {0}, tess_writes {0};
 };
@@ -118,6 +125,7 @@ struct Pool {
 	const size_t   budget = static_cast<size_t>(EnvU32("KYTY_SHADER_PRETRANSLATE_MB", 1024)) << 20u;
 	const uint32_t refill = EnvU32("KYTY_SHADER_PRETRANSLATE_REFILL", 1);
 	const bool     pack   = EnvU32("KYTY_SHADER_PRETRANSLATE_PACK", 1) != 0;
+	const bool     prep   = EnvU32("KYTY_PS_PREP_ASYNC", 1) != 0;
 	Stats        stats;
 };
 
@@ -278,6 +286,17 @@ void WorkerMain() {
 		t_job             = job.get();
 		Common::SetFatalRetiresThread(OnWorkerRetired);
 		const bool ok = TranslateJob(*job, result.get());
+		std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
+		bool                                              writes = true;
+		if (ok && job->tess == nullptr && pool.prep) {
+			writes = ProgramWritesAnything(result->program);
+			if (job->refills == 0) {
+				const auto plan_begin = PerfStats::SteadyUs();
+				plan = ShaderRecompiler::IR::ExtractResourcePlan(result->program);
+				pool.stats.plans++;
+				pool.stats.plan_us += PerfStats::SteadyUs() - plan_begin;
+			}
+		}
 		Common::SetFatalRetiresThread(nullptr);
 		t_job         = nullptr;
 		const auto us = PerfStats::SteadyUs() - begin;
@@ -315,7 +334,11 @@ void WorkerMain() {
 			if (ok) {
 				job->result = std::move(*result);
 				job->packed = std::move(packed);
-				job->bytes  = bytes + job->code.size() * sizeof(uint32_t) + sizeof(Job);
+				job->plan   = std::move(plan);
+				job->writes = writes;
+				// shortcut: a plan counts as its retained values only (no descriptor vectors, no walker code).
+				const size_t plan_bytes = job->plan ? job->plan->value_storage.size() * (sizeof(ShaderRecompiler::IR::Inst) + 64u) : 0;
+				job->bytes  = bytes + plan_bytes + job->code.size() * sizeof(uint32_t) + sizeof(Job);
 				job->state  = State::Ready;
 				pool.ready.emplace(job->order, job);
 				pool.ready_bytes += job->bytes;
@@ -325,6 +348,7 @@ void WorkerMain() {
 					auto oldest = pool.ready.begin()->second;
 					oldest->result = {};
 					oldest->packed = {};
+					oldest->plan.reset();
 					DropReady(pool, oldest);
 					pool.stats.evicted++;
 				}
@@ -408,7 +432,7 @@ void OnShaderRegistered(uint64_t address, uint64_t hash, const ShaderMappedData&
 }
 
 bool Take(uint64_t hash, std::span<const uint32_t> key, std::span<const uint32_t> code,
-          ShaderRecompiler::TranslateResult& out) {
+          ShaderRecompiler::TranslateResult& out, TakenPixel* lazy) {
 	auto&      pool = GetPool();
 	const auto id   = XXH3_64bits_withSeed(key.data(), key.size_bytes(), hash);
 	std::unique_lock lock(pool.mutex);
@@ -448,11 +472,14 @@ bool Take(uint64_t hash, std::span<const uint32_t> key, std::span<const uint32_t
 		pool.stats.code_changed++;
 		job->result = {};
 		job->packed = {};
+		job->plan.reset();
 		DropReady(pool, job);
 		return false;
 	}
 	out         = std::move(job->result);
 	auto packed = std::move(job->packed);
+	auto plan   = std::move(job->plan);
+	job->plan.reset();
 	DropReady(pool, job);
 	pool.stats.taken++;
 	if (job->refills < pool.refill) {
@@ -469,12 +496,42 @@ bool Take(uint64_t hash, std::span<const uint32_t> key, std::span<const uint32_t
 		Enqueue(pool, std::move(again));
 	}
 	lock.unlock();
-	if (packed.Packed()) {
-		const auto begin = PerfStats::SteadyUs();
-		out.program      = packed.Unpack();
-		pool.stats.unpack_us += PerfStats::SteadyUs() - begin;
+	if (lazy != nullptr && pool.prep) {
+		pool.stats.lazy_taken++;
+		pool.stats.plans_taken += plan ? 1 : 0;
+		lazy->packed = std::move(packed);
+		lazy->plan   = std::move(plan);
+		lazy->writes = job->writes;
+		return true;
 	}
+	Unpack(out, packed);
 	return true;
+}
+
+bool PrepEnabled() noexcept {
+	return Enabled() && GetPool().prep;
+}
+
+void Unpack(ShaderRecompiler::TranslateResult& out, ShaderRecompiler::IR::PackedProgram& packed) {
+	if (!packed.Packed()) {
+		return;
+	}
+	const auto begin = PerfStats::SteadyUs();
+	out.program      = packed.Unpack();
+	packed           = {};
+	GetPool().stats.unpack_us += PerfStats::SteadyUs() - begin;
+}
+
+bool ProgramWritesAnything(const ShaderRecompiler::IR::Program& program) {
+	const auto written = [](const auto& resource) { return resource.written || resource.atomic; };
+	return program.has_address_writes || std::ranges::any_of(program.info.buffers, written) ||
+	       std::ranges::any_of(program.info.images, written);
+}
+
+void NotePlanVerify(bool equal) noexcept {
+	auto& stats = GetPool().stats;
+	stats.plan_verified++;
+	stats.plan_diffs += equal ? 0 : 1;
 }
 
 void Remember(uint64_t hash, std::span<const uint32_t> key, std::span<const uint32_t> code,
@@ -625,7 +682,8 @@ void Report() {
 	            " queued_at_use=%" PRIu64 " remembered=%" PRIu64
 	            " code_changed=%" PRIu64 " evicted=%" PRIu64 " refills=%" PRIu64 " ready=%zu(%zuMB peak %zuMB)"
 	            " queue=%zu worker_ms=%" PRIu64 " verify=%" PRIu64 "/%" PRIu64 " packed=%" PRIu64 "(%" PRIu64
-	            "MB->%" PRIu64 "MB pack_ms=%" PRIu64 " unpack_ms=%" PRIu64 ")\n",
+	            "MB->%" PRIu64 "MB pack_ms=%" PRIu64 " unpack_ms=%" PRIu64 ") prep=%d plans=%" PRIu64 "(%" PRIu64
+	            "ms) plans_taken=%" PRIu64 " lazy=%" PRIu64 " plan_verify=%" PRIu64 "/%" PRIu64 "\n",
 	            s.registered.load(), s.unpredicted.load(), s.duplicates.load(), s.translated.load(),
 	            s.calls.load(), s.abandoned.load(), s.taken.load(), s.waited.load(), s.wait_us.load() / 1000,
 	            s.absent.load(), s.absent_registered.load(), s.absent_dropped.load(), s.key_mismatch.load(),
@@ -633,7 +691,8 @@ void Report() {
 	            s.code_changed.load(), s.evicted.load(), s.refills.load(), ready, ready_bytes >> 20u, ready_peak >> 20u,
 	            queued, s.worker_us.load() / 1000, s.verify_diffs.load(), s.verified.load(), s.packed.load(),
 	            s.unpacked_bytes.load() >> 20u, s.packed_bytes.load() >> 20u, s.pack_us.load() / 1000,
-	            s.unpack_us.load() / 1000);
+	            s.unpack_us.load() / 1000, pool.prep ? 1 : 0, s.plans.load(), s.plan_us.load() / 1000,
+	            s.plans_taken.load(), s.lazy_taken.load(), s.plan_diffs.load(), s.plan_verified.load());
 }
 
 } // namespace Libs::Graphics::ShaderPretranslate

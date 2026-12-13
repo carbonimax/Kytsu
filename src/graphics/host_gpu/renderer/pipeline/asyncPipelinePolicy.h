@@ -67,6 +67,19 @@ enum class PsEmitPending { Finish, Skip, Wait };
 	return may_skip && AsyncPipelineMaySkip(first_skip, frame) ? PsEmitPending::Skip : PsEmitPending::Wait;
 }
 
+// KYTY_PS_PREP_ASYNC: a new pretranslated pixel program takes the plan its worker extracted, unless the
+// program keeps a linked source (its plan must carry that source's call-table reads).
+[[nodiscard]] constexpr bool PsPrepTakesWorkerPlan(bool worker_plan, bool retained_source) {
+	return worker_plan && !retained_source;
+}
+
+// KYTY_PS_PREP_ASYNC: whether a taken pixel program writes memory. With `prep` the program is still packed:
+// the worker's flag answers and `program_writes` (which reads the program) is not called.
+template <class ProgramWrites>
+[[nodiscard]] constexpr bool PsPrepWrites(bool prep, bool worker_writes, ProgramWrites program_writes) {
+	return prep ? worker_writes : program_writes();
+}
+
 // The next job for a pipeline worker: the skipped keys first, in first-skip order (the nearest cap
 // first), then the predicted ones. LIFO among skipped keys left the oldest queued until their cap,
 // and the draw then created it inline. `uncapped(job)` (KYTY_ASYNC_TESS, tessellation): such skipped
