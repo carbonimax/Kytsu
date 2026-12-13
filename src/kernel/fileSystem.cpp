@@ -2073,7 +2073,7 @@ int KYTY_SYSV_ABI KernelFchmod(int fd, uint32_t mode) {
 	     Common::PathToString(file->real_name).c_str(), mode & 07777u);
 
 	bool read_only = false;
-	g_mount_points->ResolvePath(file->name, &read_only);
+	static_cast<void>(g_mount_points->ResolvePath(file->name, &read_only));
 	if (read_only) {
 		return KERNEL_ERROR_EROFS;
 	}
