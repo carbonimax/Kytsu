@@ -385,6 +385,15 @@ static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserS
 	const auto& metadata = data.vertex;
 
 	if (metadata.vertex_attrib_reg >= 0) {
+		// The metadata check bounds the registers by SGPRS_MAX; the draw only loads user_sgpr_num.
+		if (metadata.vertex_buffer_reg < 0 || user_sgpr_num > HW::UserSgprInfo::SGPRS_MAX ||
+		    static_cast<uint32_t>(metadata.vertex_attrib_reg) + 1u >= user_sgpr_num ||
+		    static_cast<uint32_t>(metadata.vertex_buffer_reg) + 1u >= user_sgpr_num) {
+			LOGF("ShaderGetVertexInputInfo(): vertex table pointer exceeds user SGPRs "
+			     "shader=0x%016" PRIx64 " user_sgpr_num=%u attrib_reg=%d buffer_reg=%d\n",
+			     shader_addr, user_sgpr_num, metadata.vertex_attrib_reg, metadata.vertex_buffer_reg);
+			return false;
+		}
 		info.fetch_external   = false;
 		info.fetch_embedded   = true;
 		info.fetch_attrib_reg = metadata.vertex_attrib_reg;
@@ -546,6 +555,7 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	              (info.indirect_draw ? 1u << 31u | uint32_t {info.indirect_offsets.vertex} << 8u |
 	                                        uint32_t {info.indirect_offsets.instance} << 16u
 	                                  : 0u));
+	key.push_back(info.raw_parameter_mask);
 	key.push_back(static_cast<uint32_t>(info.clip_space.enabled));
 	if (info.clip_space.enabled) {
 		for (const float value: info.clip_space.scale) {

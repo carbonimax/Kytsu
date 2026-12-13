@@ -9,6 +9,7 @@
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/gpuCapture.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
@@ -100,7 +101,25 @@ static bool IsGpuAddressRange(uint64_t vaddr, uint64_t size) {
 	return Graphics::GuestRange {vaddr, size}.Valid();
 }
 
+// KernelBatchMap2: the reserved targets of its fixed maps, unmapped from the GPU in one pass before
+// its entries run (the batch holds g_memory_operation_mutex; null outside a batch).
+static thread_local Graphics::RangeSet* g_batch_gpu_unmapped = nullptr;
+static thread_local uint64_t            g_batch_gpu_skipped  = 0;
+
+// KYTY_BATCH_UNMAP=0: no batched pass, every entry unmaps its own target (default on).
+static bool BatchUnmapEnabled() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_BATCH_UNMAP");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
 static void MapGpuRange(uint64_t vaddr, uint64_t size) {
+	if (g_batch_gpu_unmapped != nullptr) {
+		// A later fixed map over this range replaces a mapping: it unmaps it from the GPU itself.
+		g_batch_gpu_unmapped->Subtract(vaddr, size);
+	}
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 	if (g_test_gpu_range != nullptr) g_test_gpu_range(true, vaddr, size);
 #endif
@@ -110,7 +129,12 @@ static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 	GetGpuResources().MapMemory(vaddr, size);
 }
 
-static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
+// reserved_target: the caller turned [vaddr, size) into a plain reservation first (fixed map).
+static void UnmapGpuRange(uint64_t vaddr, uint64_t size, bool reserved_target = false) {
+	if (reserved_target && g_batch_gpu_unmapped != nullptr && g_batch_gpu_unmapped->Contains(vaddr, size)) {
+		g_batch_gpu_skipped++;
+		return;
+	}
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 	if (g_test_gpu_range != nullptr) g_test_gpu_range(false, vaddr, size);
 #endif
@@ -118,6 +142,21 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
 		return;
 	}
 	GetGpuResources().UnmapMemory(vaddr, size);
+}
+
+// Returns the number of ranges.
+static size_t UnmapGpuRangeBatch(const Graphics::RangeSet& set) {
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	set.ForEach([&ranges](uint64_t begin, uint64_t end) {
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+		if (g_test_gpu_range != nullptr) g_test_gpu_range(false, begin, end - begin);
+#endif
+		ranges.emplace_back(begin, end - begin);
+	});
+	if (g_gpu_resources != nullptr && !ranges.empty()) {
+		GetGpuResources().UnmapMemoryBatch(ranges);
+	}
+	return ranges.size();
 }
 
 static bool DecodeMemoryProtection(int prot, VirtualMemory::Mode* mode) {
@@ -2045,7 +2084,7 @@ static int MapFlexibleMemory(void** addr_in_out, size_t len, int prot, int flags
 				return result;
 			}
 		}
-		UnmapGpuRange(in_addr, len);
+		UnmapGpuRange(in_addr, len, true);
 		reserved_target = true;
 		out_addr        = in_addr;
 	} else {
@@ -2784,7 +2823,7 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 					return result;
 				}
 			}
-			UnmapGpuRange(in_addr, len);
+			UnmapGpuRange(in_addr, len, replaced_type != VirtualRangeType::Prt);
 			replace_target = true;
 			if (map_shared_fixed(in_addr)) {
 				out_addr = in_addr;
@@ -3566,6 +3605,41 @@ int KYTY_SYSV_ABI KernelBatchMap2(KernelBatchMapEntry* entries, int num_entries,
 	if (entries == nullptr || num_entries < 0) {
 		return KERNEL_ERROR_EINVAL;
 	}
+
+	// Fixed maps into plain reservations: their GPU unmaps (stale cache state over the reservation)
+	// go to the GPU thread in one pass instead of one round trip each. Only spans reserved now: an
+	// entry that fails or never runs leaves them reserved, as an unmap of their GPU state expects.
+	constexpr int      GUEST_MAP_FIXED = 0x10;
+	constexpr uint64_t PAGE_SIZE       = 0x4000;
+	Graphics::RangeSet gpu_unmapped;
+	if ((flags & GUEST_MAP_FIXED) != 0 && BatchUnmapEnabled()) {
+		for (int i = 0; i < num_entries; i++) {
+			const auto& entry = entries[i];
+			if (entry.length == 0 || entry.operation < MAP_OP_MAP_DIRECT || entry.operation > MAP_OP_TYPE_PROTECT) {
+				break;
+			}
+			const auto start = reinterpret_cast<uint64_t>(entry.start);
+			if ((entry.operation == MAP_OP_MAP_DIRECT || entry.operation == MAP_OP_MAP_FLEXIBLE) && start != 0 &&
+			    ((start | entry.length) & (PAGE_SIZE - 1u)) == 0 && IsGpuAddressRange(start, entry.length) &&
+			    IsReservedSpan(start, entry.length)) {
+				gpu_unmapped.Add(start, entry.length);
+			}
+		}
+	}
+	struct BatchScope {
+		BatchScope(Graphics::RangeSet* set, size_t ranges): ranges(ranges) {
+			g_batch_gpu_unmapped = set;
+			g_batch_gpu_skipped  = 0;
+		}
+		~BatchScope() {
+			g_batch_gpu_unmapped = nullptr;
+			if (ranges != 0 && g_gpu_resources != nullptr) {
+				Graphics::RenderContext::NoteUnmapBatch(ranges, g_batch_gpu_skipped);
+			}
+		}
+		KYTY_CLASS_NO_COPY(BatchScope);
+		size_t ranges;
+	} batch_scope(&gpu_unmapped, UnmapGpuRangeBatch(gpu_unmapped));
 
 	int processed = 0;
 

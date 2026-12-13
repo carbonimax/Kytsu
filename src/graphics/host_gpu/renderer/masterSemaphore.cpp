@@ -51,6 +51,7 @@ MasterSemaphore::~MasterSemaphore() {
 void MasterSemaphore::Refresh() {
 	uint64_t   counter = 0;
 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
+	m_graphics.ReportDeviceLost(result, "vkGetSemaphoreCounterValue");
 	if (result != vk::Result::eSuccess) {
 		// Vulkan does not guarantee *counter was written on failure, so it may still read 0 here
 		// even when the GPU was well past tick 0. Report the last tick we actually confirmed

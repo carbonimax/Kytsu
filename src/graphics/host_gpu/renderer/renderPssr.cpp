@@ -123,7 +123,7 @@ bool RenderExecutor::FixMotion(vk::CommandBuffer command, const Pssr::Request& r
 	if (m_pssr_motion == nullptr || m_pssr_motion->extent.width != motion.width ||
 	    m_pssr_motion->extent.height != motion.height) {
 		if (m_pssr_motion != nullptr) {
-			m_context.GetCommandScheduler().DeferOperation(
+			m_context.GetCommandScheduler().DeferRelease(
 			    [&graphics, image = m_pssr_motion, view = m_pssr_motion_view] {
 				    graphics.device.destroyImageView(view, nullptr);
 				    graphics.DeleteImage(*image);
@@ -206,7 +206,7 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
                              Dlss::Inputs& inputs) {
 	const auto release = [&](std::unique_ptr<Upscaler::Feature>& feature) {
 		if (feature != nullptr) {
-			m_context.GetCommandScheduler().DeferOperation(
+			m_context.GetCommandScheduler().DeferRelease(
 			    [feature = std::move(feature)]() mutable { feature.reset(); });
 		}
 	};
@@ -250,7 +250,7 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 
 void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request) {
 	EXIT_IF(buffer.IsInvalid());
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().StartOperation();
 	Common::LockGuard lock(m_context.GetMutex());
 	ShaderTextureResource input_descriptor {}, output_descriptor {};
 	std::copy_n(request.input, 8, input_descriptor.fields);

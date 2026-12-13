@@ -176,6 +176,8 @@ struct UnmapStats {
 	// =2: checked unmaps, and the ones the full finish still changed (bytes, GPU-written state, a
 	// later write tick still running, a priority operation on the range).
 	std::atomic<uint64_t> verified {0}, miss_bytes {0}, miss_state {0}, miss_write {0}, miss_priority {0};
+	// KernelBatchMap2 passes, their ranges and the entry unmaps they replaced.
+	std::atomic<uint64_t> batches {0}, batch_ranges {0}, batch_skipped {0};
 };
 UnmapStats g_unmap_stats;
 
@@ -248,6 +250,13 @@ bool RenderContext::WaitUnmapRange(uint64_t vaddr, uint64_t size) {
 	return true;
 }
 
+void RenderContext::NoteUnmapBatch(uint64_t ranges, uint64_t skipped) {
+	auto& st = g_unmap_stats;
+	st.batches.fetch_add(1, std::memory_order_relaxed);
+	st.batch_ranges.fetch_add(ranges, std::memory_order_relaxed);
+	st.batch_skipped.fetch_add(skipped, std::memory_order_relaxed);
+}
+
 void RenderContext::ReportUnmapWait(double seconds, uint64_t frames) {
 	auto&      st   = g_unmap_stats;
 	const auto take = [](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed); };
@@ -265,11 +274,13 @@ void RenderContext::ReportUnmapWait(double seconds, uint64_t frames) {
 	std::printf("PERF unmapwait %.1fs: mode=%d frames=%" PRIu64 " calls=%" PRIu64 " wait=%.2fms(%.3fms/frame) full=%" PRIu64
 	            " scoped=%" PRIu64 "(idle=%" PRIu64 " waited=%" PRIu64 " submitted=%" PRIu64 ") fallback texture=%" PRIu64
 	            " heap=%" PRIu64 " import=%" PRIu64 " gpu=%" PRIu64 " priority=%" PRIu64 " untracked=%" PRIu64
-	            " verify checked=%" PRIu64 " miss bytes=%" PRIu64 " state=%" PRIu64 " write=%" PRIu64 " priority=%" PRIu64 "\n",
+	            " verify checked=%" PRIu64 " miss bytes=%" PRIu64 " state=%" PRIu64 " write=%" PRIu64 " priority=%" PRIu64
+	            " batch passes=%" PRIu64 " ranges=%" PRIu64 " skipped=%" PRIu64 "\n",
 	            seconds, UnmapWait::Mode(), frames, calls, wait, frames != 0 ? wait / static_cast<double>(frames) : 0.0,
 	            take(st.full), at(R::Scoped), take(st.idle), take(st.waited), take(st.submitted), at(R::Texture),
 	            at(R::ImageHeap), at(R::Import), at(R::GpuModified), at(R::Priority), at(R::Untracked), take(st.verified),
-	            take(st.miss_bytes), take(st.miss_state), take(st.miss_write), take(st.miss_priority));
+	            take(st.miss_bytes), take(st.miss_state), take(st.miss_write), take(st.miss_priority), take(st.batches),
+	            take(st.batch_ranges), take(st.batch_skipped));
 }
 
 void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
@@ -278,44 +289,57 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	m_buffer_cache.QueueBdaSync(vaddr, size);
 }
 
+void RenderContext::UnmapRangeOnGpuThread(uint64_t vaddr, uint64_t size) {
+	// KYTY_REPROTECT_BATCH: batched protections and copies may cover this range; they read and
+	// protect the old mapping, so they are applied before the range goes away. Guest commands
+	// already flush first; this also covers a command run inline on a GPU thread.
+	m_buffer_cache.FlushBatchedUploads();
+	auto& st = g_unmap_stats;
+	st.calls.fetch_add(1, std::memory_order_relaxed);
+	// Check cache ownership on the GPU thread. Guest-memory callbacks can still
+	// access a range with no cached data, so they must finish before it is unmapped.
+	if (m_command_scheduler.Active() &&
+	    (m_buffer_cache.IsRegionRegistered(vaddr, size) || m_texture_cache.IsRegionRegistered(vaddr, size) ||
+	     m_command_scheduler.HasPendingPriorityOperations())) {
+		const auto start = std::chrono::steady_clock::now();
+		if (UnmapWait::Mode() == 0 || !WaitUnmapRange(vaddr, size)) {
+			st.full.fetch_add(1, std::memory_order_relaxed);
+			const auto tick = m_command_scheduler.CurrentTick();
+			m_command_scheduler.Finish();
+			m_command_scheduler.WaitPriorityOperations(tick);
+		}
+		st.wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                                               std::chrono::steady_clock::now() - start)
+		                                               .count()),
+		                     std::memory_order_relaxed);
+	}
+	m_buffer_cache.InvalidateMemory(vaddr, size);
+	// KYTY_MEM_IMPORT: imported buffers name physical pages the guest may map elsewhere now.
+	m_buffer_cache.DropImported(vaddr, size);
+	m_texture_cache.UnmapMemory(vaddr, size);
+	m_image_heap.UnmapMemory(vaddr, size);
+	std::lock_guard lock(m_mapped_ranges_mutex);
+	m_mapped_ranges.Subtract(vaddr, size);
+}
+
 void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
+	const std::pair<uint64_t, uint64_t> range {vaddr, size};
+	UnmapMemoryBatch({&range, 1});
+}
+
+void RenderContext::UnmapMemoryBatch(std::span<const std::pair<uint64_t, uint64_t>> ranges) {
+	if (ranges.empty()) {
+		return;
+	}
 	if (CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported memory unmap from an asynchronous GPU completion, "
-		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
-		     vaddr, size);
+		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 " ranges=%zu\n",
+		     ranges.front().first, ranges.front().second, ranges.size());
 	}
-	const auto unmap = [this, vaddr, size] {
-		// KYTY_REPROTECT_BATCH: batched protections and copies may cover this range; they read and
-		// protect the old mapping, so they are applied before the range goes away. Guest commands
-		// already flush first; this also covers a command run inline on a GPU thread.
-		m_buffer_cache.FlushBatchedUploads();
-		auto& st = g_unmap_stats;
-		st.calls.fetch_add(1, std::memory_order_relaxed);
-		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
-		// access a range with no cached data, so they must finish before it is unmapped.
-		if (m_command_scheduler.Active() &&
-		    (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
-		     m_texture_cache.IsRegionRegistered(vaddr, size) ||
-		     m_command_scheduler.HasPendingPriorityOperations())) {
-			const auto start = std::chrono::steady_clock::now();
-			if (UnmapWait::Mode() == 0 || !WaitUnmapRange(vaddr, size)) {
-				st.full.fetch_add(1, std::memory_order_relaxed);
-				const auto tick = m_command_scheduler.CurrentTick();
-				m_command_scheduler.Finish();
-				m_command_scheduler.WaitPriorityOperations(tick);
-			}
-			st.wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-			                                               std::chrono::steady_clock::now() - start)
-			                                               .count()),
-			                     std::memory_order_relaxed);
+	const auto unmap = [this, ranges] {
+		for (const auto& [vaddr, size]: ranges) {
+			UnmapRangeOnGpuThread(vaddr, size);
 		}
-		m_buffer_cache.InvalidateMemory(vaddr, size);
-		// KYTY_MEM_IMPORT: imported buffers name physical pages the guest may map elsewhere now.
-		m_buffer_cache.DropImported(vaddr, size);
-		m_texture_cache.UnmapMemory(vaddr, size);
-		m_image_heap.UnmapMemory(vaddr, size);
-		std::lock_guard lock(m_mapped_ranges_mutex);
-		m_mapped_ranges.Subtract(vaddr, size);
 	};
 	// Shutdown still owns the GPU while queued rendering drains, but its command lane no
 	// longer accepts external work. Use the guest GPU's state for the teardown route.

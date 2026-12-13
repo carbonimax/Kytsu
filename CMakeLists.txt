@@ -659,6 +659,13 @@ add_executable(bit_array_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(bit_array_tests PRIVATE ${inc_headers})
 
+add_executable(guest_printf_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GuestPrintfTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/guestPrintf.cpp"
+)
+target_link_libraries(guest_printf_tests common fmt::fmt)
+target_include_directories(guest_printf_tests PRIVATE ${inc_headers})
+
 add_executable(lru_cache_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/LruCacheTests.cpp"
 )
@@ -1142,6 +1149,14 @@ if(BUILD_TESTING)
 	add_test(NAME avplayer_file COMMAND $<TARGET_FILE:avplayer_file_tests>)
 	add_test(NAME vdecsw COMMAND $<TARGET_FILE:vdecsw_tests>)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
+	add_test(NAME guest_printf COMMAND ${CMAKE_COMMAND} -E env KYTY_GUEST_STDOUT=1
+		$<TARGET_FILE:guest_printf_tests> enabled)
+	add_test(NAME guest_printf_disabled COMMAND ${CMAKE_COMMAND} -E env KYTY_GUEST_STDOUT=0
+		$<TARGET_FILE:guest_printf_tests> disabled)
+	add_test(NAME guest_printf_default COMMAND ${CMAKE_COMMAND} -E env --unset=KYTY_GUEST_STDOUT
+		$<TARGET_FILE:guest_printf_tests> disabled)
+	add_test(NAME guest_printf_invalid COMMAND ${CMAKE_COMMAND} -E env KYTY_GUEST_STDOUT=true
+		$<TARGET_FILE:guest_printf_tests> disabled)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
@@ -1276,6 +1291,16 @@ if(BUILD_TESTING)
 		        "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/shader_store_key_test" -P "${KYTY_TESTS_DIR}/ShaderStoreKeyTests.cmake")
 	add_test(NAME graphics_draw_offsets
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-offset-only)
+	add_test(NAME graphics_draw_storage_join
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-storage-join-only)
+	set_tests_properties(graphics_draw_storage_join PROPERTIES SKIP_RETURN_CODE 77)
+	add_test(NAME graphics_draw_index_storage_join
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --draw-index-storage-join-only)
+	set_tests_properties(graphics_draw_index_storage_join PROPERTIES SKIP_RETURN_CODE 77)
+	add_test(NAME graphics_partial_cp_copy
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --partial-cp-copy-only)
+	add_test(NAME graphics_small_formatted_image_sync
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --small-formatted-image-sync-only)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
 	add_test(NAME trinity_mode
@@ -1415,6 +1440,7 @@ if(BUILD_TESTING)
 		avplayer_file_tests
 		vdecsw_tests
 		bit_array_tests
+		guest_printf_tests
 		push_descriptor_policy_tests
 		device_fault_tests
 		lru_cache_tests

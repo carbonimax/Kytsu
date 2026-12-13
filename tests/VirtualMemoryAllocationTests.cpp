@@ -910,12 +910,13 @@ void TestGuestAddressSpaceHasNoFixedFallback() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
-// The driver memory lives at a fixed guest address that guest shaders hardcode. Where the host
-// cannot own it (x86_64 macOS under Rosetta keeps 0xfc0000000 and up), startup runs without it and
-// leaves neither a stray mapping nor its direct memory behind; elsewhere it is mapped there.
 void TestDriverMemoryStartup() {
 	const char*        test        = "DriverMemoryStartup";
+#if defined(__APPLE__) && defined(__x86_64__)
+	constexpr uint64_t driver_base = 0x0fbfe00000ull;
+#else
 	constexpr uint64_t driver_base = 0x0fe0000000ull;
+#endif
 	constexpr uint64_t driver_size = 0x200000;
 	const auto         pool_size   = Libs::LibKernel::Memory::KernelGetDirectMemorySize();
 	const auto         available   = [&] {
@@ -931,24 +932,12 @@ void TestDriverMemoryStartup() {
 	Libs::LibKernel::Memory::VirtualQueryInfo info {};
 	const bool mapped = Libs::LibKernel::Memory::KernelVirtualQuery(
 	                        reinterpret_cast<void*>(driver_base), 0, &info, sizeof(info)) == OK;
-#if defined(__APPLE__) && defined(__x86_64__)
-	Check(test, !mapped, "driver memory reported mapped at an address the host cannot own");
-	Check(test, available() == before, "unplaceable driver memory kept its direct memory");
-	// The hint-less map lands at the start of the user area; it must have been unmapped.
-	Libs::LibKernel::Memory::VirtualQueryInfo stray {};
-	Check(test,
-	      Libs::LibKernel::Memory::KernelVirtualQuery(reinterpret_cast<void*>(0x7000000000ull), 0, &stray,
-	                                                  sizeof(stray)) != OK ||
-	          std::strcmp(stray.name, "SceAgcDriver") != 0,
-	      "unplaceable driver memory left its mapping behind");
-#else
 	Check(test,
 	      mapped && info.start == driver_base && info.end == driver_base + driver_size &&
 	          info.is_direct && std::strcmp(info.name, "SceAgcDriver") == 0,
 	      "driver memory is not mapped at its fixed address");
-	(void)before;
-#endif
 	const auto after_first = available();
+	Check(test, after_first == before - driver_size, "driver startup did not reserve its direct memory");
 	CheckOk(test, Libs::Graphics::AgcDriver::Initialize(), "AgcDriver::Initialize(repeat)");
 	Check(test, available() == after_first, "repeated startup allocated direct memory again");
 	std::printf("[host]    %-48s ok\n", test);
@@ -3259,6 +3248,91 @@ void TestFixedReplacementGpuUnmaps() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+void TestBatchMapGpuUnmapsOnePass() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test       = "BatchMapGpuUnmapsOnePass";
+	constexpr uint64_t page       = SceKernelPageSize;
+	constexpr int      map_direct = 0;
+	constexpr int      unmap      = 1;
+	int64_t            physical   = -1;
+	CheckOk(test,
+	        KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), 4 * page, page,
+	                                   SceKernelMtypeC, &physical),
+	        "KernelAllocateDirectMemory");
+	const auto entry = [](uint64_t address, int64_t offset, uint64_t length, int operation) {
+		KernelBatchMapEntry result {};
+		result.start      = reinterpret_cast<void*>(address);
+		result.offset     = static_cast<uint64_t>(offset);
+		result.length     = length;
+		result.protection = SceKernelProtCpuRw;
+		result.operation  = operation;
+		return result;
+	};
+	void* reserve = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&reserve, 4 * page, 0, page),
+	        "KernelReserveVirtualRange");
+	const auto base = reinterpret_cast<uint64_t>(reserve);
+
+	// Fixed maps into the reservation: one GPU unmap pass over their (merged) targets, then the maps.
+	KernelBatchMapEntry maps[] = {entry(base, physical, page, map_direct),
+	                              entry(base + page, physical + page, page, map_direct),
+	                              entry(base + 3 * page, physical + 3 * page, page, map_direct)};
+	int                 done   = -1;
+	g_gpu_range_events.clear();
+	TestSetGpuRangeCallback(ObserveGpuRange);
+	CheckOk(test, KernelBatchMap2(maps, 3, &done, SceKernelMapFixed), "batch of fixed maps");
+	TestSetGpuRangeCallback(nullptr);
+	Check(test,
+	      g_gpu_range_events == std::vector<GpuRangeEvent> {{false, base, 2 * page},
+	                                                        {false, base + 3 * page, page},
+	                                                        {true, base, page},
+	                                                        {true, base + page, page},
+	                                                        {true, base + 3 * page, page}},
+	      "batched fixed maps did not unmap their reserved targets from the GPU in one pass first");
+
+	// A range mapped by an earlier entry is a mapping again: later entries unmap it for real.
+	const auto          third   = base + 2 * page;
+	KernelBatchMapEntry remap[] = {entry(third, physical + 2 * page, page, map_direct),
+	                               entry(third, 0, page, unmap),
+	                               entry(third, physical + 2 * page, page, map_direct)};
+	g_gpu_range_events.clear();
+	TestSetGpuRangeCallback(ObserveGpuRange);
+	CheckOk(test, KernelBatchMap2(remap, 3, &done, SceKernelMapFixed), "map, unmap and map again");
+	TestSetGpuRangeCallback(nullptr);
+	Check(test,
+	      g_gpu_range_events == std::vector<GpuRangeEvent> {{false, third, page},
+	                                                        {true, third, page},
+	                                                        {false, third, page},
+	                                                        {false, third, page},
+	                                                        {true, third, page}},
+	      "a batch skipped the GPU unmap of a range an earlier entry mapped");
+	ExpectRange(test, Query(test, third), third, third + page, SceKernelProtCpuRw, 0, 1, 0, 1,
+	            nullptr, physical + 2 * page);
+	CheckOk(test, KernelMunmap(base, 4 * page), "KernelMunmap");
+
+	// An entry that fails leaves the later reserved targets reserved: nothing is GPU-mapped there.
+	CheckOk(test, KernelReserveVirtualRange(&reserve, 2 * page, 0, page),
+	        "KernelReserveVirtualRange(second)");
+	const auto          second    = reinterpret_cast<uint64_t>(reserve);
+	KernelBatchMapEntry failing[] = {entry(second, physical, page, map_direct),
+	                                 entry(second + page, physical + 1, page, map_direct)};
+	g_gpu_range_events.clear();
+	TestSetGpuRangeCallback(ObserveGpuRange);
+	Check(test,
+	      KernelBatchMap2(failing, 2, &done, SceKernelMapFixed) == Libs::LibKernel::KERNEL_ERROR_EINVAL &&
+	          done == 1,
+	      "a misaligned direct offset did not stop the batch after one entry");
+	TestSetGpuRangeCallback(nullptr);
+	Check(test,
+	      g_gpu_range_events ==
+	          std::vector<GpuRangeEvent> {{false, second, 2 * page}, {true, second, page}},
+	      "a failing batch mapped or unmapped more than its processed entries on the GPU");
+	ExpectRange(test, Query(test, second + page), second + page, second + 2 * page, 0, 0, 0, 0, 0);
+	CheckOk(test, KernelMunmap(second, 2 * page), "KernelMunmap(second)");
+	CheckOk(test, KernelCheckedReleaseDirectMemory(physical, 4 * page), "release direct memory");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestFixedReserveValidatesBeforeUnmapping() {
 	using namespace Libs::LibKernel::Memory;
 	const char*        test = "FixedReserveValidatesBeforeUnmapping";
@@ -5190,6 +5264,13 @@ void TestRelocationSkipsNoneEntries() {
 	const char* test = "RelocationSkipsNoneEntries";
 	Check(test, Loader::TestRelocationSkipsNoneEntries(),
 	      "R_X86_64_NONE was not skipped or changed module memory");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+void TestRelocationTargetBounds() {
+	const char* test = "RelocationTargetBounds";
+	Check(test, Loader::TestRelocationTargetBounds(),
+	      "a relocation target outside the module image was accepted, or one inside was rejected");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -7326,15 +7407,23 @@ int RunTrinityTests();
 	options.printf_output_file = std::filesystem::path(log_path);
 	Config::Load(options);
 	subsystems.Initialize<Log::Lifecycle>();
-	static std::array<uint8_t, 96>       code {};
-	static std::array<uint64_t, 32>      stack {};
+	// The fault sits 0x340 bytes into the code, so the prologue window (pc-0x300) is readable.
+	static std::array<uint8_t, 0x400>             code {};
+	static std::array<uint64_t, 32>               stack {};
+	alignas(16) static std::array<uint64_t, 2>    frame {};
+	alignas(16) static std::array<uint8_t, 0x100> object {};
 	Common::HostException::ExceptionInfo info {};
-	code[48]               = 0xc3;
+	code[0x340]            = 0xc3;
+	code[0x3bf]            = 0xe8; // the byte before the frame's return address (past the prologue window)
 	stack[0]               = 0x1122334455667788ull;
+	frame[1]               = reinterpret_cast<uint64_t>(code.data()) + 0x3c0;
+	object[0]              = 0x5a;
 	info.type              = Common::HostException::ExceptionType::AccessViolation;
-	info.exception_address = reinterpret_cast<uint64_t>(code.data()) + 48;
+	info.exception_address = reinterpret_cast<uint64_t>(code.data()) + 0x340;
 	info.rsp               = reinterpret_cast<uint64_t>(stack.data());
+	info.rbp               = reinterpret_cast<uint64_t>(frame.data());
 	info.rax               = 0x0123456789abcdefull;
+	info.rbx               = reinterpret_cast<uint64_t>(object.data());
 	Loader::ReportUnhandledHostException(info);
 }
 
@@ -7429,6 +7518,15 @@ void TestFaultReportReachesTheLogFile() {
 	          text.find("\n c3 00 00") != std::string::npos &&
 	          text.find("stack:\n  1122334455667788 0000000000000000") != std::string::npos,
 	      "the guest fault context is missing from the log file");
+	Check(test,
+	      text.find("prologue (pc-0x300 .. pc+0x40):") != std::string::npos &&
+	          text.find("frames:\n ") != std::string::npos &&
+	          // The caller window is the 64 bytes that end at the frame's return address.
+	          text.find(" 00 e8\n") != std::string::npos &&
+	          text.find("caller (return ") != std::string::npos &&
+	          text.find("mem rbx (") != std::string::npos &&
+	          text.find("):\n 5a 00 00") != std::string::npos,
+	      "the prologue, frame chain, caller code or register windows are missing");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -7608,6 +7706,7 @@ int main(int argc, char** argv) {
 	RunTest(TestRangeNamesCoverWholePages);
 	RunTest(TestMprotectSkipsUncommittedRanges);
 	RunTest(TestFixedReplacementGpuUnmaps);
+	RunTest(TestBatchMapGpuUnmapsOnePass);
 	RunTest(TestFixedReserveValidatesBeforeUnmapping);
 	RunTest(TestDirectMapQueryOffsetAndPartialMunmap);
 	RunTest(TestDirectPartialProtectUnmapPreservesNeighbors);
@@ -7657,6 +7756,7 @@ int main(int argc, char** argv) {
 	RunTest(TestModuleRelocationUsesWritableHostMapping);
 	RunTest(TestModuleSegmentsUseFlexibleMemory);
 	RunTest(TestRelocationSkipsNoneEntries);
+	RunTest(TestRelocationTargetBounds);
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestGuestTlsReadsUseThreadTcb);
 #endif

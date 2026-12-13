@@ -42,6 +42,8 @@ enum class Counter : uint32_t {
 	IdleSubmits,       // of which KYTY_IDLE_SUBMIT submissions
 	SideReadNs,        // KYTY_SYNC_SIDE_READS: GPU thread waiting for readback-queue copies
 	SideReadCount,
+	FlipSlotWaits,     // GPU thread waits for a flip queue slot
+	FlipSlotCommands,  // of which ran queued commands instead of sleeping
 	// KYTY_BIND_PROF=1 (with KYTY_PERF_STATS=1): resource binding of draws and dispatches.
 	BindPrepareNs,     // PrepareBindings: texture resolution, samplers, shader data
 	BindFindBuffersNs, // FindBuffers: buffer cache lookups

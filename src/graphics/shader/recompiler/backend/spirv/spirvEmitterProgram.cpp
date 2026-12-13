@@ -130,6 +130,11 @@ void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block) {
 				EmitReturn(ctx);
 				return;
 			}
+			if (!term.loop_header && true_block == false_block) {
+				// SPIRV-Cross can drop code after a selection whose two edges lead to its merge.
+				ctx.state.builder.AddFunction(spv::OpBranch, true_block->Definition());
+				return;
+			}
 			const auto condition = ctx.Def(block->Condition());
 			emit_merge();
 			ctx.state.builder.AddFunction(spv::OpBranchConditional, condition,

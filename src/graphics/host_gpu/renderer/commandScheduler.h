@@ -53,12 +53,17 @@ public:
 	// Waits for submitted work through tick, including Metal completion on MoltenVK.
 	void                      WaitRetired(uint64_t tick);
 	void                      PopPendingOperations();
+	// Start of a draw, dispatch or PSSR packet: stamps the held releases with the tick being
+	// recorded, then pops. Everything the previous operation took is recorded by then.
+	void                      StartOperation();
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);
 	// True while WaitPriorityOperations(tick) would block.
 	[[nodiscard]] bool        PriorityOperationsPending(uint64_t tick);
 	// Guest-memory completions use the priority queue; normal callbacks maintain GPU resources.
 	void                      DeferOperation(Common::UniqueFunction<void>&& operation);
+	// Held until the next StartOperation (or Finish/Shutdown) stamps it: a handle taken before a
+	// command-buffer restart may still be recorded into the restarted buffer.
 	void                      DeferRelease(Common::UniqueFunction<void>&& operation);
 	// [begin, end): the guest memory the operation may read or write (KYTY_UNMAP_RANGE_WAIT); the
 	// default is all of it, an empty range none.
@@ -132,6 +137,7 @@ private:
 	void QueueOperation(std::queue<PendingOperation>& queue, Common::UniqueFunction<void>&& operation,
 	                    uint64_t begin = 0, uint64_t end = UINT64_MAX);
 	void PopReady(std::queue<PendingOperation>& queue, uint64_t retired_tick);
+	void SealReleasesLocked();
 	vk::Fence AcquireFence();
 	uint64_t RetireFences(uint64_t wait_tick);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
@@ -144,6 +150,7 @@ private:
 	DynamicState                 m_dynamic_state;
 	std::queue<PendingOperation> m_pending_operations;
 	std::queue<PendingOperation> m_pending_releases;
+	std::vector<Common::UniqueFunction<void>> m_unsealed_releases; // DeferRelease, not stamped yet
 	std::queue<PendingOperation> m_priority_operations;
 	std::mutex                   m_operation_mutex;
 	std::condition_variable      m_operation_available;
