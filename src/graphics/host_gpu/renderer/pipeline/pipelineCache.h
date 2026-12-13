@@ -334,6 +334,12 @@ private:
 	std::unique_ptr<ParallelPool> m_pool;
 	bool                          m_async = false;
 	bool                          m_async_tess = false; // KYTY_ASYNC_TESS (default on, =0 off): no skip cap for tessellation
+	// KYTY_PS_EMIT_ASYNC (default off; needs async pipelines and pixel pretranslation): new pre-translated
+	// pixel permutations are emitted by pretranslation workers while their draws are skipped.
+	bool                          m_ps_emit_async = false;
+	// KYTY_PS_EMIT_ASYNC: the frames each target was drawn in, by registers (program lookup thread).
+	std::unordered_map<uint64_t, AsyncTargetHistory> m_ps_targets;
+	[[nodiscard]] bool PsTargetsDrawnBefore(const HW::Context& context, uint32_t colors) const;
 	std::atomic<uint64_t>         m_frame {0};
 	PrefetchHook                  m_prefetch_hook    = nullptr;
 	void*                         m_prefetch_context = nullptr;

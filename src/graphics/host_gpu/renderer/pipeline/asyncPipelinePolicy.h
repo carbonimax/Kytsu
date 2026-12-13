@@ -53,6 +53,20 @@ constexpr void AsyncTargetNoteDrawn(AsyncTargetHistory& history, uint64_t frame)
 	history.last_drawn = frame;
 }
 
+// KYTY_PS_EMIT_ASYNC: what a draw does with the pixel permutation a worker is emitting for it.
+//   Finish: emitted; the draw thread makes its module and draws.
+//   Skip:   not emitted yet, the draw may be skipped (async rules) and its cap is not reached.
+//   Wait:   not emitted yet and the draw cannot be skipped: it waits (or emits it itself).
+enum class PsEmitPending { Finish, Skip, Wait };
+
+// `first_skip`: as AsyncPipelineMaySkip (set at the first skip). `may_skip`: the draw passes the async
+// skip rules now; a draw that does not (or one past the cap) never adds to the cap.
+[[nodiscard]] constexpr PsEmitPending PsEmitDecide(bool emitted, bool may_skip, uint64_t& first_skip,
+                                                   uint64_t frame) {
+	if (emitted) return PsEmitPending::Finish;
+	return may_skip && AsyncPipelineMaySkip(first_skip, frame) ? PsEmitPending::Skip : PsEmitPending::Wait;
+}
+
 // The next job for a pipeline worker: the skipped keys first, in first-skip order (the nearest cap
 // first), then the predicted ones. LIFO among skipped keys left the oldest queued until their cap,
 // and the draw then created it inline. `uncapped(job)` (KYTY_ASYNC_TESS, tessellation): such skipped

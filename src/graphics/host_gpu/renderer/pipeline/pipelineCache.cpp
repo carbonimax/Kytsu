@@ -301,6 +301,62 @@ struct PipelineCache::ProgramCache {
 
 	using Permutation = ShaderModule;
 
+	// KYTY_PS_EMIT_ASYNC: a pixel permutation emitted (CompileProgram) by a pretranslation worker while
+	// its draws are skipped. The worker owns copies of every input.
+	struct PendingEmission {
+		ShaderRecompiler::IR::ResourceSpecialization specialization;
+		ShaderRecompiler::IR::PushData::Window       push_data;
+		uint64_t                                     first_skip = ASYNC_PIPELINE_NOT_SKIPPED;
+		ShaderPixelInputInfo                         info {};
+		std::vector<uint32_t>                        user_data;
+		ShaderRecompiler::Spirv::Profile             profile;
+		ShaderRecompiler::CompileOptions             options;
+		ShaderRecompiler::TranslateResult            translated;
+		ShaderRecompiler::CompileResult              result;
+		// KYTY_COMPILE_LOG: the queuing miss's start, class, translation key and draw-thread times.
+		char     diag_class = 0;
+		bool     diag_seen  = false;
+		uint64_t diag_begin_us = 0, diag_key = 0, diag_prepare_us = 0, diag_queue_us = 0;
+		// 0 queued, 1 emitting, 2 emitted, 3 failed (its worker retired).
+		std::mutex              mutex;
+		std::condition_variable done;
+		int                     state = 0;
+
+		void Run() {
+			{
+				std::scoped_lock lock(mutex);
+				if (state != 0) return; // emitted by the draw thread meanwhile
+				state = 1;
+			}
+			options.input_info.pixel = &info;
+			options.user_data        = user_data;
+			result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization, push_data);
+			std::scoped_lock lock(mutex);
+			state = 2;
+			done.notify_all();
+		}
+		void Fail() {
+			std::scoped_lock lock(mutex);
+			state = 3;
+			done.notify_all();
+		}
+		// Draw thread: true once emitted (here if no worker took it), false if its worker retired.
+		bool Wait() {
+			std::unique_lock lock(mutex);
+			if (state == 0) {
+				lock.unlock();
+				Run();
+				return true;
+			}
+			done.wait(lock, [this] { return state >= 2; });
+			return state == 2;
+		}
+		bool Emitted() {
+			std::scoped_lock lock(mutex);
+			return state == 2;
+		}
+	};
+
 	struct SourceEntry {
 		SourceEntry(ShaderRecompiler::IR::ResourcePlan plan,
 		            std::unique_ptr<ShaderRecompiler::ShaderSource> call_source)
@@ -363,6 +419,8 @@ struct PipelineCache::ProgramCache {
 		bool                                       plan_unverified = false;
 		// Loaded programs: ShaderStoreProgram::plan_index + 1 until the first lookup reads the plan.
 		uint32_t                                   store_plan      = 0;
+		// KYTY_PS_EMIT_ASYNC: permutations being emitted by workers.
+		std::vector<std::shared_ptr<PendingEmission>> pending;
 		// KYTY_SRT_PROF: the previous lookup's permutation and input/output hashes.
 		size_t   prof_permutation = SIZE_MAX;
 		uint64_t prof_user_hash = 0, prof_desc_hash = 0, prof_flat_hash = 0;
@@ -512,7 +570,8 @@ struct PipelineCache::ProgramCache {
 		return id != 0 ? id : 1; // 0 names an absent stage.
 	}
 
-	// `spirv`, when not null, receives the module's SPIR-V.
+	// `spirv`, when not null, receives the module's SPIR-V. `emitted` (KYTY_PS_EMIT_ASYNC): the
+	// CompileProgram result of `translated`, done by a worker.
 	Permutation CompilePermutation(const char*                                  stage_name,
 	                               const ProgramKey&                            key,
 	                               const ShaderRecompiler::CompileOptions&      options,
@@ -520,13 +579,15 @@ struct PipelineCache::ProgramCache {
 	                               ShaderRecompiler::IR::ResourceSpecialization specialization,
 	                               ShaderRecompiler::IR::PushData::Window push_data,
 	                               std::span<const uint32_t> function_code,
-	                               std::vector<uint32_t>*    spirv) {
+	                               std::vector<uint32_t>*    spirv,
+	                               ShaderRecompiler::CompileResult* emitted = nullptr) {
 		Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 		                                         Common::DebugCounters::Counter::ShaderCompileNs,
 		                                         Common::DebugCounters::Peak::ShaderCompileNs);
 		const auto emit_begin = diag_log ? PerfStats::SteadyUs() : 0;
-		auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
-		                                               specialization, push_data);
+		auto result = emitted != nullptr ? std::move(*emitted)
+		                                 : ShaderRecompiler::CompileProgram(std::move(translated), options,
+		                                                                    specialization, push_data);
 		if (diag_log) diag_emit_us = PerfStats::SteadyUs() - emit_begin;
 		if (options.stage == ShaderType::Pixel) {
 			// Pixel waves run in 64-lane amdvlk subgroups with no required size: record the guest
@@ -741,6 +802,39 @@ struct PipelineCache::ProgramCache {
 			}
 		}
 
+		// KYTY_PS_EMIT_ASYNC: the permutation of this draw's specialization may be on a worker already.
+		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+			if (entry != programs.end() && !entry->second.pending.empty()) {
+				auto&      pending = entry->second.pending;
+				const auto found   = std::ranges::find_if(pending, [&](const auto& job) {
+					return job->specialization == entry->second.specialization &&
+					       job->push_data.begin == push_data.begin && job->push_data.end == push_data.end;
+				});
+				if (found != pending.end()) {
+					const auto job   = *found;
+					const auto begin = diag_log ? PerfStats::SteadyUs() : 0;
+					const bool emitted_now = job->Emitted();
+					const auto take = PsEmitDecide(emitted_now, !emitted_now && MayDeferPixel(), job->first_skip,
+					                               ps_defer != nullptr ? ps_defer->frame : 0);
+					if (take == PsEmitPending::Skip) {
+						ps_deferred = true;
+						return {};
+					}
+					pending.erase(found);
+					const auto wait_begin = take == PsEmitPending::Wait ? PerfStats::SteadyUs() : 0;
+					const bool emitted    = job->Wait();
+					if (take == PsEmitPending::Wait) {
+						PerfStats::Add(PerfStats::Counter::PsEmitWaited, 1);
+						PerfStats::Add(PerfStats::Counter::PsEmitWaitNs, (PerfStats::SteadyUs() - wait_begin) * 1000u);
+					}
+					if (emitted) {
+						return FinishEmission(*job, entry->second, input_info, params, options, push_data, finish_options,
+						                      bind, begin, wait_begin != 0 ? PerfStats::SteadyUs() - wait_begin : 0);
+					}
+					// Its worker retired on a fatal check: translated and emitted here, as without the option.
+				}
+			}
+		}
 		const bool tess_stage = options.stage == ShaderType::Local ||
 		                        options.stage == ShaderType::TessellationControl ||
 		                        options.stage == ShaderType::TessellationEvaluation;
@@ -893,6 +987,41 @@ struct PipelineCache::ProgramCache {
 			}
 			if (entry->second.skip_dispatch) return {};
 		}
+		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
+			// KYTY_PS_EMIT_ASYNC: a worker emits it; the draw is skipped meanwhile (GetGraphicsPrograms).
+			if (ps_defer != nullptr && pretranslated && entry->second.call_source == nullptr &&
+			    !ShaderPretranslate::VerifyEnabled() && !ProgramWritesAnything(translated.program) && MayDeferPixel()) {
+				auto job            = std::make_shared<PendingEmission>();
+				job->specialization = entry->second.specialization;
+				job->push_data      = push_data;
+				job->info           = input_info;
+				job->info.stage     = {};
+				job->user_data.assign(options.user_data.begin(), options.user_data.end());
+				job->profile                  = profile;
+				job->options                  = options;
+				job->options.profile          = &job->profile;
+				job->options.user_data        = {};
+				job->options.back_code        = {};
+				job->options.input_info.pixel = nullptr;
+				job->translated               = std::move(translated);
+				(void)AsyncPipelineMaySkip(job->first_skip, ps_defer->frame);
+				if (diag_log) {
+					job->diag_begin_us   = diag_begin;
+					job->diag_class      = diag_class;
+					job->diag_seen       = diag_translation_seen;
+					job->diag_key        = diag_translation_key;
+					job->diag_prepare_us = diag_prepared - diag_begin;
+				}
+				if (ShaderPretranslate::RunFirst([job] { job->Run(); }, [job] { job->Fail(); })) {
+					if (diag_log) job->diag_queue_us = PerfStats::SteadyUs() - diag_begin;
+					entry->second.pending.push_back(std::move(job));
+					PerfStats::Add(PerfStats::Counter::PsEmitQueued, 1);
+					ps_deferred = true;
+					return {};
+				}
+				translated = std::move(job->translated); // pretranslation stopped
+			}
+		}
 		if (verify_local) {
 			// Emitted from the GPU thread's own translation with the same specialization.
 			const auto check = ShaderRecompiler::CompileProgram(
@@ -925,16 +1054,18 @@ struct PipelineCache::ProgramCache {
 		if (diag_log) {
 			const auto now = PerfStats::SteadyUs();
 			// S time stage hash class translation_seen translation_key prepare_us translate_us
-			//   emit_us module_us total_us program_id permutations
+			//   emit_us module_us total_us program_id permutations pretranslated
+			//   emitted_by_worker (KYTY_PS_EMIT_ASYNC: total_us = queuing + finishing draw-thread time)
 			PerfStats::CompileLogLine(
 			    "S %" PRIu64 " %s %016" PRIx64 " %c %d %016" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64
-			    " %" PRIu64 " %" PRIu64 " %" PRIu64 " %zu %d",
+			    " %" PRIu64 " %" PRIu64 " %" PRIu64 " %zu %d 0",
 			    diag_begin, stage_name, params.hash, diag_class, diag_translation_seen ? 1 : 0,
 			    diag_translation_key, diag_prepared - diag_begin, diag_translated - diag_prepared,
 			    diag_emit_us, diag_module_us, now - diag_begin,
 			    entry->second.permutations.back().handle.id, entry->second.permutations.size(),
 			    pretranslated ? 1 : 0);
 		}
+		NoteVertexWrites(options.stage, params.hash, entry->second.permutations.back());
 
 		if (tess_begin != 0) {
 			using PerfStats::Counter;
@@ -946,8 +1077,17 @@ struct PipelineCache::ProgramCache {
 			}
 			PerfStats::Add(Counter::TessMissNs, (PerfStats::SteadyUs() - tess_begin) * 1000u);
 		}
+		NoteCompiled(options.stage);
+		const auto handle = bind(entry->second.permutations.back());
+		if (pretranslated && tess_stage && StageWritesAnything(input_info.stage)) {
+			ShaderPretranslate::NoteTessWrites();
+		}
+		return handle;
+	}
+
+	void NoteCompiled(ShaderType stage) {
 		auto& counts = compiled;
-		counts[static_cast<size_t>(options.stage)]++;
+		counts[static_cast<size_t>(stage)]++;
 		// Guest geometry shaders are compiled through the host mesh stage.
 		std::printf("Shaders: VS %u | PS %u | CS %u | GS %u | LS %u | HS %u | TES %u\n",
 		            counts[static_cast<size_t>(ShaderType::Vertex)],
@@ -957,11 +1097,62 @@ struct PipelineCache::ProgramCache {
 		            counts[static_cast<size_t>(ShaderType::Local)],
 		            counts[static_cast<size_t>(ShaderType::TessellationControl)],
 		            counts[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
-		const auto handle = bind(entry->second.permutations.back());
-		if (pretranslated && tess_stage && StageWritesAnything(input_info.stage)) {
-			ShaderPretranslate::NoteTessWrites();
+	}
+
+	// KYTY_PS_EMIT_ASYNC: whether the translated program writes memory (StageWritesAnything before
+	// emission, whose dead-code passes only remove writes).
+	static bool ProgramWritesAnything(const ShaderRecompiler::IR::Program& program) {
+		const auto written = [](const auto& resource) { return resource.written || resource.atomic; };
+		return program.has_address_writes || std::ranges::any_of(program.info.buffers, written) ||
+		       std::ranges::any_of(program.info.images, written);
+	}
+
+	// KYTY_PS_EMIT_ASYNC: vertex and mesh codes compiled or loaded, by stage and hash: true if one writes memory.
+	static uint64_t VertexCodeKey(ShaderType stage, uint64_t hash) {
+		return hash ^ (static_cast<uint64_t>(stage) << 58u);
+	}
+	void NoteVertexWrites(ShaderType stage, uint64_t hash, const Permutation& permutation) {
+		if (stage != ShaderType::Vertex && stage != ShaderType::Mesh) return;
+		auto& writes = vertex_writes[VertexCodeKey(stage, hash)];
+		writes = writes || StageWritesAnything({.program = &permutation.program});
+	}
+	// True when that vertex or mesh code was compiled or loaded before and never writes memory.
+	[[nodiscard]] bool VertexCodeWritesNothing(ShaderType stage, uint64_t hash) const {
+		const auto found = vertex_writes.find(VertexCodeKey(stage, hash));
+		return found != vertex_writes.end() && !found->second;
+	}
+
+	// KYTY_PS_EMIT_ASYNC: makes the module of a permutation a worker emitted and binds it.
+	template <typename InputInfo, typename FinishOptions, typename Bind>
+	ShaderProgram FinishEmission(PendingEmission& job, SourceEntry& source,
+	                             InputInfo& input_info, const ShaderParams& params,
+	                             ShaderRecompiler::CompileOptions&      options,
+	                             ShaderRecompiler::IR::PushData::Window push_data, FinishOptions& finish_options,
+	                             const Bind& bind, uint64_t begin_us, uint64_t wait_us) {
+		finish_options();
+		const char* stage_name   = "ps";
+		const bool  store_module = store != nullptr;
+		source.permutations.push_back(CompilePermutation(
+		    stage_name, lookup_key, options, {}, source.specialization, push_data,
+		    source.FunctionCode(), store_module ? &store_spirv : nullptr, &job.result));
+		if (store_module) {
+			StoreModule(source, input_info, params, options);
 		}
-		return handle;
+		const auto& module = source.permutations.back();
+		if (StageWritesAnything({.program = &module.program})) {
+			PerfStats::Add(PerfStats::Counter::PsEmitWrites, 1); // its draws were skipped: must stay 0
+		}
+		if (diag_log) {
+			const auto finish_us = PerfStats::SteadyUs() - begin_us;
+			PerfStats::CompileLogLine(
+			    "S %" PRIu64 " %s %016" PRIx64 " %c %d %016" PRIx64 " %" PRIu64 " %" PRIu64 " %" PRIu64
+			    " %" PRIu64 " %" PRIu64 " %" PRIu64 " %zu 1 1",
+			    job.diag_begin_us, stage_name, params.hash, job.diag_class, job.diag_seen ? 1 : 0, job.diag_key,
+			    job.diag_prepare_us, uint64_t {0}, wait_us + diag_emit_us, diag_module_us,
+			    job.diag_queue_us + finish_us, module.handle.id, source.permutations.size());
+		}
+		NoteCompiled(ShaderType::Pixel);
+		return bind(module);
 	}
 
 	// Reads the plan of a loaded program at its first lookup. Should the store fail to read it
@@ -1148,6 +1339,23 @@ struct PipelineCache::ProgramCache {
 	// set when one was, and the draw is then skipped.
 	bool tess_defer    = false;
 	bool tess_deferred = false;
+	// KYTY_PS_EMIT_ASYNC (GetGraphicsPrograms): the draw passes the cheap skip rules; the others are
+	// checked at a pixel miss only (MayDeferPixel). `ps_deferred`: set when the draw is skipped.
+	struct PsDeferRules {
+		const PipelineCache* owner;
+		const HW::Context*   context;
+		uint32_t             colors;
+		ShaderType           vertex_stage;
+		uint64_t             vertex_hash;
+		uint64_t             frame;
+	};
+	const PsDeferRules* ps_defer    = nullptr;
+	bool                ps_deferred = false;
+	std::unordered_map<uint64_t, bool> vertex_writes;
+	[[nodiscard]] bool MayDeferPixel() const {
+		return ps_defer != nullptr && VertexCodeWritesNothing(ps_defer->vertex_stage, ps_defer->vertex_hash) &&
+		       ps_defer->owner->PsTargetsDrawnBefore(*ps_defer->context, ps_defer->colors);
+	}
 	uint64_t              verify_spirv_hash = 0;
 	uint64_t              last_spirv_hash   = 0;
 };
@@ -1243,6 +1451,12 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		const char* async_tess = std::getenv("KYTY_ASYNC_TESS");
 		m_async_tess           = m_async && (async_tess == nullptr || std::strcmp(async_tess, "0") != 0);
 		if (m_async_tess) PipelineCacheLog("Pipeline async: tessellation draws skipped until created, no cap, depth-only too (KYTY_ASYNC_TESS)");
+		const char* ps_emit = std::getenv("KYTY_PS_EMIT_ASYNC");
+		m_ps_emit_async = m_async && ShaderPretranslate::Enabled() && ps_emit != nullptr && std::strcmp(ps_emit, "0") != 0;
+		if (m_ps_emit_async) {
+			PipelineCacheLog("Pixel emission async: new pre-translated pixel permutations emitted by workers, "
+			                 "their draws skipped meanwhile (KYTY_PS_EMIT_ASYNC)");
+		}
 		if (ShaderPretranslate::TessEnabled()) {
 			PipelineCacheLog("Tess pretranslate: {} (KYTY_TESS_PRETRANSLATE)",
 			                 m_async_tess ? "new LS/HS/DS translated by workers, their draws skipped meanwhile"
@@ -1372,6 +1586,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 		module.store_use_pending    = true;
 		module.store_verify_pending = verify;
 		entry->second.permutations.push_back(std::move(module));
+		cache.NoteVertexWrites(entry->first.stage, entry->first.hash, entry->second.permutations.back());
 	}
 	contents.programs = {};
 	contents.modules  = {};
@@ -1836,6 +2051,9 @@ void PipelineCache::WriteDriverCache() {
 	m_saved_payload_hash = payload_hash;
 }
 
+template <class Visit>
+static bool ForEachPsTarget(const HW::Context& context, uint32_t colors, Visit visit);
+
 void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
                                         bool single_sample, const AliasedColorTargets* aliased,
                                         bool may_defer_tess) {
@@ -2107,8 +2325,31 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	for (auto& stage: vertex_info) {
 		stage.raw_parameter_mask = 0;
 	}
+	auto& cache = *m_program_cache;
 	if (pixel_active) {
+		// KYTY_PS_EMIT_ASYNC: the async skip rules (ExecutePreparedDraw), before the targets are resolved:
+		// a first lookup, no tessellation, no counting query, a vertex program known not to write memory,
+		// color targets, and every target drawn in an earlier frame (by registers). The pixel program
+		// must not write memory either (ProgramCache::Get). The vertex lookups would need the pixel
+		// program's push data and inputs: a deferred draw stops here.
+		const ProgramCache::PsDeferRules rules {.owner        = this,
+		                                        .context      = &context,
+		                                        .colors       = color_output_mask,
+		                                        .vertex_stage = vertex_info[0].logical_stage,
+		                                        .vertex_hash  = vertex_params[0].hash,
+		                                        .frame        = Frame()};
+		const bool may_defer = may_defer_tess && m_ps_emit_async && !tess_active && !PerfStats::AbOff("ps_emit_async") &&
+		                       !command.GetContext().GetOcclusionQueries().Counting();
+		cache.ps_defer    = may_defer ? &rules : nullptr;
+		cache.ps_deferred = false;
 		m_program_cache->Get(pixel_params, pixel_info, push_data);
+		cache.ps_defer = nullptr;
+		if (cache.ps_deferred) {
+			state.tess_deferred  = true;
+			vertex_info[0].stage = {};
+			PerfStats::Add(PerfStats::Counter::PsEmitDeferredDraws, 1);
+			return;
+		}
 		for (const auto& output: pixel_info.stage.program->info.outputs) {
 			if (output.kind == ShaderRecompiler::IR::StageOutputKind::Mrt ||
 			    output.kind == ShaderRecompiler::IR::StageOutputKind::ObjectPrimitiveId) {
@@ -2133,7 +2374,6 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	// would not skip it. Aliased-target passes only lose colors, like any skipped draw.
 	// shortcut: only the untranslated LS/HS/DS writes are unknown, so a draw whose stages write is
 	// skipped too until translated ("PERF tesspre writes" counts them); check them first if one does.
-	auto& cache         = *m_program_cache;
 	cache.tess_defer    = may_defer_tess && tess_active && m_async_tess && ShaderPretranslate::TessEnabled() &&
 	                      !command.GetContext().GetOcclusionQueries().Counting() &&
 	                      !(pixel_active && pixel_info.stage.program != nullptr && StageWritesAnything(pixel_info.stage));
@@ -2146,7 +2386,50 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		state.tess_deferred = true;
 		vertex_info[0].stage = {};
 		PerfStats::Add(PerfStats::Counter::TessDeferredDraws, 1);
+	} else if (may_defer_tess && m_ps_emit_async) {
+		// shortcut: a looked-up draw counts as drawn; draws dropped later (empty scissor, no target) are
+		// rare. Async-skipped ones only skip into targets drawn in an earlier frame.
+		const auto frame = Frame();
+		ForEachPsTarget(context, pixel_active ? color_output_mask : 0u,
+		                [&](uint64_t key) { AsyncTargetNoteDrawn(m_ps_targets[key], frame); });
 	}
+}
+
+// KYTY_PS_EMIT_ASYNC: calls `visit(key)` for the color targets of `colors` that have an address and for
+// the depth target when depth or stencil is enabled. Keys pack the register address (40 bits), mip
+// level, first slice, format and a depth bit. True when there is a color target.
+template <class Visit>
+static bool ForEachPsTarget(const HW::Context& context, uint32_t colors, Visit visit) {
+	const auto key = [](uint64_t address, uint32_t level, uint32_t layer, uint32_t format, bool depth) {
+		return (address & ((uint64_t {1} << 40) - 1)) | (uint64_t {level & 0xfu} << 40) |
+		       (uint64_t {layer & 0xfffu} << 44) | (uint64_t {format & 0x7fu} << 56) | (uint64_t {depth} << 63);
+	};
+	bool color = false;
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		const auto& rt = context.GetRenderTarget(slot);
+		if ((colors & (1u << slot)) == 0 || rt.base.addr == 0) continue;
+		color = true;
+		visit(key(rt.base.addr, rt.view.current_mip_level, rt.view.base_array_slice_index,
+		          static_cast<uint32_t>(rt.info.format), false));
+	}
+	const auto& control = context.GetDepthControl();
+	const auto& depth   = context.GetDepthRenderTarget();
+	const auto  address = depth.z_write_base_addr != 0 ? depth.z_write_base_addr : depth.stencil_write_base_addr;
+	if ((control.z_write_enable || control.stencil_enable) && address != 0) {
+		visit(key(address, depth.depth_view.current_mip_level, depth.depth_view.slice_start,
+		          static_cast<uint32_t>(depth.z_info.format), true));
+	}
+	return color;
+}
+
+bool PipelineCache::PsTargetsDrawnBefore(const HW::Context& context, uint32_t colors) const {
+	const auto frame = Frame();
+	bool       drawn = true;
+	const bool color = ForEachPsTarget(context, colors, [&](uint64_t key) {
+		const auto found = m_ps_targets.find(key);
+		drawn = drawn && found != m_ps_targets.end() && AsyncTargetDrawnBefore(found->second, frame);
+	});
+	return color && drawn;
 }
 
 ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,

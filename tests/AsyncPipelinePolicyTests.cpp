@@ -115,6 +115,20 @@ int main() {
 	Check(AsyncPipelinePop(skipped, predicted, Uncapped) == 100, "an uncapped key went after a predicted one");
 	Check(AsyncPipelinePop(skipped, predicted, [](int) { return false; }) == 10, "the predicted key was lost");
 
+	// KYTY_PS_EMIT_ASYNC: an emitted permutation is finished, a pending one skipped up to the cap, then waited.
+	using Libs::Graphics::PsEmitDecide;
+	using Libs::Graphics::PsEmitPending;
+	uint64_t emit = ASYNC_PIPELINE_NOT_SKIPPED;
+	Check(PsEmitDecide(false, false, emit, 50) == PsEmitPending::Wait && emit == ASYNC_PIPELINE_NOT_SKIPPED,
+	      "a draw that cannot be skipped was skipped or started the cap");
+	Check(PsEmitDecide(false, true, emit, 51) == PsEmitPending::Skip && emit == 51, "a pending emission was not skipped");
+	Check(PsEmitDecide(false, true, emit, 51 + ASYNC_PIPELINE_SKIP_FRAMES - 1) == PsEmitPending::Skip,
+	      "the last frame of the emission cap was refused");
+	Check(PsEmitDecide(false, true, emit, 51 + ASYNC_PIPELINE_SKIP_FRAMES) == PsEmitPending::Wait,
+	      "a pending emission was skipped past the cap");
+	Check(PsEmitDecide(true, true, emit, 52) == PsEmitPending::Finish, "an emitted permutation was not finished");
+	Check(PsEmitDecide(true, false, emit, 10'000) == PsEmitPending::Finish, "an emitted permutation waited");
+
 	std::puts("AsyncPipelinePolicyTests: all cases passed");
 	return 0;
 }

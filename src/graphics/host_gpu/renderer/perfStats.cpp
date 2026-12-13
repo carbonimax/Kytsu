@@ -389,6 +389,12 @@ void MaybeReport() noexcept {
 		            n(Counter::TessInlineHs), n(Counter::TessMissDs), n(Counter::TessInlineDs),
 		            ms(Counter::TessInlineNs), ms(Counter::TessMissNs), n(Counter::TessDeferredDraws));
 	}
+	if (n(Counter::PsEmitQueued) + n(Counter::PsEmitDeferredDraws) != 0) {
+		std::printf("PERF psemit %.1fs: queued=%" PRIu64 " deferred_draws=%" PRIu64 " waited=%" PRIu64
+		            " wait=%.0fms writes=%" PRIu64 "\n",
+		            seconds, n(Counter::PsEmitQueued), n(Counter::PsEmitDeferredDraws), n(Counter::PsEmitWaited),
+		            ms(Counter::PsEmitWaitNs), n(Counter::PsEmitWrites));
+	}
 	if (BindProfMode() != 0) {
 		std::printf("PERF bindback %.1fs: resolve=%.0fms targets=%.0fms pipeline=%.0fms vertex=%.0fms"
 		            " dynamic=%.0fms record=%.0fms flush=%.0fms(%" PRIu64 ")\n",
