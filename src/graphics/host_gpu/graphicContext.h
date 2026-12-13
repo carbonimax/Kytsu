@@ -77,6 +77,8 @@ struct GraphicContext {
 	uint32_t                           min_subgroup_size                     = 0;
 	uint32_t                           max_subgroup_size                     = 0;
 	uint32_t                           max_push_descriptors                  = 0;
+	// min(maxBufferSize, maxMemoryAllocationSize): the largest host buffer (2 GiB on AMD).
+	vk::DeviceSize                     max_buffer_size = ~vk::DeviceSize {0};
 	bool                                      device_address_destruction_waits_for_queue = false;
 	bool                                      release_waits_for_submission_fence = false;
 	// KYTY_MEM_IMPORT=1 with KYTY_EOP_AT_GPU=1 and VK_EXT_external_memory_host: buffer-cache buffers
