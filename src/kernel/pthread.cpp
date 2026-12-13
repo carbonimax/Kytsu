@@ -463,6 +463,8 @@ struct PthreadCondPrivate {
 	std::mutex              m;
 	KernelClockid           clock_id = KERNEL_CLOCK_REALTIME;
 	std::vector<Pthread>    waiters;
+
+	std::shared_ptr<PthreadCondPrivate> self {this};
 };
 
 static void CondAddWaiter(PthreadCondPrivate* cond, Pthread thread) {
@@ -2782,7 +2784,7 @@ int KYTY_SYSV_ABI PthreadCondDestroy(PthreadCond* cond) {
 
 	LOGF("\tcond destroy: %s, %d\n", (*cond)->name.c_str(), result);
 
-	delete *cond;
+	(*cond)->self.reset();
 	*cond = nullptr;
 
 	switch (result) {
@@ -2897,6 +2899,8 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 	auto* cond_value  = *cond;
 	auto* mutex_value = *mutex;
 
+	const auto keep_alive = cond_value->self;
+
 	if (mutex_value->owner != g_pthread_self) {
 		return KERNEL_ERROR_EPERM;
 	}
@@ -2988,6 +2992,8 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 	auto* cond_value  = *cond;
 	auto* mutex_value = *mutex;
 
+	const auto keep_alive = cond_value->self;
+
 	std::chrono::steady_clock::time_point deadline {};
 	if (!NativeCondDeadlineFromAbs(cond_value->clock_id, abstime, &deadline)) {
 		return KERNEL_ERROR_EINVAL;
@@ -3068,6 +3074,8 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 
 	auto* cond_value  = *cond;
 	auto* mutex_value = *mutex;
+
+	const auto keep_alive = cond_value->self;
 
 	if (mutex_value->owner != g_pthread_self) {
 		return KERNEL_ERROR_EPERM;
