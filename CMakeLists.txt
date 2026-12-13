@@ -1104,6 +1104,7 @@ target_link_libraries(kernel_event_flag_tests kyty_test_gtest)
 
 add_kyty_full_emulator_test(user_service_tests "${KYTY_TESTS_DIR}/UserServiceTests.cpp")
 target_link_libraries(user_service_tests kyty_test_gtest)
+target_sources(user_service_tests PRIVATE "${KYTY_TESTS_DIR}/TimeZoneTests.cpp")
 
 # These tests use exceptions.
 if(NOT KYTY_CLANG_CL)
