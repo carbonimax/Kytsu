@@ -21,6 +21,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stop_token>
 #include <thread>
@@ -383,6 +384,20 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderModule* pixel, vk::PipelineCache driver_cache);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& compute, vk::PipelineCache driver_cache);
+// Appends the native descriptor bindings of `program` for `stage`, as pipeline layouts list them.
+void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>&    descriptor_bindings,
+                       const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                       vk::ShaderStageFlagBits                         stage);
+// The first stage (bit index of vk::ShaderStageFlagBits) whose running per-stage descriptor counts
+// exceed `limits`, in binding order; pipeline creation stops the emulator on it.
+struct DescriptorStageExcess {
+	uint32_t stage     = 0;
+	uint64_t buffers   = 0;
+	uint64_t resources = 0;
+	uint64_t samplers  = 0;
+};
+[[nodiscard]] std::optional<DescriptorStageExcess> FindDescriptorStageExcess(
+    std::span<const vk::DescriptorSetLayoutBinding> bindings, const vk::PhysicalDeviceLimits& limits);
 // The host format of each vertex input attribute of a VS or LS program.
 std::vector<vk::Format> VertexInputFormats(const ShaderVertexInputInfo&                    input_info,
                                            const ShaderRecompiler::IR::CompiledShaderInfo& program);
