@@ -220,6 +220,7 @@ public:
 	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
+	void NotifyGpuCommandQueued();
 	bool Flip();
 	bool IsSafeForRendering(VideoOutConfig& cfg, int index);
 
@@ -253,6 +254,8 @@ private:
 	std::list<Request>   m_cancelled_requests;
 	bool                 m_gpu_waiting     = false;
 	uint64_t             m_next_request_id = 1;
+	// The GPU thread waits on m_submit_slot_cond_var: a queued command must wake it.
+	std::atomic_bool     m_gpu_slot_waiting {false};
 };
 
 struct VideoOutDriver::Impl {
@@ -1083,6 +1086,15 @@ void FlipQueue::Complete(uint64_t request_id) {
 	}
 }
 
+// KYTY_FLIP_WAIT_COMMANDS=0: the GPU thread only sleeps while it waits for a flip slot (default on).
+static bool FlipWaitRunsCommands() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_FLIP_WAIT_COMMANDS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
 void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 	Common::LockGuard lock(m_mutex);
 	auto belongs_to_port = [&cfg](const auto& request) { return request.cfg == &cfg; };
@@ -1092,8 +1104,37 @@ void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 		if (m_requests.empty()) {
 			EXIT("video-out queue is saturated by CPU flips queued behind the current EOP\n");
 		}
+		if (!Graphics::GuestGpu::IsGpuThread() || !FlipWaitRunsCommands()) {
+			m_submit_slot_cond_var.Wait(&m_mutex);
+			continue;
+		}
+		// Commands from other threads (unmaps, ...) would otherwise wait up to a frame here.
+		Graphics::PerfStats::Add(Graphics::PerfStats::Counter::FlipSlotWaits, 1);
+		auto& gpu = m_presenter.Renderer().GetGpu();
+		m_gpu_slot_waiting.store(true, std::memory_order_relaxed);
+		// Pairs with the fence in NotifyGpuCommandQueued: either it sees the flag or this sees the command.
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		if (gpu.HasPendingCommands()) {
+			m_gpu_slot_waiting.store(false, std::memory_order_relaxed);
+			Graphics::PerfStats::Add(Graphics::PerfStats::Counter::FlipSlotCommands, 1);
+			m_mutex.Unlock();
+			gpu.ProcessCommands();
+			m_mutex.Lock();
+			continue;
+		}
 		m_submit_slot_cond_var.Wait(&m_mutex);
+		m_gpu_slot_waiting.store(false, std::memory_order_relaxed);
 	}
+}
+
+void FlipQueue::NotifyGpuCommandQueued() {
+	std::atomic_thread_fence(std::memory_order_seq_cst);
+	if (!m_gpu_slot_waiting.load(std::memory_order_relaxed)) {
+		return;
+	}
+	// The waiter holds m_mutex until it sleeps, so this signal cannot come before its wait.
+	Common::LockGuard lock(m_mutex);
+	m_submit_slot_cond_var.SignalAll();
 }
 
 void FlipQueue::SignalDoneLocked() {
@@ -1577,6 +1618,10 @@ void VideoOutDriver::PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& b
 
 void VideoOutDriver::CompleteFlip(uint64_t request_id) {
 	m_impl->GetFlipQueue().Complete(request_id);
+}
+
+void VideoOutDriver::NotifyGpuCommandQueued() {
+	m_impl->GetFlipQueue().NotifyGpuCommandQueued();
 }
 
 void VideoOutDriver::WaitForSubmitSlot(int handle) {
