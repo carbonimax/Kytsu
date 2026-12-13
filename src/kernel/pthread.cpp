@@ -1958,6 +1958,11 @@ int KYTY_SYSV_ABI PthreadAttrGet(Pthread thread, PthreadAttr* attr) {
 		return KERNEL_ERROR_EINVAL;
 	}
 
+	std::lock_guard lock(thread->native_mutex);
+	if (thread->state != PthreadState::Running) {
+		return KERNEL_ERROR_ESRCH;
+	}
+
 	return PthreadAttrCopy(attr, &thread->attr);
 }
 
