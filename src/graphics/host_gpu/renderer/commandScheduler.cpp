@@ -163,6 +163,7 @@ void CommandScheduler::Shutdown() {
 			    lock, [this] { return m_operation_state == OperationState::Closed; });
 			return;
 		}
+		SealReleasesLocked();
 		m_operation_state = OperationState::Draining;
 	}
 	if (!m_command.IsInvalid()) {
@@ -182,7 +183,8 @@ void CommandScheduler::Shutdown() {
 	{
 		std::lock_guard lock(m_operation_mutex);
 		EXIT_IF(!m_pending_operations.empty() || !m_pending_releases.empty() ||
-		        !m_priority_operations.empty() || m_priority_active_tick != 0);
+		        !m_unsealed_releases.empty() || !m_priority_operations.empty() ||
+		        m_priority_active_tick != 0);
 		m_operation_state = OperationState::Closed;
 	}
 	m_operation_available.notify_all();
@@ -225,6 +227,10 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 void CommandScheduler::Finish() {
 	CpPipeline::Drain();
 	CheckActive();
+	{
+		std::lock_guard lock(m_operation_mutex);
+		SealReleasesLocked();
+	}
 	if (!m_command.IsInvalid()) {
 		Submit();
 	}
@@ -281,12 +287,39 @@ void CommandScheduler::PopReady(std::queue<PendingOperation>& queue, uint64_t re
 	}
 }
 
+void CommandScheduler::StartOperation() {
+	{
+		std::lock_guard lock(m_operation_mutex);
+		SealReleasesLocked();
+	}
+	PopPendingOperations();
+}
+
 void CommandScheduler::DeferOperation(Common::UniqueFunction<void>&& operation) {
 	QueueOperation(m_pending_operations, std::move(operation));
 }
 
 void CommandScheduler::DeferRelease(Common::UniqueFunction<void>&& operation) {
+	CheckActive();
+	EXIT_IF(!operation);
+	{
+		std::lock_guard lock(m_operation_mutex);
+		if (m_operation_state == OperationState::Open) {
+			m_unsealed_releases.push_back(std::move(operation));
+			return;
+		}
+	}
 	QueueOperation(m_release_waits_for_fence ? m_pending_releases : m_pending_operations, std::move(operation));
+}
+
+// The last tick anything was recorded in: the one being recorded, else the last submitted.
+void CommandScheduler::SealReleasesLocked() {
+	const auto tick  = m_command.IsInvalid() ? CurrentTick() - 1 : CurrentTick();
+	auto&      queue = m_release_waits_for_fence ? m_pending_releases : m_pending_operations;
+	for (auto& release: m_unsealed_releases) {
+		queue.push({std::move(release), tick});
+	}
+	m_unsealed_releases.clear();
 }
 
 void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t begin,

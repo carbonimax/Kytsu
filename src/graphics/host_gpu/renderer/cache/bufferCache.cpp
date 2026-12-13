@@ -758,7 +758,7 @@ void BufferCache::DeleteBuffer(BufferId id) {
 	// Readback-queue copies may still read the buffer.
 	const auto side_tick = m_readback_queue != nullptr ? m_readback_queue->LastTick() : 0;
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id, side_tick] {
+		m_scheduler.DeferRelease([this, id, side_tick] {
 			if (side_tick != 0) {
 				m_readback_queue->Wait(side_tick);
 			}
