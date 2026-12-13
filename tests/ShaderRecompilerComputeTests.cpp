@@ -13761,6 +13761,13 @@ public:
 
   // A sampled sRGB texture views as sRGB, or as UNorm when a paired sampler skips degamma; an
   // 8 sRGB texture views as sRGB only where the device filters R8_SRGB.
+  // The renderer policy of a device without nullDescriptor (MoltenVK). The device keeps the
+  // feature; only what the renderer believes changes, for the RenderContexts made afterwards.
+  void DisableNullDescriptorPolicy() {
+    EnsureRuntimeContext();
+    m_runtime_context.null_descriptor_enabled = false;
+  }
+
   // A texture with no mapped byte binds nothing; one with a mapped byte still resolves.
   void CheckUnmappedTexture() {
     constexpr const char *name = "UnmappedTexture";
@@ -13769,7 +13776,11 @@ public:
     constexpr std::array<u32, 8> words{0x00000006u, 0xcaf00000u, 0x001fc01fu, 0xd0970324u,
                                        0x00000000u, 0x00700070u, 0x00000000u, 0x00000000u};
     EnsureRuntimeContext();
-    {
+    // Without nullDescriptor an unmapped texture keeps the cache path, where 0x600 is misaligned.
+    const bool null_binding = m_runtime_context.null_descriptor_enabled;
+    if (!null_binding) {
+      std::printf("[gpu]     %-32s unmapped 0x600 case skipped (no nullDescriptor)\n", name);
+    } else {
       RenderContext context(m_runtime_context);
       HW::Context registers{};
       HW::UserConfig user_config{};
@@ -13828,8 +13839,9 @@ public:
       PreparedBindings bindings;
       auto &executor = context.GetRenderExecutor();
       executor.PrepareBindings(runtime, bindings);
-      Require(name, "bound before map", !bindings.images[0].image_id,
-              "a texture bound before its mapping was resolved");
+      Require(name, "bound before map", !bindings.images[0].image_id == null_binding,
+              null_binding ? "a texture bound before its mapping was resolved"
+                           : "without nullDescriptor an unmapped texture was bound as null");
       context.MapMemory(partly_mapped_base, size / 2);
       executor.PrepareBindings(runtime, bindings);
       const auto &binding = bindings.images[0];
@@ -20549,6 +20561,11 @@ public:
     constexpr uint32_t tail_backing_value = 0x2468ace0u;
     constexpr uint32_t tail_gpu_value = 0x13579bdfu;
     EnsureRuntimeContext();
+    // Its null-descriptor cases commit null bindings, which need nullDescriptor.
+    if (!m_runtime_context.null_descriptor_enabled) {
+      std::printf("[host]    %-32s skipped (no nullDescriptor)\n", name);
+      return;
+    }
 
     int64_t direct_offset = -1;
     Require(name, "direct allocation",
@@ -67559,6 +67576,13 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--unmapped-texture-only") == 0) {
     VulkanHarness vulkan;
+    vulkan.CheckUnmappedTexture();
+    vulkan.CheckRenderExecutorStencilBindingDiscovery();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--unmapped-texture-no-null-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.DisableNullDescriptorPolicy();
     vulkan.CheckUnmappedTexture();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;

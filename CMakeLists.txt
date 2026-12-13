@@ -1325,6 +1325,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srgb-texture-only)
 	add_test(NAME unmapped_texture
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --unmapped-texture-only)
+	add_test(NAME unmapped_texture_no_null_descriptor
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --unmapped-texture-no-null-only)
 	add_test(NAME ps_pos_fixed_pt
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --ps-pos-fixed-pt-only)
 	add_test(NAME resolve_inplace_new_context

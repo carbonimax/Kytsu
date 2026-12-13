@@ -1027,7 +1027,9 @@ static bool ResolveTextureDesc(const RenderContext& context,
 	// A texture with no mapped byte binds nothing (one was seen at 0x600, misaligned).
 	// shortcut: a description memoized while mapped keeps resolving after an unmap, as before;
 	// check again on memo hits if a game samples a texture after unmapping it.
-	if (desc.info.data.size != 0 && !context.IsAnyMapped(address, desc.info.data.size)) {
+	// Only with null descriptors: without them a null binding cannot be written (MoltenVK).
+	if (context.GetGraphics().null_descriptor_enabled && desc.info.data.size != 0 &&
+	    !context.IsAnyMapped(address, desc.info.data.size)) {
 		return false;
 	}
 	const auto alignment = desc.info.DataAlignment();
