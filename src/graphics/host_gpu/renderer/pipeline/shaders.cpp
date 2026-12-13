@@ -245,9 +245,9 @@ static vk::BlendOp GetBlendOp(uint32_t op) {
 	return vk::BlendOp::eAdd;
 }
 
-static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
-                              const ShaderRecompiler::IR::CompiledShaderInfo& program,
-                              vk::ShaderStageFlagBits              stage) {
+void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descriptor_bindings,
+                       const ShaderRecompiler::IR::CompiledShaderInfo& program,
+                       vk::ShaderStageFlagBits                         stage) {
 	for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
 		const auto index = std::countr_zero(mask);
 		const auto kind = static_cast<ShaderRecompiler::IR::DescriptorBindingKind>(index);
@@ -270,20 +270,12 @@ static void AddRayQueryLayoutBinding(std::vector<vk::DescriptorSetLayoutBinding>
 	    {binding, vk::DescriptorType::eAccelerationStructureKHR, 1, stages, nullptr});
 }
 
-// Creates the descriptor set layout and the pipeline layout that uses it.
-static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                          std::span<const vk::DescriptorSetLayoutBinding> bindings) {
-	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
-	uint64_t descriptor_count = 0;
-	uint64_t storage_buffers = 0;
-	uint64_t samplers = 0;
+std::optional<DescriptorStageExcess> FindDescriptorStageExcess(
+    std::span<const vk::DescriptorSetLayoutBinding> bindings, const vk::PhysicalDeviceLimits& limits) {
 	std::array<uint64_t, 32> stage_buffers {}, stage_resources {}, stage_samplers {};
 	for (const auto& binding: bindings) {
-		descriptor_count += binding.descriptorCount;
 		const bool storage = binding.descriptorType == vk::DescriptorType::eStorageBuffer;
 		const bool sampler = binding.descriptorType == vk::DescriptorType::eSampler;
-		if (storage) storage_buffers += binding.descriptorCount;
-		if (sampler) samplers += binding.descriptorCount;
 		for (auto stages = static_cast<uint32_t>(binding.stageFlags); stages != 0; stages &= stages - 1u) {
 			const auto stage = std::countr_zero(stages);
 			if (storage) stage_buffers[stage] += binding.descriptorCount;
@@ -293,12 +285,31 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 			if (stage_buffers[stage] > limits.maxPerStageDescriptorStorageBuffers ||
 			    stage_resources[stage] > limits.maxPerStageResources ||
 			    stage_samplers[stage] > limits.maxPerStageDescriptorSamplers) {
-				EXIT("native descriptor stage %u exceeds device limits: buffers=%" PRIu64
-				     "/%u resources=%" PRIu64 "/%u samplers=%" PRIu64 "/%u\n", stage, stage_buffers[stage],
-				     limits.maxPerStageDescriptorStorageBuffers, stage_resources[stage], limits.maxPerStageResources,
-				     stage_samplers[stage], limits.maxPerStageDescriptorSamplers);
+				return DescriptorStageExcess {static_cast<uint32_t>(stage), stage_buffers[stage],
+				                              stage_resources[stage], stage_samplers[stage]};
 			}
 		}
+	}
+	return std::nullopt;
+}
+
+// Creates the descriptor set layout and the pipeline layout that uses it.
+static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                          std::span<const vk::DescriptorSetLayoutBinding> bindings) {
+	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
+	if (const auto excess = FindDescriptorStageExcess(bindings, limits)) {
+		EXIT("native descriptor stage %u exceeds device limits: buffers=%" PRIu64
+		     "/%u resources=%" PRIu64 "/%u samplers=%" PRIu64 "/%u\n", excess->stage, excess->buffers,
+		     limits.maxPerStageDescriptorStorageBuffers, excess->resources, limits.maxPerStageResources,
+		     excess->samplers, limits.maxPerStageDescriptorSamplers);
+	}
+	uint64_t descriptor_count = 0;
+	uint64_t storage_buffers = 0;
+	uint64_t samplers = 0;
+	for (const auto& binding: bindings) {
+		descriptor_count += binding.descriptorCount;
+		if (binding.descriptorType == vk::DescriptorType::eStorageBuffer) storage_buffers += binding.descriptorCount;
+		if (binding.descriptorType == vk::DescriptorType::eSampler) samplers += binding.descriptorCount;
 	}
 	if (samplers > limits.maxDescriptorSetSamplers) {
 		EXIT("native sampler descriptors exceed device limit: %" PRIu64 "/%u\n", samplers, limits.maxDescriptorSetSamplers);
@@ -617,10 +628,11 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
 	comp_shader_stage_info.module = compute_module;
 	comp_shader_stage_info.pName  = "main";
-	const auto wave_size = compute.program.wave_size;
+	// A two-lane module (subgroup_size 32) run on 64-lane subgroups would read the wrong lanes.
+	const auto subgroup_size = compute.program.subgroup_size;
 	if (graphics.compute_subgroup_size_control_enabled &&
-	    wave_size >= graphics.min_subgroup_size && wave_size <= graphics.max_subgroup_size) {
-		comp_subgroup_size.requiredSubgroupSize = wave_size;
+	    subgroup_size >= graphics.min_subgroup_size && subgroup_size <= graphics.max_subgroup_size) {
+		comp_subgroup_size.requiredSubgroupSize = subgroup_size;
 		comp_shader_stage_info.pNext            = &comp_subgroup_size;
 	}
 
@@ -654,7 +666,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		EXIT("compute pipeline creation failed: result=%s (%d) module=0x%016" PRIx64 " shader=0x%016" PRIx64
 		     " wave=%u gds=%u image_heap=%u push_descriptors=%u\n",
 		     vk::to_string(result).c_str(), static_cast<int32_t>(result), compute.handle.id,
-		     compute.program.shader_hash, wave_size, compute.program.info.uses_gds ? 1u : 0u,
+		     compute.program.shader_hash, compute.program.wave_size, compute.program.info.uses_gds ? 1u : 0u,
 		     compute.program.info.uses_image_heap ? 1u : 0u, pipeline.uses_push_descriptors ? 1u : 0u);
 	}
 

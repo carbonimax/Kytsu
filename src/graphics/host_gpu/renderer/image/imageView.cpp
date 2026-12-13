@@ -312,6 +312,32 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	if (normalized.format == vk::Format::eR8Srgb || normalized.format == vk::Format::eR8G8Srgb) {
 		usage.usage &= ~vk::ImageUsageFlagBits::eColorAttachment;
 	}
+	// The view format can differ from the backing format, and each declared usage must be
+	// supported by the view format (E5B9G9R9 is no color attachment on some drivers).
+	const auto view_features = m_graphics.GetFormatProperties(normalized.format).optimalTilingFeatures;
+	struct UsageFeature {
+		vk::ImageUsageFlagBits    usage;
+		vk::FormatFeatureFlagBits feature;
+	};
+	static constexpr UsageFeature USAGE_FEATURES[] = {
+	    {vk::ImageUsageFlagBits::eTransferSrc, vk::FormatFeatureFlagBits::eTransferSrc},
+	    {vk::ImageUsageFlagBits::eTransferDst, vk::FormatFeatureFlagBits::eTransferDst},
+	    {vk::ImageUsageFlagBits::eSampled, vk::FormatFeatureFlagBits::eSampledImage},
+	    {vk::ImageUsageFlagBits::eStorage, vk::FormatFeatureFlagBits::eStorageImage},
+	    {vk::ImageUsageFlagBits::eColorAttachment, vk::FormatFeatureFlagBits::eColorAttachment},
+	    {vk::ImageUsageFlagBits::eDepthStencilAttachment,
+	     vk::FormatFeatureFlagBits::eDepthStencilAttachment},
+	};
+	auto filtered = usage.usage;
+	for (const auto& entry: USAGE_FEATURES) {
+		if (!(view_features & entry.feature)) {
+			filtered &= ~vk::ImageUsageFlags {entry.usage};
+		}
+	}
+	// An empty usage list is invalid too: keep the old list rather than trade one error for another.
+	if (filtered) {
+		usage.usage = filtered;
+	}
 	vk::ImageViewMinLodCreateInfoEXT min_lod {};
 	if (normalized.min_lod != 0) {
 		if (!m_graphics.image_view_min_lod_enabled) {

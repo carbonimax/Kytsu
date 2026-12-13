@@ -461,6 +461,9 @@ function(add_gpu_blit_shader shader_name shader_file)
 endfunction()
 add_gpu_blit_shader(gpu_blit_fs_triangle gpu_blit_fs_triangle.vert)
 add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
+add_gpu_blit_shader(gpu_blit_first_sample_float gpu_blit_first_sample.frag)
+add_gpu_blit_shader(gpu_blit_first_sample_uint gpu_blit_first_sample.frag -DFIRST_SAMPLE_UINT)
+add_gpu_blit_shader(gpu_blit_first_sample_sint gpu_blit_first_sample.frag -DFIRST_SAMPLE_SINT)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
@@ -1379,6 +1382,11 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-readback-only)
 	add_test(NAME compute_meta_clear_classification
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compute-meta-clear-only)
+	add_test(NAME native_indirect_dispatch
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --native-indirect-only)
+	# Devices with few per-stage descriptors (MoltenVK) cannot create the 132-record material pipeline.
+	set_tests_properties(native_indirect_dispatch PROPERTIES
+		SKIP_REGULAR_EXPRESSION "NativeIndirectDispatch +skipped")
 	add_test(NAME buffer_cache_dirty_gc
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
 	# The case checks page-granular fault publication; the default readback window publishes
