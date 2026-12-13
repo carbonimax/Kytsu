@@ -92,11 +92,13 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 
 	TriggerExpiredTimers(Common::SteadyNs());
 
-	int ret = 0;
+	int                          ret = 0;
+	std::list<KernelEqueueEvent> levels;
 
 	for (auto it = m_events.begin(); it != m_events.end();) {
 		auto& event = *it;
 		bool  erase = false;
+		bool  level = false;
 		while (event.triggered) {
 			ev[ret++] = event.event;
 			if ((event.event.flags & EV_ONESHOT) != 0) {
@@ -118,6 +120,7 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 				event.triggered = true;
 			} else {
 				// A persistent level is delivered again by the next wait, not this batch.
+				level = event.triggered;
 				break;
 			}
 
@@ -125,11 +128,18 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 				break;
 			}
 		}
-		it = (erase ? m_events.erase(it) : std::next(it));
+		const auto next = std::next(it);
+		if (erase) {
+			m_events.erase(it);
+		} else if (level) {
+			levels.splice(levels.end(), m_events, it);
+		}
+		it = next;
 		if (ret >= num) {
 			break;
 		}
 	}
+	m_events.splice(m_events.end(), levels);
 
 	return ret;
 }
@@ -243,7 +253,8 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
 		return e.event.ident == ident && e.event.filter == filter;
 	});
 	if (it != m_events.end()) {
-		auto& event = *it;
+		auto&      event = *it;
+		const bool idle  = !event.triggered;
 
 		if (event.filter.trigger_func != nullptr) {
 			event.filter.trigger_func(&event, trigger_data);
@@ -252,6 +263,9 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
 		}
 		SyncTrace::Wake(SyncTrace::Kind::Equeue, this, m_name.c_str(),
 		                (static_cast<uint64_t>(static_cast<uint16_t>(filter)) << 48u) | ident, 0);
+		if (idle) {
+			m_events.splice(m_events.end(), m_events, it);
+		}
 
 		m_cond_var.Signal();
 
