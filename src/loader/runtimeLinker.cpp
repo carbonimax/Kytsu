@@ -852,6 +852,93 @@ ReportUnhandledHostException(const Common::HostException::ExceptionInfo& excepti
 		report.push_back('\n');
 	}
 	flush();
+	const auto dump = [&](const char* title, uint64_t start, uint64_t size) {
+		const auto* bytes = reinterpret_cast<const uint8_t*>(start);
+		fmt::format_to(out, "{}", title);
+		for (uint64_t i = 0; i < size; i++) {
+			fmt::format_to(out, "{}{:02x}", (i % 16 == 0) ? "\n " : " ", bytes[i]);
+		}
+		report.push_back('\n');
+	};
+	// The faulting instruction is usually deep in its function: the bytes before it hold the
+	// prologue, which shows how the loop's base and count registers were loaded.
+	constexpr uint64_t PrologueBytes = 0x300;
+	if (IsReadableRange(info->exception_address - PrologueBytes, PrologueBytes + 64)) {
+		dump("prologue (pc-0x300 .. pc+0x40):", info->exception_address - PrologueBytes,
+		     PrologueBytes + 64);
+	}
+	flush();
+	// The guest keeps frame pointers, so the chain names callers beyond the stack window. The
+	// bytes just before a return address hold the call, which names the caller without the binary.
+	uint64_t callers[16 + 32];
+	size_t   caller_count = 0;
+	for (uint64_t frame = info->rbp, depth = 0; depth < 16; depth++) {
+		if (frame == 0 || (frame & 7) != 0 || !IsReadableRange(frame, 16)) {
+			break;
+		}
+		const auto* words = reinterpret_cast<const uint64_t*>(frame);
+		fmt::format_to(out, "{}{:016x} (frame {:016x})",
+		               depth == 0 ? "frames:\n " : (depth % 2 == 0 ? "\n " : " "), words[1], frame);
+		callers[caller_count++] = words[1];
+		if (words[0] <= frame) {
+			break;
+		}
+		frame = words[0];
+	}
+	if (caller_count != 0) {
+		report.push_back('\n');
+	}
+	if (IsReadableRange(info->rsp, 32 * sizeof(uint64_t))) {
+		const auto* stack = reinterpret_cast<const uint64_t*>(info->rsp);
+		for (int i = 0; i < 32; i++) {
+			callers[caller_count++] = stack[i];
+		}
+	}
+	constexpr uint64_t CallerBytes = 64;
+	constexpr uint64_t CallerReach = 0x100000;
+	uint64_t           caller_starts[8];
+	size_t             caller_windows = 0;
+	for (size_t c = 0; c < caller_count && caller_windows < std::size(caller_starts); c++) {
+		const uint64_t value = callers[c];
+		if (value < CallerBytes || value + CallerReach < info->exception_address ||
+		    value >= info->exception_address + CallerReach) {
+			continue;
+		}
+		const uint64_t start   = value - CallerBytes;
+		bool           covered = false;
+		for (size_t w = 0; w < caller_windows; w++) {
+			covered |= start < caller_starts[w] + CallerBytes && value > caller_starts[w];
+		}
+		if (covered || !IsReadableRange(start, CallerBytes)) {
+			continue;
+		}
+		caller_starts[caller_windows++] = start;
+		dump(fmt::format("caller (return {:016x}, code {:016x}):", value, start).c_str(), start,
+		     CallerBytes);
+	}
+	flush();
+	// The faulting pointer often lands in a hole, but the container, its counts and the base of
+	// the array it walks are usually reachable through the other registers (rsp is the stack).
+	{
+		const uint64_t     values[] = {info->rax, info->rbx, info->rcx, info->rdx, info->rsi,
+		                               info->rdi, info->rbp, info->r8,  info->r9,  info->r10,
+		                               info->r11, info->r12, info->r13, info->r14, info->r15};
+		const char* const  names[]  = {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "r8",
+		                               "r9",  "r10", "r11", "r12", "r13", "r14", "r15"};
+		constexpr uint64_t RegisterWindow = 0x100;
+		uint64_t           dumped[std::size(values)];
+		size_t             dumped_count = 0;
+		for (size_t r = 0; r < std::size(values); r++) {
+			const uint64_t start = values[r] & ~uint64_t {0xf};
+			if (values[r] < 0x10000 || std::find(dumped, dumped + dumped_count, start) != dumped + dumped_count ||
+			    !IsReadableRange(start, RegisterWindow)) {
+				continue;
+			}
+			dumped[dumped_count++] = start;
+			dump(fmt::format("mem {} ({:016x}):", names[r], start).c_str(), start, RegisterWindow);
+			flush();
+		}
+	}
 	Libs::Graphics::GuestStacks::Describe(info->rsp);
 	Libs::Graphics::CmdRecord::Describe();
 	{

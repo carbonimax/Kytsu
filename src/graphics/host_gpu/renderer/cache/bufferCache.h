@@ -357,7 +357,8 @@ private:
 	void ChangeRegister(BufferId id);
 	void DeleteBuffer(BufferId id);
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
-	                                     bool is_written, bool is_texel_buffer);
+	                                     bool is_written, bool is_texel_buffer,
+	                                     Common::SlotId image = {});
 	void BeginUploadBatch() noexcept;
 	void EndUploadBatch();
 	// `may_defer`: a read-only synchronization, whose bytes may be copied later (see
@@ -382,7 +383,8 @@ private:
 	void               FlushDeferredUploads();
 	void               EndDeferredUploads();
 	void               EnsureReprotectBatch();
-	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
+	// image: the image ObtainBuffer selected for a formatted read (none: nothing to copy).
+	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, Common::SlotId image);
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
