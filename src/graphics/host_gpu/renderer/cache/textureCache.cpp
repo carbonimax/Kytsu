@@ -202,7 +202,11 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_tiler(graphics, scheduler, buffer_cache.GetUtilityBuffer(MemoryUsage::Stream)),
       m_buffer_cache(buffer_cache), m_readback_linear_images(Config::ReadbackLinearImagesEnabled()),
       m_readback_tiled_images(Config::ReadbackTiledImagesEnabled()),
-      m_readback_storage_images(Config::ReadbackStorageImagesEnabled()) {
+      m_readback_storage_images(Config::ReadbackStorageImagesEnabled()),
+      m_fill_clear_d16([] {
+	      const char* value = std::getenv("KYTY_FILL_CLEAR_D16");
+	      return value != nullptr && std::strcmp(value, "1") == 0;
+      }()) {
 	if (m_graphics.CanReportMemoryUsage()) {
 		constexpr int64_t GiB = 1024ll * 1024 * 1024;
 		const auto        budget =
@@ -2724,6 +2728,9 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 			return false;
 		}
 	} else {
+		if (image.info.pixel_format == vk::Format::eD16Unorm && !m_fill_clear_d16) {
+			return false;
+		}
 		uint8_t stencil_clear = 0;
 		if ((aspect == vk::ImageAspectFlagBits::eDepth &&
 		     !DecodePackedDepthClear(image.info.pixel_format, packed_clear, clear.depthStencil.depth)) ||

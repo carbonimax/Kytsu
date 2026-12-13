@@ -537,6 +537,9 @@ struct TextureCacheTestAccess {
   static void SetLinearReadback(TextureCache &cache, bool enabled) {
     cache.m_readback_linear_images = enabled;
   }
+  static void SetFillClearD16(TextureCache &cache, bool enabled) {
+    cache.m_fill_clear_d16 = enabled;
+  }
   static void SetTiledReadback(TextureCache &cache, bool enabled) {
     cache.m_readback_tiled_images = enabled;
   }
@@ -9763,6 +9766,66 @@ public:
                   std::to_string(std::bit_cast<float>(grown_init_words[0])) +
                   ", column 32 = " +
                   std::to_string(std::bit_cast<float>(grown_init_words[32])) + ")");
+
+      // A buffer fill over exactly a D16 image clears it when the option is on and both halves
+      // of the filled dword hold the same depth.
+      constexpr uint64_t fill_d16_offset = 0x2e60000;
+      constexpr uint32_t fill_d16_width = 64;
+      constexpr uint64_t fill_d16_size = fill_d16_width * 4u * sizeof(uint16_t);
+      constexpr uint16_t fill_d16_guest = 0x1234u;
+      constexpr uint16_t fill_d16_clear = 0x8000u;
+      std::fill_n(reinterpret_cast<uint16_t *>(memory + fill_d16_offset),
+                  fill_d16_size / sizeof(uint16_t), fill_d16_guest);
+      auto fill_d16 = MakeLinearDesc(
+          base + fill_d16_offset, fill_d16_size, vk::Format::eD16Unorm,
+          Prospero::BufferFormat::k16UNorm, Prospero::ImageType::kColor2D,
+          {fill_d16_width, 4, 1}, 1, sizeof(uint16_t), 1);
+      fill_d16.type = BindingType::DepthTarget;
+      fill_d16.view_info.format = vk::Format::eD16Unorm;
+      fill_d16.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+      fill_d16.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      const auto fill_d16_image = texture_cache.FindImage(fill_d16);
+      const auto fill_d16_packed = uint32_t{fill_d16_clear} * 0x00010001u;
+      TextureCacheTestAccess::SetFillClearD16(texture_cache, false);
+      const bool fill_d16_off = texture_cache.ClearImageFromBuffer(
+          scheduler.Current(), fill_d16.info.data.address, fill_d16.info.data.size, fill_d16_packed);
+      TextureCacheTestAccess::SetFillClearD16(texture_cache, true);
+      const bool fill_d16_mixed = texture_cache.ClearImageFromBuffer(
+          scheduler.Current(), fill_d16.info.data.address, fill_d16.info.data.size,
+          uint32_t{fill_d16_clear} << 16u);
+      const bool fill_d16_on = texture_cache.ClearImageFromBuffer(
+          scheduler.Current(), fill_d16.info.data.address, fill_d16.info.data.size, fill_d16_packed);
+      TextureCacheTestAccess::SetFillClearD16(texture_cache, false);
+      Require(name, "D16 buffer fill clear decision",
+              !fill_d16_off && !fill_d16_mixed && fill_d16_on &&
+                  texture_cache.GetImage(fill_d16_image).IsGpuModified(),
+              "D16 fill clear: option off " + std::to_string(fill_d16_off) +
+                  ", unequal halves " + std::to_string(fill_d16_mixed) + ", accepted " +
+                  std::to_string(fill_d16_on));
+      const bool fill_d16_native =
+          texture_cache.GetImage(fill_d16_image).backing.format == vk::Format::eD16Unorm;
+      auto fill_d16_readback = CreateHostBuffer(
+          name, fill_d16_width * sizeof(float), vk::BufferUsageFlagBits::eTransferDst, {});
+      const vk::BufferImageCopy fill_d16_row{
+          0, 0, 0, {vk::ImageAspectFlagBits::eDepth, 0, 0, 1}, {0, 3, 0}, {fill_d16_width, 1, 1}};
+      texture_cache.GetImage(fill_d16_image).Download(
+          std::span{&fill_d16_row, 1}, fill_d16_readback.buffer, 0, fill_d16_readback.size);
+      HostReadBarrier(fill_d16_readback.buffer, fill_d16_readback.size,
+                      vk::PipelineStageFlagBits::eTransfer,
+                      vk::AccessFlagBits::eTransferWrite);
+      scheduler.Finish();
+      const auto fill_d16_words = ReadBuffer(name, fill_d16_readback, fill_d16_width);
+      const auto fill_d16_expected =
+          fill_d16_native
+              ? std::vector<uint32_t>(fill_d16_width / 2, fill_d16_packed)
+              : std::vector<uint32_t>(fill_d16_width,
+                                      std::bit_cast<uint32_t>(fill_d16_clear / 65535.0f));
+      Require(name, "D16 buffer fill clear contents",
+              std::equal(fill_d16_expected.begin(), fill_d16_expected.end(),
+                         fill_d16_words.begin()),
+              "the cleared D16 image holds 0x" + std::to_string(fill_d16_words[0]) +
+                  " (native D16 " + std::to_string(fill_d16_native) + ")");
+      DestroyBuffer(&fill_d16_readback);
 
       // Stencil written by the GPU (as by a draw: the association is not marked) lives only in
       // the cached image and must survive the recreate; the grown region comes from guest memory.
