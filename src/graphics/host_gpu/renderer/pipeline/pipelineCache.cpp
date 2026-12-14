@@ -842,15 +842,18 @@ struct PipelineCache::ProgramCache {
 		// is skipped (GetGraphicsPrograms); the next draw only emits it here.
 		ShaderRecompiler::TranslateResult translated;
 		bool                              pretranslated = false;
+		uint64_t                          tess_take_us  = 0; // a taken translation's miss starts at its take (unpack)
 		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
 			if (tess_defer && tess_stage && entry == programs.end() && params.back_code.empty()) {
+				tess_take_us = PerfStats::SteadyUs();
 				finish_options();
 				pretranslate_words = lookup_key.static_state;
 				pretranslate_words.insert(pretranslate_words.end(),
 				                          {static_cast<uint32_t>(options.stage), params.user_data_count,
 				                           lookup_key.code_size});
 				const auto take = ShaderPretranslate::TakeTess(params.hash, pretranslate_words, params.code,
-				                                               options, input_info, translated, tess_deferred);
+				                                               options, input_info, translated, tess_deferred,
+				                                               tess_frame);
 				if (take == TessPretranslateTake::Pending || take == TessPretranslateTake::Queue) {
 					tess_deferred = true;
 					return {};
@@ -864,10 +867,10 @@ struct PipelineCache::ProgramCache {
 		}
 		PerfStats::ScopedTimer recompile_timer(PerfStats::Counter::RecompileNs,
 		                                       PerfStats::Counter::RecompileCount);
-		const auto tess_begin = tess_stage && PerfStats::Enabled() ? PerfStats::SteadyUs() : 0;
+		const auto tess_begin = tess_stage && PerfStats::Enabled() ? (pretranslated ? tess_take_us : PerfStats::SteadyUs()) : 0;
 		// KYTY_COMPILE_LOG: classify the miss (N new code, S new static state of known code, P new
 		// resource permutation, C changed callee) and time its phases.
-		const auto diag_begin = diag_log ? PerfStats::SteadyUs() : 0;
+		const auto diag_begin = diag_log ? (pretranslated ? tess_take_us : PerfStats::SteadyUs()) : 0;
 		char       diag_class = 0;
 		bool       diag_translation_seen = false;
 		uint64_t   diag_translation_key  = 0;
@@ -1353,8 +1356,9 @@ struct PipelineCache::ProgramCache {
 	std::vector<uint32_t> pretranslate_words;
 	// KYTY_TESS_PRETRANSLATE (GetGraphicsPrograms): new tessellation stages may be left to a worker;
 	// set when one was, and the draw is then skipped.
-	bool tess_defer    = false;
-	bool tess_deferred = false;
+	bool     tess_defer    = false;
+	bool     tess_deferred = false;
+	uint64_t tess_frame    = 0; // guest frame of the draw (skip cap)
 	// KYTY_PS_EMIT_ASYNC (GetGraphicsPrograms): the draw passes the cheap skip rules; the others are
 	// checked at a pixel miss only (MayDeferPixel). `ps_deferred`: set when the draw is skipped.
 	struct PsDeferRules {
@@ -2387,13 +2391,17 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	// KYTY_TESS_PRETRANSLATE: with skipped tessellation draws (KYTY_ASYNC_TESS), the new LS, HS and DS
 	// programs of a draw go to workers together and the draw is skipped; it then has no vertex program.
 	// A draw whose pixel program (translated above) writes memory is not deferred, as the async rules
-	// would not skip it. Aliased-target passes only lose colors, like any skipped draw.
+	// would not skip it. Aliased-target passes only lose colors, like any skipped draw. As for skipped pixel
+	// emissions, every target (colors, written depth) must hold a render from an earlier frame: a target drawn
+	// once (a bake, a probe) keeps its draw.
 	// shortcut: only the untranslated LS/HS/DS writes are unknown, so a draw whose stages write is
 	// skipped too until translated ("PERF tesspre writes" counts them); check them first if one does.
 	cache.tess_defer    = may_defer_tess && tess_active && m_async_tess && ShaderPretranslate::TessEnabled() &&
 	                      !command.GetContext().GetOcclusionQueries().Counting() &&
-	                      !(pixel_active && pixel_info.stage.program != nullptr && StageWritesAnything(pixel_info.stage));
+	                      !(pixel_active && pixel_info.stage.program != nullptr && StageWritesAnything(pixel_info.stage)) &&
+	                      PsTargetsDrawnBefore(context, pixel_active ? color_output_mask : 0u, true);
 	cache.tess_deferred = false;
+	cache.tess_frame    = Frame();
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
 		m_program_cache->Get(vertex_params[i], vertex_info[i], push_data);
 	}
@@ -2402,7 +2410,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		state.tess_deferred = true;
 		vertex_info[0].stage = {};
 		PerfStats::Add(PerfStats::Counter::TessDeferredDraws, 1);
-	} else if (may_defer_tess && m_ps_emit_async) {
+	} else if (may_defer_tess && (m_ps_emit_async || (m_async_tess && ShaderPretranslate::TessEnabled()))) {
 		// shortcut: a looked-up draw counts as drawn; draws dropped later (empty scissor, no target) are
 		// rare. Async-skipped ones only skip into targets drawn in an earlier frame.
 		const auto frame = Frame();
@@ -2438,14 +2446,16 @@ static bool ForEachPsTarget(const HW::Context& context, uint32_t colors, Visit v
 	return color;
 }
 
-bool PipelineCache::PsTargetsDrawnBefore(const HW::Context& context, uint32_t colors) const {
+bool PipelineCache::PsTargetsDrawnBefore(const HW::Context& context, uint32_t colors, bool depth_only) const {
 	const auto frame = Frame();
 	bool       drawn = true;
+	bool       any   = false;
 	const bool color = ForEachPsTarget(context, colors, [&](uint64_t key) {
 		const auto found = m_ps_targets.find(key);
 		drawn = drawn && found != m_ps_targets.end() && AsyncTargetDrawnBefore(found->second, frame);
+		any   = true;
 	});
-	return color && drawn;
+	return (depth_only ? any : color) && drawn;
 }
 
 ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,

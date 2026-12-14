@@ -61,7 +61,7 @@ uint32_t PixelWorkerCount() {
 
 uint32_t WorkerCount() {
 	static const uint32_t count =
-	    PixelWorkerCount() != 0 || EnvU32("KYTY_TESS_PRETRANSLATE", 0) == 0 ? PixelWorkerCount() : 2u;
+	    PixelWorkerCount() != 0 || EnvU32("KYTY_TESS_PRETRANSLATE", 1) == 0 ? PixelWorkerCount() : 2u;
 	return count;
 }
 
@@ -90,6 +90,7 @@ struct Job {
 		ShaderVertexInputInfo            vertex;
 		ShaderRecompiler::CompileOptions options;
 		std::vector<uint32_t>            user_data;
+		uint64_t                         frame = 0; // guest frame it was queued in (skip cap)
 	};
 	std::unique_ptr<Tess> tess;
 	// RunFirst jobs: not translations, never in Pool::jobs.
@@ -107,7 +108,8 @@ struct Stats {
 	std::atomic<uint64_t> plans {0}, plan_us {0}, plans_taken {0}, lazy_taken {0}, plan_verified {0}, plan_diffs {0},
 	    plans_dropped {0}, plans_skipped {0};
 	// KYTY_TESS_PRETRANSLATE: TakeTess outcomes; `tess_writes`: taken stages that write memory.
-	std::atomic<uint64_t> tess_queued {0}, tess_pending {0}, tess_taken {0}, tess_inline {0}, tess_writes {0};
+	std::atomic<uint64_t> tess_queued {0}, tess_pending {0}, tess_taken {0}, tess_inline {0}, tess_writes {0},
+	    tess_waited {0}, tess_wait_us {0};
 };
 
 struct Pool {
@@ -144,6 +146,15 @@ void LowerThreadPriority() {
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
 #elif defined(__APPLE__)
 	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+#endif
+}
+
+// For a job whose draw is skipped meanwhile.
+void RaiseThreadPriority() {
+#if defined(_WIN32)
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+#elif defined(__APPLE__)
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
 }
 
@@ -273,11 +284,7 @@ void WorkerMain() {
 			job->state = State::Running;
 		}
 		if (job->run) {
-#if defined(_WIN32)
-			SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-#elif defined(__APPLE__)
-			pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
-#endif
+			RaiseThreadPriority();
 			t_job = job.get();
 			Common::SetFatalRetiresThread(OnWorkerRetired);
 			job->run();
@@ -291,6 +298,9 @@ void WorkerMain() {
 		const auto begin  = PerfStats::SteadyUs();
 		auto       result = std::make_unique<ShaderRecompiler::TranslateResult>();
 		t_job             = job.get();
+		if (job->tess != nullptr) {
+			RaiseThreadPriority(); // its draw is skipped meanwhile
+		}
 		Common::SetFatalRetiresThread(OnWorkerRetired);
 		const bool ok = TranslateJob(*job, result.get());
 		std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
@@ -310,6 +320,9 @@ void WorkerMain() {
 		}
 		Common::SetFatalRetiresThread(nullptr);
 		t_job         = nullptr;
+		if (job->tess != nullptr) {
+			LowerThreadPriority();
+		}
 		const auto us = PerfStats::SteadyUs() - begin;
 		pool.stats.worker_us += us;
 		size_t bytes = ok ? EstimateBytes(*result) : 0;
@@ -427,7 +440,7 @@ bool Enabled() noexcept {
 }
 
 bool TessEnabled() noexcept {
-	static const bool enabled = EnvU32("KYTY_TESS_PRETRANSLATE", 0) != 0;
+	static const bool enabled = EnvU32("KYTY_TESS_PRETRANSLATE", 1) != 0;
 	return enabled;
 }
 
@@ -592,7 +605,7 @@ void Remember(uint64_t hash, std::span<const uint32_t> key, std::span<const uint
 
 TessPretranslateTake TakeTess(uint64_t hash, std::span<const uint32_t> key, std::span<const uint32_t> code,
                               const ShaderRecompiler::CompileOptions& options, const ShaderVertexInputInfo& info,
-                              ShaderRecompiler::TranslateResult& out, bool peek) {
+                              ShaderRecompiler::TranslateResult& out, bool peek, uint64_t frame) {
 	auto&            pool = GetPool();
 	const auto       id   = XXH3_64bits_withSeed(key.data(), key.size_bytes(), hash);
 	std::unique_lock lock(pool.mutex);
@@ -603,7 +616,9 @@ TessPretranslateTake TakeTess(uint64_t hash, std::span<const uint32_t> key, std:
 	const auto       job   = held ? it->second : nullptr;
 	auto             take  = TessPretranslateDecide(held, held && job->state == State::Ready,
 	                                                held && std::ranges::equal(job->code, code),
-	                                                found || pool.ids.contains(id), pool.stopped);
+	                                                found || pool.ids.contains(id), pool.stopped,
+	                                                held && job->tess != nullptr &&
+	                                                    frame - job->tess->frame >= TESS_PRETRANSLATE_SKIP_FRAMES);
 	if (peek) {
 		take = TessPretranslatePeek(take);
 		if (take != TessPretranslateTake::Queue) {
@@ -632,6 +647,7 @@ TessPretranslateTake TakeTess(uint64_t hash, std::span<const uint32_t> key, std:
 			    .vertex    = info,
 			    .options   = options,
 			    .user_data = std::vector<uint32_t>(options.user_data.begin(), options.user_data.end()),
+			    .frame     = frame,
 			});
 			queued->tess->vertex.pixel_input        = nullptr;
 			queued->tess->vertex.stage              = {};
@@ -641,6 +657,30 @@ TessPretranslateTake TakeTess(uint64_t hash, std::span<const uint32_t> key, std:
 			pool.stats.tess_queued++;
 			Enqueue(pool, std::move(queued));
 			return take;
+		}
+		case TessPretranslateTake::Wait: {
+			pool.stats.tess_waited++;
+			if (job->state == State::Queued) {
+				// Not started: the draw thread translates it now; the worker skips the queue entry.
+				job->state = State::Dropped;
+				pool.jobs.erase(it);
+				pool.stats.tess_inline++;
+				return TessPretranslateTake::Inline;
+			}
+			const auto begin = PerfStats::SteadyUs();
+			pool.done.wait(lock, [&] { return job->state != State::Running; });
+			pool.stats.tess_wait_us += PerfStats::SteadyUs() - begin;
+			if (job->state != State::Ready || !std::ranges::equal(job->code, code)) {
+				if (job->state == State::Ready) { // translated from other code words
+					pool.stats.code_changed++;
+					job->result = {};
+					job->packed = {};
+					DropReady(pool, job);
+				}
+				pool.stats.tess_inline++; // otherwise failed, or its worker retired
+				return TessPretranslateTake::Inline;
+			}
+			break;
 		}
 		case TessPretranslateTake::Ready: break;
 	}
@@ -693,9 +733,10 @@ void Report() {
 	if (TessEnabled()) {
 		const auto& s = GetPool().stats;
 		std::printf("PERF tesspre queued=%" PRIu64 " pending=%" PRIu64 " taken=%" PRIu64 " inline=%" PRIu64
-		            " writes=%" PRIu64 " abandoned=%" PRIu64 " evicted=%" PRIu64 "\n",
+		            " writes=%" PRIu64 " abandoned=%" PRIu64 " evicted=%" PRIu64 " waited=%" PRIu64 "(%" PRIu64 "ms)\n",
 		            s.tess_queued.load(), s.tess_pending.load(), s.tess_taken.load(), s.tess_inline.load(),
-		            s.tess_writes.load(), s.abandoned.load(), s.evicted.load());
+		            s.tess_writes.load(), s.abandoned.load(), s.evicted.load(), s.tess_waited.load(),
+		            s.tess_wait_us.load() / 1000);
 	}
 	if (!Enabled()) {
 		return;

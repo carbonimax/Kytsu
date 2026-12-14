@@ -22,12 +22,18 @@ static_assert(TessPretranslateDecide(false, false, false, true, false) == T::Inl
 static_assert(TessPretranslateDecide(false, false, false, false, true) == T::Inline);
 // A job still held keeps its draw pending even once stopped (its worker finishes it).
 static_assert(TessPretranslateDecide(true, false, true, true, true) == T::Pending);
+// At the skip cap a job not ready yet makes its draw wait; a ready one is taken, a new key still queued.
+static_assert(TessPretranslateDecide(true, false, true, true, false, true) == T::Wait);
+static_assert(TessPretranslateDecide(true, true, true, true, false, true) == T::Ready);
+static_assert(TessPretranslateDecide(false, false, false, false, false, true) == T::Queue);
 // After a deferred stage of the same draw: a new key is still queued, nothing is taken or inline.
 using Libs::Graphics::TessPretranslatePeek;
 static_assert(TessPretranslatePeek(T::Queue) == T::Queue);
 static_assert(TessPretranslatePeek(T::Ready) == T::Pending);
 static_assert(TessPretranslatePeek(T::Pending) == T::Pending);
 static_assert(TessPretranslatePeek(T::Inline) == T::Pending);
+// A later stage of an already skipped draw never waits.
+static_assert(TessPretranslatePeek(T::Wait) == T::Pending);
 
 } // namespace
 
