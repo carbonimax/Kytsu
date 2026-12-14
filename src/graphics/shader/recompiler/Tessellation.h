@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace Libs::Graphics {
 struct ShaderTessellationInputInfo;
@@ -14,8 +15,15 @@ namespace IR {
 struct Program;
 }
 
+struct MergedHullHalves {
+	std::vector<uint32_t> local;
+	std::vector<uint32_t> control;
+};
+
+MergedHullHalves SplitMergedHullProgram(std::span<const uint32_t> code);
+// merged: the halves come from one merged LS+HS program, so its HS half may read LS VGPRs.
 void AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<const uint32_t> control,
-                                 ShaderTessellationInputInfo& info);
+                                 ShaderTessellationInputInfo& info, bool merged = false);
 void LowerTessellationMemory(IR::Program& program, const CompileOptions& options);
 
 } // namespace Libs::Graphics::ShaderRecompiler
