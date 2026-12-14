@@ -149,9 +149,15 @@ int main() {
 	Check(PretranslateBudgetStep(100, 10, 100) == PretranslateOverBudget::None, "a pool at its budget shrank");
 	Check(PretranslateBudgetStep(101, 10, 100) == PretranslateOverBudget::DropPlan, "a program went before a plan");
 	Check(PretranslateBudgetStep(101, 0, 100) == PretranslateOverBudget::Evict, "a pool without plans kept growing");
-	Check(PsPrepExtractPlan(true, false), "a first translation got no plan");
-	Check(!PsPrepExtractPlan(true, true), "a plan was extracted for a full pool");
-	Check(!PsPrepExtractPlan(false, false), "a refill extracted a plan");
+	Check(PsPrepExtractPlan(true, false, 0, 0, 0), "a first translation got no plan");
+	Check(!PsPrepExtractPlan(true, true, 0, 0, 0), "a plan was extracted for a full pool");
+	Check(!PsPrepExtractPlan(false, false, 0, 0, 0), "a refill extracted a plan");
+	// Untaken plans: the floor alone with no take, then 10 more per program taken; taken plans do not count.
+	Check(PsPrepExtractPlan(true, false, 1023, 0, 0), "a plan under the floor was skipped");
+	Check(!PsPrepExtractPlan(true, false, 1024, 0, 0), "plans kept coming with none taken");
+	Check(PsPrepExtractPlan(true, false, 1033, 0, 1), "a program take did not raise the allowance");
+	Check(!PsPrepExtractPlan(true, false, 1034, 0, 1), "one program take allowed more than 10 plans");
+	Check(PsPrepExtractPlan(true, false, 1500, 500, 0), "taken plans counted as untaken");
 
 	std::puts("AsyncPipelinePolicyTests: all cases passed");
 	return 0;

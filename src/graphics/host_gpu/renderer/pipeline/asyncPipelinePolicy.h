@@ -94,9 +94,15 @@ enum class PretranslateOverBudget { None, DropPlan, Evict };
 
 // KYTY_PS_PREP_ASYNC: a worker extracts the plan of a key's first translation, unless the pool is full (at its
 // last insertion the programs alone went over budget): the plan would be dropped at once, and the time delays
-// the next translations.
-[[nodiscard]] constexpr bool PsPrepExtractPlan(bool first_translation, bool pool_full) {
-	return first_translation && !pool_full;
+// the next translations. Nor while the plans not taken (held or dropped) pass a floor plus a share of the
+// programs taken so far: a plan costs about twice a packed program, and some games take a few of thousands.
+// Program takes, not plan takes, so the rule cannot latch off by its own skips.
+inline constexpr uint64_t PsPrepUntakenPlanFloor    = 1024;
+inline constexpr uint64_t PsPrepUntakenPlansPerTake = 10;
+[[nodiscard]] constexpr bool PsPrepExtractPlan(bool first_translation, bool pool_full, uint64_t plans,
+                                               uint64_t plans_taken, uint64_t programs_taken) {
+	return first_translation && !pool_full &&
+	       plans < plans_taken + PsPrepUntakenPlanFloor + PsPrepUntakenPlansPerTake * programs_taken;
 }
 
 // The next job for a pipeline worker: the skipped keys first, in first-skip order (the nearest cap

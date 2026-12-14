@@ -105,7 +105,7 @@ struct Stats {
 	    unpacked_bytes {0}, packed_bytes {0}, pack_us {0}, unpack_us {0};
 	// KYTY_PS_PREP_ASYNC: plans extracted by workers, taken with the program, takes left packed, verify.
 	std::atomic<uint64_t> plans {0}, plan_us {0}, plans_taken {0}, lazy_taken {0}, plan_verified {0}, plan_diffs {0},
-	    plans_dropped {0};
+	    plans_dropped {0}, plans_skipped {0};
 	// KYTY_TESS_PRETRANSLATE: TakeTess outcomes; `tess_writes`: taken stages that write memory.
 	std::atomic<uint64_t> tess_queued {0}, tess_pending {0}, tess_taken {0}, tess_inline {0}, tess_writes {0};
 };
@@ -297,7 +297,11 @@ void WorkerMain() {
 		bool                                              writes = true;
 		if (ok && job->tess == nullptr && pool.prep) {
 			writes = ProgramWritesAnything(result->program);
-			if (PsPrepExtractPlan(job->refills == 0, pool.full.load(std::memory_order_relaxed))) {
+			const auto plans_taken = pool.stats.plans_taken.load(); // before `plans`: never above it
+			if (!PsPrepExtractPlan(job->refills == 0, pool.full.load(std::memory_order_relaxed), pool.stats.plans.load(),
+			                       plans_taken, pool.stats.taken.load())) {
+				pool.stats.plans_skipped += job->refills == 0 ? 1 : 0;
+			} else {
 				const auto plan_begin = PerfStats::SteadyUs();
 				plan = ShaderRecompiler::IR::ExtractResourcePlan(result->program);
 				pool.stats.plans++;
@@ -713,7 +717,7 @@ void Report() {
 	            " code_changed=%" PRIu64 " evicted=%" PRIu64 " refills=%" PRIu64 " ready=%zu(%zuMB peak %zuMB)"
 	            " queue=%zu worker_ms=%" PRIu64 " verify=%" PRIu64 "/%" PRIu64 " packed=%" PRIu64 "(%" PRIu64
 	            "MB->%" PRIu64 "MB pack_ms=%" PRIu64 " unpack_ms=%" PRIu64 ") prep=%d plans=%" PRIu64 "(%" PRIu64
-	            "ms) plans_taken=%" PRIu64 " lazy=%" PRIu64 " plan_verify=%" PRIu64 "/%" PRIu64 " plans_dropped=%" PRIu64 "\n",
+	            "ms) plans_taken=%" PRIu64 " lazy=%" PRIu64 " plan_verify=%" PRIu64 "/%" PRIu64 " plans_dropped=%" PRIu64 " plans_skipped=%" PRIu64 "\n",
 	            s.registered.load(), s.unpredicted.load(), s.duplicates.load(), s.translated.load(),
 	            s.calls.load(), s.abandoned.load(), s.taken.load(), s.waited.load(), s.wait_us.load() / 1000,
 	            s.absent.load(), s.absent_registered.load(), s.absent_dropped.load(), s.key_mismatch.load(),
@@ -722,7 +726,8 @@ void Report() {
 	            queued, s.worker_us.load() / 1000, s.verify_diffs.load(), s.verified.load(), s.packed.load(),
 	            s.unpacked_bytes.load() >> 20u, s.packed_bytes.load() >> 20u, s.pack_us.load() / 1000,
 	            s.unpack_us.load() / 1000, pool.prep ? 1 : 0, s.plans.load(), s.plan_us.load() / 1000,
-	            s.plans_taken.load(), s.lazy_taken.load(), s.plan_diffs.load(), s.plan_verified.load(), s.plans_dropped.load());
+	            s.plans_taken.load(), s.lazy_taken.load(), s.plan_diffs.load(), s.plan_verified.load(), s.plans_dropped.load(),
+	            s.plans_skipped.load());
 }
 
 } // namespace Libs::Graphics::ShaderPretranslate
