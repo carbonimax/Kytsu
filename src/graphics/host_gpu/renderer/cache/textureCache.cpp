@@ -206,6 +206,10 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_fill_clear_d16([] {
 	      const char* value = std::getenv("KYTY_FILL_CLEAR_D16");
 	      return value == nullptr || std::strcmp(value, "0") != 0;
+      }()),
+      m_depth_clear_skip_upload([] {
+	      const char* value = std::getenv("KYTY_DEPTH_CLEAR_SKIP_UPLOAD");
+	      return value == nullptr || std::strcmp(value, "0") != 0;
       }()) {
 	if (m_graphics.CanReportMemoryUsage()) {
 		constexpr int64_t GiB = 1024ll * 1024 * 1024;
@@ -2794,8 +2798,13 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 	                               range.levelCount == image.info.resources.levels &&
 	                               range.baseArrayLayer == 0 && range.layerCount == layers;
 	const bool full_image = range.aspectMask == aspects && full_subresources;
+	// A guest upload writes only the data aspect (the depth plane of a depth/stencil image); a clear
+	// of that aspect over every level and layer replaces all it would write, so it is skipped.
+	const bool replaces_upload = m_depth_clear_skip_upload && full_subresources &&
+	                             image.info.IsDepth() &&
+	                             (range.aspectMask & DataAspect(image.info.pixel_format));
 	TrackImage(id);
-	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
+	if (!full_image && !replaces_upload && (image.IsBufferModified() || image.IsCpuDirty())) {
 		InitializeImage(id);
 		if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
 			EXIT("TextureCache: image clear retained guest ownership\n");

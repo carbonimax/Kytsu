@@ -540,6 +540,9 @@ struct TextureCacheTestAccess {
   static void SetFillClearD16(TextureCache &cache, bool enabled) {
     cache.m_fill_clear_d16 = enabled;
   }
+  static void SetDepthClearSkipUpload(TextureCache &cache, bool enabled) {
+    cache.m_depth_clear_skip_upload = enabled;
+  }
   static void SetTiledReadback(TextureCache &cache, bool enabled) {
     cache.m_readback_tiled_images = enabled;
   }
@@ -9895,6 +9898,67 @@ public:
               "the recreated depth target lost the cached stencil or left the grown region "
               "uninitialized (column 0 = " + std::to_string(grown_stencil_bytes[0]) +
                   ", column 32 = " + std::to_string(grown_stencil_bytes[32]) + ")");
+
+      // A depth-only clear of a whole depth/stencil image skips the pending upload of the depth
+      // plane it replaces, and the stencil plane keeps its contents. A stencil-only clear still
+      // uploads the pending depth, as does a depth clear with the option off.
+      {
+        const auto depth_range = grown_stencil.info.data;
+        const auto stencil_range = grown_stencil.info.stencil;
+        constexpr float skip_depth = 0.25f;
+        constexpr uint8_t skip_stencil = 0x5a;
+        const auto clear_pending = [&](auto range, uint32_t packed, bool skip) {
+          TextureCacheTestAccess::SetDepthClearSkipUpload(texture_cache, skip);
+          texture_cache.InvalidateMemoryFromGPU(depth_range.address, depth_range.size);
+          Common::DebugCounters::SetEnabled(true);
+          const auto before =
+              Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+          const bool cleared = texture_cache.ClearImageFromBuffer(
+              scheduler.Current(), range.address, range.size, packed);
+          const auto uploaded =
+              Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) -
+              before;
+          Common::DebugCounters::SetEnabled(false);
+          return std::pair{cleared, uploaded};
+        };
+        const auto depth_packed = std::bit_cast<uint32_t>(skip_depth);
+        const auto [off_cleared, off_uploaded] = clear_pending(depth_range, depth_packed, false);
+        const auto [stencil_cleared, stencil_uploaded] =
+            clear_pending(stencil_range, uint32_t{skip_stencil} * 0x01010101u, true);
+        const auto [on_cleared, on_uploaded] = clear_pending(depth_range, depth_packed, true);
+        const auto &skip_image = texture_cache.GetImage(grown_stencil_image);
+        Require(name, "depth-only clear skips the upload it replaces",
+                off_cleared && off_uploaded != 0 && stencil_cleared && stencil_uploaded != 0 &&
+                    on_cleared && on_uploaded == 0 && skip_image.IsGpuModified() &&
+                    !skip_image.IsBufferModified(),
+                "uploads: option off " + std::to_string(off_uploaded) + ", stencil-only " +
+                    std::to_string(stencil_uploaded) + ", depth-only " +
+                    std::to_string(on_uploaded) + " (cleared " + std::to_string(off_cleared) +
+                    std::to_string(stencil_cleared) + std::to_string(on_cleared) + ")");
+        auto skip_readback = CreateHostBuffer(name, 128 * sizeof(float) + 128,
+                                              vk::BufferUsageFlagBits::eTransferDst, {});
+        const vk::BufferImageCopy skip_rows[]{
+            {0, 0, 0, {vk::ImageAspectFlagBits::eDepth, 0, 0, 1}, {0, 31, 0}, {128, 1, 1}},
+            {128 * sizeof(float), 0, 0, {vk::ImageAspectFlagBits::eStencil, 0, 0, 1}, {0, 31, 0},
+             {128, 1, 1}}};
+        texture_cache.GetImage(grown_stencil_image).Download(skip_rows, skip_readback.buffer, 0,
+                                                             skip_readback.size);
+        HostReadBarrier(skip_readback.buffer, skip_readback.size,
+                        vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        const auto skip_words = ReadBuffer(name, skip_readback, 128 + 32);
+        const bool skip_depth_ok =
+            std::all_of(skip_words.begin(), skip_words.begin() + 128,
+                        [&](uint32_t word) { return word == depth_packed; });
+        const bool skip_stencil_ok =
+            std::all_of(skip_words.begin() + 128, skip_words.end(),
+                        [](uint32_t word) { return word == uint32_t{skip_stencil} * 0x01010101u; });
+        Require(name, "depth-only clear contents", skip_depth_ok && skip_stencil_ok,
+                "after the depth-only clear: depth 0x" + std::to_string(skip_words[0]) +
+                    ", stencil 0x" + std::to_string(skip_words[128]));
+        DestroyBuffer(&skip_readback);
+        TextureCacheTestAccess::SetDepthClearSkipUpload(texture_cache, true);
+      }
 
       constexpr uint64_t raw_d16_offset = 0x27d0000;
       constexpr std::array<uint16_t, 2> raw_d16_values{0x2000u, 0xc000u};
