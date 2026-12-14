@@ -484,8 +484,17 @@ Frontend::EmbeddedFetchPlan DetectEmbeddedVertexFetch(
 				}
 				break;
 		}
-		if (inst.opcode == Decoder::Opcode::V_MOVRELD_B32) {
+		// V_SWAP_B32 also writes its source register.
+		if (inst.opcode == Decoder::Opcode::V_MOVRELD_B32 ||
+		    inst.opcode == Decoder::Opcode::V_SWAP_B32) {
 			vector_lanes.clear();
+			if (inst.opcode == Decoder::Opcode::V_SWAP_B32) {
+				for (const auto& written: {inst.dst, inst.src0}) {
+					if (IsDecodedVgpr(written) && written.reg < vgpr_is_index.size()) {
+						vgpr_is_index[written.reg] = false;
+					}
+				}
+			}
 		} else if (inst.opcode != Decoder::Opcode::V_WRITELANE_B32 && IsDecodedVgpr(inst.dst)) {
 			for (uint32_t i = 0;
 			     i < EmbeddedFetchDstSize(inst) && inst.dst.reg + i < vgpr_is_index.size();

@@ -1601,10 +1601,23 @@ int KYTY_SYSV_ABI PadSetVibration(int handle, const PadVibrationParam* param) {
 
 int KYTY_SYSV_ABI PadResetLightBar(int handle) {
 	PRINT_NAME();
+	Common::LockGuard lock(g_router_mutex);
 
 	if (const auto error = PadCheckHandle(handle); error != OK) {
 		return error;
 	}
+
+	// Console default per player: blue, red, green, pink.
+	static constexpr uint8_t default_colors[Config::MAX_PLAYERS][3] = {
+	    {0, 0, 255}, {255, 0, 0}, {0, 255, 0}, {255, 0, 255}};
+	int player_idx = 0; // VR hands belong to the initial user
+	if (handle >= PAD_HANDLE && handle < PAD_HANDLE_SPECIAL) {
+		player_idx = handle - PAD_HANDLE;
+	} else if (handle >= PAD_HANDLE_SPECIAL && handle < PAD_HANDLE_SPECIAL + Config::MAX_PLAYERS) {
+		player_idx = handle - PAD_HANDLE_SPECIAL;
+	}
+	const auto* c = default_colors[player_idx];
+	PlayerForHandle(handle)->SetLightBar(c[0], c[1], c[2]);
 
 	return OK;
 }
