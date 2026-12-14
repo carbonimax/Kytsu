@@ -1971,7 +1971,13 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
 			const auto mapping = pixel_info.target_export_mapping[export_index];
 			const auto shader_mask = render_target_mask_slot(pixel_info.target_shader_mask, slot);
-			const bool blend = context.GetBlendControl(slot).enable && !rt.info.blend_bypass;
+			// ONE * src + ZERO * dst writes the export unchanged, as with blending off.
+			const auto& blend_control = context.GetBlendControl(slot);
+			const bool  replace =
+			    blend_control.color_srcblend == static_cast<uint8_t>(Prospero::BlendFactor::kOne) &&
+			    blend_control.color_destblend == static_cast<uint8_t>(Prospero::BlendFactor::kZero) &&
+			    blend_control.color_comb_fcn == static_cast<uint8_t>(Prospero::BlendOp::kAdd);
+			const bool blend = blend_control.enable && !rt.info.blend_bypass && !replace;
 			if (blend || (mapping.ApplyMask(target_mask) & 7u) != 7u ||
 			    (mapping.ApplyMask(shader_mask) & 7u) != 7u ||
 			    pixel_info.target_output_mode[export_index] != 9u) {
@@ -2263,6 +2269,10 @@ bool PipelineCache::MakeGraphicsKey(const HW::Context& ctx, const HW::UserConfig
 			alpha_source = ps_input_info.alpha_blend_source;
 		}
 		static_params.blend_enable[slot] = merged ? aliased.blend_enable[slot] : bc.enable && !rt.info.blend_bypass;
+		// Packed 11_11_10 UNorm targets take only replace blends, which the shader export performs.
+		if (colors[i].desc.info.guest_format == Prospero::BufferFormat::k11_11_10UNorm) {
+			static_params.blend_enable[slot] = false;
+		}
 		if (static_params.blend_enable[slot] && !merged && alpha_source == ShaderAlphaBlendSource::None &&
 		    ClassifyBlendMapping(bc, colors[i].export_mapping) != BlendMappingSupport::Direct) {
 			static_params.blend_enable[slot] = false;

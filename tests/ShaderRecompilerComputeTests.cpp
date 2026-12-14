@@ -28154,9 +28154,11 @@ public:
       auto packed_output = CreateStorageBuffer(name, {}, 8);
       const auto packed_sampler = CreateSampler(name);
       uint64_t half_up_program = 0, truncate_program = 0;
-      struct PackedDraw { u32 slot, wave; bool truncate, clamp; };
+      // replace: a ONE/ZERO add blend on the packed slot, which writes the export unchanged.
+      struct PackedDraw { u32 slot, wave; bool truncate, clamp, replace = false; };
       for (const auto test : {PackedDraw{2, 64, false, false}, {2, 64, true, false},
-                              {2, 64, false, false}, {3, 32, false, false},
+                              {2, 64, false, false}, {2, 64, false, false, true},
+                              {3, 32, false, false},
                               {3, 32, false, true}}) {
         const u32 float_slot = test.slot == 2 ? 6 : 7;
         registers.Reset();
@@ -28191,6 +28193,13 @@ public:
             additive.alpha_srcblend = additive.alpha_destblend =
                 static_cast<uint8_t>(Prospero::BlendFactor::kOne);
         registers.SetBlendControl(float_slot, additive);
+        if (test.replace) {
+          HW::BlendControl replace{};
+          replace.enable = true;
+          replace.color_srcblend = static_cast<uint8_t>(Prospero::BlendFactor::kOne);
+          replace.color_destblend = static_cast<uint8_t>(Prospero::BlendFactor::kZero);
+          registers.SetBlendControl(test.slot, replace);
+        }
         const auto &code = packed_pixels[test.clamp];
         const auto ps_address = reinterpret_cast<uint64_t>(code.data());
         ShaderMapUserData(ps_address, {.type = Prospero::ShaderBinaryType::kPs,
@@ -46818,6 +46827,9 @@ std::vector<TestCase> BufferStoreFormatD16Cases() {
   };
   constexpr StoreCase inputs[] = {
       {"BufferStoreFormatD16XFloat16", F::k16Float, {0x7e63c000u}, {0xffffc000u}},
+      // A signaling NaN keeps its payload, as do the f16 denormals.
+      {"BufferStoreFormatD16XFloat16SignalingNan", F::k16Float, {0x7e637d01u}, {0xffff7d01u}},
+      {"BufferStoreFormatD16XFloat16Denormal", F::k16Float, {0x7e638001u}, {0xffff8001u}},
       {"BufferStoreFormatD16XFloat32", F::k32Float, {0x7e633800u}, {0x3f000000u}},
       {"BufferStoreFormatD16XUint32", F::k32UInt, {0x7e63fffeu}, {0x0000fffeu}},
       {"BufferStoreFormatD16XSint32", F::k32SInt, {0x7e63fffeu}, {0xfffffffeu}},
