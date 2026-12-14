@@ -224,6 +224,10 @@ public:
 	// Every Handle() use outside a DispatchRecording scope records it first, so anything else
 	// recorded after a chain of dispatches is ordered after all of them, as without chaining.
 	[[nodiscard]] DispatchChain::State& DispatchChainState() const noexcept { return m_dispatch_chain; }
+	// Inside a DispatchRecording scope of a chain, recording into vk_buffer.
+	[[nodiscard]] bool RecordsChainedDispatch(vk::CommandBuffer vk_buffer) const noexcept {
+		return m_dispatch_recording && m_buffer == vk_buffer;
+	}
 	void                                FlushDispatchChain() const;
 	class DispatchRecording {
 	public:
