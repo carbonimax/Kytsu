@@ -27,8 +27,10 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 
 		case O::V_CMP_F_I32:
 		case O::V_CMP_F_U32: EmitCompareConstant(inst, false, false); return;
+		case O::V_CMPX_F_U32: EmitCompareConstant(inst, false, false); return;
 		case O::V_CMP_T_I32:
-		case O::V_CMP_T_U32: EmitCompareConstant(inst, true, false); return;
+		case O::V_CMP_T_U32:
+		case O::V_CMPX_T_I32: EmitCompareConstant(inst, true, false); return;
 		case O::V_CMP_EQ_U32:
 		case O::V_CMP_EQ_I32:
 		case O::V_CMPX_EQ_U32:
@@ -149,6 +151,7 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			EmitInteger16Compare(inst, IR::ValueOpcode::UGreaterThan32, false);
 			return;
 		case O::V_CMP_GE_U16:
+		case O::V_CMPX_GE_U16:
 			EmitInteger16Compare(inst, IR::ValueOpcode::UGreaterThanEqual32, false);
 			return;
 		case O::V_CMP_LT_U16:
@@ -176,7 +179,8 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			return;
 
 		case O::V_CMP_F_F32: EmitCompareConstant(inst, false, false); return;
-		case O::V_CMP_TRU_F32: EmitCompareConstant(inst, true, false); return;
+		case O::V_CMP_TRU_F32:
+		case O::V_CMPX_TRU_F32: EmitCompareConstant(inst, true, false); return;
 		case O::V_CMP_EQ_F32:
 		case O::V_CMPX_EQ_F32:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdEqual32, false);
@@ -601,8 +605,15 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_MUL_HI_I32_I24: return Integer24(inst, true, false, true);
 		case O::V_MUL_HI_U32_U24: return Integer24(inst, false, false, true);
 		case O::V_MAD_U64_U32: return V_MAD_U64_U32(inst);
+		case O::V_SAD_U8: return V_SAD_PACKED(inst, 8u, 0u);
+		case O::V_SAD_HI_U8: return V_SAD_PACKED(inst, 8u, 16u);
+		case O::V_SAD_U16: return V_SAD_PACKED(inst, 16u, 0u);
 		case O::V_SAD_U32: return V_SAD_U32(inst);
 		case O::V_MSAD_U8: return V_MSAD_U8(inst);
+		case O::V_LERP_U8: return V_LERP_U8(inst);
+		case O::V_QSAD_PK_U16_U8: return V_QSAD_U8(inst, false, false);
+		case O::V_MQSAD_PK_U16_U8: return V_QSAD_U8(inst, true, false);
+		case O::V_MQSAD_U32_U8: return V_QSAD_U8(inst, true, true);
 		case O::V_ADD3_U32: return Integer3(inst, IR::ValueOpcode::IAdd32, IR::ValueOpcode::IAdd32);
 		case O::V_BCNT_U32_B32: return V_BCNT_U32_B32(inst);
 		case O::V_MBCNT_LO_U32_B32: return V_MBCNT_U32_B32(inst, true);

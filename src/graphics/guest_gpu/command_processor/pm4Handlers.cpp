@@ -440,6 +440,7 @@ KYTY_HW_SH_PARSER(HwShIgnoreUserAccumulator) {
 	const auto reg_num = (cmd_id >> 16u) & 0x3fffu;
 	const bool valid_range =
 	    HwShIsUserAccumulatorRange(cmd_offset, reg_num, Pm4::SPI_SHADER_USER_ACCUM_PS_0) ||
+	    HwShIsUserAccumulatorRange(cmd_offset, reg_num, Pm4::SPI_SHADER_USER_ACCUM_VS_0) ||
 	    HwShIsUserAccumulatorRange(cmd_offset, reg_num, Pm4::SPI_SHADER_USER_ACCUM_ESGS_0) ||
 	    HwShIsUserAccumulatorRange(cmd_offset, reg_num, Pm4::SPI_SHADER_USER_ACCUM_LSHS_0) ||
 	    HwShIsUserAccumulatorRange(cmd_offset, reg_num, Pm4::COMPUTE_USER_ACCUM_0);
@@ -1396,7 +1397,9 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 			default: break;
 		}
 	}
-	if (user_data && Agc::AgcIsInternalDataPacket(cmd_id, buffer)) {
+	// The register only marks thread traces, so other writes do nothing; a driver tag with the
+	// wrong R stays an error (a misparsed block).
+	if (user_data && (Agc::AgcIsInternalDataPacket(cmd_id, buffer) || !Pm4::IsUserDataTag(buffer[1]))) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 
@@ -1712,8 +1715,8 @@ static constexpr auto MakeContextIndirectTable() {
 			    KYTY_PM4_GET(value, CB_COLOR0_ATTRIB3, CMASK_PIPE_ALIGNED) != 0;
 			const bool dcc_pipe_aligned =
 			    KYTY_PM4_GET(value, CB_COLOR0_ATTRIB3, DCC_PIPE_ALIGNED) != 0;
-			EXIT_NOT_IMPLEMENTED(cmask_pipe_aligned != dcc_pipe_aligned);
-			attrib3.metadata_pipe_aligned = cmask_pipe_aligned;
+			// Only the debug check reads the alignment; it reports either bit clear.
+			attrib3.metadata_pipe_aligned = cmask_pipe_aligned && dcc_pipe_aligned;
 			attrib3.write_vrs_rate_hint_to_cmask =
 			    KYTY_PM4_GET(value, CB_COLOR0_ATTRIB3, WRITE_VRS_RATE_HINT_TO_CMASK) != 0;
 			cp.GetCtx().SetColorAttrib3(slot, attrib3);
@@ -2275,7 +2278,9 @@ static constexpr auto MakeShaderIndirectTable() {
 	for (const auto cmd_offset: {Pm4::SPI_SHADER_PGM_RSRC4_HS, Pm4::SPI_SHADER_PGM_CHKSUM_HS,
 	                             Pm4::SPI_GRAPHICS_SHADER_CONTROL_HS, Pm4::SPI_SHADER_PGM_RSRC4_GS,
 	                             Pm4::SPI_SHADER_PACE_ID_GS, Pm4::SPI_GRAPHICS_SHADER_CONTROL_GS,
-	                             Pm4::SPI_SHADER_PACE_ID_PS, Pm4::SPI_GRAPHICS_SHADER_CONTROL_PS}) {
+	                             Pm4::SPI_SHADER_PACE_ID_PS, Pm4::SPI_GRAPHICS_SHADER_CONTROL_PS,
+	                             Pm4::SPI_SHADER_PGM_RSRC4_PS, Pm4::SPI_SHADER_REQ_CTRL_PS,
+	                             Pm4::SPI_SHADER_PGM_RSRC4_VS, Pm4::SPI_SHADER_REQ_CTRL_VS}) {
 		table[cmd_offset] = IgnoreRegister;
 	}
 	// GS- and HS-front allocation metadata; the fused GS and HS resource registers carry it.
@@ -2298,8 +2303,9 @@ static constexpr auto MakeShaderIndirectTable() {
 			cp.GetShCtx().SetHsUserSgpr(cmd_offset - Pm4::SPI_SHADER_USER_DATA_HS_0, value);
 		};
 	}
-	for (const auto base: {Pm4::SPI_SHADER_USER_ACCUM_PS_0, Pm4::SPI_SHADER_USER_ACCUM_ESGS_0,
-	                       Pm4::SPI_SHADER_USER_ACCUM_LSHS_0, Pm4::COMPUTE_USER_ACCUM_0}) {
+	for (const auto base: {Pm4::SPI_SHADER_USER_ACCUM_PS_0, Pm4::SPI_SHADER_USER_ACCUM_VS_0,
+	                       Pm4::SPI_SHADER_USER_ACCUM_ESGS_0, Pm4::SPI_SHADER_USER_ACCUM_LSHS_0,
+	                       Pm4::COMPUTE_USER_ACCUM_0}) {
 		for (uint32_t slot = 0; slot < 4; slot++) {
 			table[base + slot] = HwShIgnoreUserAccumulatorRegister;
 		}

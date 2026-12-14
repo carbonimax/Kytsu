@@ -15,7 +15,10 @@ void Translator::EmitScalar(const Decoder::Instruction& inst) {
 		case O::S_SETPC_B64: return;
 		case O::S_SUBVECTOR_LOOP_BEGIN: S_SUBVECTOR_LOOP(inst, true); return;
 		case O::S_SUBVECTOR_LOOP_END: S_SUBVECTOR_LOOP(inst, false); return;
-		case O::S_CSELECT_B32: S_CSELECT_B32(inst); return;
+		case O::S_CSELECT_B32: S_CSELECT_B32(inst, inst.src1); return;
+		// S_CMOV and S_CMOVK keep the destination when SCC is clear.
+		case O::S_CMOV_B32:
+		case O::S_CMOVK_I32: S_CSELECT_B32(inst, inst.dst); return;
 		case O::S_CSELECT_B64: ScalarSelect64(inst, inst.src1); return;
 		case O::S_CMOV_B64: ScalarSelect64(inst, inst.dst); return;
 		case O::S_GETREG_B32:
