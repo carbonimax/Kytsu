@@ -183,6 +183,13 @@ enum class Counter : uint32_t {
 	TessInlineNs,      // draw-thread preparation + translation of those
 	TessMissNs,        // whole misses (translation, emission, module)
 	TessDeferredDraws, // KYTY_TESS_PRETRANSLATE: draws skipped while a worker translates their stages
+	// KYTY_PS_EMIT_ASYNC: pixel permutations handed to a worker, draws skipped meanwhile, draws that
+	// waited for one (and their wait), emitted programs that write memory (must stay 0).
+	PsEmitQueued,
+	PsEmitDeferredDraws,
+	PsEmitWaited,
+	PsEmitWaitNs,
+	PsEmitWrites,
 	// Presented frames by interval, in 60 Hz vsync buckets: < 41.7 ms (33), < 58.3 ms (50),
 	// < 75 ms (67), longer ("PERF frames").
 	Frames33,

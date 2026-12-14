@@ -85,6 +85,9 @@ struct Job {
 		std::vector<uint32_t>            user_data;
 	};
 	std::unique_ptr<Tess> tess;
+	// RunFirst jobs: not translations, never in Pool::jobs.
+	std::function<void()> run;
+	std::function<void()> run_failed;
 };
 
 struct Stats {
@@ -209,11 +212,14 @@ void OnWorkerRetired(std::string_view report) {
 	std::string line(report);
 	std::ranges::replace(line, '\n', ' ');
 	bool stopped = false;
+	std::vector<std::function<void()>> failed;
 	{
 		std::scoped_lock lock(pool.mutex);
 		pool.stats.abandoned++;
 		job->state = State::Dropped;
-		if (auto it = pool.jobs.find(job->id); it != pool.jobs.end() && it->second.get() == job) {
+		if (job->run_failed) {
+			failed.push_back(std::move(job->run_failed));
+		} else if (auto it = pool.jobs.find(job->id); it != pool.jobs.end() && it->second.get() == job) {
 			pool.jobs.erase(it);
 		}
 		pool.live_workers--;
@@ -221,6 +227,7 @@ void OnWorkerRetired(std::string_view report) {
 			pool.stopped = true;
 			for (auto& queued: pool.queue) {
 				queued->state = State::Dropped;
+				if (queued->run_failed) failed.push_back(std::move(queued->run_failed));
 			}
 		} else if (!pool.queue.empty()) {
 			StartWorker(pool);
@@ -228,6 +235,9 @@ void OnWorkerRetired(std::string_view report) {
 		stopped = pool.stopped;
 	}
 	pool.done.notify_all();
+	for (auto& fail: failed) {
+		fail();
+	}
 	std::printf("PERF pretranslate: PS %016" PRIx64 " dropped, its worker is retired (%s): %s\n",
 	            job->hash, stopped ? "pretranslation stopped" : "replaced", line.c_str());
 }
@@ -246,6 +256,22 @@ void WorkerMain() {
 				continue; // taken over by the GPU thread
 			}
 			job->state = State::Running;
+		}
+		if (job->run) {
+#if defined(_WIN32)
+			SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+#elif defined(__APPLE__)
+			pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+			t_job = job.get();
+			Common::SetFatalRetiresThread(OnWorkerRetired);
+			job->run();
+			Common::SetFatalRetiresThread(nullptr);
+			t_job = nullptr;
+			LowerThreadPriority();
+			std::scoped_lock lock(pool.mutex);
+			job->state = State::Dropped;
+			continue;
 		}
 		const auto begin  = PerfStats::SteadyUs();
 		auto       result = std::make_unique<ShaderRecompiler::TranslateResult>();
@@ -542,6 +568,26 @@ TessPretranslateTake TakeTess(uint64_t hash, std::span<const uint32_t> key, std:
 
 void NoteTessWrites() noexcept {
 	GetPool().stats.tess_writes++;
+}
+
+bool RunFirst(std::function<void()> work, std::function<void()> failed) {
+	auto& pool      = GetPool();
+	auto  job       = std::make_shared<Job>();
+	job->run        = std::move(work);
+	job->run_failed = std::move(failed);
+	std::scoped_lock lock(pool.mutex);
+	if (pool.stopped) {
+		return false;
+	}
+	// FIFO among RunFirst jobs, all ahead of the translations.
+	const auto last_run = std::find_if(pool.queue.rbegin(), pool.queue.rend(),
+	                                   [](const auto& queued) { return queued->run != nullptr; });
+	pool.queue.insert(last_run.base(), std::move(job));
+	if (pool.live_workers < WorkerCount()) {
+		StartWorker(pool);
+	}
+	pool.work.notify_one();
+	return true;
 }
 
 void NoteVerify(bool equal) noexcept {

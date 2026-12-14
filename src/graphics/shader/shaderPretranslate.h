@@ -6,6 +6,7 @@
 #include "graphics/shader/tessPretranslatePolicy.h"
 
 #include <cstdint>
+#include <functional>
 #include <span>
 
 // Shader translation when the game registers a shader, instead of at its first draw.
@@ -68,6 +69,12 @@ void Remember(uint64_t hash, std::span<const uint32_t> key, std::span<const uint
 
 // A taken LS, HS or DS translation writes memory: its draw was skipped meanwhile ("PERF tesspre writes").
 void NoteTessWrites() noexcept;
+
+// KYTY_PS_EMIT_ASYNC: runs `work` on a worker of this pool ahead of every translation, at normal
+// priority (a skipped draw waits for it). If a fatal check retires that worker during `work`, `failed`
+// runs instead (on the retiring worker); it also runs for a job still queued when pretranslation
+// stops. False when pretranslation has stopped: nothing runs.
+[[nodiscard]] bool RunFirst(std::function<void()> work, std::function<void()> failed);
 
 void NoteVerify(bool equal) noexcept;
 
