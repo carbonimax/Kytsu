@@ -61640,6 +61640,25 @@ void CheckEmbeddedFetchVertexOffset() {
             "non-prolog, conflicting, malformed, or out-of-window add was "
             "classified");
   }
+
+  // A CPU-decoded indirect record also patches its bases into the user SGPRs. Rewritten fetches
+  // read host attributes, so the host draw carries the bases; a fetch table the translation did
+  // not rewrite stays native buffer loads that add the patched SGPRs, so the host draw starts at 0.
+  const auto indirect_offsets = [](const ShaderRecompiler::IR::ShaderInfo &info) {
+    ShaderVertexInputInfo vertex{};
+    vertex.fetch_embedded = true;
+    ShaderRecompiler::IR::CompiledShaderInfo program{};
+    program.info = info;
+    vertex.stage.program = &program;
+    return ResolveIndirectArgsOffsets(7, 5, vertex);
+  };
+  Require("EmbeddedFetchIndirectArgsOffsets", "rewritten fetch",
+          indirect_offsets(valid.program.info) == std::pair<int32_t, uint32_t>{7, 5} &&
+              indirect_offsets(conflict.program.info) == std::pair<int32_t, uint32_t>{7, 5},
+          "a rewritten fetch lost the indirect record's bases");
+  Require("EmbeddedFetchIndirectArgsOffsets", "native fetch",
+          indirect_offsets({}) == std::pair<int32_t, uint32_t>{0, 0},
+          "a fetch table that was not rewritten applied the record's bases twice");
   std::printf("[host]    %-32s ok\n", "EmbeddedFetchVertexOffset");
 }
 

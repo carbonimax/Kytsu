@@ -91,6 +91,20 @@ std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
 	return {vertex_offset, instance_offset};
 }
 
+std::pair<int32_t, uint32_t> ResolveIndirectArgsOffsets(int32_t first_vertex, uint32_t first_instance,
+                                                        const ShaderVertexInputInfo& vs_input_info) {
+	// Only rewritten fetches read host vertex attributes, whose index includes the Vulkan bases.
+	// A table that stayed native reads memory itself and adds the patched SGPRs: passing the
+	// bases as well would apply them twice.
+	const bool rewritten = vs_input_info.fetch_embedded && vs_input_info.stage.program != nullptr &&
+	                       std::ranges::any_of(vs_input_info.stage.program->info.vertex_fetch_components,
+	                                           [](uint8_t components) { return components != 0; });
+	if (!rewritten) {
+		return {0, 0};
+	}
+	return {first_vertex, first_instance};
+}
+
 static std::atomic<uint32_t> g_draw_state_log_count   = 0;
 static std::atomic<uint32_t> g_draw_input_log_count   = 0;
 static std::atomic<uint32_t> g_mrt_state_log_count    = 0;
@@ -2416,8 +2430,9 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig& ucfg,
 		return DrawEmitInfo {.indirect = indirect};
 	}
 	if (source == DrawOffsetSource::IndirectArgs) {
-		// Native fetches consume the patched SGPRs; rewritten fetches need Vulkan offsets.
-		return vs.fetch_embedded ? DrawEmitInfo {first_vertex, first_instance} : DrawEmitInfo {};
+		const auto [vertex_offset, instance_offset] =
+		    ResolveIndirectArgsOffsets(first_vertex, first_instance, vs);
+		return DrawEmitInfo {vertex_offset, instance_offset};
 	}
 	const auto [vertex_offset, instance_offset] = ResolveDrawOffsets(ucfg.GetIndexOffset(), vs);
 	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
