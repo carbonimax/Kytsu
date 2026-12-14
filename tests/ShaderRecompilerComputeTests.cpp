@@ -65014,9 +65014,10 @@ void CheckPm4NativeTargetGeometryRegisters(RenderContext &renderer) {
   legacy_slots_are_unhandled &= g_hw_ctx_indirect_func[0x0314u] == nullptr;
 
   // Removed GCN shader resource/checksum/queue registers. Numeric offsets keep
-  // this check independent of the deleted legacy names.
-  constexpr std::array<uint32_t, 16> legacy_shader_slots{
-      0x000u, 0x001u, 0x030u, 0x0b0u, 0x0bcu, 0x130u,
+  // this check independent of the deleted legacy names. Titles write the PS
+  // scheduling registers 0x001 and 0x030 (Pm4CompatibilityRegisters).
+  constexpr std::array<uint32_t, 14> legacy_shader_slots{
+      0x000u, 0x0b0u, 0x0bcu, 0x130u,
       0x14bu, 0x20eu, 0x20fu, 0x210u, 0x211u, 0x216u, 0x217u,
       0x219u, 0x21au, 0x27du,
   };
@@ -65345,6 +65346,58 @@ void CheckPm4IndirectShaderAndUconfigTables(RenderContext &renderer) {
               cs.num_thread_z == Pm4::COMPUTE_NUM_THREAD_Z,
           "an indirect SH or UCONFIG register lost its handler");
   std::printf("[host]    %-32s ok\n", "Pm4IndirectShaderAndUconfigTables");
+}
+
+// Writes titles make that the host ignores or treats like ones it already handles.
+void CheckPm4CompatibilityRegisters(RenderContext &renderer) {
+  constexpr const char *name = "Pm4CompatibilityRegisters";
+  CommandProcessor processor(renderer, 0);
+  const auto run = [&](std::span<const uint32_t> packet) {
+    Pm4Execution execution;
+    return processor.Process(execution, packet) == Pm4ProcessResult::Complete;
+  };
+
+  // PS and VS scheduling registers, written directly and through the indirect table.
+  bool scheduling = true;
+  for (const uint32_t offset : {Pm4::SPI_SHADER_PGM_RSRC4_PS, Pm4::SPI_SHADER_REQ_CTRL_PS,
+                                Pm4::SPI_SHADER_PGM_RSRC4_VS, Pm4::SPI_SHADER_REQ_CTRL_VS}) {
+    const std::array<uint32_t, 3> packet{KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0u), offset, 0x12345678u};
+    scheduling = scheduling && run(packet) && g_hw_sh_indirect_func[offset] != nullptr;
+  }
+  const std::array<uint32_t, 6> accumulators{KYTY_PM4(6, Pm4::IT_SET_SH_REG, 0u),
+                                             Pm4::SPI_SHADER_USER_ACCUM_VS_0, 0u, 1u, 0x55u, 0x7fu};
+  scheduling = scheduling && run(accumulators);
+  for (uint32_t slot = 0; slot < 4; slot++) {
+    scheduling = scheduling && g_hw_sh_indirect_func[Pm4::SPI_SHADER_USER_ACCUM_VS_0 + slot] != nullptr;
+  }
+  Require(name, "shader scheduling registers", scheduling,
+          "a PS or VS scheduling register write did not complete");
+
+  // A DCB thread-trace marker with R = 0 is neither a driver tag nor an internal packet.
+  const std::array<uint32_t, 3> marker{KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, 0u),
+                                       Pm4::SQ_THREAD_TRACE_USERDATA_2, 0x12345678u};
+  Require(name, "thread trace marker", run(marker), "a thread-trace marker write did not complete");
+
+  // CMASK aligned, DCC not.
+  const std::array<uint32_t, 3> attrib3{
+      KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), Pm4::CB_COLOR0_ATTRIB3,
+      1u << Pm4::CB_COLOR0_ATTRIB3_CMASK_PIPE_ALIGNED_SHIFT};
+  Require(name, "metadata alignment", run(attrib3) &&
+              !processor.GetCtx().GetRenderTarget(0).attrib3.metadata_pipe_aligned,
+          "differing CMASK and DCC alignment did not decode");
+
+  // WRITE_DATA to memory (DST_SEL 5) from ME and from PFP.
+  std::array<uint32_t, 2> written{};
+  for (uint32_t engine = 0; engine < 2; engine++) {
+    const auto address = reinterpret_cast<uint64_t>(&written[engine]);
+    const std::array<uint32_t, 5> packet{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0u),
+                                         (5u << 8u) | (engine << 30u), static_cast<uint32_t>(address),
+                                         static_cast<uint32_t>(address >> 32u), 0x11u + engine};
+    Require(name, "memory write data", run(packet), "a ME or PFP memory WRITE_DATA did not complete");
+  }
+  Require(name, "memory write data", written == std::array<uint32_t, 2>{0x11u, 0x12u},
+          "a ME or PFP memory WRITE_DATA lost its value");
+  std::printf("[host]    %-32s ok\n", name);
 }
 
 void CheckPm4LineWidth(RenderContext &renderer) {
@@ -69852,6 +69905,7 @@ int main(int argc, char **argv) {
     CheckPm4NativeTargetGeometryRegisters(vulkan.RuntimeRenderer());
     CheckPm4IgnoredContextRegisters(vulkan.RuntimeRenderer());
     CheckPm4IndirectShaderAndUconfigTables(vulkan.RuntimeRenderer());
+    CheckPm4CompatibilityRegisters(vulkan.RuntimeRenderer());
     CheckPm4LineWidth(vulkan.RuntimeRenderer());
     CheckPm4IndirectShaderRegisters(vulkan.RuntimeRenderer());
     CheckPm4DirectShaderRegisterFallback(vulkan.RuntimeRenderer());
@@ -70281,6 +70335,7 @@ int main(int argc, char **argv) {
   CheckPm4GuardBandRegisterRanges(vulkan.RuntimeRenderer());
   CheckPm4IgnoredContextRegisters(vulkan.RuntimeRenderer());
   CheckPm4IndirectShaderAndUconfigTables(vulkan.RuntimeRenderer());
+  CheckPm4CompatibilityRegisters(vulkan.RuntimeRenderer());
   CheckPm4LineWidth(vulkan.RuntimeRenderer());
   CheckPm4BlendColorRegisterRanges(vulkan.RuntimeRenderer());
   CheckPm4PolygonOffsetRegisters(vulkan.RuntimeRenderer());
