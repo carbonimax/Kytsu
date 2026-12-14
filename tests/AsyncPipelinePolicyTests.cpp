@@ -142,6 +142,17 @@ int main() {
 	Check(PsPrepWrites(true, true, program_writes) && reads == 0, "a worker's write flag was ignored");
 	Check(PsPrepWrites(false, false, program_writes) && reads == 1, "the program's own writes were not read");
 
+	// KYTY_PS_PREP_ASYNC over budget: plans go before ready programs; nothing under budget; no plan while full.
+	using Libs::Graphics::PretranslateBudgetStep;
+	using Libs::Graphics::PretranslateOverBudget;
+	using Libs::Graphics::PsPrepExtractPlan;
+	Check(PretranslateBudgetStep(100, 10, 100) == PretranslateOverBudget::None, "a pool at its budget shrank");
+	Check(PretranslateBudgetStep(101, 10, 100) == PretranslateOverBudget::DropPlan, "a program went before a plan");
+	Check(PretranslateBudgetStep(101, 0, 100) == PretranslateOverBudget::Evict, "a pool without plans kept growing");
+	Check(PsPrepExtractPlan(true, false), "a first translation got no plan");
+	Check(!PsPrepExtractPlan(true, true), "a plan was extracted for a full pool");
+	Check(!PsPrepExtractPlan(false, false), "a refill extracted a plan");
+
 	std::puts("AsyncPipelinePolicyTests: all cases passed");
 	return 0;
 }

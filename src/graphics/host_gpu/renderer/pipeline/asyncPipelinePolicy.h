@@ -80,6 +80,25 @@ template <class ProgramWrites>
 	return prep ? worker_writes : program_writes();
 }
 
+// KYTY_PS_PREP_ASYNC: what the pretranslation pool does while its ready programs exceed the budget. Its worker
+// plans go first (without its plan, the draw thread unpacks the program and extracts the plan, ~2 ms), then the
+// oldest ready program (a whole translation on the draw thread). `plan_bytes`: what the plans count in `ready_bytes`.
+enum class PretranslateOverBudget { None, DropPlan, Evict };
+[[nodiscard]] constexpr PretranslateOverBudget PretranslateBudgetStep(uint64_t ready_bytes, uint64_t plan_bytes,
+                                                                      uint64_t budget) {
+	if (ready_bytes <= budget) {
+		return PretranslateOverBudget::None;
+	}
+	return plan_bytes != 0 ? PretranslateOverBudget::DropPlan : PretranslateOverBudget::Evict;
+}
+
+// KYTY_PS_PREP_ASYNC: a worker extracts the plan of a key's first translation, unless the pool is full (at its
+// last insertion the programs alone went over budget): the plan would be dropped at once, and the time delays
+// the next translations.
+[[nodiscard]] constexpr bool PsPrepExtractPlan(bool first_translation, bool pool_full) {
+	return first_translation && !pool_full;
+}
+
 // The next job for a pipeline worker: the skipped keys first, in first-skip order (the nearest cap
 // first), then the predicted ones. LIFO among skipped keys left the oldest queued until their cap,
 // and the draw then created it inline. `uncapped(job)` (KYTY_ASYNC_TESS, tessellation): such skipped

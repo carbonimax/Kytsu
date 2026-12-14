@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
+#include "graphics/host_gpu/renderer/pipeline/asyncPipelinePolicy.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ProgramPack.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -82,6 +83,7 @@ struct Job {
 	// KYTY_PS_PREP_ASYNC: the plan of a key's first translation (its program entry is new), and whether the
 	// program writes memory.
 	std::optional<ShaderRecompiler::IR::ResourcePlan> plan;
+	size_t                                            plan_bytes = 0; // what `plan` counts in `bytes`
 	bool                                              writes = true;
 	// KYTY_TESS_PRETRANSLATE jobs (LS, HS or DS): the draw thread's inputs, copied.
 	struct Tess {
@@ -102,7 +104,8 @@ struct Stats {
 	    code_changed {0}, evicted {0}, refills {0}, worker_us {0}, verified {0}, verify_diffs {0}, packed {0},
 	    unpacked_bytes {0}, packed_bytes {0}, pack_us {0}, unpack_us {0};
 	// KYTY_PS_PREP_ASYNC: plans extracted by workers, taken with the program, takes left packed, verify.
-	std::atomic<uint64_t> plans {0}, plan_us {0}, plans_taken {0}, lazy_taken {0}, plan_verified {0}, plan_diffs {0};
+	std::atomic<uint64_t> plans {0}, plan_us {0}, plans_taken {0}, lazy_taken {0}, plan_verified {0}, plan_diffs {0},
+	    plans_dropped {0};
 	// KYTY_TESS_PRETRANSLATE: TakeTess outcomes; `tess_writes`: taken stages that write memory.
 	std::atomic<uint64_t> tess_queued {0}, tess_pending {0}, tess_taken {0}, tess_inline {0}, tess_writes {0};
 };
@@ -122,6 +125,8 @@ struct Pool {
 	uint32_t                                       retired      = 0;
 	bool                                           stopped      = false; // too many retired workers
 	size_t                                         ready_peak  = 0;
+	size_t                                         plan_bytes  = 0; // what the ready jobs' plans count
+	std::atomic<bool>                              full {false};    // the last insertion went over budget
 	const size_t   budget = static_cast<size_t>(EnvU32("KYTY_SHADER_PRETRANSLATE_MB", 1024)) << 20u;
 	const uint32_t refill = EnvU32("KYTY_SHADER_PRETRANSLATE_REFILL", 1);
 	const bool     pack   = EnvU32("KYTY_SHADER_PRETRANSLATE_PACK", 1) != 0;
@@ -195,6 +200,8 @@ bool TranslateJob(const Job& job, ShaderRecompiler::TranslateResult* out) {
 void DropReady(Pool& pool, const std::shared_ptr<Job>& job) {
 	pool.ready.erase(job->order);
 	pool.ready_bytes -= job->bytes;
+	pool.plan_bytes -= job->plan_bytes;
+	job->plan_bytes = 0;
 	job->state = State::Dropped;
 	if (auto it = pool.jobs.find(job->id); it != pool.jobs.end() && it->second == job) {
 		pool.jobs.erase(it);
@@ -290,7 +297,7 @@ void WorkerMain() {
 		bool                                              writes = true;
 		if (ok && job->tess == nullptr && pool.prep) {
 			writes = ProgramWritesAnything(result->program);
-			if (job->refills == 0) {
+			if (PsPrepExtractPlan(job->refills == 0, pool.full.load(std::memory_order_relaxed))) {
 				const auto plan_begin = PerfStats::SteadyUs();
 				plan = ShaderRecompiler::IR::ExtractResourcePlan(result->program);
 				pool.stats.plans++;
@@ -336,15 +343,38 @@ void WorkerMain() {
 				job->packed = std::move(packed);
 				job->plan   = std::move(plan);
 				job->writes = writes;
-				// shortcut: a plan counts as its retained values only (no descriptor vectors, no walker code).
-				const size_t plan_bytes = job->plan ? job->plan->value_storage.size() * (sizeof(ShaderRecompiler::IR::Inst) + 64u) : 0;
-				job->bytes  = bytes + plan_bytes + job->code.size() * sizeof(uint32_t) + sizeof(Job);
+				// shortcut: a plan counts as its retained values only (no descriptor vectors, no walker code); once the
+				// programs fill the budget no plan stays, but before that real memory exceeds the budget.
+				job->plan_bytes = job->plan ? sizeof(ShaderRecompiler::IR::ResourcePlan) +
+				                                  job->plan->value_storage.size() * (sizeof(ShaderRecompiler::IR::Inst) + 64u)
+				                            : 0;
+				job->bytes  = bytes + job->plan_bytes + job->code.size() * sizeof(uint32_t) + sizeof(Job);
 				job->state  = State::Ready;
 				pool.ready.emplace(job->order, job);
 				pool.ready_bytes += job->bytes;
+				pool.plan_bytes += job->plan_bytes;
 				pool.ready_peak = std::max(pool.ready_peak, pool.ready_bytes);
 				pool.stats.translated++;
-				while (pool.ready_bytes > pool.budget && !pool.ready.empty()) {
+				// Full: the programs alone go over budget (a ready program is evicted), not just the plans.
+				pool.full.store(pool.ready_bytes - pool.plan_bytes > pool.budget, std::memory_order_relaxed);
+				auto planned = pool.ready.begin(); // no job before it holds a plan
+				for (auto step = PretranslateBudgetStep(pool.ready_bytes, pool.plan_bytes, pool.budget);
+				     step != PretranslateOverBudget::None && !pool.ready.empty();
+				     step = PretranslateBudgetStep(pool.ready_bytes, pool.plan_bytes, pool.budget)) {
+					if (step == PretranslateOverBudget::DropPlan) {
+						// plan_bytes != 0: a ready job at or after `planned` holds a plan.
+						while (planned->second->plan_bytes == 0) {
+							++planned;
+						}
+						auto& held = *planned->second;
+						held.plan.reset();
+						held.bytes -= held.plan_bytes;
+						pool.ready_bytes -= held.plan_bytes;
+						pool.plan_bytes -= held.plan_bytes;
+						held.plan_bytes = 0;
+						pool.stats.plans_dropped++;
+						continue;
+					}
 					auto oldest = pool.ready.begin()->second;
 					oldest->result = {};
 					oldest->packed = {};
@@ -683,7 +713,7 @@ void Report() {
 	            " code_changed=%" PRIu64 " evicted=%" PRIu64 " refills=%" PRIu64 " ready=%zu(%zuMB peak %zuMB)"
 	            " queue=%zu worker_ms=%" PRIu64 " verify=%" PRIu64 "/%" PRIu64 " packed=%" PRIu64 "(%" PRIu64
 	            "MB->%" PRIu64 "MB pack_ms=%" PRIu64 " unpack_ms=%" PRIu64 ") prep=%d plans=%" PRIu64 "(%" PRIu64
-	            "ms) plans_taken=%" PRIu64 " lazy=%" PRIu64 " plan_verify=%" PRIu64 "/%" PRIu64 "\n",
+	            "ms) plans_taken=%" PRIu64 " lazy=%" PRIu64 " plan_verify=%" PRIu64 "/%" PRIu64 " plans_dropped=%" PRIu64 "\n",
 	            s.registered.load(), s.unpredicted.load(), s.duplicates.load(), s.translated.load(),
 	            s.calls.load(), s.abandoned.load(), s.taken.load(), s.waited.load(), s.wait_us.load() / 1000,
 	            s.absent.load(), s.absent_registered.load(), s.absent_dropped.load(), s.key_mismatch.load(),
@@ -692,7 +722,7 @@ void Report() {
 	            queued, s.worker_us.load() / 1000, s.verify_diffs.load(), s.verified.load(), s.packed.load(),
 	            s.unpacked_bytes.load() >> 20u, s.packed_bytes.load() >> 20u, s.pack_us.load() / 1000,
 	            s.unpack_us.load() / 1000, pool.prep ? 1 : 0, s.plans.load(), s.plan_us.load() / 1000,
-	            s.plans_taken.load(), s.lazy_taken.load(), s.plan_diffs.load(), s.plan_verified.load());
+	            s.plans_taken.load(), s.lazy_taken.load(), s.plan_diffs.load(), s.plan_verified.load(), s.plans_dropped.load());
 }
 
 } // namespace Libs::Graphics::ShaderPretranslate
