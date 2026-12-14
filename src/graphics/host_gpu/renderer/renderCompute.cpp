@@ -47,6 +47,13 @@
 #include <vector>
 
 namespace Libs::Graphics {
+// KYTY_PERF_STATS=1: counts dispatches whose program starts with s_endpgm (they are still recorded).
+static void NoteEmptyProgram(uint64_t code_addr) {
+	if (PerfStats::Enabled() && (*reinterpret_cast<const uint32_t*>(code_addr) & 0xFFFF0000u) == 0xBF810000u) {
+		PerfStats::Add(PerfStats::Counter::EmptyDispatches, 1);
+	}
+}
+
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                  GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
 	for (uint32_t i = 0; i < sources.size(); ++i) {
@@ -208,7 +215,7 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		}
 		const auto  binding     = ResolveTexture(resource, resources.images[0]);
 		const auto& destination = binding.desc.info.data;
-		if (!FillSourcesDisjoint(resources.buffers, destination)) return false;
+		if (!binding.image_id || !FillSourcesDisjoint(resources.buffers, destination)) return false;
 		std::scoped_lock lock {cache.m_lock};
 		const auto&      image = cache.GetImage(binding.image_id);
 		const auto&      view  = binding.desc.view_info;
@@ -612,6 +619,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 		return;
 	}
 	const ImportShaderScope import_scope(m_context.GetBufferCache(), sh_ctx.GetCs().cs_regs.data_addr);
+	NoteEmptyProgram(sh_ctx.GetCs().cs_regs.data_addr);
 
 	constexpr uint32_t DISPATCH_INITIATOR_BASE_BITS     = 0x41u;
 	constexpr uint32_t DISPATCH_INITIATOR_MODIFIER_BITS = 0xa038u;
@@ -833,13 +841,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 }
 
 // Indirect dispatches whose arguments are thread counts read them on the CPU, which waits when
-// the GPU wrote them. KYTY_DISPATCH_THREADS_GPU=1 turns GPU-written thread counts into group
-// counts on the GPU instead (off by default).
+// the GPU wrote them. GPU-written thread counts become group counts on the GPU instead. Default
+// on; KYTY_DISPATCH_THREADS_GPU=0 restores the CPU read.
 bool DispatchThreadsGpuEnabled() {
 	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
 	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
 		const char* value = std::getenv("KYTY_DISPATCH_THREADS_GPU");
-		return value != nullptr && std::strcmp(value, "0") != 0;
+		return value == nullptr || std::strcmp(value, "0") != 0;
 	}));
 	return enabled;
 }
@@ -962,6 +970,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer,
 		return true;
 	}
 	const ImportShaderScope import_scope(m_context.GetBufferCache(), cs_regs.cs_regs.data_addr);
+	NoteEmptyProgram(cs_regs.cs_regs.data_addr);
 	ShaderComputeInputInfo input_info {};
 	input_info.async_compute = async_compute;
 	input_info.dispatch_thread_dimensions = threads;

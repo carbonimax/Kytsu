@@ -4,6 +4,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
+#include <vector>
 
 namespace Loader::Timer {
 double GetTimeMs() {
@@ -178,6 +180,139 @@ bool TestMsgDialogUserText() {
 	passed               = CheckText(param, "", "null user message param") && passed;
 	return passed;
 }
+struct DialogDirName {
+	char data[32];
+};
+
+struct DialogResult {
+	int32_t  mode;
+	int32_t  result;
+	int32_t  button_id;
+	uint32_t pad0;
+	void*    dir_name;
+	void*    param;
+	void*    user_data;
+	uint8_t  reserved[32];
+};
+static_assert(sizeof(DialogResult) == 72);
+
+constexpr int ERROR_PARAM_INVALID = static_cast<int>(0x81360003u);
+
+// Upstream also refuses calls in the wrong dialog state; our dialog keeps answering them
+// as before, so only the argument checks are tested here.
+bool TestInvalidArguments() {
+	bool passed = CheckStatus(Save::SaveDataDialogOpen(nullptr), ERROR_PARAM_INVALID,
+	                          "open null param");
+	passed = CheckStatus(Save::SaveDataDialogGetResult(nullptr), ERROR_PARAM_INVALID,
+	                     "get result nullptr") &&
+	         passed;
+	passed = CheckStatus(Save::SaveDataDialogProgressBarSetValue(10, 50), ERROR_PARAM_INVALID,
+	                     "invalid progress bar target") &&
+	         passed;
+	passed = CheckStatus(Save::SaveDataDialogProgressBarInc(-1, 5), ERROR_PARAM_INVALID,
+	                     "negative progress bar target") &&
+	         passed;
+	return passed;
+}
+
+bool CheckProgress(uint32_t expected, const char* stage) {
+	return CheckStatus(static_cast<int>(Save::SaveDataDialogGetProgressBarValue(0)),
+	                   static_cast<int>(expected), stage);
+}
+
+bool TestProgressBar(Param& param) {
+	bool passed = CheckStatus(Save::SaveDataDialogOpen(&param), 0, "open for progress bar test");
+	passed = CheckStatus(Save::SaveDataDialogProgressBarSetValue(0, 45), 0, "progress bar set 45") &&
+	         CheckProgress(45, "progress bar value 45") && passed;
+	passed = CheckStatus(Save::SaveDataDialogProgressBarInc(0, 30), 0, "progress bar inc 30") &&
+	         CheckProgress(75, "progress bar value 75") && passed;
+	passed = CheckStatus(Save::SaveDataDialogProgressBarInc(0, 0xffffffffu), 0,
+	                     "progress bar inc clamp") &&
+	         CheckProgress(100, "progress bar clamped to 100") && passed;
+	passed = CheckStatus(Save::SaveDataDialogOpen(&param), 0, "reopen") &&
+	         CheckProgress(0, "progress bar reset by Open") && passed;
+	passed = CheckStatus(Save::SaveDataDialogClose(nullptr), 0, "close after progress bar test") &&
+	         passed;
+	return passed;
+}
+
+bool CheckResultDir(Items& items, const char* expected, const char* stage) {
+	int   user_tag = 0xbeef;
+	Param param {};
+	param.base.size = sizeof(BaseParam);
+	param.size      = sizeof(Param);
+	param.mode      = 3;
+	param.items     = &items;
+	param.user_data = &user_tag;
+	bool passed     = CheckStatus(Save::SaveDataDialogOpen(&param), 0, stage);
+	passed          = CheckStatus(Save::SaveDataDialogClose(nullptr), 0, stage) && passed;
+
+	DialogDirName out_dir {};
+	DialogResult  res {};
+	std::memset(res.reserved, 0xcc, sizeof(res.reserved));
+	res.param    = &res;
+	res.dir_name = &out_dir;
+	passed       = CheckStatus(Save::SaveDataDialogGetResult(&res), 0, stage) && passed;
+	if (res.mode != 3 || res.result != 0 || res.button_id != 1 || res.user_data != &user_tag ||
+	    res.param != nullptr || res.reserved[0] != 0 || res.reserved[31] != 0 ||
+	    std::strcmp(out_dir.data, expected) != 0) {
+		std::fprintf(stderr, "SaveDataDialogTests: %s: GetResult returned dir=%s mode=%d\n", stage,
+		             out_dir.data, res.mode);
+		passed = false;
+	}
+	return passed;
+}
+
+bool TestResultsAndFocus() {
+	DialogDirName focus_name {};
+	std::snprintf(focus_name.data, sizeof(focus_name.data), "SAVEDIR99");
+	DialogDirName list[3] {};
+	std::snprintf(list[1].data, sizeof(list[1].data), "SAVEDIR01");
+	std::snprintf(list[2].data, sizeof(list[2].data), "SAVEDIR02");
+
+	Items items {};
+	items.user_id        = 1000;
+	items.focus_dir_name = &focus_name;
+	bool passed          = CheckResultDir(items, "SAVEDIR99", "focus dir name");
+
+	items.focus_dir_name = nullptr;
+	items.dir_names      = list;
+	items.dir_names_num  = 3;
+	items.focus_pos      = 2;
+	passed               = CheckResultDir(items, "SAVEDIR02", "focus position") && passed;
+
+	items.focus_pos = 7; // Out of range: the first named entry is used, as before.
+	passed          = CheckResultDir(items, "SAVEDIR01", "first named entry") && passed;
+	return passed;
+}
+
+bool TestConcurrentAccess(Param& param) {
+	bool passed = CheckStatus(Save::SaveDataDialogOpen(&param), 0, "open before thread test");
+	std::vector<std::thread> workers;
+	for (int i = 0; i < 8; ++i) {
+		workers.emplace_back([i]() {
+			for (int iter = 0; iter < 100; ++iter) {
+				if (i % 3 == 0) {
+					Save::SaveDataDialogGetStatus();
+					Save::SaveDataDialogIsReadyToDisplay();
+				} else if (i % 3 == 1) {
+					Save::SaveDataDialogProgressBarSetValue(0, 50);
+					Save::SaveDataDialogProgressBarInc(0, 1);
+					Save::SaveDataDialogGetProgressBarValue(0);
+				} else {
+					Save::SaveDataDialogUpdateStatus();
+				}
+			}
+		});
+	}
+	for (auto& w: workers) {
+		w.join();
+	}
+	passed = CheckStatus(Save::SaveDataDialogTerminate(), 0, "terminate after thread test") && passed;
+	passed = CheckStatus(Save::SaveDataDialogInitialize(), 0, "reinit after thread test") && passed;
+	return passed;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -215,6 +350,10 @@ int main(int argc, char** argv) {
 		passed = TestMsgDialogUserText() && passed;
 		passed = TestRunningThenFinished(param) && passed;
 		passed = TestCloseAndReset(param) && passed;
+		passed = TestInvalidArguments() && passed;
+		passed = TestProgressBar(param) && passed;
+		passed = TestResultsAndFocus() && passed;
+		passed = TestConcurrentAccess(param) && passed;
 	}
 	Save::SaveDataDialogTerminate();
 	passed = CheckLatestStatus("terminated") && passed;

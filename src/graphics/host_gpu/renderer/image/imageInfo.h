@@ -598,6 +598,15 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 }
 
 [[nodiscard]] inline bool DecodePackedDepthClear(vk::Format format, uint32_t packed, float& clear) {
+	// A D16 surface fills two texels per dword: both halves must hold the same depth.
+	if (format == vk::Format::eD16Unorm) {
+		const auto value = static_cast<uint16_t>(packed);
+		if (packed != static_cast<uint32_t>(value) * 0x00010001u) {
+			return false;
+		}
+		clear = static_cast<float>(value) / 65535.0f;
+		return true;
+	}
 	if (format != vk::Format::eD32Sfloat && format != vk::Format::eD32SfloatS8Uint) {
 		return false;
 	}

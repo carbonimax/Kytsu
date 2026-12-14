@@ -98,6 +98,26 @@ void ExpectFatal(Function function, const char *text) {
 }
 #endif
 
+// Runs on every host (no fork): a fatal check on a thread with a retire handler parks that
+// thread instead of ending the process (Common::SetFatalRetiresThread).
+std::atomic<int> g_fatal_thread_state {0}; // 0 running, 1 returned, 2 fatal
+template <typename Function>
+void ExpectFatalOnThread(Function function, const char *text) {
+  g_fatal_thread_state = 0;
+  std::thread([function = std::move(function)]() mutable {
+    Common::SetFatalRetiresThread([](std::string_view) { g_fatal_thread_state = 2; });
+    function();
+    Common::SetFatalRetiresThread(nullptr);
+    g_fatal_thread_state = 1;
+  }).detach();
+  // The thread uses the caller's locals until it parks or returns: wait for one of them.
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+  while (g_fatal_thread_state.load() == 0 && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  Check(g_fatal_thread_state.load() == 2, text);
+}
+
 ShaderRecompiler::CompileOptions MakeCompileOptions(ShaderType stage) {
   static const ShaderVertexInputInfo vertex{};
   static const ShaderPixelInputInfo pixel{};
@@ -2041,6 +2061,73 @@ void TestNggVertexEntryState() {
           "NGG wave size was lost during translation");
     CheckSpirvBinaryValidates(result.spirv);
   }
+}
+
+void TestVop1SwapB32() {
+  using namespace ShaderRecompiler;
+  // A sample encoding, v_swap_b32 v2, v4.
+  constexpr uint32_t sample = 0x7e04cb04u;
+  Check(sample == EncodeVop1(0x65, 2, 256 + 4),
+        "the sample V_SWAP_B32 encoding changed");
+  const std::array decode_only = {sample, EncodeSopp(0x01)};
+  Decoder::Program decoded;
+  Decoder::DecodeProgram(decode_only, decoded);
+  const auto &swap = decoded.instructions.front();
+  Check(swap.opcode == Decoder::Opcode::V_SWAP_B32 &&
+            swap.family == Decoder::Family::VOP1 && swap.opcode_id == 0x65u &&
+            swap.dst.kind == Decoder::OperandKind::Vgpr && swap.dst.reg == 2u &&
+            swap.src0.kind == Decoder::OperandKind::Vgpr &&
+            swap.src0.reg == 4u && swap.src_count == 1u,
+        "V_SWAP_B32 did not decode its two VGPR operands");
+
+  // The source is written too, so scalar, constant, SDWA and DPP sources are
+  // rejected.
+  for (const uint32_t source : {4u, 128u, 249u, 250u}) {
+    const std::array bad = {EncodeVop1(0x65, 2, source), 0u, EncodeSopp(0x01)};
+    Decoder::Program rejected;
+    Decoder::DecodeProgram(bad, rejected);
+    Check(rejected.instructions.front().opcode ==
+                  Decoder::Opcode::UNSUPPORTED &&
+              rejected.instructions.front().unsupported_reason.find("VGPR") !=
+                  std::string_view::npos,
+          "V_SWAP_B32 accepted a source that is not a VGPR");
+  }
+  // Not in the upstream test: gfx10 has no VOP3 form, so 0x180 + 0x65 is not a swap.
+  {
+    const std::array vop3 = {EncodeVop3Word0(0x1e5u, 2), EncodeVop3Word1(256 + 4, 0, 0),
+                             EncodeSopp(0x01)};
+    Decoder::Program rejected;
+    Decoder::DecodeProgram(vop3, rejected);
+    Check(rejected.instructions.front().opcode != Decoder::Opcode::V_SWAP_B32,
+          "a VOP3 encoding decoded as V_SWAP_B32");
+  }
+
+  // v2 = 1 and v4 = 2, then each is stored. With the swap the stored values
+  // trade places.
+  const auto stored_order = [&](bool with_swap) {
+    std::vector<uint32_t> program = {EncodeVop1(0x01, 2, 129),
+                                     EncodeVop1(0x01, 4, 130)};
+    if (with_swap) {
+      program.push_back(sample);
+    }
+    program.insert(program.end(),
+                   {EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(2, 12, 0),
+                    EncodeMubuf0(0x1c, 4, false), EncodeMubuf1(4, 12, 0),
+                    EncodeSopp(0x01)});
+    auto options = MakeCompileOptions(ShaderType::Compute);
+    options.dump_ir = true;
+    const auto result = RecompileForTest(program, options);
+    CheckSpirvBinaryValidates(result.spirv);
+    const auto one = result.ir_dump.find(", 0x00000001, true");
+    const auto two = result.ir_dump.find(", 0x00000002, true");
+    Check(one != std::string::npos && two != std::string::npos,
+          "the swap program lost a stored value");
+    return one < two;
+  };
+  Check(stored_order(false),
+        "the program without the swap stores v2 then v4 in the wrong order");
+  Check(!stored_order(true),
+        "V_SWAP_B32 did not exchange the two stored values");
 }
 
 void TestNativeDataCacheInvalidation() {
@@ -7593,6 +7680,72 @@ void TestPixelAncillaryLayerInput() {
 #endif
 }
 
+// Builds pixel input info from SPI_PS_INPUT_ENA the way a draw does.
+static ShaderPixelInputInfo PreparePixelInputForEna(const std::vector<uint32_t> &shader,
+                                                    uint32_t ena) {
+  HW::PixelShaderInfo regs{};
+  regs.ps_regs.data_addr = reinterpret_cast<uint64_t>(shader.data());
+  ShaderMappedData mapped{};
+  mapped.code_size_bytes = shader.size() * sizeof(uint32_t);
+  ShaderMapUserData(regs.ps_regs.data_addr, mapped);
+  HW::ShaderRegisters sh{};
+  sh.ps_input_ena = sh.ps_input_addr = ena;
+  const std::array<Prospero::ColorComponentMapping, 8> mappings{};
+  ShaderPixelInputInfo pixel{};
+  (void)PrepareProgram(regs, sh, mappings, pixel);
+  return pixel;
+}
+
+// POS_FIXED_PT (bit 15) and SAMPLE_COVERAGE (bit 14) must reach the pixel input info, the
+// shader cache key, and bit 15 must declare FragCoord. GraphicsPosFixedPt proves the value.
+void TestPixelPosFixedPtInput() {
+  using namespace ShaderRecompiler::IR;
+  const std::vector<uint32_t> shader = {
+      EncodeVop1(0x06, 4, 0xf9), EncodeVop1Sdwa(1, 6, 0, 5), // v4 = float(v1.y)
+      EncodeVop1(0x06, 5, 0xf9), EncodeVop1Sdwa(1, 6, 0, 4), // v5 = float(v1.x)
+      EncodeExp0(0x00, 0x3), EncodeExp1(5, 4, 0, 0), EncodeSopp(0x01),
+  };
+  // ENA 0x8080 puts line stipple in v0 and POS_FIXED_PT in v1.
+  auto pixel = PreparePixelInputForEna(shader, 0x8080u);
+  Check(pixel.ps_system_input_base == 1 && pixel.ps_pos_fixed_pt &&
+            !pixel.ps_sample_coverage_input && !pixel.ps_pos_x && !pixel.ps_pos_y &&
+            !pixel.ps_ancillary,
+        "ENA 0x8080 did not report only POS_FIXED_PT after the line stipple");
+  const auto fixed_key = MakeStageStaticKey(pixel);
+  pixel.ps_pos_fixed_pt = false;
+  Check(fixed_key != MakeStageStaticKey(pixel),
+        "POS_FIXED_PT is missing from the shader cache key");
+  pixel.ps_pos_fixed_pt = true;
+  pixel.ps_sample_coverage_input = true;
+  Check(fixed_key != MakeStageStaticKey(pixel),
+        "SAMPLE_COVERAGE is missing from the shader cache key");
+  pixel.ps_sample_coverage_input = false;
+
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.input_info.pixel = &pixel;
+  auto result = RecompileForTest(shader, options);
+  // This only shows that ENA bit 15 declares FragCoord. GraphicsPosFixedPt in the GPU tests
+  // proves the packed value itself.
+  Check(ProgramHasInput(result.program, StageInputKind::FragCoord),
+        "ENA bit 15 did not declare the fragment coordinate input");
+  CheckSpirvBinaryValidates(result.spirv);
+
+  // The same code without bit 15 must not read a position.
+  auto without = PreparePixelInputForEna(shader, 0x0080u);
+  Check(!without.ps_pos_fixed_pt && without.ps_system_input_base == 1,
+        "ENA 0x0080 reported POS_FIXED_PT");
+  auto without_options = MakeCompileOptions(ShaderType::Pixel);
+  without_options.input_info.pixel = &without;
+  auto without_result = RecompileForTest(shader, without_options);
+  Check(!ProgramHasInput(without_result.program, StageInputKind::FragCoord),
+        "a shader without ENA bit 15 still declared the fragment coordinate input");
+
+  // Coverage is reserved ahead of POS_FIXED_PT without moving the system input base.
+  auto both = PreparePixelInputForEna(shader, 0xc080u);
+  Check(both.ps_system_input_base == 1 && both.ps_pos_fixed_pt && both.ps_sample_coverage_input,
+        "ENA 0xc080 did not report SAMPLE_COVERAGE and POS_FIXED_PT");
+}
+
 void TestGraphicsCreateInterpolantMapping() {
   ShaderRegister regs[32] = {};
 
@@ -10347,12 +10500,10 @@ void TestBoundedMaterialBufferStores(bool scalar_key) {
   Check(materialize(), "restored material batch failed to materialize");
   auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization);
   CheckSpirvBinaryValidates(result.spirv);
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   auto unbounded = code;
   unbounded[0x3cu / 4u] = EncodeSopc(0x0bu, 14u, 13u); // s_cmp_le_u32 admits wraparound.
-  ExpectFatal([&] { ShaderRecompiler::TranslateProgram(unbounded, options); },
-              "material selection accepted an inclusive induction bound");
-#endif
+  ExpectFatalOnThread([&] { static_cast<void>(ShaderRecompiler::TranslateProgram(unbounded, options)); },
+                      "material selection accepted an inclusive induction bound");
 }
 
 void TestNativeDescriptorProvenanceKeepsGpuSelection() {
@@ -19699,6 +19850,7 @@ int main(int argc, char **argv) {
   TestSopkCompareImmediateExtension();
   TestNativeDataCacheInvalidation();
   TestNativeStoreCompletion();
+  TestVop1SwapB32();
   TestMultiWaveWorkgroupHiddenBarriers();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxClass();
   TestVopcCmpxClassF16Decoder();
@@ -19709,6 +19861,7 @@ int main(int argc, char **argv) {
   TestFloatComparisonInputModes();
   TestPsInputCountRegisterDecode();
   TestPixelAncillaryLayerInput();
+  TestPixelPosFixedPtInput();
   TestNewShaderRecompilerUnbasedFlatUsesBda();
   TestNewShaderRecompilerFlatCachePolicyAndScalarSext();
   TestNewShaderRecompilerFlatUserPointerUsesDma();

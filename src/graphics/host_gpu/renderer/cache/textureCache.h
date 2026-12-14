@@ -441,6 +441,10 @@ private:
 	bool             m_readback_linear_images = false;
 	bool             m_readback_tiled_images  = false;
 	bool             m_readback_storage_images = false;
+	bool             m_fill_clear_d16          = false; // KYTY_FILL_CLEAR_D16 (default on, =0 off): buffer fills clear D16 images
+	// KYTY_DEPTH_CLEAR_SKIP_UPLOAD (default on, =0 off): a depth-only clear of a whole depth/stencil
+	// image skips the pending guest upload, which writes only the depth plane the clear replaces.
+	bool             m_depth_clear_skip_upload = false;
 
 	friend struct TextureCacheTestAccess;
 	friend class BufferCache;

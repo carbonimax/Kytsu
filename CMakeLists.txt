@@ -662,6 +662,12 @@ add_executable(bit_array_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(bit_array_tests PRIVATE ${inc_headers})
 
+add_executable(polygon_mode_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/PolygonModeTests.cpp"
+)
+target_link_libraries(polygon_mode_tests common Vulkan::Headers fmt::fmt)
+target_include_directories(polygon_mode_tests PRIVATE ${inc_headers})
+
 add_executable(guest_printf_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/GuestPrintfTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/guestPrintf.cpp"
@@ -834,6 +840,7 @@ target_include_directories(audio_out_timing_tests PRIVATE ${inc_headers})
 
 add_executable(ngs2_sampler_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/Ngs2SamplerTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/ngs2_reverb.cpp"
 	"${KYTY_SOURCE_DIR}/loader/timer.cpp"
 )
 target_link_libraries(ngs2_sampler_tests common fmt::fmt LibAtrac9)
@@ -889,6 +896,10 @@ target_include_directories(occlusion_queries_tests PRIVATE ${inc_headers})
 add_executable(ces_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CesTests.cpp")
 target_link_libraries(ces_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(ces_tests PRIVATE ${inc_headers})
+
+add_executable(rtc_format_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/RtcFormatTests.cpp")
+target_link_libraries(rtc_format_tests common fmt::fmt)
+target_include_directories(rtc_format_tests PRIVATE ${inc_headers})
 
 add_executable(save_data_dialog_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SaveDataDialogTests.cpp"
@@ -1161,6 +1172,7 @@ if(BUILD_TESTING)
 	add_test(NAME guest_printf_invalid COMMAND ${CMAKE_COMMAND} -E env KYTY_GUEST_STDOUT=true
 		$<TARGET_FILE:guest_printf_tests> disabled)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
+	add_test(NAME polygon_mode COMMAND $<TARGET_FILE:polygon_mode_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
@@ -1209,6 +1221,7 @@ if(BUILD_TESTING)
 	add_test(NAME jpeg_enc COMMAND $<TARGET_FILE:jpeg_enc_tests>)
 	add_test(NAME occlusion_queries COMMAND $<TARGET_FILE:occlusion_queries_tests>)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
+	add_test(NAME rtc_format COMMAND $<TARGET_FILE:rtc_format_tests>)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
 	add_test(NAME http2_abort_request COMMAND $<TARGET_FILE:http2_abort_request_tests>)
@@ -1339,6 +1352,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-only)
 	add_test(NAME video_out_flip_rate
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-rate-only)
+	add_test(NAME video_out_array_layer
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-array-layer-only)
 	add_test(NAME pm4_reset_queue
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --reset-queue-only)
 	add_test(NAME image_allocation_pressure
@@ -1349,6 +1364,12 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-bits-only)
 	add_test(NAME srgb_texture
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srgb-texture-only)
+	add_test(NAME unmapped_texture
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --unmapped-texture-only)
+	add_test(NAME unmapped_texture_no_null_descriptor
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --unmapped-texture-no-null-only)
+	add_test(NAME ps_pos_fixed_pt
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --ps-pos-fixed-pt-only)
 	add_test(NAME resolve_inplace_new_context
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --resolve-inplace-only)
 	set_tests_properties(resolve_inplace_new_context PROPERTIES ENVIRONMENT KYTY_RESOLVE_INPLACE=1)
@@ -1403,6 +1424,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
 	set_tests_properties(buffer_cache_unmap_range_verify PROPERTIES
 		ENVIRONMENT "KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0;KYTY_UNMAP_RANGE_WAIT=2")
+	add_test(NAME vop1_swap
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --vop1-swap-only)
 	add_test(NAME color_render_target_1d
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
 
@@ -1452,6 +1475,7 @@ if(BUILD_TESTING)
 		push_descriptor_policy_tests
 		device_fault_tests
 		lru_cache_tests
+		polygon_mode_tests
 		common_tests
 		shader_vertex_metadata_tests
 		resource_materialization_tests
@@ -1490,6 +1514,7 @@ if(BUILD_TESTING)
 		jpeg_enc_tests
 		occlusion_queries_tests
 		ces_tests
+		rtc_format_tests
 		save_data_dialog_tests
 		http_uri_parse_tests
 		http2_abort_request_tests
