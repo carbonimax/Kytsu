@@ -104,7 +104,7 @@ std::atomic<int> g_fatal_thread_state {0}; // 0 running, 1 returned, 2 fatal
 template <typename Function>
 void ExpectFatalOnThread(Function function, const char *text) {
   g_fatal_thread_state = 0;
-  std::thread([&function] {
+  std::thread([function = std::move(function)]() mutable {
     Common::SetFatalRetiresThread([](std::string_view) { g_fatal_thread_state = 2; });
     function();
     Common::SetFatalRetiresThread(nullptr);
@@ -10502,7 +10502,7 @@ void TestBoundedMaterialBufferStores(bool scalar_key) {
   CheckSpirvBinaryValidates(result.spirv);
   auto unbounded = code;
   unbounded[0x3cu / 4u] = EncodeSopc(0x0bu, 14u, 13u); // s_cmp_le_u32 admits wraparound.
-  ExpectFatalOnThread([&] { ShaderRecompiler::TranslateProgram(unbounded, options); },
+  ExpectFatalOnThread([&] { static_cast<void>(ShaderRecompiler::TranslateProgram(unbounded, options)); },
                       "material selection accepted an inclusive induction bound");
 }
 

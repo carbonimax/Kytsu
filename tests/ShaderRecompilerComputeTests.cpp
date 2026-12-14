@@ -6290,6 +6290,9 @@ public:
                   resolved_left_offset != resolved_right_offset,
               "saved descriptor IDs did not resolve through the merged owner");
       scheduler.Finish();
+      // Releases wait for the submission fence on MoltenVK; Finish only polls it.
+      scheduler.WaitRetired(scheduler.CurrentTick() - 1);
+      scheduler.PopPendingOperations();
       constexpr uint64_t recycled_offset = index_offset + 4 * index_page;
       const auto recycled = cache.FindBuffer(base + recycled_offset + 0x100,
                                              sizeof(uint32_t));
