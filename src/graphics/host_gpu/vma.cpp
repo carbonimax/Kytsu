@@ -174,13 +174,15 @@ bool GraphicContext::CreateAllocator() {
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
-	// KYTY_VMA_BLOCK_MIB: size of the allocator's large-heap blocks (unset = VMA default, 256 MiB).
+	// Large-heap blocks of 64 MiB instead of VMA's 256 MiB: less memory left empty inside blocks.
+	// KYTY_VMA_BLOCK_MIB=<n> overrides the size; 0 = VMA default.
+	long block_mib = 64;
 	if (const char* value = std::getenv("KYTY_VMA_BLOCK_MIB"); value != nullptr) {
-		const long mib = std::strtol(value, nullptr, 10);
-		if (mib > 0) {
-			info.preferredLargeHeapBlockSize = static_cast<VkDeviceSize>(mib) << 20u;
-			std::printf("Vulkan VMA large-heap block size: %ld MiB\n", mib);
-		}
+		block_mib = std::strtol(value, nullptr, 10);
+	}
+	if (block_mib > 0) {
+		info.preferredLargeHeapBlockSize = static_cast<VkDeviceSize>(block_mib) << 20u;
+		std::printf("Vulkan VMA large-heap block size: %ld MiB\n", block_mib);
 	}
 
 	const auto result = static_cast<vk::Result>(vmaCreateAllocator(&info, &allocator));
