@@ -37259,6 +37259,117 @@ TestCase VectorMsadU8SkipsZeroReferenceBytes() {
   return test;
 }
 
+// Expected values from the RDNA2 instruction definitions (a CPU reference, not the translation).
+TestCase VectorSadAndLerpFamily() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  for (u32 vgpr = 0; vgpr < 3; vgpr++) {
+    AppendVMovU32(&code, 30, vgpr * sizeof(u32));
+    AppendBufferLoadDword(&code, vgpr, 30);
+  }
+  struct Op { u32 opcode; bool clamp; };
+  constexpr Op ops[] = {{0x15a, false}, {0x15b, false}, {0x15c, false}, {0x14d, false},
+                        {0x15d, true},  {0x15a, true},  {0x171, true},  {0x15b, true}};
+  for (u32 i = 0; i < std::size(ops); i++) {
+    AppendVop3(&code, ops[i].opcode, 10 + i, Vgpr(0), Vgpr(1), Vgpr(2), 0, 0, ops[i].clamp);
+    AppendStoreVgpr(&code, 10 + i, i);
+  }
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "VectorSadAndLerpFamily";
+  test.code = std::move(code);
+  // Byte differences 0x80, 0xdf, 0xfe, 0x10 (sum 0x26d), halfword differences 0xde80, 0xf02
+  // (sum 0xed82); the accumulation wraps at 32 bits, or saturates under clamp. LERP rounds
+  // byte i up with bit 8i of src2.
+  test.initial = {0x10ff2080u, 0x2001ff00u, 0xfffffff0u, 0, 0, 0, 0, 0};
+  test.expected = {0x25du,      0x026cfff0u, 0xed72u,     0x18809040u,
+                   0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+  test.opcodes = {O::V_MOV_B32,  O::BUFFER_LOAD_DWORD, O::V_SAD_U8,  O::V_SAD_HI_U8,
+                  O::V_SAD_U16,  O::V_LERP_U8,         O::V_SAD_U32, O::V_MSAD_U8,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
+TestCase VectorQuadSadFamily() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  for (const u32 vgpr : {0u, 1u, 2u, 4u, 5u, 6u, 7u}) {
+    AppendVMovU32(&code, 30, (vgpr < 3u ? vgpr : vgpr - 1u) * sizeof(u32));
+    AppendBufferLoadDword(&code, vgpr, 30);
+  }
+  AppendVop3(&code, 0x172, 10, Vgpr(0), Vgpr(2), Vgpr(4));
+  AppendVop3(&code, 0x173, 12, Vgpr(0), Vgpr(2), Vgpr(4), 0, 0, true);
+  AppendVop3(&code, 0x175, 16, Vgpr(0), Vgpr(2), Vgpr(4));
+  AppendVop3(&code, 0x175, 20, Vgpr(0), Vgpr(2), Vgpr(4), 0, 0, true);
+  u32 out = 0;
+  for (const u32 vgpr : {10u, 11u, 12u, 13u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u})
+    AppendStoreVgpr(&code, vgpr, out++);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "VectorQuadSadFamily";
+  test.code = std::move(code);
+  // src0 pair, src1 reference (one zero byte for the masked forms), then four accumulators.
+  test.initial = {0x80ff1020u, 0x00407f01u, 0x10203000u, 0xfff00003u, 0x00010002u,
+                  0x00000010u, 0xffffff80u, 0, 0, 0, 0, 0};
+  test.expected = {0x013e0192u, 0x013f01dfu,  // 16-bit sums wrap
+                   0xffff0172u, 0x00bf00e0u,  // masked, saturating
+                   0xfff00172u, 0x00010140u, 0x000000eeu, 0x0000003eu,
+                   0xfff00172u, 0x00010140u, 0x000000eeu, 0xffffffffu};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_QSAD_PK_U16_U8,
+                  O::V_MQSAD_PK_U16_U8, O::V_MQSAD_U32_U8, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  return test;
+}
+
+TestCase ScalarCmovAndConstantCompareExec() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  for (const u32 sgpr : {40u, 41u, 42u, 43u, 44u})
+    code.push_back(EncodeSMovB32(sgpr, InlineU32(sgpr - 37u)));
+  code.push_back(EncodeSopc(0x06, InlineU32(1), InlineU32(1)));  // SCC = 1
+  code.push_back(EncodeSop1(0x05, 40, 41));                      // s40 = s41
+  code.push_back(EncodeSopk(0x02, 42, 0xfffeu));                 // s42 = -2
+  code.push_back(EncodeSopc(0x06, InlineU32(1), InlineU32(2)));  // SCC = 0
+  code.push_back(EncodeSop1(0x05, 43, 41));                      // s43 kept
+  code.push_back(EncodeSopk(0x02, 44, 0x1234u));                 // s44 kept
+  u32 out = 0;
+  for (const u32 sgpr : {40u, 42u, 43u, 44u}) {
+    code.push_back(EncodeVop1(0x01, 1, sgpr));
+    AppendStoreVgpr(&code, 1, out++);
+  }
+  // Only the low halves decide V_CMPX_GE_U16: 5 >= 5, and 4 < 5.
+  AppendVMovLiteral(&code, 2, 0x00010005u);
+  AppendVMovLiteral(&code, 3, 0x00020005u);
+  AppendVMovLiteral(&code, 4, 0x00020004u);
+  const auto compare = [&](u32 opcode, u32 src0, u32 src1, u32 value) {
+    code.push_back(EncodeSMovB32(126, InlineU32(1)));
+    AppendVMovU32(&code, 5, value);
+    code.push_back(EncodeVopc(opcode, src0, src1));
+    AppendStoreVgpr(&code, 5, out++);
+  };
+  compare(0x97, Vgpr(2), 3, 11);  // V_CMPX_T_I32
+  compare(0x1f, Vgpr(2), 3, 12);  // V_CMPX_TRU_F32
+  compare(0xbe, Vgpr(2), 3, 13);  // V_CMPX_GE_U16, true
+  compare(0xbe, Vgpr(4), 2, 14);  // V_CMPX_GE_U16, false: no store
+  compare(0xd0, Vgpr(2), 3, 15);  // V_CMPX_F_U32: no store
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "ScalarCmovAndConstantCompareExec";
+  test.code = std::move(code);
+  test.initial.assign(9, 0xdeadbeefu);
+  test.expected = {4, 0xfffffffeu, 6, 7, 11, 12, 13, 0xdeadbeefu, 0xdeadbeefu};
+  test.opcodes = {O::S_MOV_B32,     O::S_CMP_EQ_U32,   O::S_CMOV_B32,     O::S_CMOVK_I32,
+                  O::V_MOV_B32,     O::V_CMPX_T_I32,   O::V_CMPX_TRU_F32, O::V_CMPX_GE_U16,
+                  O::V_CMPX_F_U32,  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
 TestCase VectorBfmDropsMaskBitsPastBit31() {
   using O = ShaderOpcode;
 
@@ -59790,6 +59901,9 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorVop3IntegerOps);
   AddCase(VectorBfeI32SignExtendsField);
   AddCase(VectorMsadU8SkipsZeroReferenceBytes);
+  AddCase(VectorSadAndLerpFamily);
+  AddCase(VectorQuadSadFamily);
+  AddCase(ScalarCmovAndConstantCompareExec);
   AddCase(VectorBfmDropsMaskBitsPastBit31);
   AddCase(VectorAlignByteUsesTwoBitByteOffset);
   AddCase(VectorPermSelectsBytesSignsAndFills);
@@ -69764,6 +69878,9 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, VectorAlignByteUsesTwoBitByteOffset());
     RunCase(&vulkan, VectorVop3IntegerOps());
     RunCase(&vulkan, VectorMsadU8SkipsZeroReferenceBytes());
+    RunCase(&vulkan, VectorSadAndLerpFamily());
+    RunCase(&vulkan, VectorQuadSadFamily());
+    RunCase(&vulkan, ScalarCmovAndConstantCompareExec());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--mad-f32-spirv-only") == 0) {
