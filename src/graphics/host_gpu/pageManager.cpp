@@ -81,7 +81,9 @@ struct DeferredSpan {
 struct DeferredProtect {
 	bool                      active   = false;
 	bool                      capture  = false;
+	bool                      written  = false; // the capture records GPU-ownership protections
 	bool                      applying = false; // inside FlushDeferredProtect: protect at once
+	bool                      applying_written = false;
 	std::vector<DeferredSpan> scratch;
 };
 
@@ -89,10 +91,16 @@ thread_local DeferredProtect t_deferred;
 
 // Recorded spans, shared by the deferring threads (the GPU thread and the command-processor back
 // thread take turns; either may flush what the other recorded). Taken inside a region lock, never
-// the other way round.
+// the other way round. GPU-ownership protections of written synchronizations have their own list,
+// also applied before the next command packet (FlushWrittenProtect).
 std::atomic_flag          g_deferred_lock = ATOMIC_FLAG_INIT;
 std::vector<DeferredSpan> g_deferred_spans;
 std::atomic<bool>         g_deferred_any {false};
+std::vector<DeferredSpan> g_written_spans;
+std::atomic<bool>         g_written_any {false};
+// KYTY_PERF_STATS: protections recorded in the written list, and host calls their flushes made.
+std::atomic<uint64_t> g_written_recorded {0};
+std::atomic<uint64_t> g_written_calls {0};
 
 // KYTY_REPROTECT_BATCH=2: after a flush, the host protection of every page it was asked to protect
 // is read back (VirtualQuery) and compared with the page state.
@@ -228,15 +236,23 @@ struct PageManager::Impl {
 		if (t_deferred.capture && t_deferred.active && !t_deferred.applying &&
 		    mode != Common::VirtualMemory::Mode::ReadWrite) [[unlikely]] {
 			SpinGuard lock(g_deferred_lock);
-			auto&     spans = g_deferred_spans;
+			auto&     spans = t_deferred.written ? g_written_spans : g_deferred_spans;
 			if (!spans.empty() && spans.back().impl == this && spans.back().mode == mode &&
 			    spans.back().end == vaddr) {
 				spans.back().end = vaddr + size;
 			} else {
 				spans.push_back({this, vaddr, vaddr + size, mode});
 			}
-			g_deferred_any.store(true, std::memory_order_relaxed);
+			if (t_deferred.written) {
+				g_written_recorded.fetch_add(1, std::memory_order_relaxed);
+				g_written_any.store(true, std::memory_order_relaxed);
+			} else {
+				g_deferred_any.store(true, std::memory_order_relaxed);
+			}
 			return;
+		}
+		if (t_deferred.applying_written) {
+			g_written_calls.fetch_add(1, std::memory_order_relaxed);
 		}
 		ForEachOutsideStacks(vaddr, size, mode, [](uint64_t begin, uint64_t bytes, Common::VirtualMemory::Mode m) {
 			const auto start = MemTrackProf::Enabled() ? MemTrackProf::NowNs() : 0;
@@ -477,20 +493,26 @@ void PageManager::BeginDeferredProtect() noexcept {
 	t_deferred.active = true;
 }
 
-PageManager::DeferCapture::DeferCapture() noexcept: m_previous(t_deferred.capture) {
+PageManager::DeferCapture::DeferCapture(bool written) noexcept
+    : m_previous(t_deferred.capture), m_previous_written(t_deferred.written) {
 	t_deferred.capture = true;
+	t_deferred.written = written;
 }
 
 PageManager::DeferCapture::~DeferCapture() {
 	t_deferred.capture = m_previous;
+	t_deferred.written = m_previous_written;
 }
 
 bool PageManager::DeferringProtect() noexcept {
 	return t_deferred.active;
 }
 
-void PageManager::FlushDeferredProtect() noexcept {
-	if (!g_deferred_any.load(std::memory_order_acquire)) {
+// Applies the written list or the other one (taken under the span lock) in merged runs.
+void PageManager::FlushSpanList(bool written) noexcept {
+	auto& list = written ? g_written_spans : g_deferred_spans;
+	auto& any  = written ? g_written_any : g_deferred_any;
+	if (!any.load(std::memory_order_acquire)) {
 		return;
 	}
 	constexpr uint64_t MaxGap = 16 * PAGE_SIZE;
@@ -498,11 +520,12 @@ void PageManager::FlushDeferredProtect() noexcept {
 	spans.clear();
 	{
 		SpinGuard lock(g_deferred_lock);
-		std::swap(spans, g_deferred_spans);
-		g_deferred_any.store(false, std::memory_order_relaxed);
+		std::swap(spans, list);
+		any.store(false, std::memory_order_relaxed);
 	}
 	// ApplyDeferred's protections are made at once.
-	t_deferred.applying = true;
+	t_deferred.applying         = true;
+	t_deferred.applying_written = written;
 	std::sort(spans.begin(), spans.end(), [](const DeferredSpan& a, const DeferredSpan& b) {
 		return a.impl != b.impl ? a.impl < b.impl : a.begin < b.begin;
 	});
@@ -521,7 +544,26 @@ void PageManager::FlushDeferredProtect() noexcept {
 		i = j;
 	}
 	spans.clear();
-	t_deferred.applying = false;
+	t_deferred.applying         = false;
+	t_deferred.applying_written = false;
+}
+
+void PageManager::FlushDeferredProtect() noexcept {
+	FlushSpanList(true);
+	FlushSpanList(false);
+}
+
+void PageManager::FlushWrittenProtect() noexcept {
+	FlushSpanList(true);
+}
+
+bool PageManager::WrittenProtectPending() noexcept {
+	return g_written_any.load(std::memory_order_relaxed);
+}
+
+PageManager::WrittenDeferStats PageManager::TakeWrittenDeferStats() noexcept {
+	return {g_written_recorded.exchange(0, std::memory_order_relaxed),
+	        g_written_calls.exchange(0, std::memory_order_relaxed)};
 }
 
 void PageManager::SetDeferredVerify(bool on) noexcept {
