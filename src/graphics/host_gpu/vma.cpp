@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -75,6 +76,16 @@ struct ImagePool {
 };
 
 ImagePool g_image_pool;
+
+// KYTY_VRAM_STATS=1 (with KYTY_PERF_STATS): the allocator the periodic memory report reads.
+struct VramStatsState {
+	std::mutex                 mutex; // held while reading, so DestroyAllocator waits for a report
+	std::atomic<VmaAllocator>  allocator {nullptr};
+	uint32_t                   heap_count = 0;
+	bool                       device_local[VK_MAX_MEMORY_HEAPS] {};
+};
+
+VramStatsState g_vram_stats;
 
 bool ImagePoolEnabled() {
 	static const bool enabled = [] {
@@ -163,11 +174,27 @@ bool GraphicContext::CreateAllocator() {
 	if (memory_budget_ext_enabled) {
 		info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 	}
+	// Large-heap blocks of 64 MiB instead of VMA's 256 MiB: less memory left empty inside blocks.
+	// KYTY_VMA_BLOCK_MIB=<n> overrides the size; 0 = VMA default.
+	long block_mib = 64;
+	if (const char* value = std::getenv("KYTY_VMA_BLOCK_MIB"); value != nullptr) {
+		block_mib = std::strtol(value, nullptr, 10);
+	}
+	if (block_mib > 0) {
+		info.preferredLargeHeapBlockSize = static_cast<VkDeviceSize>(block_mib) << 20u;
+		std::printf("Vulkan VMA large-heap block size: %ld MiB\n", block_mib);
+	}
 
 	const auto result = static_cast<vk::Result>(vmaCreateAllocator(&info, &allocator));
 	if (result != vk::Result::eSuccess) {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
 		return false;
+	}
+	g_vram_stats.allocator.store(allocator, std::memory_order_release);
+	g_vram_stats.heap_count = physical_device_memory_properties.memoryHeapCount;
+	for (uint32_t heap = 0; heap < g_vram_stats.heap_count; heap++) {
+		g_vram_stats.device_local[heap] = static_cast<bool>(
+		    physical_device_memory_properties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal);
 	}
 	return true;
 }
@@ -209,6 +236,10 @@ void GraphicContext::DestroyAllocator() {
 	{
 		std::lock_guard lock(g_image_pool.mutex);
 		TrimImagePoolLocked(allocator, 0);
+	}
+	{
+		std::lock_guard lock(g_vram_stats.mutex);
+		g_vram_stats.allocator.store(nullptr, std::memory_order_release);
 	}
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
@@ -422,5 +453,55 @@ void GraphicContext::DeleteImage(VulkanImage& image) {
 	image.image      = nullptr;
 	image.allocation = nullptr;
 }
+
+namespace VramStats {
+
+// Called with each PERF stats report; every other one (~10 s) prints one line per memory heap, in
+// MiB: VK_EXT_memory_budget usage and budget of the process, then the allocator's block bytes,
+// allocation bytes and the space left empty inside its blocks.
+void Report(double seconds) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_VRAM_STATS");
+		return value != nullptr && value[0] == '1';
+	}();
+	static double since = 0.0;
+	since += seconds;
+	if (!enabled || since < 9.5) {
+		return;
+	}
+	const double    interval = since;
+	since                    = 0.0;
+	std::lock_guard lock(g_vram_stats.mutex);
+	auto*           allocator = g_vram_stats.allocator.load(std::memory_order_acquire);
+	if (allocator == nullptr) {
+		return;
+	}
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(allocator, budgets);
+	VmaTotalStatistics total {};
+	vmaCalculateStatistics(allocator, &total);
+	uint64_t pool_bytes = 0;
+	{
+		std::lock_guard pool_lock(g_image_pool.mutex);
+		pool_bytes = g_image_pool.bytes;
+	}
+	constexpr double MiB = 1024.0 * 1024.0;
+	for (uint32_t heap = 0; heap < g_vram_stats.heap_count; heap++) {
+		const auto&    stats  = total.memoryHeap[heap].statistics;
+		const uint64_t usage  = budgets[heap].usage;
+		const uint64_t budget = budgets[heap].budget;
+		std::printf("PERF vram %.1fs: heap=%u local=%d usage=%.0f budget=%.0f pct=%.1f blocks=%u block=%.0f "
+		            "alloc=%.0f empty=%.0f allocs=%u pool=%.0f\n",
+		            interval, heap, g_vram_stats.device_local[heap] ? 1 : 0, static_cast<double>(usage) / MiB,
+		            static_cast<double>(budget) / MiB,
+		            budget != 0 ? 100.0 * static_cast<double>(usage) / static_cast<double>(budget) : 0.0,
+		            stats.blockCount, static_cast<double>(stats.blockBytes) / MiB,
+		            static_cast<double>(stats.allocationBytes) / MiB,
+		            static_cast<double>(stats.blockBytes - stats.allocationBytes) / MiB, stats.allocationCount,
+		            g_vram_stats.device_local[heap] ? static_cast<double>(pool_bytes) / MiB : 0.0);
+	}
+}
+
+} // namespace VramStats
 
 } // namespace Libs::Graphics
