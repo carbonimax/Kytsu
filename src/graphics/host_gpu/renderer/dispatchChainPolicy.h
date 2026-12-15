@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHCHAINPOLICY_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHCHAINPOLICY_H_
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <vector>
@@ -85,6 +86,8 @@ struct State {
 	std::vector<Access> window; // accesses of the dispatches since the last barrier
 	// KYTY_DISPATCH_CHAIN=2: guest address ranges of the same dispatches (verification only).
 	std::vector<Access> guest_window;
+	// KYTY_SKIP_REPEATED_IMAGE_BARRIERS_VERIFY: image keys of every dispatch since the chain opened.
+	std::vector<uint64_t> verify_images;
 	void                Reset() {
 		               pending     = false;
 		               hazard_done = false;
@@ -93,6 +96,7 @@ struct State {
 		               generation  = NextGeneration();
 		               window.clear();
 		               guest_window.clear();
+		               verify_images.clear();
 	}
 };
 
@@ -146,6 +150,74 @@ struct Decision {
 [[nodiscard]] inline bool ChainOrdersImageRewrite(const State& state, bool recording,
                                                   uint64_t image_generation) noexcept {
 	return recording && state.pending && image_generation == state.generation;
+}
+
+// KYTY_SKIP_REPEATED_IMAGE_BARRIERS_VERIFY: an image barrier left to the chain, as recorded at the skip.
+struct SkippedImage {
+	uint64_t key        = 0;     // ImageKey of the image in the dispatch's bindings (0: not bound there)
+	uint64_t generation = 0;     // chain generation at the skip
+	uint64_t buffer     = 0;     // command buffer the skip was recorded for
+	bool     covered    = false; // a transition earlier in this chain covered the skipped subresources
+};
+
+enum class SkipFault : uint8_t {
+	None,
+	Closed,        // the chain closed (or was never open) between the skip and the dispatch's barrier
+	OtherBuffer,   // skipped while recording another command buffer than the dispatch
+	NotInDispatch, // the dispatch's accesses do not list the image: nothing orders it against the chain
+	NotInChain,    // no earlier dispatch of the chain listed it: its earlier access is not ordered
+	Range,         // subresources not transitioned in the chain, and no barrier of the chain orders older work
+	Count
+};
+
+// The check of one skip at the dispatch it was recorded for, with the chain state before that
+// dispatch commits (as Decide saw it) and the barrier Decide chose.
+[[nodiscard]] inline SkipFault CheckSkippedImage(const State& state, const SkippedImage& skip,
+                                                 const Accesses& next, uint64_t buffer,
+                                                 Barrier barrier) noexcept {
+	if (!state.pending || state.generation != skip.generation) {
+		return SkipFault::Closed;
+	}
+	if (buffer != skip.buffer) {
+		return SkipFault::OtherBuffer;
+	}
+	if (barrier == Barrier::Hazard) {
+		return SkipFault::None; // waits for all earlier work
+	}
+	if (!skip.covered && !state.hazard_done) {
+		return SkipFault::Range; // a compute -> compute barrier does not order older non-dispatch work
+	}
+	if (barrier == Barrier::ComputeToCompute) {
+		return SkipFault::None; // waits for every earlier dispatch of the chain
+	}
+	const auto listed = [&](const std::vector<Access>& ranges) {
+		for (const auto& range: ranges) {
+			if (skip.key != 0 && range.resource == skip.key) {
+				return true;
+			}
+		}
+		return false;
+	};
+	if (!next.unknown && !listed(next.ranges)) {
+		return SkipFault::NotInDispatch;
+	}
+	for (const auto key: state.verify_images) {
+		if (skip.key != 0 && key == skip.key) {
+			return SkipFault::None;
+		}
+	}
+	return SkipFault::NotInChain;
+}
+
+// After Commit (verification only): the image keys of the dispatch join the chain's set.
+inline void NoteChainImages(State& state, const Accesses& next) {
+	for (const auto& range: next.ranges) {
+		if ((range.resource >> 63u) != 0 &&
+		    std::find(state.verify_images.begin(), state.verify_images.end(), range.resource) ==
+		        state.verify_images.end()) {
+			state.verify_images.push_back(range.resource);
+		}
+	}
 }
 
 // State after recording the dispatch with the barrier Decide chose.

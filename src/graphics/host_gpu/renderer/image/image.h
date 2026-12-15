@@ -47,6 +47,29 @@ struct ImageUsage {
 // a dispatch chain, and the same General transition twice in one binding commit).
 [[nodiscard]] bool SkipRepeatedImageBarriers() noexcept;
 
+class Image;
+
+// KYTY_SKIP_REPEATED_IMAGE_BARRIERS_VERIFY=1 (default 0; its "PERF imgskip" line needs
+// KYTY_PERF_STATS): every barrier SkipRepeatedImageBarriers leaves out is counted by reason. A
+// skip left to the dispatch chain is checked at the dispatch it was recorded for
+// (DispatchChain::CheckSkippedImage); a repeated General transition of one binding commit is
+// checked against the image's tracked state.
+namespace ImageSkipVerify {
+[[nodiscard]] bool Enabled() noexcept;
+struct ChainSkip {
+	const Image* image      = nullptr;
+	uint64_t     generation = 0;
+	uint64_t     buffer     = 0;
+	bool         covered    = false;
+};
+// This thread's chain skips since the last dispatch check.
+[[nodiscard]] std::vector<ChainSkip>& PendingChainSkips() noexcept;
+void NoteCommitSkip(bool state_matches) noexcept;
+// fault: a DispatchChain::SkipFault.
+void NoteChainCheck(uint8_t fault, const Image& image, uint64_t shader_hash) noexcept;
+void Report(double seconds, uint64_t frames);
+} // namespace ImageSkipVerify
+
 struct ImageBinding {
 	vk::ImageLayout  attachment_layout = vk::ImageLayout::eUndefined;
 	vk::AccessFlags2 attachment_access;

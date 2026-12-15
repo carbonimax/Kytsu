@@ -1812,6 +1812,17 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 					if (skip) {
 						general_done.push_back(binding.image_id);
 					}
+				} else if (ImageSkipVerify::Enabled()) {
+					// The skipped transition would leave every subresource General with at least its access.
+					const vk::AccessFlags2 wanted = vk::AccessFlagBits2::eShaderRead |
+					                                (image.binding.shader_write ? vk::AccessFlagBits2::eShaderWrite
+					                                                            : vk::AccessFlags2 {});
+					const auto matches = [&](const VulkanImageState& s) {
+						return s.layout == vk::ImageLayout::eGeneral && (s.access_mask & wanted) == wanted;
+					};
+					const auto& subresources = image.backing.subresource_states;
+					ImageSkipVerify::NoteCommitSkip(subresources.empty() ? matches(image.backing.state)
+					                                                     : std::ranges::all_of(subresources, matches));
 				}
 			} else if (storage) {
 				image.Transit(vk::ImageLayout::eGeneral,
