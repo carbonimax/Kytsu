@@ -11953,6 +11953,39 @@ void TestGraphicsComputeGetreg() {
 #endif
 }
 
+// KYTY_VS_PRETRANSLATE: a draw is skipped for a new vertex code only when the scan of its decoded code finds no
+// instruction that may write memory (loads, samples and LDS reads only).
+void TestVertexScanMayWriteMemory() {
+  using namespace ShaderRecompiler;
+  const auto scan = [](std::span<const uint32_t> code) {
+    Decoder::Program decoded;
+    Decoder::DecodeProgram(code, decoded);
+    return Decoder::ProgramMayWriteMemory(decoded);
+  };
+  const uint32_t reads[] = {
+      EncodeSmem0(0x00, 0, 4), 0u,                         // s_load_dword
+      EncodeSmem0(0x08, 1, 4), 0u,                         // s_buffer_load_dword
+      EncodeMubuf0(0x0c, 4), EncodeMubuf1(0, 0, 1),        // buffer_load_dword
+      EncodeDs0(0x36), EncodeDs1(2, 0, 1),                 // ds_read_b32
+      EncodeMimg0(0x00, 0xf), EncodeMimg1(4, 0, 0, 1),     // image_load
+      EncodeVop1(0x65, 2, 256 + 4),                        // v_swap_b32
+      EncodeSopp(0x01)};
+  Check(!scan(reads), "a vertex code that only reads was taken as writing memory");
+  const auto with = [&](std::initializer_list<uint32_t> words) {
+    std::vector<uint32_t> code(std::begin(reads), std::end(reads) - 1);
+    code.insert(code.end(), words);
+    code.push_back(EncodeSopp(0x01));
+    return scan(code);
+  };
+  Check(with({EncodeMubuf0(0x1c, 8), EncodeMubuf1(0, 0, 1)}), "buffer_store_dword was not a write");
+  Check(with({EncodeMubuf0(0x32, 4, false, true), EncodeMubuf1(1, 0, 0)}), "buffer_atomic_add was not a write");
+  Check(with({EncodeDs0(0x0d), EncodeDs1(0, 0, 1)}), "ds_write_b32 was not a write");
+  Check(with({EncodeMimg0(0x08, 0xf), EncodeMimg1(20, 0, 0, 4)}), "image_store was not a write");
+  Check(with({EncodeSmem0(0x10, 0, 4), 0u}), "an SMEM opcode the decoder does not know was not a write");
+  // s_swappc_b64 s[14:15], s[14:15]: the callee is not scanned.
+  Check(with({0xbe8e210eu}), "a call was not taken as a possible write");
+}
+
 void TestMemoryFedScalarLeafCall() {
   using namespace ShaderRecompiler;
   constexpr uint64_t base = 0xfe0040000ull;
@@ -19943,6 +19976,7 @@ int main(int argc, char **argv) {
   TestNewShaderRecompilerSetpcLongBranch();
   TestGraphicsComputeGetreg();
   TestMemoryFedScalarLeafCall();
+  TestVertexScanMayWriteMemory();
   TestFunctionTableLeafCall();
   TestFunctionTableChunkBoundary();
   TestFunctionTableNonPowerOfTwoStrideRejected();

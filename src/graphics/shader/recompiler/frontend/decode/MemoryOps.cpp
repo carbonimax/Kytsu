@@ -2,6 +2,8 @@
 
 #include "graphics/shader/recompiler/frontend/decode/OpcodeTable.h"
 
+#include <algorithm>
+
 namespace Libs::Graphics::ShaderRecompiler::Decoder {
 namespace {
 
@@ -179,6 +181,115 @@ void ApplyMemoryInfo(Instruction& inst, const MemoryOpcodeInfo* info) {
 }
 
 } // namespace
+
+bool InstructionMayWriteMemory(const Instruction& inst) {
+	switch (inst.family) {
+		case Family::SOP1:
+		case Family::SOP2:
+		case Family::SOPK:
+		case Family::SOPC:
+		case Family::SOPP:
+		case Family::VOP1:
+		case Family::VOP2:
+		case Family::VOP3:
+		case Family::VOP3P:
+		case Family::VOPC:
+		case Family::VINTRP:
+		case Family::EXP: return false;
+		case Family::SMEM:
+		case Family::MUBUF:
+		case Family::MTBUF:
+		case Family::FLAT:
+		case Family::MIMG: break;
+		case Family::DS:
+			if (inst.gds) return true;
+			break;
+		default: return true;
+	}
+	// The reads; any other memory instruction (store, atomic, LDS write, append, unknown) may write.
+	switch (inst.opcode) {
+		case Opcode::S_LOAD_DWORD:
+		case Opcode::S_LOAD_DWORDX2:
+		case Opcode::S_LOAD_DWORDX4:
+		case Opcode::S_LOAD_DWORDX8:
+		case Opcode::S_LOAD_DWORDX16:
+		case Opcode::S_BUFFER_LOAD_DWORD:
+		case Opcode::S_BUFFER_LOAD_DWORDX2:
+		case Opcode::S_BUFFER_LOAD_DWORDX4:
+		case Opcode::S_BUFFER_LOAD_DWORDX8:
+		case Opcode::S_BUFFER_LOAD_DWORDX16:
+		case Opcode::S_MEMREALTIME:
+		case Opcode::S_DCACHE_INV:
+		case Opcode::BUFFER_LOAD_FORMAT_X:
+		case Opcode::BUFFER_LOAD_FORMAT_XY:
+		case Opcode::BUFFER_LOAD_FORMAT_XYZ:
+		case Opcode::BUFFER_LOAD_FORMAT_XYZW:
+		case Opcode::BUFFER_LOAD_FORMAT_D16_X:
+		case Opcode::BUFFER_LOAD_FORMAT_D16_HI_X:
+		case Opcode::BUFFER_LOAD_FORMAT_D16_XY:
+		case Opcode::BUFFER_LOAD_FORMAT_D16_XYZ:
+		case Opcode::BUFFER_LOAD_FORMAT_D16_XYZW:
+		case Opcode::BUFFER_LOAD_UBYTE:
+		case Opcode::BUFFER_LOAD_UBYTE_D16:
+		case Opcode::BUFFER_LOAD_UBYTE_D16_HI:
+		case Opcode::BUFFER_LOAD_SBYTE:
+		case Opcode::BUFFER_LOAD_SBYTE_D16:
+		case Opcode::BUFFER_LOAD_SBYTE_D16_HI:
+		case Opcode::BUFFER_LOAD_USHORT:
+		case Opcode::BUFFER_LOAD_SSHORT:
+		case Opcode::BUFFER_LOAD_SHORT_D16:
+		case Opcode::BUFFER_LOAD_SHORT_D16_HI:
+		case Opcode::BUFFER_LOAD_DWORD:
+		case Opcode::BUFFER_LOAD_DWORDX2:
+		case Opcode::BUFFER_LOAD_DWORDX3:
+		case Opcode::BUFFER_LOAD_DWORDX4:
+		case Opcode::BUFFER_GL0_INV:
+		case Opcode::BUFFER_GL1_INV:
+		case Opcode::TBUFFER_LOAD_FORMAT_X:
+		case Opcode::TBUFFER_LOAD_FORMAT_XY:
+		case Opcode::TBUFFER_LOAD_FORMAT_XYZ:
+		case Opcode::TBUFFER_LOAD_FORMAT_XYZW:
+		case Opcode::FLAT_LOAD_UBYTE:
+		case Opcode::FLAT_LOAD_SBYTE:
+		case Opcode::FLAT_LOAD_USHORT:
+		case Opcode::FLAT_LOAD_SSHORT:
+		case Opcode::FLAT_LOAD_SHORT_D16:
+		case Opcode::FLAT_LOAD_SHORT_D16_HI:
+		case Opcode::FLAT_LOAD_DWORD:
+		case Opcode::FLAT_LOAD_DWORDX2:
+		case Opcode::FLAT_LOAD_DWORDX3:
+		case Opcode::FLAT_LOAD_DWORDX4:
+		case Opcode::IMAGE_GET_RESINFO:
+		case Opcode::IMAGE_GET_LOD:
+		case Opcode::IMAGE_LOAD:
+		case Opcode::IMAGE_LOAD_MIP:
+		case Opcode::IMAGE_SAMPLE:
+		case Opcode::IMAGE_GATHER4:
+		case Opcode::DS_SWIZZLE_B32:
+		case Opcode::DS_PERMUTE_B32:
+		case Opcode::DS_BPERMUTE_B32:
+		case Opcode::DS_READ_I8:
+		case Opcode::DS_READ_U8:
+		case Opcode::DS_READ_I16:
+		case Opcode::DS_READ_U16:
+		case Opcode::DS_READ_U16_D16:
+		case Opcode::DS_READ_U16_D16_HI:
+		case Opcode::DS_READ2_B32:
+		case Opcode::DS_READ2ST64_B32:
+		case Opcode::DS_READ_B32:
+		case Opcode::DS_READ_B64:
+		case Opcode::DS_READ2_B64:
+		case Opcode::DS_READ2ST64_B64:
+		case Opcode::DS_READ_B96:
+		case Opcode::DS_READ_B128:
+		case Opcode::DS_READ_ADDTID_B32: return false;
+		default: return true;
+	}
+}
+
+bool ProgramMayWriteMemory(const Program& program) {
+	return program.has_swap_pc || std::ranges::any_of(program.instructions, InstructionMayWriteMemory);
+}
 
 bool IsDsWriteOpcode(Opcode opcode) {
 	switch (opcode) {

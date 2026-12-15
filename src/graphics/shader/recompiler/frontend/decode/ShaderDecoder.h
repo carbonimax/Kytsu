@@ -948,6 +948,11 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program);
 bool IsConditionalBranch(Opcode opcode);
 bool IsDirectBranch(Opcode opcode);
 bool IsDsWriteOpcode(Opcode opcode);
+// Conservative, before translation: false only for instructions known not to write memory (ALU, exports,
+// loads, samples, LDS reads). Stores, atomics, LDS writes, GDS and unknown instructions may write.
+bool InstructionMayWriteMemory(const Instruction& inst);
+// Any instruction may write memory, or a call (S_SWAPPC_B64: the callee is not decoded).
+bool ProgramMayWriteMemory(const Program& program);
 
 void DecodeScalarSource(uint32_t code, uint32_t pc, Operand& operand);
 void DecodeScalarDestination(uint32_t code, uint32_t pc, Operand& operand);
