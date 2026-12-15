@@ -3063,6 +3063,12 @@ void RenderExecutor::PipelineExecute(void* context, CpPipeline::DrawRecord& reco
 	ScopedRegisterOverride registers(record.registers, record.user_config, record.shaders);
 	ScopedPacketEpoch      packet_epoch(record.packet_epoch);
 	auto&                  buffer = scheduler.Current();
+	if (CpPipeline::Stalled() && self->m_context.GetPipelineCache().ParallelEnabled()) {
+		// A long frame (pipelines created one by one): start the queued draws' pipelines before this one
+		// reaches its own miss, not only at the miss (records published since are looked at once).
+		Common::LockGuard lock(self->m_context.GetMutex());
+		PipelinePrefetch(self);
+	}
 	if (record.indexed) {
 		self->DrawIndexBody(buffer, record.index_args, &record.state, &record,
 		                    DrawPrepared::LookedUp);
@@ -3114,12 +3120,19 @@ void RenderExecutor::PipelinePrefetch(void* context) {
 	static uint64_t        scanned = 0;
 	static DrawRenderState state;
 	const auto             end = CpPipeline::Published();
+	PerfStats::Add(PerfStats::Counter::PrefetchScans, 1);
 	for (auto index = std::max(scanned, CpPipeline::Finished() + 1); index < end; index++) {
 		const auto& record = CpPipeline::Queued(index);
 		state              = record.state;
+		PerfStats::Add(PerfStats::Counter::PrefetchRecords, 1);
 		if (state.vertex_info[0].stage && PredictTargets(record, state)) {
 			cache.Prefetch(record.registers, record.user_config, state,
-			               {state.color_info, state.color_count});
+			               {state.color_info, state.color_count}, index);
+		} else {
+			PerfStats::Add(PerfStats::Counter::PrefetchNoTargets, 1);
+			if (PerfStats::CompileLogEnabled()) [[unlikely]] {
+				PerfStats::CompileLogLine("F %" PRIu64 " %" PRIu64 " notargets", PerfStats::SteadyUs(), index);
+			}
 		}
 	}
 	scanned = std::max(scanned, end);

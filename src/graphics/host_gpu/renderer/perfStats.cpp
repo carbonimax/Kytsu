@@ -63,6 +63,7 @@ thread_local bool                               g_gpu_thread = false;
 const auto                                      g_epoch      = std::chrono::steady_clock::now();
 std::atomic<int64_t>                            g_last_flip_arg {0};
 std::atomic<uint64_t>                           g_recent_frame_us {0};
+std::atomic<uint64_t>                           g_last_present_us {0};
 
 uint64_t NowUs() noexcept {
 	return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -224,6 +225,11 @@ uint64_t RecentFrameUs() noexcept {
 	return g_recent_frame_us.load(std::memory_order_relaxed);
 }
 
+uint64_t SincePresentUs() noexcept {
+	const auto last = g_last_present_us.load(std::memory_order_relaxed);
+	return last != 0 ? NowUs() - last : 0;
+}
+
 namespace {
 const uint32_t g_ab_period = [] {
 	const char* value = std::getenv("KYTY_AB_PERIOD_FRAMES");
@@ -260,6 +266,7 @@ void NotePresentedFrame() noexcept {
 			    1);
 		}
 		last_us = now_us;
+		g_last_present_us.store(now_us, std::memory_order_relaxed);
 	}
 	// The arm of this frame; the next one starts the following block when this one ends it.
 	static uint64_t ab_frames = 0;
@@ -495,6 +502,15 @@ void MaybeReport() noexcept {
 		            seconds, n(Counter::AsyncSkipped), n(Counter::AsyncSkipFrames), n(Counter::Frames),
 		            n(Counter::AsyncBlockWrites), n(Counter::AsyncBlockDepthOnly), n(Counter::AsyncBlockQuery),
 		            n(Counter::AsyncBlockPasses), n(Counter::AsyncBlockCap), n(Counter::AsyncBlockNotRedrawn));
+	}
+	if (n(Counter::PrefetchScans) + n(Counter::GfxWaitBack) + n(Counter::GfxWaitFront) != 0) {
+		std::printf("PERF prefetch %.1fs: scans=%" PRIu64 " records=%" PRIu64 " no_targets=%" PRIu64
+		            " no_key=%" PRIu64 " known=%" PRIu64 " started=%" PRIu64 " wait_back=%" PRIu64
+		            "(%.0fms) wait_front=%" PRIu64 "(%.0fms)\n",
+		            seconds, n(Counter::PrefetchScans), n(Counter::PrefetchRecords), n(Counter::PrefetchNoTargets),
+		            n(Counter::PrefetchNoKey), n(Counter::PrefetchKnown), n(Counter::PrefetchStarted),
+		            n(Counter::GfxWaitBack), ms(Counter::GfxWaitBackNs), n(Counter::GfxWaitFront),
+		            ms(Counter::GfxWaitFrontNs));
 	}
 	if (n(Counter::FlipsNoSuspend) != 0) {
 		std::printf("PERF flipgc %.1fs: flips_without_suspend=%" PRIu64 " frames=%" PRIu64 "\n", seconds,

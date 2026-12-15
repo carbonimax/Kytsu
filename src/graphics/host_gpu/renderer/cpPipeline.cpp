@@ -4,6 +4,7 @@
 #include "common/onceValue.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 #include "graphics/host_gpu/renderer/cpPendingWrites.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -186,13 +187,30 @@ int Mode() noexcept {
 	return mode;
 }
 
+static uint64_t StallUs() noexcept {
+	static std::atomic<int64_t> stall_us_once {Common::OnceUnset};
+	return static_cast<uint64_t>(Common::Once(stall_us_once, [] {
+		const char* value = std::getenv("KYTY_CP_PIPELINE_STALL_MS");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull : 0ull;
+	}));
+}
+
 bool Engaged() noexcept {
 	static std::atomic<int64_t> min_frame_us_once {Common::OnceUnset};
 	const auto min_frame_us = static_cast<uint64_t>(Common::Once(min_frame_us_once, [] {
 		const char* value = std::getenv("KYTY_CP_PIPELINE_MIN_FRAME_MS");
 		return value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull : 25000ull;
 	}));
-	return Mode() == 2 || PerfStats::RecentFrameUs() >= min_frame_us;
+	const auto stall_us = StallUs();
+	if (Mode() == 2) return true;
+	const auto recent = PerfStats::RecentFrameUs();
+	return EngagedFor(recent, recent >= min_frame_us || stall_us == 0 ? 0 : PerfStats::SincePresentUs(),
+	                  min_frame_us, stall_us);
+}
+
+bool Stalled() noexcept {
+	const auto stall_us = StallUs();
+	return stall_us != 0 && PerfStats::SincePresentUs() >= stall_us;
 }
 
 void Init(void* context, ExecuteFn execute, RelookupFn relookup, FeedbackFn feedback) {

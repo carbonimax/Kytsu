@@ -1444,6 +1444,12 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			PipelineCacheLog("Pixel emission async: new pre-translated pixel permutations emitted by workers, "
 			                 "their draws skipped meanwhile (KYTY_PS_EMIT_ASYNC)");
 		}
+		const char* wait_scan = std::getenv("KYTY_PIPELINE_WAIT_SCAN");
+		m_wait_scan           = wait_scan != nullptr && std::strcmp(wait_scan, "1") == 0;
+		if (m_wait_scan) {
+			PipelineCacheLog("Pipeline wait scan: a pipeline the back thread waits for is created by a worker, "
+			                 "the queued draws' pipelines started meanwhile (KYTY_PIPELINE_WAIT_SCAN)");
+		}
 		if (ShaderPretranslate::TessEnabled()) {
 			PipelineCacheLog("Tess pretranslate: {} (KYTY_TESS_PRETRANSLATE)",
 			                 m_async_tess ? "new LS/HS/DS translated by workers, their draws skipped meanwhile"
@@ -2776,7 +2782,13 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		                                         Common::DebugCounters::Peak::PipelineCreateNs);
 		PerfStats::ScopedTimer perf_timer(PerfStats::Counter::GfxPipelineNs,
 		                                  PerfStats::Counter::GfxPipelineCount);
+		const bool             back = CpPipeline::IsBackThread();
+		PerfStats::ScopedTimer wait_timer(back ? PerfStats::Counter::GfxWaitBackNs : PerfStats::Counter::GfxWaitFrontNs,
+		                                  back ? PerfStats::Counter::GfxWaitBack : PerfStats::Counter::GfxWaitFront);
 		const Sync::ScopedHostStall host_stall;
+		if (pending == nullptr && back && m_wait_scan && m_pool != nullptr && m_prefetch_hook != nullptr) {
+			pending = CreateWhileScanning(key, state);
+		}
 		if (pending != nullptr) {
 			TakePending(*pending);
 			pipeline = pending->pipeline;
@@ -2793,35 +2805,20 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	LogPipelineTrace("CreatePipelineInternal done", vs_id, ps_id);
 	const auto feedback = pending != nullptr ? pending->feedback : LastPipelineCacheFeedback();
 	if (PerfStats::CompileLogEnabled()) {
-		// P time driver_hit(1/0, -1 unknown) us vs_id ps_id (a pending one: us = the wait, W line)
-		PerfStats::CompileLogLine("P %" PRIu64 " %d %" PRIu64 " %" PRIu64 " %" PRIu64, diag_begin,
+		// P time driver_hit(1/0, -1 unknown) us vs_id ps_id back(1: CP back thread, 0: GPU thread)
+		//   (a pending one: us = the wait, W line)
+		PerfStats::CompileLogLine("P %" PRIu64 " %d %" PRIu64 " %" PRIu64 " %" PRIu64 " %d", diag_begin,
 		                          feedback.valid ? (feedback.hit ? 1 : 0) : -1,
-		                          PerfStats::SteadyUs() - diag_begin, vs_id, ps_id);
+		                          PerfStats::SteadyUs() - diag_begin, vs_id, ps_id,
+		                          CpPipeline::IsBackThread() ? 1 : 0);
 		if (pending != nullptr) {
 			PerfStats::CompileLogLine("W %" PRIu64, diag_begin);
 		}
-		// K time hit vs0 vs1 vs2 ps | color_count formats depth stencil feedback | bindings
-		//   (stride:instance) attributes (offset:binding) | static parameters (packed bytes):
-		//   the whole key, to diff variants across launches.
-		std::string line = fmt::format("K {} {} {:x} {:x} {:x} {:x} | {}", diag_begin,
-		                               feedback.valid ? (feedback.hit ? 1 : 0) : -1,
-		                               key.vertex_shader_ids[0], key.vertex_shader_ids[1],
-		                               key.vertex_shader_ids[2], key.ps_shader_id, rendering.color_count);
-		for (const auto format: rendering.color_formats) line += fmt::format(",{}", static_cast<int>(format));
-		line += fmt::format(" {} {} {} |", static_cast<int>(rendering.depth_format),
-		                    static_cast<int>(rendering.stencil_format), rendering.depth_feedback ? 1 : 0);
-		const auto& vi = key.vertex_input;
-		for (uint32_t i = 0; i < vi.binding_count; i++) {
-			line += fmt::format(" {}:{}", vi.bindings[i].stride, vi.bindings[i].instance ? 1 : 0);
-		}
-		line += " /";
-		for (uint32_t i = 0; i < vi.attribute_count; i++) {
-			line += fmt::format(" {}:{}", vi.attributes[i].offset, vi.attributes[i].binding);
-		}
-		line += " | ";
-		const auto* sp = reinterpret_cast<const uint8_t*>(&static_params);
-		for (size_t i = 0; i < sizeof(static_params); i++) line += fmt::format("{:02x}", sp[i]);
-		PerfStats::CompileLogLine("%s", line.c_str());
+		// K time hit <KeyText> [@record]: the whole key, to diff variants across launches; @record: the CP
+		//   record index when the back thread creates it (F lines: the key predicted for that record).
+		PerfStats::CompileLogLine("K %" PRIu64 " %d %s%s", diag_begin, feedback.valid ? (feedback.hit ? 1 : 0) : -1,
+		                          KeyText(key).c_str(),
+		                          CpPipeline::IsBackThread() ? fmt::format(" @{}", CpPipeline::Finished()).c_str() : "");
 	}
 
 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
@@ -2838,13 +2835,50 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	return pipeline;
 }
 
+std::string PipelineCache::KeyText(const GraphicsPipelineKey& key) {
+	const auto& rendering = key.rendering;
+	std::string line      = fmt::format("{:x} {:x} {:x} {:x} | {}", key.vertex_shader_ids[0], key.vertex_shader_ids[1],
+	                                    key.vertex_shader_ids[2], key.ps_shader_id, rendering.color_count);
+	for (const auto format: rendering.color_formats) line += fmt::format(",{}", static_cast<int>(format));
+	line += fmt::format(" {} {} {} |", static_cast<int>(rendering.depth_format),
+	                    static_cast<int>(rendering.stencil_format), rendering.depth_feedback ? 1 : 0);
+	const auto& vi = key.vertex_input;
+	for (uint32_t i = 0; i < vi.binding_count; i++) {
+		line += fmt::format(" {}:{}", vi.bindings[i].stride, vi.bindings[i].instance ? 1 : 0);
+	}
+	line += " /";
+	for (uint32_t i = 0; i < vi.attribute_count; i++) {
+		line += fmt::format(" {}:{}", vi.attributes[i].offset, vi.attributes[i].binding);
+	}
+	line += " | ";
+	const auto* sp = reinterpret_cast<const uint8_t*>(&key.static_params);
+	for (size_t i = 0; i < sizeof(key.static_params); i++) line += fmt::format("{:02x}", sp[i]);
+	line += fmt::format(" | {:x}", GraphicsPipelineKeyHash {}(key));
+	return line;
+}
+
 void PipelineCache::Prefetch(const HW::Context& ctx, const HW::UserConfig& ucfg,
-                             const DrawRenderState& state, std::span<const RenderColorInfo> colors) {
+                             const DrawRenderState& state, std::span<const RenderColorInfo> colors,
+                             uint64_t record) {
 	GraphicsPipelineKey key;
-	if (m_pool == nullptr || !MakeGraphicsKey(ctx, ucfg, state, colors, false, true, key) ||
-	    m_graphics_pipelines.contains(key) || m_pending.contains(key)) {
+	if (m_pool == nullptr || !MakeGraphicsKey(ctx, ucfg, state, colors, false, true, key)) {
+		PerfStats::Add(PerfStats::Counter::PrefetchNoKey, 1);
+		if (PerfStats::CompileLogEnabled()) [[unlikely]] {
+			PerfStats::CompileLogLine("F %" PRIu64 " %" PRIu64 " nokey", PerfStats::SteadyUs(), record);
+		}
 		return;
 	}
+	const bool known = m_graphics_pipelines.contains(key) || m_pending.contains(key);
+	if (PerfStats::CompileLogEnabled()) [[unlikely]] {
+		// F time record known(1/0) <KeyText>: the key predicted for a queued draw (K lines: the real one).
+		PerfStats::CompileLogLine("F %" PRIu64 " %" PRIu64 " %d %s", PerfStats::SteadyUs(), record, known ? 1 : 0,
+		                          KeyText(key).c_str());
+	}
+	if (known) {
+		PerfStats::Add(PerfStats::Counter::PrefetchKnown, 1);
+		return;
+	}
+	PerfStats::Add(PerfStats::Counter::PrefetchStarted, 1);
 	StartPending(key, state, false);
 }
 
@@ -3014,6 +3048,54 @@ void PipelineCache::TakePending(PendingPipeline& job) {
 	m_pool->waited++;
 	std::unique_lock lock(m_pool->mutex);
 	m_pool->done.wait(lock, [&job] { return job.state.load(std::memory_order_acquire) == 2; });
+}
+
+std::shared_ptr<PipelineCache::PendingPipeline> PipelineCache::CreateWhileScanning(const GraphicsPipelineKey& key,
+                                                                                  const DrawRenderState&     state) {
+	auto       job         = std::make_shared<PendingPipeline>();
+	const auto vertex_info = state.VertexStages();
+	job->key               = key;
+	job->stage_count       = static_cast<uint32_t>(vertex_info.size());
+	for (uint32_t i = 0; i < job->stage_count; i++) {
+		job->stages[i] = vertex_info[i].stage.module;
+		if (job->stages[i] == nullptr) return nullptr;
+	}
+	job->pixel = state.ps_active ? state.ps_input_info.stage.module : nullptr;
+	if (state.ps_active && job->pixel == nullptr) return nullptr;
+	const auto workers = m_pool->threads.size();
+	{
+		std::scoped_lock lock(m_pool->mutex);
+		if (m_pool->running >= workers) {
+			// Every worker busy (with queued draws' pipelines): no wait, no scan; create it here.
+			job->state.store(1, std::memory_order_relaxed);
+		} else {
+			m_pool->skipped.push_front(job);
+		}
+	}
+	if (job->state.load(std::memory_order_relaxed) == 1) {
+		CreatePending(*job, false);
+		job->state.store(2, std::memory_order_release);
+		return job;
+	}
+	m_pool->work.notify_one();
+	for (;;) {
+		// Records the front published while this one is created (each one looked at once).
+		m_prefetch_hook(m_prefetch_context);
+		std::unique_lock lock(m_pool->mutex);
+		if (m_pool->done.wait_for(lock, std::chrono::milliseconds(2),
+		                          [&job] { return job->state.load(std::memory_order_acquire) == 2; })) {
+			break;
+		}
+		uint32_t queued = 0;
+		if (m_pool->running >= workers && job->state.compare_exchange_strong(queued, 1)) {
+			// Still queued behind busy workers: create it here (the workers skip a taken job).
+			lock.unlock();
+			CreatePending(*job, false);
+			job->state.store(2, std::memory_order_release);
+			break;
+		}
+	}
+	return job;
 }
 
 PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeInputInfo& input_info) {
