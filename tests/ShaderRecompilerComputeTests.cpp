@@ -70178,19 +70178,19 @@ int main(int argc, char **argv) {
     CheckDepthFeedbackAspects();
     CheckDynamicRenderingState();
     VulkanHarness vulkan;
-    // Without the production rasterization features (the harness names them) only the checks the
-    // default run also keeps there remain, as in its `rasterization` groups.
+    // Without the production rasterization features (the harness names them): no pipeline checks,
+    // and the stencil binding case needs the attachment feedback loop.
+    // shortcut: depth tile discovery and BGRA16 readback stay gated, not yet run on such a device.
     const bool rasterization = vulkan.RasterizationSupported();
-    if (rasterization) {
+    if (rasterization)
       vulkan.CheckRasterization(false);
-      vulkan.CheckRenderExecutorColorDiscovery();
-      vulkan.CheckRenderExecutorColor1DArrayDiscovery();
-      vulkan.CheckRenderExecutorColorVolumeDiscovery();
-    }
+    vulkan.CheckRenderExecutorColorDiscovery();
+    vulkan.CheckRenderExecutorColor1DArrayDiscovery();
+    vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckVolumeShapeReuse();
+    vulkan.CheckRenderExecutorColorMetadataClear();
+    vulkan.CheckSampledDccClear();
     if (rasterization) {
-      vulkan.CheckRenderExecutorColorMetadataClear();
-      vulkan.CheckSampledDccClear();
       vulkan.CheckRenderExecutorColorDepthTileDiscovery();
       vulkan.CheckRenderExecutorStencilBindingDiscovery();
     }
@@ -70369,10 +70369,11 @@ int main(int argc, char **argv) {
     CheckDepthTextureEncoding();
     vulkan.CheckComparisonDepthTexture();
     vulkan.CheckOneDimensionalDepthAlias();
-    if (vulkan.RasterizationSupported())
+    const bool rasterization = vulkan.RasterizationSupported();
+    if (rasterization)
       vulkan.CheckRasterization(true);
     RunCase(nullptr, ImageSampleA16CompareBiasRdna2AddressOrder());
-    return 0;
+    return rasterization ? 0 : 77; // Skipped: the depth feedback draw itself did not run.
   }
   if (argc == 2 && std::strcmp(argv[1], "--indirect-image-only") == 0) {
     CheckImageSamplerSpecialization();
