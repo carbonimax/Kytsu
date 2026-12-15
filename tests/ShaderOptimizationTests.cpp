@@ -383,6 +383,46 @@ void TestPrivateLaneSlots() {
 	kept(shape, "lane slots: unaligned offset kept");
 }
 
+// Dead-code elimination: a program with nothing dead is left as it is, and dead values (a chain
+// across blocks and a Phi cycle) still go.
+void TestDeadCode() {
+	Check(HasSideEffects(ValueOpcode::ReferenceU32) && !HasSideEffects(ValueOpcode::IAdd32),
+	      "dce: side-effect table");
+
+	Fixture f;
+	auto*      body = f.AddBlock();
+	const auto data = UserData(f, 0);
+	const auto sum  = f.Emit(ValueOpcode::IAdd32, {data, Value(1u)});
+	f.Use(f.Emit(ValueOpcode::IMul32, {sum, data}, 0, body), body);
+	EliminateDeadCode(f.program.blocks);
+	Check(f.Count(ValueOpcode::IAdd32) == 1 && f.Count(ValueOpcode::IMul32) == 1 &&
+	          f.Count(ValueOpcode::ReferenceU32) == 1 && sum.Instruction()->UseCount() == 1 &&
+	          data.Instruction()->UseCount() == 2,
+	      "dce: all-live program kept");
+
+	const auto dead = f.Emit(ValueOpcode::IAdd32, {data, Value(2u)});
+	f.Emit(ValueOpcode::IMul32, {dead, dead}, 0, body);
+	auto& phi = *f.Emit(ValueOpcode::Phi, {}, 0, body).Instruction();
+	const auto step = f.Emit(ValueOpcode::IAdd32, {Value(&phi), Value(1u)}, 0, body);
+	phi.AddPhiOperand(f.block, data);
+	phi.AddPhiOperand(body, step);
+	EliminateDeadCode(f.program.blocks);
+	Check(f.Count(ValueOpcode::IAdd32) == 1 && f.Count(ValueOpcode::IMul32) == 1 &&
+	          f.Count(ValueOpcode::Phi) == 0 && data.Instruction()->UseCount() == 2,
+	      "dce: dead chain and Phi cycle removed");
+
+	// A value read only by a retained instruction outside the blocks stays, with its operands.
+	const auto kept    = f.Emit(ValueOpcode::IAdd32, {data, Value(3u)});
+	const auto product = f.Emit(ValueOpcode::IMul32, {kept, kept}, 0, body);
+	auto&      root    = f.program.value_storage.emplace_back(ValueOpcode::ReferenceU32);
+	root.SetArg(0, product);
+	EliminateDeadCode(f.program.blocks);
+	Check(f.Count(ValueOpcode::IAdd32) == 2 && f.Count(ValueOpcode::IMul32) == 2 &&
+	          kept.Instruction()->UseCount() == 2,
+	      "dce: operands of a retained instruction kept");
+	root.Invalidate();
+}
+
 } // namespace
 
 // The IR asserts report through these; the passes under test never reach them.
@@ -413,6 +453,7 @@ int main(int argc, char** argv) {
 		Run("lanes kept", TestLaunchedLaneKept);
 		Run("demanded selects", TestDemandedSelects);
 		Run("private lane slots", TestPrivateLaneSlots);
+		Run("dead code", TestDeadCode);
 	} catch (const std::exception& exception) {
 		std::fprintf(stderr, "FAILED: %s\n", exception.what());
 		return 1;

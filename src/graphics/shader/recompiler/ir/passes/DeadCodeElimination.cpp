@@ -32,14 +32,18 @@ void EliminateDeadCode(const BlockList& blocks) {
 	bool changed;
 	do {
 		std::vector<Inst*> pending;
+		size_t             total = 0;
+		size_t             live  = 0;
 		for (auto* block: blocks) {
 			for (auto& inst: *block) {
 				// Retained resource-planning instructions live outside the block list.
 				inst.live = inst.MayHaveSideEffects() || std::ranges::any_of(inst.Uses(),
 				    [](const Use& use) { return use.user->Parent() == nullptr; });
 				if (inst.live) pending.push_back(&inst);
+				total++;
 			}
 		}
+		live = pending.size();
 		while (!pending.empty()) {
 			const auto* inst = pending.back();
 			pending.pop_back();
@@ -48,15 +52,20 @@ void EliminateDeadCode(const BlockList& blocks) {
 				if (input != nullptr && input->Parent() != nullptr && !input->live) {
 					input->live = true;
 					pending.push_back(input);
+					live++;
 				}
 			}
 		}
-		// Unlink every dead operand before freeing nodes in a dead Phi cycle.
-		for (auto* block: blocks)
-			for (auto& inst: *block)
-				if (!inst.live) inst.Invalidate();
-		for (auto* block: blocks)
-			std::erase_if(block->Instructions(), [](const Inst& inst) { return !inst.live; });
+		// Most calls find nothing dead: then skip the two walks that unlink and free dead nodes. The
+		// count holds because callers pass every block: each operand is in them or has no parent.
+		if (live != total) {
+			// Unlink every dead operand before freeing nodes in a dead Phi cycle.
+			for (auto* block: blocks)
+				for (auto& inst: *block)
+					if (!inst.live) inst.Invalidate();
+			for (auto* block: blocks)
+				std::erase_if(block->Instructions(), [](const Inst& inst) { return !inst.live; });
+		}
 
 		changed = false;
 		for (auto* block: blocks) {

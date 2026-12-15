@@ -71,7 +71,9 @@ std::string_view ValueOpcodeName(ValueOpcode opcode) {
 	return MetaTable[static_cast<size_t>(opcode)].name;
 }
 
-bool HasSideEffects(ValueOpcode opcode) {
+namespace {
+
+bool ComputeHasSideEffects(ValueOpcode opcode) {
 	const auto buffer_access = BufferAccessOf(opcode);
 	if (buffer_access == BufferAccess::Write || buffer_access == BufferAccess::Atomic) {
 		return true;
@@ -104,6 +106,20 @@ bool HasSideEffects(ValueOpcode opcode) {
 		case ValueOpcode::Barrier: return true;
 		default: return false;
 	}
+}
+
+} // namespace
+
+// Dead-code elimination and folding ask this for every instruction: read it from a table.
+bool HasSideEffects(ValueOpcode opcode) {
+	static const auto table = [] {
+		std::array<bool, static_cast<size_t>(ValueOpcode::Count)> result {};
+		for (size_t index = 0; index < result.size(); index++) {
+			result[index] = ComputeHasSideEffects(static_cast<ValueOpcode>(index));
+		}
+		return result;
+	}();
+	return table[static_cast<size_t>(opcode)];
 }
 
 BufferAccess BufferAccessOf(ValueOpcode opcode) {
