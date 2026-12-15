@@ -646,6 +646,7 @@ constexpr uint32_t CX_NUM = 0x3FF + 1;
 
 /* Shader registers */
 
+constexpr uint32_t SPI_SHADER_PGM_RSRC4_PS         = 0x1;
 constexpr uint32_t SPI_SHADER_USER_DATA_ADDR_LO_PS = 0x2;
 constexpr uint32_t SPI_SHADER_USER_DATA_ADDR_HI_PS = 0x3;
 constexpr uint32_t SPI_SHADER_PACE_ID_PS            = 0x6;
@@ -690,7 +691,13 @@ constexpr uint32_t SPI_SHADER_PGM_RSRC2_PS_SHARED_VGPR_CNT_SHIFT        = 28;
 constexpr uint32_t SPI_SHADER_PGM_RSRC2_PS_SHARED_VGPR_CNT_MASK         = 0xF;
 
 constexpr uint32_t SPI_SHADER_USER_DATA_PS_0  = 0xC;
+constexpr uint32_t SPI_SHADER_REQ_CTRL_PS     = 0x30;
 constexpr uint32_t SPI_SHADER_USER_ACCUM_PS_0 = 0x32;
+
+// Scheduling registers of the legacy VS stage; the host reads none of them.
+constexpr uint32_t SPI_SHADER_PGM_RSRC4_VS    = 0x41;
+constexpr uint32_t SPI_SHADER_REQ_CTRL_VS     = 0x70;
+constexpr uint32_t SPI_SHADER_USER_ACCUM_VS_0 = 0x72;
 
 constexpr uint32_t SPI_SHADER_PACE_ID_GS = 0x80;
 // Shader binaries record this numeric tag as opaque metadata. It is not a shader checksum
@@ -921,6 +928,14 @@ constexpr uint32_t FLIP_PACKET_DW                 = 64;
 constexpr uint32_t WAIT_FLIP_DONE_PACKET_DW       = 32;
 constexpr uint32_t WORKLOAD_ACTIVE_PACKET_DW      = 18;
 constexpr uint32_t WORKLOAD_COMPLETE_PACKET_DW    = 12;
+
+// One of the driver's operation tags above (bits 24..31 of the written value).
+constexpr bool IsUserDataTag(uint32_t value) {
+	const auto tag = value & 0xff000000u;
+	return tag == USERDATA_TAG_FLIP || tag == USERDATA_TAG_WAIT_FLIP_DONE ||
+	       tag == USERDATA_TAG_WORKLOAD_ACTIVE || tag == USERDATA_TAG_WORKLOAD_COMPLETE ||
+	       tag == USERDATA_TAG_RESET_QUEUE;
+}
 
 // Fork: a flip or flip-done wait block (cmd_id, then at least 2 payload dw). The SET_UCONFIG_REG
 // handler runs exactly these blocks and ProcessPm4 drains the CP pipeline before them. Graphics

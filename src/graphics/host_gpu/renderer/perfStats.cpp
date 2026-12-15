@@ -39,6 +39,10 @@ namespace Libs::Graphics::EopAtGpu {
 void Report(double seconds); // graphicsRun.cpp (KYTY_EOP_AT_GPU)
 } // namespace Libs::Graphics::EopAtGpu
 
+namespace Libs::Graphics::VramStats {
+void Report(double seconds); // vma.cpp (KYTY_VRAM_STATS)
+} // namespace Libs::Graphics::VramStats
+
 namespace Libs::Graphics::LateRead {
 void Report(double seconds, uint64_t frames); // bufferCache.h (KYTY_LATE_READ_PROF, KYTY_WFAULT_DELAY_US)
 } // namespace Libs::Graphics::LateRead
@@ -511,6 +515,7 @@ void MaybeReport() noexcept {
 	}
 	CmdRecord::Report(seconds);
 	EopAtGpu::Report(seconds);
+	VramStats::Report(seconds);
 	BufferCache::ReportImport(seconds);
 	BufferCache::ReportStreamReuse(seconds, n(Counter::Frames));
 	RenderContext::ReportUnmapWait(seconds, n(Counter::Frames));

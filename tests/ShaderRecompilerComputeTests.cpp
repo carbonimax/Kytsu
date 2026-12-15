@@ -540,6 +540,9 @@ struct TextureCacheTestAccess {
   static void SetFillClearD16(TextureCache &cache, bool enabled) {
     cache.m_fill_clear_d16 = enabled;
   }
+  static void SetDepthClearSkipUpload(TextureCache &cache, bool enabled) {
+    cache.m_depth_clear_skip_upload = enabled;
+  }
   static void SetTiledReadback(TextureCache &cache, bool enabled) {
     cache.m_readback_tiled_images = enabled;
   }
@@ -6293,6 +6296,9 @@ public:
                   resolved_left_offset != resolved_right_offset,
               "saved descriptor IDs did not resolve through the merged owner");
       scheduler.Finish();
+      // Releases wait for the submission fence on MoltenVK; Finish only polls it.
+      scheduler.WaitRetired(scheduler.CurrentTick() - 1);
+      scheduler.PopPendingOperations();
       constexpr uint64_t recycled_offset = index_offset + 4 * index_page;
       const auto recycled = cache.FindBuffer(base + recycled_offset + 0x100,
                                              sizeof(uint32_t));
@@ -9892,6 +9898,67 @@ public:
               "the recreated depth target lost the cached stencil or left the grown region "
               "uninitialized (column 0 = " + std::to_string(grown_stencil_bytes[0]) +
                   ", column 32 = " + std::to_string(grown_stencil_bytes[32]) + ")");
+
+      // A depth-only clear of a whole depth/stencil image skips the pending upload of the depth
+      // plane it replaces, and the stencil plane keeps its contents. A stencil-only clear still
+      // uploads the pending depth, as does a depth clear with the option off.
+      {
+        const auto depth_range = grown_stencil.info.data;
+        const auto stencil_range = grown_stencil.info.stencil;
+        constexpr float skip_depth = 0.25f;
+        constexpr uint8_t skip_stencil = 0x5a;
+        const auto clear_pending = [&](auto range, uint32_t packed, bool skip) {
+          TextureCacheTestAccess::SetDepthClearSkipUpload(texture_cache, skip);
+          texture_cache.InvalidateMemoryFromGPU(depth_range.address, depth_range.size);
+          Common::DebugCounters::SetEnabled(true);
+          const auto before =
+              Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+          const bool cleared = texture_cache.ClearImageFromBuffer(
+              scheduler.Current(), range.address, range.size, packed);
+          const auto uploaded =
+              Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) -
+              before;
+          Common::DebugCounters::SetEnabled(false);
+          return std::pair{cleared, uploaded};
+        };
+        const auto depth_packed = std::bit_cast<uint32_t>(skip_depth);
+        const auto [off_cleared, off_uploaded] = clear_pending(depth_range, depth_packed, false);
+        const auto [stencil_cleared, stencil_uploaded] =
+            clear_pending(stencil_range, uint32_t{skip_stencil} * 0x01010101u, true);
+        const auto [on_cleared, on_uploaded] = clear_pending(depth_range, depth_packed, true);
+        const auto &skip_image = texture_cache.GetImage(grown_stencil_image);
+        Require(name, "depth-only clear skips the upload it replaces",
+                off_cleared && off_uploaded != 0 && stencil_cleared && stencil_uploaded != 0 &&
+                    on_cleared && on_uploaded == 0 && skip_image.IsGpuModified() &&
+                    !skip_image.IsBufferModified(),
+                "uploads: option off " + std::to_string(off_uploaded) + ", stencil-only " +
+                    std::to_string(stencil_uploaded) + ", depth-only " +
+                    std::to_string(on_uploaded) + " (cleared " + std::to_string(off_cleared) +
+                    std::to_string(stencil_cleared) + std::to_string(on_cleared) + ")");
+        auto skip_readback = CreateHostBuffer(name, 128 * sizeof(float) + 128,
+                                              vk::BufferUsageFlagBits::eTransferDst, {});
+        const vk::BufferImageCopy skip_rows[]{
+            {0, 0, 0, {vk::ImageAspectFlagBits::eDepth, 0, 0, 1}, {0, 31, 0}, {128, 1, 1}},
+            {128 * sizeof(float), 0, 0, {vk::ImageAspectFlagBits::eStencil, 0, 0, 1}, {0, 31, 0},
+             {128, 1, 1}}};
+        texture_cache.GetImage(grown_stencil_image).Download(skip_rows, skip_readback.buffer, 0,
+                                                             skip_readback.size);
+        HostReadBarrier(skip_readback.buffer, skip_readback.size,
+                        vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        const auto skip_words = ReadBuffer(name, skip_readback, 128 + 32);
+        const bool skip_depth_ok =
+            std::all_of(skip_words.begin(), skip_words.begin() + 128,
+                        [&](uint32_t word) { return word == depth_packed; });
+        const bool skip_stencil_ok =
+            std::all_of(skip_words.begin() + 128, skip_words.end(),
+                        [](uint32_t word) { return word == uint32_t{skip_stencil} * 0x01010101u; });
+        Require(name, "depth-only clear contents", skip_depth_ok && skip_stencil_ok,
+                "after the depth-only clear: depth 0x" + std::to_string(skip_words[0]) +
+                    ", stencil 0x" + std::to_string(skip_words[128]));
+        DestroyBuffer(&skip_readback);
+        TextureCacheTestAccess::SetDepthClearSkipUpload(texture_cache, true);
+      }
 
       constexpr uint64_t raw_d16_offset = 0x27d0000;
       constexpr std::array<uint16_t, 2> raw_d16_values{0x2000u, 0xc000u};
@@ -28154,9 +28221,11 @@ public:
       auto packed_output = CreateStorageBuffer(name, {}, 8);
       const auto packed_sampler = CreateSampler(name);
       uint64_t half_up_program = 0, truncate_program = 0;
-      struct PackedDraw { u32 slot, wave; bool truncate, clamp; };
+      // replace: a ONE/ZERO add blend on the packed slot, which writes the export unchanged.
+      struct PackedDraw { u32 slot, wave; bool truncate, clamp, replace = false; };
       for (const auto test : {PackedDraw{2, 64, false, false}, {2, 64, true, false},
-                              {2, 64, false, false}, {3, 32, false, false},
+                              {2, 64, false, false}, {2, 64, false, false, true},
+                              {3, 32, false, false},
                               {3, 32, false, true}}) {
         const u32 float_slot = test.slot == 2 ? 6 : 7;
         registers.Reset();
@@ -28191,6 +28260,13 @@ public:
             additive.alpha_srcblend = additive.alpha_destblend =
                 static_cast<uint8_t>(Prospero::BlendFactor::kOne);
         registers.SetBlendControl(float_slot, additive);
+        if (test.replace) {
+          HW::BlendControl replace{};
+          replace.enable = true;
+          replace.color_srcblend = static_cast<uint8_t>(Prospero::BlendFactor::kOne);
+          replace.color_destblend = static_cast<uint8_t>(Prospero::BlendFactor::kZero);
+          registers.SetBlendControl(test.slot, replace);
+        }
         const auto &code = packed_pixels[test.clamp];
         const auto ps_address = reinterpret_cast<uint64_t>(code.data());
         ShaderMapUserData(ps_address, {.type = Prospero::ShaderBinaryType::kPs,
@@ -37247,6 +37323,117 @@ TestCase VectorMsadU8SkipsZeroReferenceBytes() {
   test.expected = {0x1ddu};
   test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_MSAD_U8,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
+// Expected values from the RDNA2 instruction definitions (a CPU reference, not the translation).
+TestCase VectorSadAndLerpFamily() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  for (u32 vgpr = 0; vgpr < 3; vgpr++) {
+    AppendVMovU32(&code, 30, vgpr * sizeof(u32));
+    AppendBufferLoadDword(&code, vgpr, 30);
+  }
+  struct Op { u32 opcode; bool clamp; };
+  constexpr Op ops[] = {{0x15a, false}, {0x15b, false}, {0x15c, false}, {0x14d, false},
+                        {0x15d, true},  {0x15a, true},  {0x171, true},  {0x15b, true}};
+  for (u32 i = 0; i < std::size(ops); i++) {
+    AppendVop3(&code, ops[i].opcode, 10 + i, Vgpr(0), Vgpr(1), Vgpr(2), 0, 0, ops[i].clamp);
+    AppendStoreVgpr(&code, 10 + i, i);
+  }
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "VectorSadAndLerpFamily";
+  test.code = std::move(code);
+  // Byte differences 0x80, 0xdf, 0xfe, 0x10 (sum 0x26d), halfword differences 0xde80, 0xf02
+  // (sum 0xed82); the accumulation wraps at 32 bits, or saturates under clamp. LERP rounds
+  // byte i up with bit 8i of src2.
+  test.initial = {0x10ff2080u, 0x2001ff00u, 0xfffffff0u, 0, 0, 0, 0, 0};
+  test.expected = {0x25du,      0x026cfff0u, 0xed72u,     0x18809040u,
+                   0xffffffffu, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+  test.opcodes = {O::V_MOV_B32,  O::BUFFER_LOAD_DWORD, O::V_SAD_U8,  O::V_SAD_HI_U8,
+                  O::V_SAD_U16,  O::V_LERP_U8,         O::V_SAD_U32, O::V_MSAD_U8,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
+TestCase VectorQuadSadFamily() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  for (const u32 vgpr : {0u, 1u, 2u, 4u, 5u, 6u, 7u}) {
+    AppendVMovU32(&code, 30, (vgpr < 3u ? vgpr : vgpr - 1u) * sizeof(u32));
+    AppendBufferLoadDword(&code, vgpr, 30);
+  }
+  AppendVop3(&code, 0x172, 10, Vgpr(0), Vgpr(2), Vgpr(4));
+  AppendVop3(&code, 0x173, 12, Vgpr(0), Vgpr(2), Vgpr(4), 0, 0, true);
+  AppendVop3(&code, 0x175, 16, Vgpr(0), Vgpr(2), Vgpr(4));
+  AppendVop3(&code, 0x175, 20, Vgpr(0), Vgpr(2), Vgpr(4), 0, 0, true);
+  u32 out = 0;
+  for (const u32 vgpr : {10u, 11u, 12u, 13u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u})
+    AppendStoreVgpr(&code, vgpr, out++);
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "VectorQuadSadFamily";
+  test.code = std::move(code);
+  // src0 pair, src1 reference (one zero byte for the masked forms), then four accumulators.
+  test.initial = {0x80ff1020u, 0x00407f01u, 0x10203000u, 0xfff00003u, 0x00010002u,
+                  0x00000010u, 0xffffff80u, 0, 0, 0, 0, 0};
+  test.expected = {0x013e0192u, 0x013f01dfu,  // 16-bit sums wrap
+                   0xffff0172u, 0x00bf00e0u,  // masked, saturating
+                   0xfff00172u, 0x00010140u, 0x000000eeu, 0x0000003eu,
+                   0xfff00172u, 0x00010140u, 0x000000eeu, 0xffffffffu};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_QSAD_PK_U16_U8,
+                  O::V_MQSAD_PK_U16_U8, O::V_MQSAD_U32_U8, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  return test;
+}
+
+TestCase ScalarCmovAndConstantCompareExec() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code;
+  for (const u32 sgpr : {40u, 41u, 42u, 43u, 44u})
+    code.push_back(EncodeSMovB32(sgpr, InlineU32(sgpr - 37u)));
+  code.push_back(EncodeSopc(0x06, InlineU32(1), InlineU32(1)));  // SCC = 1
+  code.push_back(EncodeSop1(0x05, 40, 41));                      // s40 = s41
+  code.push_back(EncodeSopk(0x02, 42, 0xfffeu));                 // s42 = -2
+  code.push_back(EncodeSopc(0x06, InlineU32(1), InlineU32(2)));  // SCC = 0
+  code.push_back(EncodeSop1(0x05, 43, 41));                      // s43 kept
+  code.push_back(EncodeSopk(0x02, 44, 0x1234u));                 // s44 kept
+  u32 out = 0;
+  for (const u32 sgpr : {40u, 42u, 43u, 44u}) {
+    code.push_back(EncodeVop1(0x01, 1, sgpr));
+    AppendStoreVgpr(&code, 1, out++);
+  }
+  // Only the low halves decide V_CMPX_GE_U16: 5 >= 5, and 4 < 5.
+  AppendVMovLiteral(&code, 2, 0x00010005u);
+  AppendVMovLiteral(&code, 3, 0x00020005u);
+  AppendVMovLiteral(&code, 4, 0x00020004u);
+  const auto compare = [&](u32 opcode, u32 src0, u32 src1, u32 value) {
+    code.push_back(EncodeSMovB32(126, InlineU32(1)));
+    AppendVMovU32(&code, 5, value);
+    code.push_back(EncodeVopc(opcode, src0, src1));
+    AppendStoreVgpr(&code, 5, out++);
+  };
+  compare(0x97, Vgpr(2), 3, 11);  // V_CMPX_T_I32
+  compare(0x1f, Vgpr(2), 3, 12);  // V_CMPX_TRU_F32
+  compare(0xbe, Vgpr(2), 3, 13);  // V_CMPX_GE_U16, true
+  compare(0xbe, Vgpr(4), 2, 14);  // V_CMPX_GE_U16, false: no store
+  compare(0xd0, Vgpr(2), 3, 15);  // V_CMPX_F_U32: no store
+  AppendEnd(&code);
+
+  TestCase test;
+  test.name = "ScalarCmovAndConstantCompareExec";
+  test.code = std::move(code);
+  test.initial.assign(9, 0xdeadbeefu);
+  test.expected = {4, 0xfffffffeu, 6, 7, 11, 12, 13, 0xdeadbeefu, 0xdeadbeefu};
+  test.opcodes = {O::S_MOV_B32,     O::S_CMP_EQ_U32,   O::S_CMOV_B32,     O::S_CMOVK_I32,
+                  O::V_MOV_B32,     O::V_CMPX_T_I32,   O::V_CMPX_TRU_F32, O::V_CMPX_GE_U16,
+                  O::V_CMPX_F_U32,  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   return test;
 }
 
@@ -46818,6 +47005,9 @@ std::vector<TestCase> BufferStoreFormatD16Cases() {
   };
   constexpr StoreCase inputs[] = {
       {"BufferStoreFormatD16XFloat16", F::k16Float, {0x7e63c000u}, {0xffffc000u}},
+      // A signaling NaN keeps its payload, as do the f16 denormals.
+      {"BufferStoreFormatD16XFloat16SignalingNan", F::k16Float, {0x7e637d01u}, {0xffff7d01u}},
+      {"BufferStoreFormatD16XFloat16Denormal", F::k16Float, {0x7e638001u}, {0xffff8001u}},
       {"BufferStoreFormatD16XFloat32", F::k32Float, {0x7e633800u}, {0x3f000000u}},
       {"BufferStoreFormatD16XUint32", F::k32UInt, {0x7e63fffeu}, {0x0000fffeu}},
       {"BufferStoreFormatD16XSint32", F::k32SInt, {0x7e63fffeu}, {0xfffffffeu}},
@@ -59778,6 +59968,9 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorVop3IntegerOps);
   AddCase(VectorBfeI32SignExtendsField);
   AddCase(VectorMsadU8SkipsZeroReferenceBytes);
+  AddCase(VectorSadAndLerpFamily);
+  AddCase(VectorQuadSadFamily);
+  AddCase(ScalarCmovAndConstantCompareExec);
   AddCase(VectorBfmDropsMaskBitsPastBit31);
   AddCase(VectorAlignByteUsesTwoBitByteOffset);
   AddCase(VectorPermSelectsBytesSignsAndFills);
@@ -61640,6 +61833,25 @@ void CheckEmbeddedFetchVertexOffset() {
             "non-prolog, conflicting, malformed, or out-of-window add was "
             "classified");
   }
+
+  // A CPU-decoded indirect record also patches its bases into the user SGPRs. Rewritten fetches
+  // read host attributes, so the host draw carries the bases; a fetch table the translation did
+  // not rewrite stays native buffer loads that add the patched SGPRs, so the host draw starts at 0.
+  const auto indirect_offsets = [](const ShaderRecompiler::IR::ShaderInfo &info) {
+    ShaderVertexInputInfo vertex{};
+    vertex.fetch_embedded = true;
+    ShaderRecompiler::IR::CompiledShaderInfo program{};
+    program.info = info;
+    vertex.stage.program = &program;
+    return ResolveIndirectArgsOffsets(7, 5, vertex);
+  };
+  Require("EmbeddedFetchIndirectArgsOffsets", "rewritten fetch",
+          indirect_offsets(valid.program.info) == std::pair<int32_t, uint32_t>{7, 5} &&
+              indirect_offsets(conflict.program.info) == std::pair<int32_t, uint32_t>{7, 5},
+          "a rewritten fetch lost the indirect record's bases");
+  Require("EmbeddedFetchIndirectArgsOffsets", "native fetch",
+          indirect_offsets({}) == std::pair<int32_t, uint32_t>{0, 0},
+          "a fetch table that was not rewritten applied the record's bases twice");
   std::printf("[host]    %-32s ok\n", "EmbeddedFetchVertexOffset");
 }
 
@@ -64995,9 +65207,10 @@ void CheckPm4NativeTargetGeometryRegisters(RenderContext &renderer) {
   legacy_slots_are_unhandled &= g_hw_ctx_indirect_func[0x0314u] == nullptr;
 
   // Removed GCN shader resource/checksum/queue registers. Numeric offsets keep
-  // this check independent of the deleted legacy names.
-  constexpr std::array<uint32_t, 16> legacy_shader_slots{
-      0x000u, 0x001u, 0x030u, 0x0b0u, 0x0bcu, 0x130u,
+  // this check independent of the deleted legacy names. Titles write the PS
+  // scheduling registers 0x001 and 0x030 (Pm4CompatibilityRegisters).
+  constexpr std::array<uint32_t, 14> legacy_shader_slots{
+      0x000u, 0x0b0u, 0x0bcu, 0x130u,
       0x14bu, 0x20eu, 0x20fu, 0x210u, 0x211u, 0x216u, 0x217u,
       0x219u, 0x21au, 0x27du,
   };
@@ -65326,6 +65539,58 @@ void CheckPm4IndirectShaderAndUconfigTables(RenderContext &renderer) {
               cs.num_thread_z == Pm4::COMPUTE_NUM_THREAD_Z,
           "an indirect SH or UCONFIG register lost its handler");
   std::printf("[host]    %-32s ok\n", "Pm4IndirectShaderAndUconfigTables");
+}
+
+// Writes titles make that the host ignores or treats like ones it already handles.
+void CheckPm4CompatibilityRegisters(RenderContext &renderer) {
+  constexpr const char *name = "Pm4CompatibilityRegisters";
+  CommandProcessor processor(renderer, 0);
+  const auto run = [&](std::span<const uint32_t> packet) {
+    Pm4Execution execution;
+    return processor.Process(execution, packet) == Pm4ProcessResult::Complete;
+  };
+
+  // PS and VS scheduling registers, written directly and through the indirect table.
+  bool scheduling = true;
+  for (const uint32_t offset : {Pm4::SPI_SHADER_PGM_RSRC4_PS, Pm4::SPI_SHADER_REQ_CTRL_PS,
+                                Pm4::SPI_SHADER_PGM_RSRC4_VS, Pm4::SPI_SHADER_REQ_CTRL_VS}) {
+    const std::array<uint32_t, 3> packet{KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0u), offset, 0x12345678u};
+    scheduling = scheduling && run(packet) && g_hw_sh_indirect_func[offset] != nullptr;
+  }
+  const std::array<uint32_t, 6> accumulators{KYTY_PM4(6, Pm4::IT_SET_SH_REG, 0u),
+                                             Pm4::SPI_SHADER_USER_ACCUM_VS_0, 0u, 1u, 0x55u, 0x7fu};
+  scheduling = scheduling && run(accumulators);
+  for (uint32_t slot = 0; slot < 4; slot++) {
+    scheduling = scheduling && g_hw_sh_indirect_func[Pm4::SPI_SHADER_USER_ACCUM_VS_0 + slot] != nullptr;
+  }
+  Require(name, "shader scheduling registers", scheduling,
+          "a PS or VS scheduling register write did not complete");
+
+  // A DCB thread-trace marker with R = 0 is neither a driver tag nor an internal packet.
+  const std::array<uint32_t, 3> marker{KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, 0u),
+                                       Pm4::SQ_THREAD_TRACE_USERDATA_2, 0x12345678u};
+  Require(name, "thread trace marker", run(marker), "a thread-trace marker write did not complete");
+
+  // CMASK aligned, DCC not.
+  const std::array<uint32_t, 3> attrib3{
+      KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), Pm4::CB_COLOR0_ATTRIB3,
+      1u << Pm4::CB_COLOR0_ATTRIB3_CMASK_PIPE_ALIGNED_SHIFT};
+  Require(name, "metadata alignment", run(attrib3) &&
+              !processor.GetCtx().GetRenderTarget(0).attrib3.metadata_pipe_aligned,
+          "differing CMASK and DCC alignment did not decode");
+
+  // WRITE_DATA to memory (DST_SEL 5) from ME and from PFP.
+  std::array<uint32_t, 2> written{};
+  for (uint32_t engine = 0; engine < 2; engine++) {
+    const auto address = reinterpret_cast<uint64_t>(&written[engine]);
+    const std::array<uint32_t, 5> packet{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0u),
+                                         (5u << 8u) | (engine << 30u), static_cast<uint32_t>(address),
+                                         static_cast<uint32_t>(address >> 32u), 0x11u + engine};
+    Require(name, "memory write data", run(packet), "a ME or PFP memory WRITE_DATA did not complete");
+  }
+  Require(name, "memory write data", written == std::array<uint32_t, 2>{0x11u, 0x12u},
+          "a ME or PFP memory WRITE_DATA lost its value");
+  std::printf("[host]    %-32s ok\n", name);
 }
 
 void CheckPm4LineWidth(RenderContext &renderer) {
@@ -69680,6 +69945,9 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, VectorAlignByteUsesTwoBitByteOffset());
     RunCase(&vulkan, VectorVop3IntegerOps());
     RunCase(&vulkan, VectorMsadU8SkipsZeroReferenceBytes());
+    RunCase(&vulkan, VectorSadAndLerpFamily());
+    RunCase(&vulkan, VectorQuadSadFamily());
+    RunCase(&vulkan, ScalarCmovAndConstantCompareExec());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--mad-f32-spirv-only") == 0) {
@@ -69833,6 +70101,7 @@ int main(int argc, char **argv) {
     CheckPm4NativeTargetGeometryRegisters(vulkan.RuntimeRenderer());
     CheckPm4IgnoredContextRegisters(vulkan.RuntimeRenderer());
     CheckPm4IndirectShaderAndUconfigTables(vulkan.RuntimeRenderer());
+    CheckPm4CompatibilityRegisters(vulkan.RuntimeRenderer());
     CheckPm4LineWidth(vulkan.RuntimeRenderer());
     CheckPm4IndirectShaderRegisters(vulkan.RuntimeRenderer());
     CheckPm4DirectShaderRegisterFallback(vulkan.RuntimeRenderer());
@@ -70262,6 +70531,7 @@ int main(int argc, char **argv) {
   CheckPm4GuardBandRegisterRanges(vulkan.RuntimeRenderer());
   CheckPm4IgnoredContextRegisters(vulkan.RuntimeRenderer());
   CheckPm4IndirectShaderAndUconfigTables(vulkan.RuntimeRenderer());
+  CheckPm4CompatibilityRegisters(vulkan.RuntimeRenderer());
   CheckPm4LineWidth(vulkan.RuntimeRenderer());
   CheckPm4BlendColorRegisterRanges(vulkan.RuntimeRenderer());
   CheckPm4PolygonOffsetRegisters(vulkan.RuntimeRenderer());

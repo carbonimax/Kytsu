@@ -11,6 +11,12 @@ struct ShaderVertexInputInfo;
 [[nodiscard]] std::pair<int32_t, uint32_t>
 ResolveDrawOffsets(uint32_t index_offset, const ShaderVertexInputInfo& vs_input_info);
 
+// Host offsets of one CPU-decoded indirect record, whose bases the packet also writes to the
+// shader's user SGPRs.
+[[nodiscard]] std::pair<int32_t, uint32_t>
+ResolveIndirectArgsOffsets(int32_t first_vertex, uint32_t first_instance,
+                           const ShaderVertexInputInfo& vs_input_info);
+
 } // namespace Libs::Graphics
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_RENDERDRAW_H_
