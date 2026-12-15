@@ -10006,7 +10006,9 @@ public:
       raw_d16_rg8_depth_native.Transit(vk::ImageLayout::eTransferDstOptimal,
                                        vk::AccessFlagBits2::eTransferWrite, {},
                                        scheduler.Current().Handle());
-      const vk::ClearDepthStencilValue raw_d16_rg8_clear{16384.0f / 65535.0f,
+      // Quarter-LSB bias, as the D16 fill clear: the code is exact whether the driver rounds or
+      // truncates (MoltenVK truncates 16384 / 65535 to 0x3fff).
+      const vk::ClearDepthStencilValue raw_d16_rg8_clear{16384.25f / 65535.0f,
                                                          0};
       const vk::ImageSubresourceRange raw_d16_rg8_clear_range{
           vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1};
@@ -10050,9 +10052,10 @@ public:
                       vk::PipelineStageFlagBits::eTransfer,
                       vk::AccessFlagBits::eTransferWrite);
       scheduler.Finish();
-      Require(name, "raw D16 8_8 texture bytes",
-              ReadBuffer(name, raw_d16_rg8_readback, 1)[0] == 0x40004000u,
-              "D16 sampled as 8_8 UNORM lost the depth bytes");
+      const auto raw_d16_rg8_word = ReadBuffer(name, raw_d16_rg8_readback, 1)[0];
+      Require(name, "raw D16 8_8 texture bytes", raw_d16_rg8_word == 0x40004000u,
+              fmt::format("D16 sampled as 8_8 UNORM lost the depth bytes: 0x{:08x}",
+                          raw_d16_rg8_word));
 
       constexpr uint64_t layered_raw_d16_offset = raw_d16_offset + 0x1000;
       constexpr std::array<uint16_t, 12> layered_raw_d16_values{
@@ -18321,7 +18324,8 @@ public:
       Require(name, "HTile depth target", textures.FindDepthTarget(depth_id, depth) != nullptr,
               "the D16 depth target was not created");
       vk::ClearValue clear{};
-      clear.depthStencil.depth = static_cast<float>(depth_code) / 65535.0f;
+      // Quarter-LSB bias: the code is exact whether the driver rounds or truncates (MoltenVK).
+      clear.depthStencil.depth = (static_cast<float>(depth_code) + 0.25f) / 65535.0f;
       TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), depth_id,
           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
 
@@ -18357,10 +18361,12 @@ public:
       resource.written = true;
       const auto binding =
           RenderExecutorTestAccess::ResolveTexture(context.GetRenderExecutor(), resource, value);
+      const auto depth_words = ReadCachedTexel(name, context, binding.image_id, {}, {2, 2, 1});
       Require(name, "raw depth bits",
-              ReadCachedTexel(name, context, binding.image_id, {}, {2, 2, 1}) ==
-                  std::vector<u32>(2, depth_code | depth_code << 16u),
-              "the copy did not read the stored D16 codes");
+              depth_words == std::vector<u32>(2, depth_code | depth_code << 16u),
+              fmt::format("the copy did not read the stored D16 codes: 0x{:08x} 0x{:08x}",
+                          depth_words.empty() ? 0u : depth_words[0],
+                          depth_words.size() < 2 ? 0u : depth_words[1]));
       Require(name, "depth target retained", TextureCacheTestAccess::Contains(textures, depth_id),
               "reading depth bits replaced the HTile depth target");
       context.UnmapMemory(base, allocation_size);
@@ -31117,9 +31123,15 @@ private:
         {"depthClipControl", available_clip_control.depthClipControl},
         {"attachmentFeedbackLoopLayout", available_feedback_layout.attachmentFeedbackLoopLayout},
         {"provokingVertexLast", available_provoking_vertex.provokingVertexLast}};
+    // KYTY_HARNESS_MASK_FEATURES=name,name: these prerequisites count as absent, to run a
+    // capable device as one without them (MoltenVK lacks depthBounds, attachmentFeedbackLoopLayout
+    // and provokingVertexLast).
+    const char *mask_env = std::getenv("KYTY_HARNESS_MASK_FEATURES");
+    const std::string masked = "," + std::string(mask_env != nullptr ? mask_env : "") + ",";
     std::string missing_rasterization;
     for (const auto &[feature, supported] : rasterization_prerequisites) {
-      if (!supported) missing_rasterization += std::string(missing_rasterization.empty() ? "" : ", ") + feature;
+      if (!supported || masked.find("," + std::string(feature) + ",") != std::string::npos)
+        missing_rasterization += std::string(missing_rasterization.empty() ? "" : ", ") + feature;
     }
     m_rasterization_supported = full && missing_rasterization.empty();
     m_feedback_loop_dynamic = m_rasterization_supported &&
@@ -70166,17 +70178,25 @@ int main(int argc, char **argv) {
     CheckDepthFeedbackAspects();
     CheckDynamicRenderingState();
     VulkanHarness vulkan;
-    vulkan.CheckRasterization(false);
-    vulkan.CheckRenderExecutorColorDiscovery();
-    vulkan.CheckRenderExecutorColor1DArrayDiscovery();
-    vulkan.CheckRenderExecutorColorVolumeDiscovery();
+    // Without the production rasterization features (the harness names them) only the checks the
+    // default run also keeps there remain, as in its `rasterization` groups.
+    const bool rasterization = vulkan.RasterizationSupported();
+    if (rasterization) {
+      vulkan.CheckRasterization(false);
+      vulkan.CheckRenderExecutorColorDiscovery();
+      vulkan.CheckRenderExecutorColor1DArrayDiscovery();
+      vulkan.CheckRenderExecutorColorVolumeDiscovery();
+    }
     vulkan.CheckVolumeShapeReuse();
-    vulkan.CheckRenderExecutorColorMetadataClear();
-    vulkan.CheckSampledDccClear();
-    vulkan.CheckRenderExecutorColorDepthTileDiscovery();
-    vulkan.CheckRenderExecutorStencilBindingDiscovery();
+    if (rasterization) {
+      vulkan.CheckRenderExecutorColorMetadataClear();
+      vulkan.CheckSampledDccClear();
+      vulkan.CheckRenderExecutorColorDepthTileDiscovery();
+      vulkan.CheckRenderExecutorStencilBindingDiscovery();
+    }
     vulkan.CheckUnifiedTextureCacheFlow();
-    vulkan.CheckBgra16Readback();
+    if (rasterization)
+      vulkan.CheckBgra16Readback();
     return 0;
   }
   if (argc == 2 &&
@@ -70215,6 +70235,8 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--polygon-mode-only") == 0) {
     VulkanHarness vulkan;
+    if (!vulkan.RasterizationSupported())
+      return 77;
     vulkan.CheckRasterization(false);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
@@ -70347,7 +70369,8 @@ int main(int argc, char **argv) {
     CheckDepthTextureEncoding();
     vulkan.CheckComparisonDepthTexture();
     vulkan.CheckOneDimensionalDepthAlias();
-    vulkan.CheckRasterization(true);
+    if (vulkan.RasterizationSupported())
+      vulkan.CheckRasterization(true);
     RunCase(nullptr, ImageSampleA16CompareBiasRdna2AddressOrder());
     return 0;
   }
