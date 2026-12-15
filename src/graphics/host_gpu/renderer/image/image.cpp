@@ -6,8 +6,10 @@
 #include "common/profiler.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/dispatchChainPolicy.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "kernel/memory.h"
 
@@ -330,6 +332,15 @@ bool ElideReadOnlyDepthBarrier(const VulkanImageState& state, vk::ImageLayout de
 
 } // namespace
 
+bool SkipRepeatedImageBarriers() noexcept {
+	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
+	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
+		const char* value = std::getenv("KYTY_SKIP_REPEATED_IMAGE_BARRIERS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}));
+	return enabled && !PerfStats::AbOff("repeated_image_barriers");
+}
+
 bool ResolveStencilCopyViaBuffer(GraphicContext& graphics) {
 	const char* env = std::getenv("KYTY_STENCIL_COPY_VIA_BUFFER");
 	if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0)) {
@@ -350,6 +361,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
                                    std::optional<ImageSubresourceRange> range) {
 	auto& state              = backing.state;
 	auto& subresource_states = backing.subresource_states;
+	m_chain_generation       = 0; // every barrier path; Transit stamps it again inside a chain
 	if (range && info.IsVolume()) {
 		range->base_layer  = 0;
 		range->layer_count = 1;
@@ -470,10 +482,26 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 		destination_stage |=
 		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
 	}
+	// Inside a dispatch chain, a barrier that only repeats a write hazard of an image transitioned
+	// earlier in the same chain is left to the chain (DispatchChain::ChainOrdersImageRewrite).
+	const auto& command = m_scheduler.Current();
+	const bool  chained = command.RecordsChainedDispatch(command_buffer);
+	const bool  covered = chained && SkipRepeatedImageBarriers() &&
+	                     DispatchChain::ChainOrdersImageRewrite(command.DispatchChainState(), true,
+	                                                            m_chain_generation);
 	const auto barriers =
 	    GetBarriers(destination_layout, destination_access, destination_stage, range);
+	if (chained) {
+		m_chain_generation = command.DispatchChainState().generation;
+	}
 	if (barriers.empty()) {
 		return;
+	}
+	if (covered && std::ranges::all_of(barriers, [](const vk::ImageMemoryBarrier2& barrier) {
+		    return barrier.oldLayout == barrier.newLayout &&
+		           barrier.srcAccessMask == barrier.dstAccessMask;
+	    })) {
+		return; // GetBarriers already left the state as the barrier would
 	}
 	m_scheduler.EndRendering();
 	vk::DependencyInfo dependency {};
