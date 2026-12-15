@@ -41704,12 +41704,13 @@ TestCase VectorRsqF64CapturedAndEdges() {
     store(6, u32(expected));
     store(7, u32(expected >> 32));
   }
-  AppendVMovLiteral(&test.code, 13, 0x7ff80000u);
   for (const auto source : invalid) {
     load_pair(3, source);
     test.code.push_back(captured);
-    test.code.push_back(EncodeVop2(0x1b, 7, Vgpr(13), 7));
-    store(7, 0x7ff80000u);
+    // Vulkan lets a driver keep a signaling NaN unquieted: check only that a NaN comes back.
+    test.code.push_back(EncodeVopc(0x22, Vgpr(6), 6));
+    AppendStoreSgprPair(&test.code, 106, static_cast<u32>(test.expected.size()));
+    test.expected.insert(test.expected.end(), {0, 0});
   }
   load_pair(3, 0xc010000000000000ull);
   AppendVop3(&test.code, 0x1b1, 1, Vgpr(3), 0, 0, 1);
@@ -41727,7 +41728,7 @@ TestCase VectorRsqF64CapturedAndEdges() {
   test.expected.insert(test.expected.end(), test.initial.begin() + test.expected.size(),
                        test.initial.end());
   test.opcodes = {O::V_MOV_B32,     O::S_MOV_B64,     O::BUFFER_LOAD_DWORD, O::V_RSQ_F64,
-                  O::V_MUL_F64,     O::V_CVT_F32_F64, O::V_AND_B32,
+                  O::V_MUL_F64,     O::V_CVT_F32_F64, O::V_CMP_EQ_F64,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.required_spirv = {"OpCapability Float64", "OpTypeFloat 64", "InverseSqrt"};
   return test;
