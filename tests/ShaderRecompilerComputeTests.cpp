@@ -18267,6 +18267,26 @@ public:
     constexpr uint64_t htile_address = base + 0x10000;
     constexpr uint64_t copy_address = base + 0x20000;
     constexpr u32 depth_code = 0x2000u;
+    // A truncating driver (MoltenVK) stores floor(exact value * 65535): code / 65535.0f alone
+    // lands one unit low, so every D16 clear between 0 and 1 must survive both conversions.
+    Require(name, "D16 truncation model",
+            std::floor(static_cast<double>(0x4000u / 65535.0f) * 65535.0) == 0x3fffu,
+            "the float clear value no longer truncates below its code");
+    bool d16_clear = HostDepthClear(vk::Format::eD16Unorm, 0.0f) == 0.0f &&
+                     HostDepthClear(vk::Format::eD16Unorm, 1.0f) == 1.0f &&
+                     HostDepthClear(vk::Format::eD32Sfloat, 0.5f) == 0.5f;
+    for (u32 code = 1; d16_clear && code < 0xffffu; code++) {
+      // The exact code and a guest float between codes (nearest code wins).
+      for (const float offset : {0.0f, 0.3f, -0.3f}) {
+        const double stored =
+            static_cast<double>(HostDepthClear(vk::Format::eD16Unorm,
+                                               (static_cast<float>(code) + offset) / 65535.0f)) *
+            65535.0;
+        d16_clear = d16_clear && std::floor(stored) == code && std::round(stored) == code;
+      }
+    }
+    Require(name, "D16 clear value", d16_clear,
+            "a D16 depth clear did not store its nearest code when rounded and when truncated");
     std::vector<u32> copy{EncodeMimg0(0x00, 0x1), EncodeMimg1(4, 0, 2),
                           EncodeMimg0(0x08, 0x1), EncodeMimg1(4, 0, 0)};
     AppendEnd(&copy);

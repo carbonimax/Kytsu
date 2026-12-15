@@ -1011,8 +1011,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	    cached.info.resources == ImageSubresources {} &&
 	    (ImageAspectMask(cached.backing.format) & vk::ImageAspectFlagBits::eDepth)) {
 		vk::ClearValue clear {};
-		clear.depthStencil.depth =
-		    std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word));
+		clear.depthStencil.depth = HostDepthClear(
+		    cached.backing.format,
+		    std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word)));
 		ClearImage(m_scheduler.Current(), cached_id, cached.backing.format,
 		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
 	}
@@ -1740,7 +1741,7 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 			const auto& image = m_slot_images[id];
 			const bool depth = image.info.IsDepth();
 			if (depth) {
-				const auto value = clear.color.float32[0];
+				const auto value = HostDepthClear(image.backing.format, clear.color.float32[0]);
 				clear.depthStencil = {value, 0u};
 			}
 			ClearImage(m_scheduler.Current(), id, depth ? image.backing.format : view.format,
@@ -2742,11 +2743,8 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 		     !DecodePackedStencilClear(packed_clear, stencil_clear))) {
 			return false;
 		}
-		if (aspect == vk::ImageAspectFlagBits::eDepth && image.backing.format == vk::Format::eD16Unorm &&
-		    clear.depthStencil.depth > 0.0f && clear.depthStencil.depth < 1.0f) {
-			// Quarter-LSB bias: the guest value comes back exact whether the driver rounds or truncates.
-			// 0 and 1 are already exact and stay so (drivers fast-clear only those).
-			clear.depthStencil.depth = std::min(1.0f, clear.depthStencil.depth + 0.25f / 65535.0f);
+		if (aspect == vk::ImageAspectFlagBits::eDepth) {
+			clear.depthStencil.depth = HostDepthClear(image.backing.format, clear.depthStencil.depth);
 		}
 		clear.depthStencil.stencil = stencil_clear;
 	}
