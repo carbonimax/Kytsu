@@ -68547,6 +68547,15 @@ int main(int argc, char **argv) {
     if (setenv("KYTY_READBACK_WINDOW_KIB", "0", 1) != 0) return 1;
 #endif
   }
+  // Its residency checks set the GC thresholds themselves; idle collection (60 frames by
+  // default) would collect the lookup-only Buffer. Same as the shader_recompiler_compute ctest.
+  if (argc == 1 && std::getenv("KYTY_BUFFER_IDLE_FRAMES") == nullptr) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+    if (_putenv_s("KYTY_BUFFER_IDLE_FRAMES", "0") != 0) return 1;
+#else
+    if (setenv("KYTY_BUFFER_IDLE_FRAMES", "0", 1) != 0) return 1;
+#endif
+  }
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
