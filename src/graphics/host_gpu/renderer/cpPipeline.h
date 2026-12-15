@@ -69,7 +69,8 @@ using FeedbackFn = void (*)(void* context, const DrawRecord& record);
 [[nodiscard]] bool Engaged() noexcept;
 // KYTY_CP_PIPELINE_STALL_MS=N (default 0 = off): the frame being built has lasted N ms since the last
 // present. Engaged() then queues draws whatever the average, and the back thread looks at the queued
-// draws before each record (pipeline prefetch), not only at a pipeline miss.
+// draws before each record (pipeline prefetch), not only at a pipeline miss; the queue then holds 256
+// records instead of 32, so new pipelines are seen further ahead.
 [[nodiscard]] bool Stalled() noexcept;
 // Registered once by the renderer before the first record.
 void Init(void* context, ExecuteFn execute, RelookupFn relookup, FeedbackFn feedback);

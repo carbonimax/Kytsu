@@ -23,12 +23,15 @@ namespace Libs::Graphics::CpPipeline {
 
 namespace {
 
-constexpr uint64_t Slots = 32;
+// Queue depth, and the ring it lives in: deeper only while Stalled() (KYTY_CP_PIPELINE_STALL_MS), so that
+// the back thread sees new pipelines further ahead during a long frame.
+constexpr uint64_t Slots      = 32;
+constexpr uint64_t StallSlots = 256;
 // Spin this long before sleeping on the other side (a draw's back part takes a few microseconds).
 constexpr auto SpinTime = std::chrono::microseconds(50);
 
 struct State {
-	std::unique_ptr<std::array<DrawRecord, Slots>> slots;
+	std::unique_ptr<std::array<DrawRecord, StallSlots>> slots;
 	void*                                          context  = nullptr;
 	ExecuteFn                                      execute  = nullptr;
 	RelookupFn                                     relookup = nullptr;
@@ -91,7 +94,7 @@ HeapFn            g_heap_hook   = nullptr;
 bool WalkHazards(const uint64_t* addresses, size_t count, size_t stride) noexcept;
 
 DrawRecord& Slot(uint64_t index) noexcept {
-	return (*S().slots)[index % Slots];
+	return (*S().slots)[index % StallSlots];
 }
 
 void Serve() noexcept {
@@ -220,7 +223,7 @@ void Init(void* context, ExecuteFn execute, RelookupFn relookup, FeedbackFn feed
 	s.execute  = execute;
 	s.relookup = relookup;
 	s.feedback = feedback;
-	s.slots    = std::make_unique<std::array<DrawRecord, Slots>>();
+	s.slots    = std::make_unique<std::array<DrawRecord, StallSlots>>();
 	if (WriterDrawsMode() != 0) {
 		ShaderRecompiler::IR::SetWalkHazardHook(&WalkHazards);
 	}
@@ -299,9 +302,10 @@ bool InLookup() noexcept {
 DrawRecord& Acquire() noexcept {
 	auto&      s    = S();
 	const auto head = s.head.load(std::memory_order_relaxed);
-	if (head - s.tail.load(std::memory_order_acquire) >= Slots) {
+	const auto depth = [] { return Stalled() ? StallSlots : Slots; };
+	if (head - s.tail.load(std::memory_order_acquire) >= Slots && head - s.tail.load(std::memory_order_acquire) >= depth()) {
 		const auto start = NowNs();
-		FrontWait([&] { return head - s.tail.load(std::memory_order_acquire) < Slots; });
+		FrontWait([&] { return head - s.tail.load(std::memory_order_acquire) < depth(); });
 		s.full_waits.fetch_add(1, std::memory_order_relaxed);
 		s.full_wait_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
 	}
