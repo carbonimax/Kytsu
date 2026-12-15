@@ -1680,11 +1680,12 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		       (tess || !ShaderVertexStageIsMesh(m_sh_ctx.GetVs(), m_ctx)) &&
 		       Libs::LibKernel::Memory::IsGpuDirtyBufferRange(args_addr, records_size);
 	};
-	const bool gpu_records =
-	    !patched ||
-	    (MeshIndirectGpuEnabled() && IndirectDrawOffsets(registers, records.offsets) &&
-	     ShaderVertexStageIsMesh(m_sh_ctx.GetVs(), m_ctx)) ||
-	    vertex_records();
+	// The executor reads a mesh draw's records from a task shader: give it one only when due.
+	const bool mesh        = ShaderVertexStageIsMesh(m_sh_ctx.GetVs(), m_ctx);
+	const bool mesh_gpu    = mesh && MeshIndirectGpuDue();
+	const bool gpu_records = (!patched && (!mesh || mesh_gpu)) ||
+	                         (mesh_gpu && IndirectDrawOffsets(registers, records.offsets)) ||
+	                         vertex_records();
 	if (gpu_records && (!indexed || m_index_buffer_size != 0) &&
 	    (indexed ? executor.DrawIndex(CurrentBuffer(),
 	                                  {.index_count         = m_index_buffer_size,

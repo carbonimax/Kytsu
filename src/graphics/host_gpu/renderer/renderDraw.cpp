@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/meshIndirectPolicy.h"
 #include "graphics/host_gpu/renderer/meshSlices.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -467,15 +468,28 @@ static bool KeepDepthAttachmentLayout() {
 	return enabled;
 }
 
-// KYTY_MESH_INDIRECT_GPU=1: indirect mesh-emulated draws read their records on the GPU, from a
-// task shader (upstream abc509d3), instead of the CPU reading each record (default).
-bool MeshIndirectGpuEnabled() {
-	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
-	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
-		const char* value = std::getenv("KYTY_MESH_INDIRECT_GPU");
-		return value != nullptr && std::strcmp(value, "1") == 0;
+// Indirect mesh-emulated draws read their records on the GPU, from a task shader (upstream
+// abc509d3), instead of the CPU reading each record: KYTY_MESH_INDIRECT_GPU, meshIndirectPolicy.h.
+static MeshIndirect::Mode MeshIndirectGpuMode() {
+	static std::atomic<int64_t> mode_once {Common::OnceUnset};
+	return static_cast<MeshIndirect::Mode>(Common::Once(mode_once, [] {
+		return static_cast<int64_t>(MeshIndirect::ParseMode(std::getenv("KYTY_MESH_INDIRECT_GPU")));
 	}));
-	return enabled;
+}
+
+bool MeshIndirectGpuEnabled() {
+	return MeshIndirectGpuMode() != MeshIndirect::Mode::Never;
+}
+
+bool MeshIndirectGpuDue() {
+	static std::atomic<int64_t> min_frame_us_once {Common::OnceUnset};
+	const auto min_frame_us = static_cast<uint64_t>(Common::Once(min_frame_us_once, [] {
+		const char* value = std::getenv("KYTY_MESH_INDIRECT_GPU_MIN_FRAME_MS");
+		return static_cast<int64_t>(value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull
+		                                             : 25000ull);
+	}));
+	return MeshIndirect::GpuDue(MeshIndirectGpuMode(), PerfStats::RecentFrameUs(), min_frame_us) &&
+	       !PerfStats::AbOff("mesh_indirect_gpu");
 }
 
 // Indirect draws of plain vertex shaders whose packet patches the base vertex or first instance
@@ -2238,7 +2252,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 	if (mesh_task) {
 		static std::atomic_bool logged = false;
 		if (!logged.exchange(true, std::memory_order_relaxed)) {
-			LOGF("Mesh indirect draws: records read on the GPU by a task shader\n");
+			Log::WriteToConsoleAndLog(
+			    "Mesh indirect draws: records read on the GPU by a task shader\n");
 		}
 		const MeshTaskParams params {
 		    .records        = args_buffer.first->BufferDeviceAddress() + args_buffer.second,
