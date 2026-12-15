@@ -1298,8 +1298,11 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-format-store-only)
 	add_test(NAME graphics_pipeline_rasterization
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --polygon-mode-only)
+	# Skipped where the device lacks a production rasterization feature (the harness names it).
+	set_tests_properties(graphics_pipeline_rasterization PROPERTIES SKIP_RETURN_CODE 77)
 	add_test(NAME graphics_depth_attachment_feedback
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --sampled-depth-resource-only)
+	set_tests_properties(graphics_depth_attachment_feedback PROPERTIES SKIP_RETURN_CODE 77)
 	add_test(NAME shader_recompiler_depth_compare_color
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-compare-color-only)
 	add_test(NAME shader_store
