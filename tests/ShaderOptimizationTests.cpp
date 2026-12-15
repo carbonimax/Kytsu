@@ -423,6 +423,51 @@ void TestDeadCode() {
 	root.Invalidate();
 }
 
+// IR validation: dominance on a CFG of more than 64 blocks (a straight run, then a diamond).
+void TestValidationDominance() {
+	enum class Shape { Valid, DefinitionInArm, UseBeforeDefinition };
+	const auto fails = [](Shape shape) {
+		Fixture f;
+		auto*      tail   = f.block;
+		const auto branch = [](Block* from, Block* to) {
+			from->AddBranch(to);
+			from->terminator.kind       = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Branch;
+			from->terminator.true_block = to;
+		};
+		for (int index = 0; index < 66; index++) {
+			auto* next = f.AddBlock();
+			branch(tail, next);
+			tail = next;
+		}
+		auto* left  = f.AddBlock();
+		auto* right = f.AddBlock();
+		auto* join  = f.AddBlock();
+		auto* home  = shape == Shape::DefinitionInArm ? left : tail;
+		const auto value = f.Emit(ValueOpcode::IAdd32, {UserData(f, 1, home), Value(1u)}, 0, home);
+		if (shape == Shape::UseBeforeDefinition)
+			tail->PrependNewInst(tail->begin(), ValueOpcode::ReferenceU32, {value});
+		const auto condition = f.Emit(ValueOpcode::ULessThan32, {UserData(f, 0, tail), Value(4u)}, 0, tail);
+		tail->AddBranch(left);
+		tail->AddBranch(right);
+		tail->terminator.kind        = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::ConditionalBranch;
+		tail->terminator.true_block  = left;
+		tail->terminator.false_block = right;
+		tail->SetCondition(condition);
+		branch(left, join);
+		branch(right, join);
+		f.Use(value, join);
+		try {
+			ValidateProgram(f.program);
+		} catch (const std::runtime_error&) {
+			return true;
+		}
+		return false;
+	};
+	Check(!fails(Shape::Valid), "validation: dominating definition accepted");
+	Check(fails(Shape::DefinitionInArm), "validation: definition in one arm rejected at the join");
+	Check(fails(Shape::UseBeforeDefinition), "validation: same-block use before definition rejected");
+}
+
 } // namespace
 
 // The IR asserts report through these; the passes under test never reach them.
@@ -454,6 +499,7 @@ int main(int argc, char** argv) {
 		Run("demanded selects", TestDemandedSelects);
 		Run("private lane slots", TestPrivateLaneSlots);
 		Run("dead code", TestDeadCode);
+		Run("validation dominance", TestValidationDominance);
 	} catch (const std::exception& exception) {
 		std::fprintf(stderr, "FAILED: %s\n", exception.what());
 		return 1;
