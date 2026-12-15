@@ -1553,7 +1553,8 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 				Fetch(descriptors[source][word], skip);
 				c.mov(c.dword[At(source * DescriptorStride + word * sizeof(uint32_t))], c.eax);
 			}
-			c.mov(known, 1);
+			// 1 + the DWORD count, so WalkedDescriptor reads only the scratch.
+			c.mov(known, 1u + sources[source].dword_count);
 			c.L(skip);
 		}
 	}
@@ -1839,12 +1840,13 @@ bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result) {
 
 bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result) {
 	if (source >= plan.descriptor_sources.size()) return false;
-	std::array<uint32_t, 9> words {};
+	// The known DWORD is 1 + the source's DWORD count; the walker never writes the words past it,
+	// which stay zero. A fixed-size copy, without touching the source.
+	std::array<uint32_t, 9> words;
 	std::memcpy(words.data(), Scratch(plan) + source * DescriptorStride, DescriptorStride);
 	if (words[8] == 0u) return false;
-	result = {};
-	result.dword_count = plan.descriptor_sources[source].dword_count;
-	std::copy_n(words.begin(), result.dword_count, result.dwords.begin());
+	std::copy_n(words.begin(), result.dwords.size(), result.dwords.begin());
+	result.dword_count = words[8] - 1u;
 	return true;
 }
 

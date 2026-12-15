@@ -14,7 +14,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
-#include <deque>
+#include <forward_list>
 #include <fmt/format.h>
 #include <functional>
 #include <numeric>
@@ -638,7 +638,8 @@ struct MaterialChain {
 	std::vector<uint32_t> hops;
 	std::vector<uint64_t> bases;
 };
-using MaterialChains = std::deque<MaterialChain>; // Stable addresses for returned bases.
+// Stable addresses for returned bases; unlike MSVC's std::deque it allocates nothing until a chain is read.
+using MaterialChains = std::forward_list<MaterialChain>;
 
 uint64_t PointerValue(const std::array<uint32_t, 2>& words) {
 	return ((static_cast<uint64_t>(words[1]) << 32u) | words[0]) & AddressMask;
@@ -692,7 +693,7 @@ const std::vector<uint64_t>* ReadMaterialChain(const ResourcePlan& program,
 		}
 		chain.bases[record] = base;
 	}
-	return &chains.emplace_back(std::move(chain)).bases;
+	return &chains.emplace_front(std::move(chain)).bases;
 }
 
 bool ReadChainDescriptor(uint64_t base, uint32_t offset, const SrtRuntime& runtime,
