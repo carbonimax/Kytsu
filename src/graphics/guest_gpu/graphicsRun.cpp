@@ -785,6 +785,13 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		case 4:
 		case 5:
 		case 6: break;
+		// Memory (DST_SEL 5) written by ME or PFP; the CE (ENGINE_SEL 2) is not emulated.
+		case 10:
+		case 11:
+			if ((write_control >> 31u) != 0) {
+				EXIT("unsupported writeData engine %" PRIu32 "\n", write_control >> 30u);
+			}
+			break;
 		default: EXIT("unsupported writeData destination selector 0x%02" PRIx32 "\n", dst_sel);
 	}
 

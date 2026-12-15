@@ -324,33 +324,111 @@ void Translator::V_MAD_U64_U32(const Decoder::Instruction& inst) {
 	}
 }
 
+// Sum of |lhs - rhs| over the field_bits-wide fields; masked skips fields whose rhs is zero.
+IR::U32 Translator::PackedSad(IR::U32 lhs, IR::U32 rhs, uint32_t field_bits, bool masked) {
+	IR::U32 sum(IR::Value(0u));
+	for (uint32_t offset = 0; offset < 32u; offset += field_bits) {
+		const auto field = [&](IR::U32 value) {
+			return IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract,
+			                       {value, IR::Value(offset), IR::Value(field_bits)}));
+		};
+		const auto reference  = field(rhs);
+		const auto difference = IR::U32(ir.Emit(IR::ValueOpcode::IAbs32, {ir.ISub(field(lhs), reference)}));
+		sum = ir.IAdd(sum, masked ? ir.Select(ir.INotEqual(reference, IR::U32(IR::Value(0u))),
+		                                      difference, IR::U32(IR::Value(0u)))
+		                          : difference);
+	}
+	return sum;
+}
+
+// sum + addend, wrapping at 32 (half: 16) bits, or saturating under clamp.
+IR::U32 Translator::SadAccumulate(const Decoder::Instruction& inst, IR::U32 sum, IR::U32 addend,
+                                  bool half) {
+	const auto result = ir.IAdd(sum, addend);
+	if (half) {
+		return inst.dst.clamp ? IR::U32(ir.Emit(IR::ValueOpcode::UMin32, {result, IR::U32(IR::Value(0xffffu))}))
+		                      : ir.BitwiseAnd(result, IR::U32(IR::Value(0xffffu)));
+	}
+	return inst.dst.clamp ? ir.Select(ir.ULessThan(result, sum), IR::U32(IR::Value(0xffffffffu)), result)
+	                      : result;
+}
+
 void Translator::V_SAD_U32(const Decoder::Instruction& inst) {
-	const auto lhs    = ReadU32(inst.src0);
-	const auto rhs    = ReadU32(inst.src1);
-	const auto lo     = IR::U32(ir.Emit(IR::ValueOpcode::UMin32, {lhs, rhs}));
-	const auto hi     = IR::U32(ir.Emit(IR::ValueOpcode::UMax32, {lhs, rhs}));
-	const auto result = ir.IAdd(ir.ISub(hi, lo), ReadU32(inst.src2));
-	WriteOperand(DestinationOperand(inst), result);
+	const auto lhs = ReadU32(inst.src0);
+	const auto rhs = ReadU32(inst.src1);
+	const auto lo  = IR::U32(ir.Emit(IR::ValueOpcode::UMin32, {lhs, rhs}));
+	const auto hi  = IR::U32(ir.Emit(IR::ValueOpcode::UMax32, {lhs, rhs}));
+	WriteOperand(DestinationOperand(inst), SadAccumulate(inst, ir.ISub(hi, lo), ReadU32(inst.src2), false));
+}
+
+// V_SAD_U8, V_SAD_HI_U8 (sum in the high half) and V_SAD_U16.
+void Translator::V_SAD_PACKED(const Decoder::Instruction& inst, uint32_t field_bits,
+                              uint32_t sum_shift) {
+	auto sum = PackedSad(ReadU32(inst.src0), ReadU32(inst.src1), field_bits, false);
+	if (sum_shift != 0u) {
+		sum = ir.ShiftLeftLogical(sum, IR::U32(IR::Value(sum_shift)));
+	}
+	WriteOperand(DestinationOperand(inst), SadAccumulate(inst, sum, ReadU32(inst.src2), false));
 }
 
 void Translator::V_MSAD_U8(const Decoder::Instruction& inst) {
-	const auto lhs    = ReadU32(inst.src0);
-	const auto rhs    = ReadU32(inst.src1);
-	auto       result = ReadU32(inst.src2);
+	// Bytes whose reference in src1 is zero do not contribute.
+	const auto sum = PackedSad(ReadU32(inst.src0), ReadU32(inst.src1), 8u, true);
+	WriteOperand(DestinationOperand(inst), SadAccumulate(inst, sum, ReadU32(inst.src2), false));
+}
+
+// Each byte is (src0 + src1 + bit 8i of src2) >> 1.
+void Translator::V_LERP_U8(const Decoder::Instruction& inst) {
+	const auto lhs      = ReadU32(inst.src0);
+	const auto rhs      = ReadU32(inst.src1);
+	const auto rounding = ReadU32(inst.src2);
+	IR::U32    result(IR::Value(0u));
 	for (uint32_t offset = 0; offset < 32u; offset += 8u) {
-		const auto byte = [&](IR::U32 value) {
+		const auto bits = [&](IR::U32 value, uint32_t count) {
 			return IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract,
-			                       {value, IR::Value(offset), IR::Value(8u)}));
+			                       {value, IR::Value(offset), IR::Value(count)}));
 		};
-		const auto reference = byte(rhs);
-		const auto difference =
-		    IR::U32(ir.Emit(IR::ValueOpcode::IAbs32, {ir.ISub(byte(lhs), reference)}));
-		// Bytes whose reference in src1 is zero do not contribute.
-		const auto masked = ir.Select(ir.INotEqual(reference, IR::U32(IR::Value(0u))), difference,
-		                              IR::U32(IR::Value(0u)));
-		result = ir.IAdd(result, masked);
+		const auto sum = ir.IAdd(ir.IAdd(bits(lhs, 8u), bits(rhs, 8u)), bits(rounding, 1u));
+		result = ir.BitwiseOr(result, ir.ShiftLeftLogical(ir.ShiftRightLogical(sum, IR::U32(IR::Value(1u))),
+		                                                  IR::U32(IR::Value(offset))));
 	}
 	WriteOperand(DestinationOperand(inst), result);
+}
+
+// Four byte SADs of src1 against the 32-bit windows of the src0 pair at byte offsets 0..3, each
+// added to its accumulator in src2: 16-bit packed pairs, or four dwords (wide).
+void Translator::V_QSAD_U8(const Decoder::Instruction& inst, bool masked, bool wide) {
+	const auto source      = ReadU32Pair(inst.src0);
+	const auto reference   = ReadU32(inst.src1);
+	const auto accumulator = ReadU32Pair(inst.src2);
+	const auto sad         = [&](uint32_t shift) {
+		auto window = source[0];
+		if (shift != 0u) {
+			window = ir.BitwiseOr(ir.ShiftRightLogical(source[0], IR::U32(IR::Value(shift))),
+			                      ir.ShiftLeftLogical(source[1], IR::U32(IR::Value(32u - shift))));
+		}
+		return PackedSad(window, reference, 8u, masked);
+	};
+	const auto destination = DestinationOperand(inst);
+	if (wide) {
+		if (inst.src2.kind != Decoder::OperandKind::Sgpr && inst.src2.kind != Decoder::OperandKind::Vgpr) {
+			EXIT("V_MQSAD_U32_U8 at pc 0x%08x needs register accumulators", inst.pc);
+		}
+		const auto accumulator_high = ReadU32Pair(OffsetOperand(inst.src2, 2u));
+		WriteU32Pair(destination, {SadAccumulate(inst, sad(0u), accumulator[0], false),
+		                           SadAccumulate(inst, sad(8u), accumulator[1], false)});
+		WriteU32Pair(OffsetOperand(destination, 2u),
+		             {SadAccumulate(inst, sad(16u), accumulator_high[0], false),
+		              SadAccumulate(inst, sad(24u), accumulator_high[1], false)});
+		return;
+	}
+	const auto packed = [&](IR::U32 addend, uint32_t shift) {
+		const auto low  = SadAccumulate(inst, sad(shift), ir.BitwiseAnd(addend, IR::U32(IR::Value(0xffffu))), true);
+		const auto high = SadAccumulate(inst, sad(shift + 8u),
+		                                ir.ShiftRightLogical(addend, IR::U32(IR::Value(16u))), true);
+		return ir.BitwiseOr(low, ir.ShiftLeftLogical(high, IR::U32(IR::Value(16u))));
+	};
+	WriteU32Pair(destination, {packed(accumulator[0], 0u), packed(accumulator[1], 16u)});
 }
 
 void Translator::S_BITSET_B32(const Decoder::Instruction& inst, bool set) {
