@@ -52,6 +52,7 @@ static thread_local Pm4Execution* g_current_execution = nullptr;
 // Fork: also set on the CP pipeline's back thread (MarkHostGpuThread), which has no g_gpu_state.
 static thread_local bool          g_gpu_thread        = false;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+static thread_local bool          g_in_packet_handler = false; // KYTY_WRITTEN_SYNC_DEFER scope
 
 // KYTY_EOP_AT_GPU=1 (default 0): RELEASE_MEM labels reach guest memory when the host GPU has
 // completed the work recorded before the packet, in stream order, instead of when the command
@@ -1444,8 +1445,17 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
 
+		// KYTY_WRITTEN_SYNC_DEFER: written synchronizations defer their GPU-ownership protections only
+		// inside this handler call, and they apply as it returns: the next packet's direct reads of
+		// guest memory (descriptors, indirect arguments, command data) fault as before.
+		const bool defer_written = reprotect_batch && g_gpu_state != nullptr;
+		const bool outer_packet  = std::exchange(g_in_packet_handler, defer_written);
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		g_in_packet_handler = outer_packet;
+		if (defer_written) {
+			g_gpu_state->FlushWrittenProtect();
+		}
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
 			return;
@@ -2185,6 +2195,10 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 	GetScheduler().Flush();
 }
 
+bool GuestGpu::InPacketHandler() noexcept {
+	return g_in_packet_handler;
+}
+
 bool GuestGpu::IsGpuThread() noexcept {
 	return g_gpu_thread;
 }
@@ -2194,6 +2208,10 @@ void GuestGpu::FlushBatchedUploads() {
 	if (enabled) {
 		m_renderer.GetBufferCache().FlushBatchedUploads();
 	}
+}
+
+void GuestGpu::FlushWrittenProtect() {
+	m_renderer.GetBufferCache().FlushWrittenProtect();
 }
 
 void GuestGpu::MarkHostGpuThread() noexcept {
