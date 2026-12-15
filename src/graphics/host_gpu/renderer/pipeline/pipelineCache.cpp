@@ -1286,7 +1286,8 @@ struct PipelineCache::ProgramCache {
 			           // On unless KYTY_CONST_READ_ALIAS=0.
 			           const char* value = std::getenv("KYTY_CONST_READ_ALIAS");
 			           return value == nullptr || value[0] != '0';
-		           }()} {
+		           }(),
+		           .bary_interp_once = graphics.bary_interp_once} {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 	}
 	~ProgramCache() {
