@@ -706,6 +706,11 @@ add_executable(unmap_wait_policy_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(unmap_wait_policy_tests PRIVATE ${inc_headers})
 
+add_executable(mesh_indirect_policy_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/MeshIndirectPolicyTests.cpp"
+)
+target_include_directories(mesh_indirect_policy_tests PRIVATE ${inc_headers})
+
 add_executable(image_heap_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImageHeapPolicyTests.cpp"
 )
@@ -1187,6 +1192,7 @@ if(BUILD_TESTING)
 	add_test(NAME dispatch_chain_policy COMMAND $<TARGET_FILE:dispatch_chain_policy_tests>)
 	add_test(NAME stream_reuse_policy COMMAND $<TARGET_FILE:stream_reuse_policy_tests>)
 	add_test(NAME unmap_wait_policy COMMAND $<TARGET_FILE:unmap_wait_policy_tests>)
+	add_test(NAME mesh_indirect_policy COMMAND $<TARGET_FILE:mesh_indirect_policy_tests>)
 	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
 	add_test(NAME async_pipeline_policy COMMAND $<TARGET_FILE:async_pipeline_policy_tests>)
 	add_test(NAME cp_pending_writes COMMAND $<TARGET_FILE:cp_pending_writes_tests>)
@@ -1491,6 +1497,7 @@ if(BUILD_TESTING)
 		dispatch_chain_policy_tests
 		stream_reuse_policy_tests
 		unmap_wait_policy_tests
+		mesh_indirect_policy_tests
 		image_heap_policy_tests
 		async_pipeline_policy_tests
 		cp_pending_writes_tests
