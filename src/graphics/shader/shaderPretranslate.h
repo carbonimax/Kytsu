@@ -2,11 +2,13 @@
 #define EMULATOR_SRC_GRAPHICS_SHADER_SHADERPRETRANSLATE_H_
 
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/ir/ProgramPack.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/tessPretranslatePolicy.h"
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 
 // Shader translation when the game registers a shader, instead of at its first draw.
@@ -37,6 +39,12 @@
 // VGT registers, so they are not predicted at registration like pixel programs). The next draw takes
 // the translations and only emits SPIR-V on the draw thread. Tessellation jobs go before the pixel
 // ones; with KYTY_SHADER_PRETRANSLATE=0 the pool runs 2 workers for them.
+//
+// KYTY_PS_PREP_ASYNC (default on, "0" = off; acts with KYTY_PS_EMIT_ASYNC): the workers also extract the
+// resource plan of a pixel program's first translation (it depends on the code and options only) and note
+// whether the program writes memory; Take leaves the program packed. The draw thread then unpacks it only
+// when it emits it itself: a permutation a worker emits is unpacked, emitted and its IR released there.
+// Same plan, same SPIR-V. Hot-switchable for the draw thread (KYTY_AB_FLAG=ps_prep_async).
 namespace Libs::Graphics::ShaderPretranslate {
 
 [[nodiscard]] bool Enabled() noexcept;
@@ -49,8 +57,22 @@ void OnShaderRegistered(uint64_t address, uint64_t hash, const ShaderMappedData&
 
 // GPU thread, on a pixel program miss. `key`: BuildStageTranslationKey + AppendProgramTranslationKey.
 // True: `out` is the translation of `code` for that key.
+// KYTY_PS_PREP_ASYNC: what Take hands over besides `out` when given `lazy`.
+struct TakenPixel {
+	ShaderRecompiler::IR::PackedProgram                 packed; // Packed(): out.program, not unpacked yet
+	std::optional<ShaderRecompiler::IR::ResourcePlan>   plan;   // the worker's ExtractResourcePlan
+	bool                                                writes = true; // ProgramWritesAnything
+};
 [[nodiscard]] bool Take(uint64_t hash, std::span<const uint32_t> key, std::span<const uint32_t> code,
-                        ShaderRecompiler::TranslateResult& out);
+                        ShaderRecompiler::TranslateResult& out, TakenPixel* lazy = nullptr);
+
+[[nodiscard]] bool PrepEnabled() noexcept;
+// Any thread: unpacks `packed` into out.program when it holds the program.
+void Unpack(ShaderRecompiler::TranslateResult& out, ShaderRecompiler::IR::PackedProgram& packed);
+// The translated program writes memory (before emission, whose dead-code passes only remove writes).
+[[nodiscard]] bool ProgramWritesAnything(const ShaderRecompiler::IR::Program& program);
+// KYTY_SHADER_PRETRANSLATE_VERIFY with KYTY_PS_PREP_ASYNC: a worker's plan saved equal to the draw thread's.
+void NotePlanVerify(bool equal) noexcept;
 
 // GPU thread, after translating a pixel program itself: translate it again in the background for its
 // next static state or resource permutation (KYTY_SHADER_PRETRANSLATE_REFILL).

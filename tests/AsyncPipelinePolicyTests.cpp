@@ -129,6 +129,36 @@ int main() {
 	Check(PsEmitDecide(true, true, emit, 52) == PsEmitPending::Finish, "an emitted permutation was not finished");
 	Check(PsEmitDecide(true, false, emit, 10'000) == PsEmitPending::Finish, "an emitted permutation waited");
 
+	// KYTY_PS_PREP_ASYNC: the worker's plan only for a program without a linked source; the worker's write
+	// flag while the program is packed (the program is not read), the program's own otherwise.
+	using Libs::Graphics::PsPrepTakesWorkerPlan;
+	using Libs::Graphics::PsPrepWrites;
+	Check(PsPrepTakesWorkerPlan(true, false), "a worker's plan was not taken");
+	Check(!PsPrepTakesWorkerPlan(true, true), "a worker's plan replaced the plan of a linked source");
+	Check(!PsPrepTakesWorkerPlan(false, false), "a missing worker plan was taken");
+	int reads = 0;
+	const auto program_writes = [&reads] { reads++; return true; };
+	Check(!PsPrepWrites(true, false, program_writes) && reads == 0, "a packed program was read for its writes");
+	Check(PsPrepWrites(true, true, program_writes) && reads == 0, "a worker's write flag was ignored");
+	Check(PsPrepWrites(false, false, program_writes) && reads == 1, "the program's own writes were not read");
+
+	// KYTY_PS_PREP_ASYNC over budget: plans go before ready programs; nothing under budget; no plan while full.
+	using Libs::Graphics::PretranslateBudgetStep;
+	using Libs::Graphics::PretranslateOverBudget;
+	using Libs::Graphics::PsPrepExtractPlan;
+	Check(PretranslateBudgetStep(100, 10, 100) == PretranslateOverBudget::None, "a pool at its budget shrank");
+	Check(PretranslateBudgetStep(101, 10, 100) == PretranslateOverBudget::DropPlan, "a program went before a plan");
+	Check(PretranslateBudgetStep(101, 0, 100) == PretranslateOverBudget::Evict, "a pool without plans kept growing");
+	Check(PsPrepExtractPlan(true, false, 0, 0, 0), "a first translation got no plan");
+	Check(!PsPrepExtractPlan(true, true, 0, 0, 0), "a plan was extracted for a full pool");
+	Check(!PsPrepExtractPlan(false, false, 0, 0, 0), "a refill extracted a plan");
+	// Untaken plans: the floor alone with no take, then 10 more per program taken; taken plans do not count.
+	Check(PsPrepExtractPlan(true, false, 1023, 0, 0), "a plan under the floor was skipped");
+	Check(!PsPrepExtractPlan(true, false, 1024, 0, 0), "plans kept coming with none taken");
+	Check(PsPrepExtractPlan(true, false, 1033, 0, 1), "a program take did not raise the allowance");
+	Check(!PsPrepExtractPlan(true, false, 1034, 0, 1), "one program take allowed more than 10 plans");
+	Check(PsPrepExtractPlan(true, false, 1500, 500, 0), "taken plans counted as untaken");
+
 	std::puts("AsyncPipelinePolicyTests: all cases passed");
 	return 0;
 }
