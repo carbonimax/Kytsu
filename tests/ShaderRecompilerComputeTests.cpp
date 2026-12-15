@@ -26949,6 +26949,14 @@ public:
                   line_pixels[interior] == 0 &&
                   std::ranges::any_of(line_pixels, [](u32 value) { return value == 0x3f800000u; }),
               "wireframe did not preserve triangle edges while leaving its interior empty");
+      // A GPU without provokingVertexLast (MoltenVK) draws the last-vertex state with the
+      // first-vertex pipeline instead of stopping.
+      const bool provoking_last_enabled = m_runtime_context.provoking_vertex_last_enabled;
+      m_runtime_context.provoking_vertex_last_enabled = false;
+      const auto fallback = pipeline(true, 2, 2, true).pipeline;
+      m_runtime_context.provoking_vertex_last_enabled = provoking_last_enabled;
+      Require(name, "provoking vertex fallback", fallback == filled.pipeline,
+              "a last-vertex draw without provokingVertexLast did not use the first-vertex pipeline");
       auto &last_vertex = pipeline(true, 2, 2, true);
       Require(name, "provoking vertex pipeline cache",
               last_vertex.pipeline != filled.pipeline &&

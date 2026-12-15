@@ -2638,7 +2638,16 @@ bool PipelineCache::MakeGraphicsKey(const HW::Context& ctx, const HW::UserConfig
 	    ps_active && attachment_samples > 1 && ps_input_info.ps_sample_shading;
 	static_params.alpha_to_coverage_enable = ps_active && ctx.GetShaderRegisters().AlphaToMask();
 	const bool rect_list = Prospero::IsRectList(ucfg.GetPrimType());
-	static_params.provoking_vtx_last = mc.provoking_vtx_last;
+	// Without provokingVertexLast (MoltenVK) the host takes the first vertex for flat inputs it
+	// interpolates; flat inputs the pixel shader reads per vertex still take the last one.
+	static_params.provoking_vtx_last = mc.provoking_vtx_last && m_graphics.provoking_vertex_last_enabled;
+	if (mc.provoking_vtx_last && !m_graphics.provoking_vertex_last_enabled) {
+		static std::atomic_bool warned = false;
+		if (!warned.exchange(true, std::memory_order_relaxed)) {
+			Log::WriteToConsoleAndLog(
+			    "Warning: no last provoking vertex on this GPU: flat inputs use the first vertex.\n");
+		}
+	}
 	static_params.polygon_mode =
 	    ResolvePolygonMode(mc, !rect_list && mc.cull_front, !rect_list && mc.cull_back, m_graphics.fill_mode_non_solid_enabled);
 	const bool mesh = vs_input_info.stage.program->stage == ShaderType::Mesh;
