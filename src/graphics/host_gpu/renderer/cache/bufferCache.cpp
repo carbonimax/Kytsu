@@ -3226,6 +3226,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	    },
 	    [&]() noexcept { source = UploadCopies(buffer, copies, total_size, !is_written); }, true,
 	    defer_written);
+	if (is_written && s_written_defer_hook != nullptr) [[unlikely]] {
+		s_written_defer_hook(s_written_defer_hook_context, vaddr, size);
+	}
 	if (source) {
 		m_sync_uploads++;
 		NoteBufferWrite(vaddr, size, true);

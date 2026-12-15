@@ -1348,6 +1348,14 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --stream-buffer-only)
 	add_test(NAME gpu_command_lane
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-command-lane-only)
+	# KYTY_WRITTEN_SYNC_DEFER through the packet loop; the "off" run is the reference for its bytes.
+	add_test(NAME written_sync_defer
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --written-sync-defer-only)
+	add_test(NAME written_sync_defer_off
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --written-sync-defer-only)
+	set_tests_properties(written_sync_defer_off PROPERTIES ENVIRONMENT "KYTY_WRITTEN_SYNC_DEFER=0")
+	set_tests_properties(written_sync_defer written_sync_defer_off PROPERTIES
+		SKIP_REGULAR_EXPRESSION "WrittenSyncDeferral +skipped")
 	add_test(NAME wait_until_safe_for_rendering
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --wait-until-safe-for-rendering-only)
 	add_test(NAME pm4_flip
