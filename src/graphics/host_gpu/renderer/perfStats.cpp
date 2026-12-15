@@ -518,6 +518,7 @@ void MaybeReport() noexcept {
 	VramStats::Report(seconds);
 	BufferCache::ReportImport(seconds);
 	BufferCache::ReportStreamReuse(seconds, n(Counter::Frames));
+	BufferCache::ReportWrittenDefer(seconds, n(Counter::Frames));
 	RenderContext::ReportUnmapWait(seconds, n(Counter::Frames));
 	RecorderHostCopy::Report(seconds, n(Counter::Frames));
 	CpSplitProf::Report(seconds);
