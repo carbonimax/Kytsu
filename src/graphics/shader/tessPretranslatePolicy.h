@@ -21,16 +21,27 @@ inline constexpr uint64_t TESS_PRETRANSLATE_SKIP_FRAMES = 30;
 // are the draw's; `seen`: the key was queued before (taken, failed, evicted or its worker retired);
 // `stopped`: pretranslation stopped; `capped`: the held job was queued TESS_PRETRANSLATE_SKIP_FRAMES
 // frames ago or more. A key is queued once: never again after a failure or eviction, and a pending
-// one stops skipping at the cap, so a draw is never skipped for good.
+// one stops skipping at the cap, so a draw is never skipped for good. `may_skip` false (KYTY_VS_PRETRANSLATE: a
+// draw the skip rules keep): never Pending or Queue; a held job is waited for rather than translated twice.
 [[nodiscard]] constexpr TessPretranslateTake TessPretranslateDecide(bool held, bool ready, bool same_code,
                                                                     bool seen, bool stopped,
-                                                                    bool capped = false) {
+                                                                    bool capped = false, bool may_skip = true) {
 	if (held) {
-		return !ready      ? (capped ? TessPretranslateTake::Wait : TessPretranslateTake::Pending)
+		return !ready      ? (capped || !may_skip ? TessPretranslateTake::Wait : TessPretranslateTake::Pending)
 		       : same_code ? TessPretranslateTake::Ready
 		                   : TessPretranslateTake::Inline;
 	}
-	return seen || stopped ? TessPretranslateTake::Inline : TessPretranslateTake::Queue;
+	return seen || stopped || !may_skip ? TessPretranslateTake::Inline : TessPretranslateTake::Queue;
+}
+
+// KYTY_VS_PRETRANSLATE: whether a vertex code may write memory, for the skip rules. A known code (compiled or
+// loaded): its programs answer. A new one: when the draw may leave it to a worker (`scan_allowed`), the scan of
+// its decoded instructions answers (Decoder::ProgramMayWriteMemory: any store, atomic, LDS or GDS write, call
+// or unknown instruction); otherwise it may write. A code that may write is never skipped.
+template <class ScanWrites>
+[[nodiscard]] constexpr bool VertexCodeMayWrite(bool known, bool known_writes, bool scan_allowed,
+                                                ScanWrites scan_writes) {
+	return known ? known_writes : !scan_allowed || scan_writes();
 }
 
 // A later stage of a draw already skipped for a deferred stage: its push data cursor is wrong (the

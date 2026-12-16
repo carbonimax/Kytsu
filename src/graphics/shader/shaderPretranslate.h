@@ -42,6 +42,14 @@
 // TESS_PRETRANSLATE_SKIP_FRAMES guest frames: then it waits. Tessellation jobs go before the pixel
 // ones and run at normal priority; with KYTY_SHADER_PRETRANSLATE=0 the pool runs 2 workers for them.
 //
+// KYTY_VS_PRETRANSLATE (default on, "0" = off; acts with KYTY_SHADER_PRETRANSLATE): a draw whose vertex program
+// was never translated is skipped while a worker translates it with the draw's inputs, as tessellation stages
+// are, and the next draw only emits it. Only when the vertex code cannot write memory: known code by its
+// programs, new code by a scan of its decoded instructions (no store, atomic, LDS or GDS write, call or unknown
+// instruction). The pixel emission skip (KYTY_PS_EMIT_ASYNC) then admits such a new vertex code too, and its
+// skipped draw queues the vertex translation at once: a draw with a new vertex + pixel pair is skipped while
+// both are prepared. Same target rules and cap as the pixel emission skip; jobs at normal priority.
+//
 // KYTY_PS_PREP_ASYNC (default on, "0" = off; acts with KYTY_PS_EMIT_ASYNC): the workers also extract the
 // resource plan of a pixel program's first translation (it depends on the code and options only) and note
 // whether the program writes memory; Take leaves the program packed. The draw thread then unpacks it only
@@ -51,6 +59,8 @@ namespace Libs::Graphics::ShaderPretranslate {
 
 [[nodiscard]] bool Enabled() noexcept;
 [[nodiscard]] bool TessEnabled() noexcept;
+// KYTY_VS_PRETRANSLATE (default on, "0" = off; acts with KYTY_SHADER_PRETRANSLATE).
+[[nodiscard]] bool VsEnabled() noexcept;
 // KYTY_SHADER_PRETRANSLATE_VERIFY=1, with either kind of pretranslation.
 [[nodiscard]] bool VerifyEnabled() noexcept;
 
@@ -86,14 +96,25 @@ void Remember(uint64_t hash, std::span<const uint32_t> key, std::span<const uint
 // is the translation of `code`. Pending or Queue: skip the draw. Inline: translate it there.
 // `peek`: a later stage of a draw already skipped (TessPretranslatePeek): only queues a new key.
 // `frame`: the guest frame (skip cap); past the cap the call waits for the worker (Ready or Inline).
+// KYTY_VS_PRETRANSLATE: the same for a new vertex program (`options.stage` Vertex, counted apart). `may_skip`
+// false: the draw cannot be skipped: Ready (after waiting for a held job) or Inline.
 [[nodiscard]] TessPretranslateTake TakeTess(uint64_t hash, std::span<const uint32_t> key,
                                             std::span<const uint32_t> code,
                                             const ShaderRecompiler::CompileOptions& options,
                                             const ShaderVertexInputInfo&            info,
-                                            ShaderRecompiler::TranslateResult& out, bool peek, uint64_t frame);
+                                            ShaderRecompiler::TranslateResult& out, bool peek, uint64_t frame,
+                                            bool may_skip = true);
 
 // A taken LS, HS or DS translation writes memory: its draw was skipped meanwhile ("PERF tesspre writes").
 void NoteTessWrites() noexcept;
+
+// KYTY_VS_PRETRANSLATE ("PERF vspre"): a new vertex program translated on the draw thread because the skip
+// rules kept its draw: `rules` (not a first lookup, no pixel shader or color target, counting query, writing pixel
+// program, aliased passes), `writes` (the vertex code may write memory), `targets` (a target not drawn before).
+enum class VsBlock { Rules, Writes, Targets };
+void NoteVsBlocked(VsBlock reason) noexcept;
+// A vertex program that writes memory although the scan of its code said it does not: must stay 0.
+void NoteVsScanMissed() noexcept;
 
 // KYTY_PS_EMIT_ASYNC: runs `work` on a worker of this pool ahead of every translation, at normal
 // priority (a skipped draw waits for it). If a fatal check retires that worker during `work`, `failed`

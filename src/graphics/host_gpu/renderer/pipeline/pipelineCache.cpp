@@ -838,28 +838,43 @@ struct PipelineCache::ProgramCache {
 		const bool tess_stage = options.stage == ShaderType::Local ||
 		                        options.stage == ShaderType::TessellationControl ||
 		                        options.stage == ShaderType::TessellationEvaluation;
+		// KYTY_VS_PRETRANSLATE: a new vertex program goes the same way when its draw may be skipped (vs_defer);
+		// a draw the rules keep still takes, or waits for, a worker's translation of its key.
+		const bool vs_stage = options.stage == ShaderType::Vertex && ShaderPretranslate::VsEnabled();
 		// KYTY_TESS_PRETRANSLATE: a new LS, HS or DS program is translated by a worker while its draw
 		// is skipped (GetGraphicsPrograms); the next draw only emits it here.
 		ShaderRecompiler::TranslateResult translated;
 		bool                              pretranslated = false;
 		uint64_t                          tess_take_us  = 0; // a taken translation's miss starts at its take (unpack)
 		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
-			if (tess_defer && tess_stage && entry == programs.end() && params.back_code.empty()) {
+			if (((tess_defer && tess_stage) || vs_stage) && entry == programs.end() && params.back_code.empty()) {
 				tess_take_us = PerfStats::SteadyUs();
 				finish_options();
-				pretranslate_words = lookup_key.static_state;
+				if (vs_stage) {
+					// The pixel program sets raw_parameter_mask (a skipped pixel emission queues the vertex
+					// program without it); only the emission reads it.
+					const auto raw = std::exchange(input_info.raw_parameter_mask, 0u);
+					BuildStageStaticKey(input_info, pretranslate_words);
+					input_info.raw_parameter_mask = raw;
+				} else {
+					pretranslate_words = lookup_key.static_state;
+				}
 				pretranslate_words.insert(pretranslate_words.end(),
 				                          {static_cast<uint32_t>(options.stage), params.user_data_count,
 				                           lookup_key.code_size});
+				const auto block = vs_stage ? VertexBlock() : std::nullopt;
+				if (block && !tess_deferred) {
+					ShaderPretranslate::NoteVsBlocked(*block);
+				}
 				const auto take = ShaderPretranslate::TakeTess(params.hash, pretranslate_words, params.code,
 				                                               options, input_info, translated, tess_deferred,
-				                                               tess_frame);
+				                                               tess_frame, !block);
 				if (take == TessPretranslateTake::Pending || take == TessPretranslateTake::Queue) {
 					tess_deferred = true;
 					return {};
 				}
 				pretranslated = take == TessPretranslateTake::Ready;
-			} else if (tess_defer && tess_stage && tess_deferred) {
+			} else if (((tess_defer && tess_stage) || vs_stage) && tess_deferred) {
 				// The draw is skipped and an earlier stage did not advance the push data cursor: a
 				// translation here would be emitted at the wrong cursor. The next draw does it.
 				return {};
@@ -1091,6 +1106,11 @@ struct PipelineCache::ProgramCache {
 			    pretranslated ? 1 : 0);
 		}
 		NoteVertexWrites(options.stage, params.hash, entry->second.permutations.back());
+		if (vs_stage && params.back_code.empty() &&
+		    StageWritesAnything({.program = &entry->second.permutations.back().program}) &&
+		    !VertexScanWrites(params.hash, params.code)) {
+			ShaderPretranslate::NoteVsScanMissed();
+		}
 
 		if (tess_begin != 0) {
 			using PerfStats::Counter;
@@ -1134,10 +1154,9 @@ struct PipelineCache::ProgramCache {
 		auto& writes = vertex_writes[VertexCodeKey(stage, hash)];
 		writes = writes || StageWritesAnything({.program = &permutation.program});
 	}
-	// True when that vertex or mesh code was compiled or loaded before and never writes memory.
-	[[nodiscard]] bool VertexCodeWritesNothing(ShaderType stage, uint64_t hash) const {
-		const auto found = vertex_writes.find(VertexCodeKey(stage, hash));
-		return found != vertex_writes.end() && !found->second;
+	// True when that vertex or mesh code was compiled or loaded before (VertexMayWrite reads whether it writes).
+	[[nodiscard]] bool VertexCodeKnown(ShaderType stage, uint64_t hash) const {
+		return vertex_writes.contains(VertexCodeKey(stage, hash));
 	}
 
 	// KYTY_PS_EMIT_ASYNC: makes the module of a permutation a worker emitted and binds it.
@@ -1363,19 +1382,49 @@ struct PipelineCache::ProgramCache {
 	// KYTY_PS_EMIT_ASYNC (GetGraphicsPrograms): the draw passes the cheap skip rules; the others are
 	// checked at a pixel miss only (MayDeferPixel). `ps_deferred`: set when the draw is skipped.
 	struct PsDeferRules {
-		const PipelineCache* owner;
-		const HW::Context*   context;
-		uint32_t             colors;
-		ShaderType           vertex_stage;
-		uint64_t             vertex_hash;
-		uint64_t             frame;
+		const PipelineCache*      owner;
+		const HW::Context*        context;
+		uint32_t                  colors;
+		ShaderType                vertex_stage;
+		uint64_t                  vertex_hash;
+		uint64_t                  frame;
+		std::span<const uint32_t> vertex_code;
+		bool                      vertex_scan = false; // KYTY_VS_PRETRANSLATE may leave a new vertex code to a worker
 	};
 	const PsDeferRules* ps_defer    = nullptr;
 	bool                ps_deferred = false;
 	std::unordered_map<uint64_t, bool> vertex_writes;
+	// KYTY_VS_PRETRANSLATE (GetGraphicsPrograms): the rules of a draw whose new vertex program may be left to a
+	// worker (the draw is then skipped: tess_deferred). Set for the vertex lookup of a draw that passes the cheap
+	// ones (a first lookup, no counting query, a pixel program that writes nothing).
+	const PsDeferRules* vs_defer = nullptr;
+	// KYTY_VS_PRETRANSLATE: vertex codes scanned before their translation, by hash: true if the code may write.
+	mutable std::unordered_map<uint64_t, bool> vertex_scans;
+	[[nodiscard]] bool VertexScanWrites(uint64_t hash, std::span<const uint32_t> code) const {
+		const auto [found, inserted] = vertex_scans.try_emplace(hash);
+		if (inserted) {
+			ShaderRecompiler::Decoder::Program decoded;
+			ShaderRecompiler::Decoder::DecodeProgram(code, decoded);
+			found->second = ShaderRecompiler::Decoder::ProgramMayWriteMemory(decoded);
+		}
+		return found->second;
+	}
+	[[nodiscard]] bool VertexMayWrite(const PsDeferRules& rules) const {
+		const auto found = vertex_writes.find(VertexCodeKey(rules.vertex_stage, rules.vertex_hash));
+		return VertexCodeMayWrite(found != vertex_writes.end(), found != vertex_writes.end() && found->second,
+		                          rules.vertex_scan, [&] { return VertexScanWrites(rules.vertex_hash, rules.vertex_code); });
+	}
 	[[nodiscard]] bool MayDeferPixel() const {
-		return ps_defer != nullptr && VertexCodeWritesNothing(ps_defer->vertex_stage, ps_defer->vertex_hash) &&
+		return ps_defer != nullptr && !VertexMayWrite(*ps_defer) &&
 		       ps_defer->owner->PsTargetsDrawnBefore(*ps_defer->context, ps_defer->colors);
+	}
+	// Why the draw of a new vertex program cannot be skipped while a worker translates it; none: it can.
+	[[nodiscard]] std::optional<ShaderPretranslate::VsBlock> VertexBlock() const {
+		using ShaderPretranslate::VsBlock;
+		if (vs_defer == nullptr) return VsBlock::Rules;
+		if (VertexMayWrite(*vs_defer)) return VsBlock::Writes;
+		if (!vs_defer->owner->PsTargetsDrawnBefore(*vs_defer->context, vs_defer->colors)) return VsBlock::Targets;
+		return std::nullopt;
 	}
 	uint64_t              verify_spirv_hash = 0;
 	uint64_t              last_spirv_hash   = 0;
@@ -1482,6 +1531,10 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			PipelineCacheLog("Tess pretranslate: {} (KYTY_TESS_PRETRANSLATE)",
 			                 m_async_tess ? "new LS/HS/DS translated by workers, their draws skipped meanwhile"
 			                              : "inactive without KYTY_ASYNC_TESS");
+		}
+		if (ShaderPretranslate::VsEnabled()) {
+			PipelineCacheLog("VS pretranslate: new vertex programs that cannot write memory translated by workers, "
+			                 "their draws skipped meanwhile (KYTY_VS_PRETRANSLATE)");
 		}
 	}
 	if (graphics.storage_bounds_verify && GetShaderStoreMode() != ShaderStoreMode::Off) {
@@ -2353,25 +2406,40 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		stage.raw_parameter_mask = 0;
 	}
 	auto& cache = *m_program_cache;
+	// KYTY_PS_EMIT_ASYNC: the async skip rules (ExecutePreparedDraw), before the targets are resolved:
+	// a first lookup, no tessellation, no counting query, a vertex program that cannot write memory (known,
+	// or with KYTY_VS_PRETRANSLATE new and scanned), color targets, and every target drawn in an earlier frame
+	// (by registers). The pixel program must not write memory either (ProgramCache::Get). The vertex lookups
+	// would need the pixel program's push data and inputs: a deferred draw stops here.
+	const ProgramCache::PsDeferRules rules {.owner        = this,
+	                                        .context      = &context,
+	                                        .colors       = color_output_mask,
+	                                        .vertex_stage = vertex_info[0].logical_stage,
+	                                        .vertex_hash  = vertex_params[0].hash,
+	                                        .frame        = Frame(),
+	                                        .vertex_code  = vertex_params[0].code,
+	                                        .vertex_scan  = m_async && ShaderPretranslate::VsEnabled() && !tess_active &&
+	                                                       vertex_info[0].logical_stage == ShaderType::Vertex &&
+	                                                       vertex_params[0].back_code.empty()};
+	const bool counting = command.GetContext().GetOcclusionQueries().Counting();
 	if (pixel_active) {
-		// KYTY_PS_EMIT_ASYNC: the async skip rules (ExecutePreparedDraw), before the targets are resolved:
-		// a first lookup, no tessellation, no counting query, a vertex program known not to write memory,
-		// color targets, and every target drawn in an earlier frame (by registers). The pixel program
-		// must not write memory either (ProgramCache::Get). The vertex lookups would need the pixel
-		// program's push data and inputs: a deferred draw stops here.
-		const ProgramCache::PsDeferRules rules {.owner        = this,
-		                                        .context      = &context,
-		                                        .colors       = color_output_mask,
-		                                        .vertex_stage = vertex_info[0].logical_stage,
-		                                        .vertex_hash  = vertex_params[0].hash,
-		                                        .frame        = Frame()};
 		const bool may_defer = may_defer_tess && m_ps_emit_async && !tess_active && !PerfStats::AbOff("ps_emit_async") &&
-		                       !command.GetContext().GetOcclusionQueries().Counting();
+		                       !counting;
 		cache.ps_defer    = may_defer ? &rules : nullptr;
 		cache.ps_deferred = false;
 		m_program_cache->Get(pixel_params, pixel_info, push_data);
 		cache.ps_defer = nullptr;
 		if (cache.ps_deferred) {
+			// KYTY_VS_PRETRANSLATE: a new vertex code passed the rules above; its translation is queued now, so
+			// that the draw is not skipped once more for it after the pixel emission.
+			if (rules.vertex_scan && !cache.VertexCodeKnown(rules.vertex_stage, rules.vertex_hash)) {
+				cache.vs_defer      = &rules;
+				cache.tess_deferred = true; // only queues (TessPretranslatePeek)
+				cache.tess_frame    = Frame();
+				m_program_cache->Get(vertex_params[0], vertex_info[0], push_data);
+				cache.vs_defer      = nullptr;
+				cache.tess_deferred = false;
+			}
 			state.tess_deferred  = true;
 			vertex_info[0].stage = {};
 			PerfStats::Add(PerfStats::Counter::PsEmitDeferredDraws, 1);
@@ -2409,15 +2477,23 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	                      PsTargetsDrawnBefore(context, pixel_active ? color_output_mask : 0u, true);
 	cache.tess_deferred = false;
 	cache.tess_frame    = Frame();
+	// KYTY_VS_PRETRANSLATE: a new vertex program of a draw with a pixel program that writes nothing may go to a
+	// worker; the rest of the rules is checked at its miss (ProgramCache::VertexBlock).
+	cache.vs_defer = may_defer_tess && rules.vertex_scan && pixel_active && !counting &&
+	                         !StageWritesAnything(pixel_info.stage)
+	                     ? &rules
+	                     : nullptr;
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
 		m_program_cache->Get(vertex_params[i], vertex_info[i], push_data);
 	}
 	cache.tess_defer = false;
+	cache.vs_defer   = nullptr;
 	if (cache.tess_deferred) {
 		state.tess_deferred = true;
 		vertex_info[0].stage = {};
-		PerfStats::Add(PerfStats::Counter::TessDeferredDraws, 1);
-	} else if (may_defer_tess && (m_ps_emit_async || (m_async_tess && ShaderPretranslate::TessEnabled()))) {
+		if (tess_active) PerfStats::Add(PerfStats::Counter::TessDeferredDraws, 1);
+	} else if (may_defer_tess && (m_ps_emit_async || ShaderPretranslate::VsEnabled() ||
+	                              (m_async_tess && ShaderPretranslate::TessEnabled()))) {
 		// shortcut: a looked-up draw counts as drawn; draws dropped later (empty scissor, no target) are
 		// rare. Async-skipped ones only skip into targets drawn in an earlier frame.
 		const auto frame = Frame();

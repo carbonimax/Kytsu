@@ -34,6 +34,26 @@ static_assert(TessPretranslatePeek(T::Pending) == T::Pending);
 static_assert(TessPretranslatePeek(T::Inline) == T::Pending);
 // A later stage of an already skipped draw never waits.
 static_assert(TessPretranslatePeek(T::Wait) == T::Pending);
+// KYTY_VS_PRETRANSLATE: a draw the skip rules keep (may_skip false) is never skipped: a new key is translated
+// inline, a held job waited for (not translated twice), a ready one taken.
+static_assert(TessPretranslateDecide(false, false, false, false, false, false, false) == T::Inline);
+static_assert(TessPretranslateDecide(true, false, true, true, false, false, false) == T::Wait);
+static_assert(TessPretranslateDecide(true, true, true, true, false, false, false) == T::Ready);
+static_assert(TessPretranslateDecide(true, true, false, true, false, false, false) == T::Inline);
+// Its peek (the vertex program of a draw skipped for its pixel emission) still never waits.
+static_assert(TessPretranslatePeek(TessPretranslateDecide(true, false, true, true, false, false, false)) == T::Pending);
+
+// KYTY_VS_PRETRANSLATE: a vertex code that writes, or may write, memory never lets its draw be skipped.
+// Arguments: known, known_writes, scan_allowed, scan result.
+using Libs::Graphics::VertexCodeMayWrite;
+constexpr auto clean  = [] { return false; };
+constexpr auto writes = [] { return true; };
+static_assert(VertexCodeMayWrite(true, true, true, clean));    // known to write: the scan is not asked
+static_assert(VertexCodeMayWrite(true, true, false, clean));
+static_assert(!VertexCodeMayWrite(true, false, false, writes)); // known not to write (the pixel emission rule)
+static_assert(VertexCodeMayWrite(false, false, true, writes));  // new, its scan finds a possible write
+static_assert(VertexCodeMayWrite(false, false, false, clean));  // new, not scanned (mesh, tessellation, option off)
+static_assert(!VertexCodeMayWrite(false, false, true, clean));  // new and scanned clean: the only new code skipped
 
 } // namespace
 
