@@ -137,6 +137,28 @@ int main() {
 		const auto fresh = Record(state, write_b, 1);
 		Check(fresh.barrier == Barrier::Hazard && fresh.reason == Reason::Fresh, "a flushed chain starts again with a hazard barrier");
 	}
+	{
+		// An image transitioned inside the open chain leaves its repeated write barrier to the chain;
+		// one transitioned before the chain opened, outside a chained dispatch, or in a closed chain
+		// keeps it.
+		State state;
+		const auto before_open = state.generation;
+		Check(!ChainOrdersImageRewrite(state, true, before_open), "no open chain: the image barrier stays");
+		Record(state, Make({{ImageKey(5), 0, UINT64_MAX, true}}, true), 1);
+		Check(ChainOrdersImageRewrite(state, true, state.generation), "transitioned in this chain: the chain orders it");
+		Check(!ChainOrdersImageRewrite(state, false, state.generation), "outside a chained dispatch: the image barrier stays");
+		Check(!ChainOrdersImageRewrite(state, true, 0), "transitioned outside a chain: the image barrier stays");
+		const auto rewrite = Record(state, Make({{ImageKey(5), 0, UINT64_MAX, true}}, true), 1);
+		Check(rewrite.barrier == Barrier::ComputeToCompute && rewrite.reason == Reason::Conflict,
+		      "the chain orders the rewrite of an image written since its last barrier");
+		const auto closed = state.generation;
+		state.Reset();
+		Check(state.generation != closed, "closing the chain changes its generation");
+		Record(state, write_a, 1);
+		Check(!ChainOrdersImageRewrite(state, true, closed), "transitioned in a closed chain: the image barrier stays");
+		State other;
+		Check(other.generation != state.generation, "chains of different command buffers never share a generation");
+	}
 	std::printf("DispatchChainPolicyTests: ok\n");
 	return 0;
 }

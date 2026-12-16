@@ -115,9 +115,12 @@ public:
 		});
 	}
 
+	// defer_written (written uploads, KYTY_WRITTEN_SYNC_DEFER): the no-access protection that marks
+	// the range GPU-owned is deferred like a read-only re-protection; the re-protection of its
+	// CPU-modified pages and their copy stay immediate (the copy reads them before any flush).
 	template <typename RangeFunc, typename UploadFunc>
 	void ForEachUploadRange(uint64_t vaddr, uint64_t size, bool is_written, RangeFunc&& range_func,
-	                        UploadFunc&& upload_func, bool may_defer = true) {
+	                        UploadFunc&& upload_func, bool may_defer = true, bool defer_written = false) {
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
 		CheckNotInUploadCallback();
@@ -148,6 +151,10 @@ public:
 		}
 		upload_func();
 		if (is_written) {
+			std::optional<PageManager::DeferCapture> capture;
+			if (defer_written && may_defer && PageManager::DeferringProtect()) {
+				capture.emplace(true); // own list: applied before the next command packet
+			}
 			Iterate<false>(vaddr, size,
 			               [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 				               manager->ChangeState<DirtySource::Gpu, true>(offset, bytes);

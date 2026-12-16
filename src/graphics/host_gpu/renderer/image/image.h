@@ -42,6 +42,11 @@ struct ImageUsage {
 	bool video_out     = false;
 };
 
+// KYTY_SKIP_REPEATED_IMAGE_BARRIERS=0 disables (in-session A/B flag repeated_image_barriers): image
+// barriers that only repeat a write hazard already ordered are not recorded (Image::Transit inside
+// a dispatch chain, and the same General transition twice in one binding commit).
+[[nodiscard]] bool SkipRepeatedImageBarriers() noexcept;
+
 struct ImageBinding {
 	vk::ImageLayout  attachment_layout = vk::ImageLayout::eUndefined;
 	vk::AccessFlags2 attachment_access;
@@ -267,6 +272,10 @@ public:
 	std::atomic<uint32_t> heap_refs {0};
 
 private:
+	// DispatchChain generation of the open chain this image's last transition was recorded in
+	// (0: recorded outside a chained dispatch, or another barrier path ran since).
+	uint64_t m_chain_generation = 0;
+
 	friend struct ImageTestAccess;
 
 	void CopyStencilWithBuffer(Image& source, const vk::ImageCopy& region, Buffer& scratch,

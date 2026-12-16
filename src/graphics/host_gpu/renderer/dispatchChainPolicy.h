@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHCHAINPOLICY_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHCHAINPOLICY_H_
 
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -66,6 +67,12 @@ enum class Reason : uint8_t {
 	Hazard,   // a writer whose chain has no hazard barrier yet
 };
 
+// Chain identity: a new value at every chain close, unique across command buffers.
+inline std::atomic<uint64_t> g_generations {0};
+[[nodiscard]] inline uint64_t NextGeneration() noexcept {
+	return g_generations.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
 // Ranges tracked since the last barrier; above this, the next dispatch waits.
 inline constexpr size_t MaxTrackedRanges = 512;
 
@@ -74,6 +81,7 @@ struct State {
 	bool                hazard_done = false; // the chain's hazard barrier is recorded
 	bool                unknown     = false; // a dispatch since the last barrier is unknown
 	uint64_t            epoch       = 0;
+	uint64_t            generation  = NextGeneration(); // changes when the chain closes
 	std::vector<Access> window; // accesses of the dispatches since the last barrier
 	// KYTY_DISPATCH_CHAIN=2: guest address ranges of the same dispatches (verification only).
 	std::vector<Access> guest_window;
@@ -82,6 +90,7 @@ struct State {
 		               hazard_done = false;
 		               unknown     = false;
 		               epoch       = 0;
+		               generation  = NextGeneration();
 		               window.clear();
 		               guest_window.clear();
 	}
@@ -128,6 +137,15 @@ struct Decision {
 		return {Barrier::ComputeToCompute, Reason::Conflict};
 	}
 	return {Barrier::None, Reason::Chained};
+}
+
+// A dispatch of an open chain binds an image whose previous transition was also recorded inside
+// this chain (image_generation == state.generation). Since then only chained dispatches were
+// recorded, and the chain orders those by their image and guest memory accesses (Decide), so an
+// image barrier that only repeats a write hazard (same layout, same access) adds nothing.
+[[nodiscard]] inline bool ChainOrdersImageRewrite(const State& state, bool recording,
+                                                  uint64_t image_generation) noexcept {
+	return recording && state.pending && image_generation == state.generation;
 }
 
 // State after recording the dispatch with the barrier Decide chose.
