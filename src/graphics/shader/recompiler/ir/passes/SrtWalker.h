@@ -90,7 +90,15 @@ struct WalkStats {
 	// KYTY_SRT_WALK_REUSE: walks whose inputs matched the plan's last walk (checks), of which every
 	// guest load still read the same value (hits); validation time; verify-mode mismatches.
 	uint64_t reuse_checks = 0, reuse_hits = 0, reuse_ns = 0, reuse_diffs = 0;
+	// KYTY_SRT_INLINE_THUNKS: thunks and inlined thunks of the walkers compiled; verify-mode walks
+	// run twice and mismatches.
+	uint64_t thunks = 0, inlined = 0, inline_checks = 0, inline_diffs = 0;
 };
+// KYTY_SRT_INLINE_THUNKS (default 1; x86-64 walker): a walker thunk with a single call site and no
+// cycle is emitted at that site, without call and ret (same state tests and stores). 0 = off;
+// 2 = verify (also compile the walker without inlining, run both on every walk from the same
+// scratch, compare scratch, flat buffer and result; mismatches counted and logged).
+[[nodiscard]] uint32_t InlineThunksMode() noexcept;
 // KYTY_SRT_WALK_REUSE (default 1; x86-64 walker; 0 = off): a walk whose user data and shader base equal the
 // plan's last walk, and whose recorded guest loads all still read the recorded values (loaded the
 // way the walker loads them: protected-page list, backing reads, fault handling), is not run again:

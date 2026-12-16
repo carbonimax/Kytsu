@@ -207,6 +207,11 @@ std::atomic<uint64_t> g_reuse_hits {0};
 std::atomic<uint64_t> g_reuse_ns {0};
 std::atomic<uint64_t> g_reuse_diffs {0};
 
+std::atomic<uint64_t> g_thunks {0};
+std::atomic<uint64_t> g_inlined {0};
+std::atomic<uint64_t> g_inline_checks {0};
+std::atomic<uint64_t> g_inline_diffs {0};
+
 #if KYTY_SRT_X86_WALKER
 bool ProtectedLoadsEnabled() {
 	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
@@ -500,10 +505,13 @@ private:
 // value) and a qword slot; a reference is `call thunk; cmp state, 2`. A value the walk body already
 // referenced is tested first and its call runs out of line. Operands that are unknown, constant or
 // plain user data are folded at emission. Registers: rdi user data, rsi flat buffer, rdx scratch
-// plus m_bias, r8 capture cursor.
+// plus m_bias, r8 capture cursor. With inlining, a thunk with a single call site and no cycle is
+// emitted at that site instead (same state tests, stores and order, without call and ret), and
+// other sites test the state before the call, so a thunk that already ran is not called again.
 class WalkerCompiler {
 public:
-	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code): m_plan(plan), m_code(code), m_memo(1) {}
+	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code, bool inline_thunks):
+	    m_plan(plan), m_code(code), m_memo(1), m_inline(inline_thunks) {}
 
 	void Compile(std::span<const Value> values);
 
@@ -526,8 +534,12 @@ private:
 		Operand              result;
 		std::vector<Operand> args;
 		uint32_t             slot = 0, state = 0;
+		// Call sites: counted before emission (uses) and emitted (sites).
+		uint32_t             uses = 0, sites = 0;
 		Xbyak::Label         label;
 		bool                 pending = true, referenced = false, masked = false, called = false;
+		// emitted: its body exists (inline or not); outline: a call needs the body at label.
+		bool                 emitted = false, outline = false, outlined = false;
 	};
 	// An out-of-line thunk call for a walk body reference to a value the body referenced before.
 	struct Stub {
@@ -545,6 +557,8 @@ private:
 		const auto& node = m_nodes[index];
 		return node.referenced || node.result == Operand {Kind::Node, index};
 	}
+	// One call site and no cycle: emitted at its site.
+	bool Inlinable(const Node& node) const { return m_inline && node.uses == 1u && !node.referenced; }
 	static bool MayBeUnknown(const Operand& operand) {
 		return operand.kind == Kind::Unknown || operand.kind == Kind::Node;
 	}
@@ -572,7 +586,11 @@ private:
 	void Fetch(const Operand& operand, const Xbyak::Label& unknown);
 	void Set(void (Xbyak::CodeGenerator::*condition)(const Xbyak::Operand&));
 	void Store(const Node& node);
-	void EmitNode(uint32_t index);
+	void Return();
+	void Use(const Operand& operand);
+	void CountUses(uint32_t index);
+	void EmitNode(uint32_t index, const Xbyak::Label* exit = nullptr);
+	void EmitBody(uint32_t index);
 	void EmitRead(const Node& node);
 	void EmitStrict(const Node& node);
 
@@ -589,9 +607,11 @@ private:
 	std::map<std::pair<uint64_t, uint64_t>, uint32_t> m_bases;
 	std::deque<Stub>                                  m_stubs;
 	Xbyak::Label                                      m_ret;
+	// Where a thunk body exits unknown: m_ret (a ret) out of line, else the end of its inline copy.
+	const Xbyak::Label*                               m_exit = &m_ret;
 	uint32_t m_shader_base = 0, m_reach = 0, m_restart = 0, m_states = 0, m_states_end = 0, m_bias = 0;
 	uint32_t m_user_data = 0, m_captures = 0;
-	bool     m_body = true;
+	bool     m_body = true, m_inline = false;
 };
 
 void WalkerCompiler::AddOutput(Value value, uint32_t gate) {
@@ -916,7 +936,23 @@ void WalkerCompiler::Branch(const Operand& operand, const Xbyak::Label& unknown)
 			return;
 		}
 		node.called |= m_body;
-		c.call(node.label);
+		++node.sites;
+		if (Inlinable(node) && !node.emitted) {
+			Xbyak::Label done;
+			EmitNode(static_cast<uint32_t>(operand.value), &done);
+			c.L(done);
+		} else if (m_inline) {
+			// The thunk returns at once unless its state is 0: test it here instead of calling.
+			Xbyak::Label evaluated;
+			node.outline = true;
+			c.cmp(c.byte[At(node.state)], 0);
+			c.jne(evaluated);
+			c.call(node.label);
+			c.L(evaluated);
+		} else {
+			node.outline = true;
+			c.call(node.label);
+		}
 		c.cmp(c.byte[At(node.state)], 2);
 		c.jne(unknown, Near);
 	}
@@ -963,21 +999,69 @@ void WalkerCompiler::Store(const Node& node) {
 	auto& c = m_code;
 	c.mov(c.qword[At(node.slot)], c.rax);
 	c.mov(c.byte[At(node.state)], 2);
-	c.ret();
+	Return();
 }
 
-void WalkerCompiler::EmitNode(uint32_t index) {
+void WalkerCompiler::Return() {
+	if (m_exit == &m_ret) {
+		m_code.ret();
+	} else {
+		m_code.jmp(*m_exit, Near);
+	}
+}
+
+void WalkerCompiler::Use(const Operand& operand) {
+	if (operand.kind == Kind::Node) ++m_nodes[operand.value].uses;
+}
+
+// The call sites EmitNode emits for this thunk's operands (Branch and Fetch calls).
+void WalkerCompiler::CountUses(uint32_t index) {
+	const auto& node = m_nodes[index];
+	const auto& args = node.args;
+	const auto  op   = node.inst->GetOpcode();
+	if (node.result != Operand {Kind::Node, index}) {
+		Use(node.result);
+	} else if (op == ValueOpcode::LogicalOr || op == ValueOpcode::LogicalAnd) {
+		Use(args[0]);
+		if (args[0].kind != Kind::Unknown) Use(args[1]);
+		if (MayBeUnknown(args[0])) {
+			if (args[1].kind != Kind::Unknown) Use(args[1]);
+			Use(args[2]);
+		}
+	} else {
+		for (const auto& arg: args) Use(arg);
+	}
+}
+
+// Out of line (exit null) at the thunk's label, or inline where exits and stores jump to exit.
+void WalkerCompiler::EmitNode(uint32_t index, const Xbyak::Label* exit) {
+	auto&       node       = m_nodes[index];
+	const auto* outer_exit = m_exit;
+	const bool  outer_body = m_body;
+	m_exit       = exit != nullptr ? exit : &m_ret;
+	m_body       = false;
+	node.emitted = true;
+	if (exit == nullptr) {
+		node.outlined = true;
+		m_code.L(node.label);
+	}
+	EmitBody(index);
+	m_exit = outer_exit;
+	m_body = outer_body;
+}
+
+void WalkerCompiler::EmitBody(uint32_t index) {
 	auto&       c     = m_code;
 	auto&       node  = m_nodes[index];
 	const auto& args  = node.args;
 	const auto  state = c.byte[At(node.state)];
-	c.L(node.label);
+	const auto& exit  = *m_exit; // every unknown exit of the body
 	c.cmp(state, 0);
-	c.jne(m_ret, Near);
+	c.jne(exit, Near);
 	c.mov(state, 1);
 	if (node.result != Operand {Kind::Node, index}) {
 		// A cycle referenced this value before it folded to another operand.
-		Fetch(node.result, m_ret);
+		Fetch(node.result, exit);
 		Store(node);
 		return;
 	}
@@ -990,11 +1074,11 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 				Xbyak::Label next, first;
 				c.cmp(c.byte[At(m_reach + blocks[i])], 0);
 				c.je(next, Near);
-				Fetch(args[i], m_ret);
+				Fetch(args[i], exit);
 				c.cmp(state, 1);
 				c.je(first, Near);
 				c.cmp(c.rax, c.qword[At(node.slot)]);
-				c.jne(m_ret, Near);
+				c.jne(exit, Near);
 				c.jmp(next, Near);
 				c.L(first);
 				c.mov(c.qword[At(node.slot)], c.rax);
@@ -1002,9 +1086,9 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 				c.L(next);
 			}
 			c.cmp(state, 3);
-			c.jne(m_ret, Near);
+			c.jne(exit, Near);
 			c.mov(state, 2);
-			c.ret();
+			Return();
 			return;
 		}
 		case ValueOpcode::LoadAddressU32:
@@ -1014,13 +1098,13 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 		case ValueOpcode::SelectU32:
 		case ValueOpcode::SelectF32: {
 			Xbyak::Label other;
-			Fetch(args[0], m_ret);
+			Fetch(args[0], exit);
 			c.test(c.rax, c.rax);
 			c.jz(other, Near);
-			Fetch(args[1], m_ret);
+			Fetch(args[1], exit);
 			Store(node);
 			c.L(other);
-			Fetch(args[2], m_ret);
+			Fetch(args[2], exit);
 			Store(node);
 			return;
 		}
@@ -1028,10 +1112,10 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 		case ValueOpcode::ULessThanEqual32: {
 			const bool less = node.inst->GetOpcode() == ValueOpcode::ULessThan32;
 			Xbyak::Label bound_zero;
-			Fetch(args[0], m_ret);
+			Fetch(args[0], exit);
 			c.test(c.eax, c.eax);
 			c.jz(bound_zero, Near);
-			Branch(args[1], m_ret);
+			Branch(args[1], exit);
 			Load(c.rax, args[0]);
 			Load(c.rcx, args[1]);
 			// ULT tests other < bound, ULE bound <= other.
@@ -1059,7 +1143,7 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 				Load(c.rax, args[0]);
 				c.test(c.rax, c.rax);
 				decide();
-				Fetch(args[1], m_ret);
+				Fetch(args[1], exit);
 				c.test(c.rax, c.rax);
 				Set(&Xbyak::CodeGenerator::setne);
 				Store(node);
@@ -1074,9 +1158,9 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 					decide();
 				}
 				c.L(refine);
-				Fetch(args[2], m_ret);
+				Fetch(args[2], exit);
 				c.test(c.rax, c.rax);
-				c.jnz(m_ret, Near);
+				c.jnz(exit, Near);
 			}
 			c.L(decided);
 			c.mov(c.eax, uint32_t {!conjunction});
@@ -1090,20 +1174,21 @@ void WalkerCompiler::EmitNode(uint32_t index) {
 // Raw scalar and uniform DWORD buffer loads; out-of-bounds reads are zero.
 void WalkerCompiler::EmitRead(const Node& node) {
 	auto&      c    = m_code;
+	const auto& exit = *m_exit;
 	const auto& inst = *node.inst;
 	const auto op = inst.GetOpcode();
 	const bool vector = op == ValueOpcode::LoadBufferU32;
 	auto args = std::span(node.args);
 	Xbyak::Label zero;
 	if (vector) {
-		Fetch(args[0], m_ret);
+		Fetch(args[0], exit);
 		c.test(c.rax, c.rax);
 		c.jz(zero, Near);
 		args = args.subspan(1);
-		if (args.empty()) c.jmp(m_ret, Near);
+		if (args.empty()) c.jmp(exit, Near);
 	}
 	if (!args.empty()) {
-		for (const auto& arg: args) Branch(arg, m_ret);
+		for (const auto& arg: args) Branch(arg, exit);
 		const auto immediate =
 		    static_cast<int64_t>(static_cast<int32_t>(m_plan.memory_info[inst.Flags<MemoryFlags>().index].offset)) &
 		    ~int64_t {3};
@@ -1125,17 +1210,17 @@ void WalkerCompiler::EmitRead(const Node& node) {
 		if (op == ValueOpcode::LoadAddressU32) {
 			c.mov(c.rcx, c.r10);
 			c.shr(c.rcx, 48);
-			c.jnz(m_ret, Near);
+			c.jnz(exit, Near);
 		} else {
 			Load(c.r11, args[1]);
 			c.shr(c.r11d, 16);
 			if (vector) {
 				// Only the uniform, unswizzled structured DWORD address is evaluated on the host.
 				c.test(c.r11d, 1u << 15u);
-				c.jnz(m_ret, Near);
+				c.jnz(exit, Near);
 				Load(c.rcx, args[4]);
 				c.test(c.ecx, (1u << 23u) | 0xf0000000u);
-				c.jnz(m_ret, Near);
+				c.jnz(exit, Near);
 				c.test(c.r11d, 0x3fffu);
 				c.jz(zero, Near);
 				c.test(c.ecx, 0x7fu << 12u);
@@ -1179,8 +1264,9 @@ void WalkerCompiler::EmitRead(const Node& node) {
 
 void WalkerCompiler::EmitStrict(const Node& node) {
 	auto&       c    = m_code;
+	const auto& exit = *m_exit;
 	const auto& inst = *node.inst;
-	for (const auto& arg: node.args) Branch(arg, m_ret);
+	for (const auto& arg: node.args) Branch(arg, exit);
 	const std::array regs {c.rax, c.rcx, c.r9, c.r11};
 	for (size_t i = 0; i < node.args.size() && i < regs.size(); ++i) Load(regs[i], node.args[i]);
 	// Field ops require offset + width <= 32. Leaves (1 << width) - 1 in r11, the offset in
@@ -1188,7 +1274,7 @@ void WalkerCompiler::EmitStrict(const Node& node) {
 	const auto field = [&](const Xbyak::Reg32& offset, const Xbyak::Reg32& width) {
 		c.lea(c.r10, c.ptr[offset.cvt64() + width.cvt64()]);
 		c.cmp(c.r10, 32);
-		c.ja(m_ret, Near);
+		c.ja(exit, Near);
 		c.mov(c.r10, c.rcx);
 		c.mov(c.ecx, width);
 		c.mov(c.r11d, 1);
@@ -1282,11 +1368,11 @@ void WalkerCompiler::EmitStrict(const Node& node) {
 		case ValueOpcode::FPRecipIFlag32:
 			// Normal positive powers of two have exact normal reciprocals in every FP mode.
 			c.test(c.eax, 0x807fffffu);
-			c.jnz(m_ret, Near);
+			c.jnz(exit, Near);
 			c.shr(c.eax, 23);
-			c.jz(m_ret, Near);
+			c.jz(exit, Near);
 			c.cmp(c.eax, 254);
-			c.jae(m_ret, Near);
+			c.jae(exit, Near);
 			c.neg(c.eax);
 			c.add(c.eax, 254);
 			c.shl(c.eax, 23);
@@ -1427,6 +1513,26 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	}
 	for (const auto value: m_outputs) outputs.push_back(Evaluate(value, 0).operand);
 	Layout();
+	if (m_inline) {
+		// Call sites as emitted below; a miscount only keeps a call or adds an out-of-line copy.
+		for (const auto& condition: conditions) Use(condition);
+		const auto flat_use = [&](uint32_t slot) {
+			if (slot < reads.size() && m_plan.srt_reads[slot].flat_offset < reads.size()) Use(reads[slot]);
+		};
+		if (blocks.empty()) {
+			for (uint32_t slot = 0; slot < reads.size(); ++slot) flat_use(slot);
+		}
+		for (const auto& block: blocks) {
+			for (const auto slot: block.srt_reads) flat_use(slot);
+		}
+		for (const auto& words: descriptors) {
+			for (const auto& word: words) Use(word);
+		}
+		for (const auto& output: outputs) Use(output);
+		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+			if (Thunk(index)) CountUses(index);
+		}
+	}
 
 	Xbyak::Label pass, fail, reset;
 	// Unknown targets of walk body references; stubs jump to them after the body.
@@ -1583,16 +1689,44 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	}
 	m_body = false;
 	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
-		if (Thunk(index)) EmitNode(index);
+		if (Thunk(index) && !m_nodes[index].emitted && !Inlinable(m_nodes[index])) EmitNode(index);
 	}
 	for (auto& stub: m_stubs) {
 		c.L(stub.entry);
 		Branch(stub.operand, *stub.unknown);
 		c.jmp(stub.back, Near);
 	}
+	// Calls to thunks inlined elsewhere (a miscounted site) need an out-of-line copy too; the
+	// state byte makes the copies interchangeable.
+	for (bool more = m_inline; more;) {
+		more = false;
+		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+			if (!m_nodes[index].outline || m_nodes[index].outlined) continue;
+			EmitNode(index);
+			more = true;
+		}
+	}
 	m_plan.srt_scratch.assign(m_plan.srt_captures / 8u + m_captures * (WalkReuseMode() != 0 ? 2u : 1u), 0u);
 	m_plan.srt_user_data = m_user_data;
 	m_plan.srt_restart   = m_restart;
+	if (m_inline) {
+		uint64_t thunks = 0, inlined = 0, miscounted = 0;
+		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+			const auto& node = m_nodes[index];
+			if (!Thunk(index)) continue;
+			++thunks;
+			inlined += node.emitted && !node.outlined ? 1u : 0u;
+			miscounted += node.uses != node.sites ? 1u : 0u;
+		}
+		g_thunks.fetch_add(thunks, std::memory_order_relaxed);
+		g_inlined.fetch_add(inlined, std::memory_order_relaxed);
+		static std::atomic<uint32_t> logged {0};
+		if (miscounted != 0 && InlineThunksMode() == 2u && logged.fetch_add(1, std::memory_order_relaxed) < 32u) {
+			std::printf("SRT walker inline: shader=%016llx stage=%u %llu of %llu thunks miscounted\n",
+			            static_cast<unsigned long long>(m_plan.shader_hash), static_cast<unsigned>(m_plan.stage),
+			            static_cast<unsigned long long>(miscounted), static_cast<unsigned long long>(thunks));
+		}
+	}
 	c.readyRE();
 	EXIT_IF(Xbyak::GetError() != 0);
 }
@@ -1602,9 +1736,18 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 #if KYTY_SRT_X86_WALKER
-	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
 	plan.srt_memo_loads = UINT32_MAX;
-	WalkerCompiler(plan, *plan.srt_code).Compile(values);
+	const auto mode = InlineThunksMode();
+	plan.srt_code_check.reset();
+	if (mode == 2u) {
+		plan.srt_code_check = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
+		WalkerCompiler(plan, *plan.srt_code_check, false).Compile(values);
+	}
+	// Both walkers share the scratch: keep the larger size (copies of a thunk add capture slots).
+	const auto check_size = plan.srt_code_check != nullptr ? plan.srt_scratch.size() : 0u;
+	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
+	WalkerCompiler(plan, *plan.srt_code, mode != 0u).Compile(values);
+	if (plan.srt_scratch.size() < check_size) plan.srt_scratch.resize(check_size, 0u);
 #else
 	plan.srt_memo_loads = UINT32_MAX;
 	// shortcut: no walker backend on this host, so WalkSrt fails and the plan is not specialized;
@@ -1615,6 +1758,14 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 		std::printf("SRT walker: no backend for this host CPU (x86-64 only); resource plans are not walked\n");
 	}
 #endif
+}
+
+uint32_t InlineThunksMode() noexcept {
+	static std::atomic<int64_t> mode_once {Common::OnceUnset};
+	return static_cast<uint32_t>(Common::Once(mode_once, [] {
+		const char* value = std::getenv("KYTY_SRT_INLINE_THUNKS");
+		return value != nullptr ? static_cast<uint32_t>(std::clamp(std::atoi(value), 0, 2)) : 1u;
+	}));
 }
 
 uint32_t WalkReuseMode() noexcept {
@@ -1742,10 +1893,39 @@ bool WalkSrtOnce(const ResourcePlan& plan, const SrtRuntime& runtime, std::vecto
 	plan.srt_memo_loads = UINT32_MAX;
 	flat.assign(plan.srt_reads.size(), 0u);
 	const auto start = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
-	t_running_walker = plan.srt_code.get();
-	const auto* end = plan.srt_code->getCode<Walker>()(runtime.user_data.data(), flat.data(),
-	                                                     plan.srt_scratch.data(), runtime.shader_base);
-	t_running_walker = nullptr;
+	const auto run   = [&](const Xbyak::CodeGenerator& code) {
+		t_running_walker   = &code;
+		const auto* result = code.getCode<Walker>()(runtime.user_data.data(), flat.data(), plan.srt_scratch.data(),
+		                                            runtime.shader_base);
+		t_running_walker   = nullptr;
+		return result;
+	};
+	std::vector<uint64_t> before;
+	if (plan.srt_code_check != nullptr) before = plan.srt_scratch;
+	const auto* end = run(*plan.srt_code);
+	if (plan.srt_code_check != nullptr) {
+		// Verify mode: the walker without inlining, from the same scratch, must leave the same state.
+		const auto inlined      = plan.srt_scratch;
+		const auto inlined_flat = flat;
+		std::copy(before.begin(), before.end(), plan.srt_scratch.begin());
+		std::fill(flat.begin(), flat.end(), 0u);
+		const auto* check_end = run(*plan.srt_code_check);
+		g_inline_checks.fetch_add(1, std::memory_order_relaxed);
+		if (check_end != end || inlined != plan.srt_scratch || inlined_flat != flat) {
+			g_inline_diffs.fetch_add(1, std::memory_order_relaxed);
+			const auto at = static_cast<size_t>(
+			    std::mismatch(inlined.begin(), inlined.end(), plan.srt_scratch.begin()).first - inlined.begin());
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 32u) {
+				std::printf("SRT walker inline mismatch: shader=%016llx stage=%u end=%lld/%lld scratch[%zu] flat=%d\n",
+				            static_cast<unsigned long long>(plan.shader_hash), static_cast<unsigned>(plan.stage),
+				            end != nullptr ? static_cast<long long>(end - plan.srt_scratch.data()) : -1ll,
+				            check_end != nullptr ? static_cast<long long>(check_end - plan.srt_scratch.data()) : -1ll,
+				            at, inlined_flat == flat ? 0 : 1);
+			}
+		}
+		end = check_end;
+	}
 	if (timed) {
 		g_walks.fetch_add(1, std::memory_order_relaxed);
 		g_walk_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1901,7 +2081,11 @@ WalkStats TakeWalkStats() noexcept {
 	        .reuse_checks = g_reuse_checks.exchange(0, std::memory_order_relaxed),
 	        .reuse_hits   = g_reuse_hits.exchange(0, std::memory_order_relaxed),
 	        .reuse_ns     = g_reuse_ns.exchange(0, std::memory_order_relaxed),
-	        .reuse_diffs  = g_reuse_diffs.exchange(0, std::memory_order_relaxed)};
+	        .reuse_diffs  = g_reuse_diffs.exchange(0, std::memory_order_relaxed),
+	        .thunks        = g_thunks.exchange(0, std::memory_order_relaxed),
+	        .inlined       = g_inlined.exchange(0, std::memory_order_relaxed),
+	        .inline_checks = g_inline_checks.exchange(0, std::memory_order_relaxed),
+	        .inline_diffs  = g_inline_diffs.exchange(0, std::memory_order_relaxed)};
 }
 
 uint32_t SrtWalkerLoadLength(uint64_t rip) {
