@@ -137,6 +137,16 @@ int main() {
 	static_assert(EngagedFor(16'000, 150'000, 25'000, 100'000), "a stalled frame did not engage");
 	static_assert(!EngagedFor(16'000, 99'000, 25'000, 100'000), "a frame shorter than the stall engaged");
 	static_assert(!EngagedFor(16'000, 0, 25'000, 100'000), "engaged before the first present");
+	// CP queue full: the slot count, or the stall depth while stalled; the clock only from the slot count on.
+	using Libs::Graphics::CpPipeline::QueueFull;
+	int stall_reads = 0;
+	const auto stalled = [&stall_reads] { stall_reads++; return true; };
+	const auto running = [] { return false; };
+	Check(!QueueFull(127, 128, 256, stalled) && stall_reads == 0, "the stall was read below the slot count");
+	Check(QueueFull(128, 128, 256, running), "a full queue did not wait");
+	Check(!QueueFull(200, 128, 256, stalled), "a stalled queue waited below the stall depth");
+	Check(QueueFull(256, 128, 256, stalled), "a stalled queue ran past the ring");
+	Check(QueueFull(32, 32, 256, running) && !QueueFull(31, 32, 256, running), "the base depth moved");
 
 	// KYTY_PS_PREP_ASYNC: the worker's plan only for a program without a linked source; the worker's write
 	// flag while the program is packed (the program is not read), the program's own otherwise.
