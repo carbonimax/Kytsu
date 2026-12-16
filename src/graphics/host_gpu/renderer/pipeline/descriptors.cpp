@@ -1758,6 +1758,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	size_t image_cursor = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
 
+	std::vector<ImageId> general_done; // images this commit already moved to General (force_general)
 	for (auto* prepared: prepared_bindings) {
 		const auto& program       = *prepared->runtime->program;
 		auto&       descriptors   = *prepared;
@@ -1799,11 +1800,19 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				                                              : vk::AccessFlags2 {}),
 				              {}, vk_buffer);
 			} else if (image.binding.force_general && !image.info.IsDepth()) {
-				const vk::AccessFlags2 storage_access = image.binding.shader_write
-				                                            ? vk::AccessFlagBits2::eShaderWrite
-				                                            : vk::AccessFlags2 {};
-				image.Transit(vk::ImageLayout::eGeneral,
-				              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer);
+				// The same whole-image transition again in this commit, with nothing recorded in
+				// between, would only repeat the barrier of the image's first binding.
+				const bool skip = SkipRepeatedImageBarriers();
+				if (!skip || std::ranges::find(general_done, binding.image_id) == general_done.end()) {
+					const vk::AccessFlags2 storage_access = image.binding.shader_write
+					                                            ? vk::AccessFlagBits2::eShaderWrite
+					                                            : vk::AccessFlags2 {};
+					image.Transit(vk::ImageLayout::eGeneral,
+					              vk::AccessFlagBits2::eShaderRead | storage_access, {}, vk_buffer);
+					if (skip) {
+						general_done.push_back(binding.image_id);
+					}
+				}
 			} else if (storage) {
 				image.Transit(vk::ImageLayout::eGeneral,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,

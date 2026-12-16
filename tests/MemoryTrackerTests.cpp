@@ -594,6 +594,58 @@ void TestUploadWithoutDeferral() {
   Release(memory);
 }
 
+// KYTY_WRITTEN_SYNC_DEFER: a written upload with defer_written defers only the no-access protection
+// of GPU ownership; its CPU-modified pages are read-only at once, before their copy. Runs of 4
+// tracker pages, so a 16 KiB host page never mixes the cases.
+void TestWrittenUploadDeferral() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto run = Libs::Graphics::TRACKER_PAGE_SIZE * 4;
+  auto *memory = Allocate(12);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto noop_range = [](uint64_t, uint64_t) noexcept {};
+  const auto noop_upload = []() noexcept {};
+  tracker.ForEachUploadRange(address, run * 3, false, noop_range, noop_upload, false);
+  tracker.MarkRegionAsCpuModified(address + run * 2, run);
+  PageManager::BeginDeferredProtect();
+  tracker.ForEachUploadRange(address, run, true, noop_range, noop_upload, true, true);
+  const bool clean_deferred = Protection(memory) == PAGE_READONLY && tracker.IsRegionGpuModified(address, run);
+  tracker.ForEachUploadRange(address + run, run, true, noop_range, noop_upload, true, false);
+  const bool not_deferred = Protection(memory + run) == PAGE_NOACCESS;
+  uint64_t copied = 0;
+  bool read_only_at_copy = false;
+  tracker.ForEachUploadRange(
+      address + run * 2, run, true, [&](uint64_t, uint64_t bytes) noexcept { copied += bytes; },
+      [&]() noexcept { read_only_at_copy = Protection(memory + run * 2) == PAGE_READONLY; }, true, true);
+  const bool dirty_deferred = Protection(memory + run * 2) == PAGE_READONLY;
+  PageManager::EndDeferredProtect();
+  Check(clean_deferred, "a deferred written upload did not mark GPU ownership, or protected before the flush");
+  Check(not_deferred, "a written upload without defer_written left its pages accessible until the flush");
+  Check(copied == run && read_only_at_copy, "a deferred written upload copied CPU-modified pages still writable");
+  Check(dirty_deferred, "a deferred written upload made CPU-modified pages no-access before the flush");
+  Check(Protection(memory) == PAGE_NOACCESS && Protection(memory + run * 2) == PAGE_NOACCESS,
+        "ending the deferral did not apply the no-access protection");
+  tracker.UnmarkRegionAsGpuModified(address, run * 3);
+  tracker.MarkRegionAsCpuModified(address, run * 3);
+
+  // The per-packet flush applies only the written list; read-only re-protections wait for the batch.
+  tracker.ForEachUploadRange(address, run * 3, false, noop_range, noop_upload, false);
+  tracker.MarkRegionAsCpuModified(address + run, run);
+  PageManager::BeginDeferredProtect();
+  tracker.ForEachUploadRange(address, run, true, noop_range, noop_upload, true, true);
+  tracker.ForEachUploadRange(address + run, run, false, noop_range, noop_upload);
+  const bool pending = PageManager::WrittenProtectPending();
+  PageManager::FlushWrittenProtect();
+  const bool written_only = Protection(memory) == PAGE_NOACCESS && IsWritable(memory + run) &&
+                            !PageManager::WrittenProtectPending();
+  PageManager::EndDeferredProtect();
+  Check(pending && written_only, "the written flush did not apply exactly the written protections");
+  Check(Protection(memory + run) == PAGE_READONLY, "the batch flush lost the read-only re-protection");
+  tracker.UnmarkRegionAsGpuModified(address, run);
+  tracker.MarkRegionAsCpuModified(address, run * 3);
+  Release(memory);
+}
+
 void TestCleanUploadPreservesOwnership() {
   constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
   constexpr auto region_size = Libs::Graphics::TRACKER_REGION_SIZE;
@@ -1642,6 +1694,7 @@ int main(int argc, char **argv) {
   TestCpuDirtyEpoch();
   TestCpuDirtyHook();
   TestUploadWithoutDeferral();
+  TestWrittenUploadDeferral();
   TestCleanUploadPreservesOwnership();
   TestRangeInvalidation();
   TestGpuReacquisitionAfterInvalidation();

@@ -42,6 +42,17 @@ public:
 	static void BeginDeferredProtect() noexcept;
 	static void FlushDeferredProtect() noexcept;
 	static void EndDeferredProtect() noexcept;
+	// KYTY_WRITTEN_SYNC_DEFER: a capture made with `written` records the GPU-ownership (no-access)
+	// protections of a written synchronization in a list of their own. Flush applies it too;
+	// FlushWrittenProtect applies only it, before the next command packet: the GPU thread reads guest
+	// memory directly for that packet (descriptors, indirect arguments) and relies on the protection.
+	static void FlushWrittenProtect() noexcept;
+	[[nodiscard]] static bool WrittenProtectPending() noexcept;
+	struct WrittenDeferStats {
+		uint64_t recorded = 0; // protections recorded in the written list
+		uint64_t calls    = 0; // host calls its flushes made
+	};
+	[[nodiscard]] static WrittenDeferStats TakeWrittenDeferStats() noexcept;
 	[[nodiscard]] static bool DeferringProtect() noexcept;
 	// KYTY_REPROTECT_BATCH=2: Flush reads back the host protection of the pages it applied.
 	struct DeferredVerifyStats {
@@ -51,21 +62,24 @@ public:
 	static void                              SetDeferredVerify(bool on) noexcept;
 	[[nodiscard]] static DeferredVerifyStats GetDeferredVerifyStats() noexcept;
 	// Only protections made inside a capture scope (upload re-protections of a read-only
-	// synchronization, MemoryTracker::ForEachUploadRange) are deferred; all others apply at once.
+	// synchronization and, with KYTY_WRITTEN_SYNC_DEFER, the no-access protection of a written one:
+	// MemoryTracker::ForEachUploadRange) are deferred; all others apply at once.
 	class DeferCapture final {
 	public:
-		DeferCapture() noexcept;
+		explicit DeferCapture(bool written = false) noexcept;
 		~DeferCapture();
 		DeferCapture(const DeferCapture&)            = delete;
 		DeferCapture& operator=(const DeferCapture&) = delete;
 
 	private:
-		bool m_previous = false;
+		bool m_previous         = false;
+		bool m_previous_written = false;
 	};
 
 private:
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
+	static void FlushSpanList(bool written) noexcept;
 };
 
 } // namespace Libs::Graphics

@@ -1516,6 +1516,23 @@ static int ReprotectBatchMode() {
 	return mode;
 }
 
+// KYTY_WRITTEN_SYNC_DEFER (default 1, 0 = off; ALT flag "written_sync_defer"): with the reprotect
+// batch, a written synchronization inside a packet handler called by the command processor's packet
+// loop records the no-access protection that makes the range GPU-owned instead of making one host
+// call per run; the protections recorded for one packet are applied together, merged, as its handler
+// returns (GuestGpu::FlushWrittenProtect), and by every batch flush. The next packet's direct reads
+// of guest memory (descriptors, indirect arguments, command data) then fault as before, and nothing
+// runs on the GPU or becomes visible to the guest in between. Within the packet a read sees the
+// bytes from before its GPU write, which runs later; a guest write still faults (the pages stay
+// read-only). The CP pipeline back thread and handlers called directly do not defer.
+static bool WrittenSyncDefer() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_WRITTEN_SYNC_DEFER");
+		return value == nullptr || std::strtol(value, nullptr, 10) != 0;
+	}();
+	return enabled && !PerfStats::AbOff("written_sync_defer");
+}
+
 // KYTY_STREAM_HOST_CACHED (default 1, 0 = old ring): the per-draw stream ring (ObtainBuffer copies,
 // flattened SRTs, shader data, index data) in cached host memory instead of device-local host-visible
 // (ReBAR) memory. Write-combined stores stall the memory accesses after them; cached ones do not, and
@@ -3169,7 +3186,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		}
 		return false;
 	}
-	if (m_reprotect_batch && !is_written) {
+	const bool defer_written = is_written && m_reprotect_batch && GuestGpu::InPacketHandler() && WrittenSyncDefer();
+	if (m_reprotect_batch && (!is_written || defer_written)) {
 		EnsureReprotectBatch();
 	}
 	// A read-only synchronization of a range with no CPU-modified page makes no copy and changes no
@@ -3206,7 +3224,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    copies.emplace_back(total_size, buffer.Offset(address), bytes);
 		    total_size += bytes;
 	    },
-	    [&]() noexcept { source = UploadCopies(buffer, copies, total_size, !is_written); });
+	    [&]() noexcept { source = UploadCopies(buffer, copies, total_size, !is_written); }, true,
+	    defer_written);
 	if (source) {
 		m_sync_uploads++;
 		NoteBufferWrite(vaddr, size, true);
@@ -3333,6 +3352,25 @@ void BufferCache::EnsureReprotectBatch() {
 void BufferCache::FlushBatchedUploads() {
 	if (m_reprotect_batch && m_deferring_uploads) {
 		FlushDeferredUploads();
+	}
+}
+
+void BufferCache::ReportWrittenDefer(double seconds, uint64_t frames) {
+	const auto s = PageManager::TakeWrittenDeferStats();
+	if (s.recorded == 0) {
+		return;
+	}
+	// recorded = host calls the immediate path would have made; calls = calls the flushes made.
+	const auto f = static_cast<double>(std::max<uint64_t>(frames, 1));
+	std::printf("PERF wdefer %.1fs: recorded=%" PRIu64 " calls=%" PRIu64 " saved=%" PRId64 " (per frame %.1f/%.1f)\n",
+	            seconds, s.recorded, s.calls, static_cast<int64_t>(s.recorded - s.calls),
+	            static_cast<double>(s.recorded) / f, static_cast<double>(s.calls) / f);
+}
+
+void BufferCache::FlushWrittenProtect() {
+	if (PageManager::WrittenProtectPending()) [[unlikely]] {
+		std::lock_guard lock(m_deferred_mutex); // flushes are serialized (FlushDeferredUploads)
+		PageManager::FlushWrittenProtect();
 	}
 }
 

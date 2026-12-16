@@ -213,6 +213,7 @@ public:
 	// the command-processor back thread drained). Applies the batched re-protections, then copies
 	// their bytes. No-op when the batch is off or empty.
 	void                   FlushBatchedUploads();
+	void                   FlushWrittenProtect(); // KYTY_WRITTEN_SYNC_DEFER: before each command packet
 	[[nodiscard]] static bool ReprotectBatchEnabled() noexcept;
 	void               RunGarbageCollector();
 	// KYTY_MEM_IMPORT (GPU thread, RenderContext::UnmapMemory after the range was published): the
@@ -243,6 +244,7 @@ public:
 	static void        ReportImport(double seconds);
 	// KYTY_STREAM_REUSE: one "PERF streamreuse" line (stream path outcomes since the last one).
 	static void        ReportStreamReuse(double seconds, uint64_t frames);
+	static void        ReportWrittenDefer(double seconds, uint64_t frames);
 
 private:
 	friend struct BufferCacheTestAccess;

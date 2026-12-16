@@ -65,10 +65,14 @@ public:
 	[[nodiscard]] int GetFrameNum() const;
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
+	// Inside a packet handler called by the command processor's packet loop (not the CP pipeline
+	// back thread, nor a handler called directly).
+	[[nodiscard]] static bool InPacketHandler() noexcept;
 	// KYTY_CP_PIPELINE back thread: runs GPU-thread code paths (never guest code).
 	static void MarkHostGpuThread() noexcept;
 	// GPU thread: KYTY_REPROTECT_BATCH flush at a guest sync point (see BufferCache).
 	void FlushBatchedUploads();
+	void FlushWrittenProtect();
 
 private:
 	static constexpr uint32_t ComputePipeCount     = 7;
