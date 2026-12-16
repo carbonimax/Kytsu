@@ -266,8 +266,9 @@ public:
 	}
 	[[nodiscard]] bool ParallelEnabled() const { return m_pool != nullptr; }
 	// Starts creating the pipeline of a queued draw (predicted targets) if it is missing.
+	// `record`: the CP record index, for the compile log (F line).
 	void Prefetch(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawRenderState& state,
-	              std::span<const RenderColorInfo> colors);
+	              std::span<const RenderColorInfo> colors, uint64_t record = 0);
 
 private:
 	struct ProgramCache;
@@ -306,6 +307,10 @@ private:
 	                                   std::span<const RenderColorInfo> colors, bool depth_feedback,
 	                                   bool predict, GraphicsPipelineKey& key) const;
 
+	// Compile log (K and F lines): vs0 vs1 vs2 ps | color_count formats depth stencil feedback | bindings
+	// (stride:instance) / attributes (offset:binding) | static parameters (packed bytes) | key hash.
+	[[nodiscard]] static std::string KeyText(const GraphicsPipelineKey& key);
+
 	GraphicContext&               m_graphics;
 	std::unique_ptr<ProgramCache> m_program_cache;
 	// The shader store (KYTY_SHADER_STORE, --shader-cache), loaded by m_warm_up. Every other member
@@ -338,6 +343,10 @@ private:
 	// KYTY_PS_EMIT_ASYNC (default on, "0" turns it off; needs async pipelines and pixel pretranslation): new pre-translated
 	// pixel permutations are emitted by pretranslation workers while their draws are skipped.
 	bool                          m_ps_emit_async = false;
+	// KYTY_PIPELINE_WAIT_SCAN (default on with async pipelines, "0" off): a pipeline the CP back thread
+	// must wait for is created by a worker while the back thread keeps handing the queued draws'
+	// pipelines to the other workers.
+	bool                          m_wait_scan = false;
 	// KYTY_PS_EMIT_ASYNC: the frames each target was drawn in, by registers (program lookup thread).
 	std::unordered_map<uint64_t, AsyncTargetHistory> m_ps_targets;
 	// `depth_only`: a draw without color targets passes on its depth target alone (KYTY_TESS_PRETRANSLATE, as
@@ -365,6 +374,9 @@ private:
 	[[nodiscard]] bool AsyncUncapped(const PendingPipeline& job) const;
 	// The pipeline of a pending key: created inline if no worker took it yet, else waited for.
 	void TakePending(PendingPipeline& job);
+	// KYTY_PIPELINE_WAIT_SCAN: hands `key` to a worker and prefetches the queued draws until it is
+	// created (inline when no worker is free). Null: not started (a stage module is missing).
+	std::shared_ptr<PendingPipeline> CreateWhileScanning(const GraphicsPipelineKey& key, const DrawRenderState& state);
 	// Loads the shader store: its modules, then its pipelines, created on several threads.
 	void WarmUp(const std::filesystem::path& path);
 	void WaitWarmUp() {

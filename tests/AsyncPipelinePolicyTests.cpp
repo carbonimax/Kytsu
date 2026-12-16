@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/pipeline/asyncPipelinePolicy.h"
+#include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -128,6 +129,14 @@ int main() {
 	      "a pending emission was skipped past the cap");
 	Check(PsEmitDecide(true, true, emit, 52) == PsEmitPending::Finish, "an emitted permutation was not finished");
 	Check(PsEmitDecide(true, false, emit, 10'000) == PsEmitPending::Finish, "an emitted permutation waited");
+
+	// CP pipeline engagement: the smoothed interval, or (stall trigger on) a frame running long.
+	using Libs::Graphics::CpPipeline::EngagedFor;
+	static_assert(EngagedFor(30'000, 0, 25'000, 0), "slow frames on average did not engage");
+	static_assert(!EngagedFor(16'000, 5'000'000, 25'000, 0), "a long frame engaged with the stall trigger off");
+	static_assert(EngagedFor(16'000, 150'000, 25'000, 100'000), "a stalled frame did not engage");
+	static_assert(!EngagedFor(16'000, 99'000, 25'000, 100'000), "a frame shorter than the stall engaged");
+	static_assert(!EngagedFor(16'000, 0, 25'000, 100'000), "engaged before the first present");
 
 	// KYTY_PS_PREP_ASYNC: the worker's plan only for a program without a linked source; the worker's write
 	// flag while the program is packed (the program is not read), the program's own otherwise.

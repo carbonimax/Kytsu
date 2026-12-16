@@ -4,6 +4,7 @@
 #include "common/onceValue.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 #include "graphics/host_gpu/renderer/cpPendingWrites.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -22,12 +23,15 @@ namespace Libs::Graphics::CpPipeline {
 
 namespace {
 
-constexpr uint64_t Slots = 32;
+// Queue depth, and the ring it lives in: deeper only while Stalled() (KYTY_CP_PIPELINE_STALL_MS), so that
+// the back thread sees new pipelines further ahead during a long frame.
+constexpr uint64_t Slots      = 32;
+constexpr uint64_t StallSlots = 256;
 // Spin this long before sleeping on the other side (a draw's back part takes a few microseconds).
 constexpr auto SpinTime = std::chrono::microseconds(50);
 
 struct State {
-	std::unique_ptr<std::array<DrawRecord, Slots>> slots;
+	std::unique_ptr<std::array<DrawRecord, StallSlots>> slots;
 	void*                                          context  = nullptr;
 	ExecuteFn                                      execute  = nullptr;
 	RelookupFn                                     relookup = nullptr;
@@ -90,7 +94,7 @@ HeapFn            g_heap_hook   = nullptr;
 bool WalkHazards(const uint64_t* addresses, size_t count, size_t stride) noexcept;
 
 DrawRecord& Slot(uint64_t index) noexcept {
-	return (*S().slots)[index % Slots];
+	return (*S().slots)[index % StallSlots];
 }
 
 void Serve() noexcept {
@@ -186,13 +190,30 @@ int Mode() noexcept {
 	return mode;
 }
 
+static uint64_t StallUs() noexcept {
+	static std::atomic<int64_t> stall_us_once {Common::OnceUnset};
+	return static_cast<uint64_t>(Common::Once(stall_us_once, [] {
+		const char* value = std::getenv("KYTY_CP_PIPELINE_STALL_MS");
+		return value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull : 100000ull;
+	}));
+}
+
 bool Engaged() noexcept {
 	static std::atomic<int64_t> min_frame_us_once {Common::OnceUnset};
 	const auto min_frame_us = static_cast<uint64_t>(Common::Once(min_frame_us_once, [] {
 		const char* value = std::getenv("KYTY_CP_PIPELINE_MIN_FRAME_MS");
 		return value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull : 25000ull;
 	}));
-	return Mode() == 2 || PerfStats::RecentFrameUs() >= min_frame_us;
+	const auto stall_us = StallUs();
+	if (Mode() == 2) return true;
+	const auto recent = PerfStats::RecentFrameUs();
+	return EngagedFor(recent, recent >= min_frame_us || stall_us == 0 ? 0 : PerfStats::SincePresentUs(),
+	                  min_frame_us, stall_us);
+}
+
+bool Stalled() noexcept {
+	const auto stall_us = StallUs();
+	return stall_us != 0 && PerfStats::SincePresentUs() >= stall_us;
 }
 
 void Init(void* context, ExecuteFn execute, RelookupFn relookup, FeedbackFn feedback) {
@@ -202,7 +223,7 @@ void Init(void* context, ExecuteFn execute, RelookupFn relookup, FeedbackFn feed
 	s.execute  = execute;
 	s.relookup = relookup;
 	s.feedback = feedback;
-	s.slots    = std::make_unique<std::array<DrawRecord, Slots>>();
+	s.slots    = std::make_unique<std::array<DrawRecord, StallSlots>>();
 	if (WriterDrawsMode() != 0) {
 		ShaderRecompiler::IR::SetWalkHazardHook(&WalkHazards);
 	}
@@ -281,9 +302,10 @@ bool InLookup() noexcept {
 DrawRecord& Acquire() noexcept {
 	auto&      s    = S();
 	const auto head = s.head.load(std::memory_order_relaxed);
-	if (head - s.tail.load(std::memory_order_acquire) >= Slots) {
+	const auto depth = [] { return Stalled() ? StallSlots : Slots; };
+	if (head - s.tail.load(std::memory_order_acquire) >= Slots && head - s.tail.load(std::memory_order_acquire) >= depth()) {
 		const auto start = NowNs();
-		FrontWait([&] { return head - s.tail.load(std::memory_order_acquire) < Slots; });
+		FrontWait([&] { return head - s.tail.load(std::memory_order_acquire) < depth(); });
 		s.full_waits.fetch_add(1, std::memory_order_relaxed);
 		s.full_wait_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
 	}

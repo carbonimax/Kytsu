@@ -158,6 +158,19 @@ enum class Counter : uint32_t {
 	AsyncBlockPasses,    // aliased-target passes
 	AsyncBlockCap,       // skipped for ASYNC_PIPELINE_SKIP_FRAMES guest frames, still queued
 	AsyncBlockNotRedrawn, // a target with no real draw in an earlier, recent guest frame (new, or drawn once then sampled)
+	// Pipeline prefetch of queued draws ("PERF prefetch"): hook calls, records looked at, records whose
+	// targets or key could not be predicted, keys already known, keys handed to workers; graphics
+	// pipelines the draw thread waited for, on the back thread and on the GPU thread.
+	PrefetchScans,
+	PrefetchRecords,
+	PrefetchNoTargets,
+	PrefetchNoKey,
+	PrefetchKnown,
+	PrefetchStarted,
+	GfxWaitBack,
+	GfxWaitBackNs,
+	GfxWaitFront,
+	GfxWaitFrontNs,
 	FlipsNoSuspend,      // flips with no suspend point since the previous flip (FlipGcPolicy)
 	StagingWriteNs,      // guest bytes written into the upload staging ring (any thread)
 	StagingWriteBytes,
@@ -298,6 +311,8 @@ void NotePresentedFrame() noexcept;
 void NoteFlipArg(int64_t arg) noexcept;
 // Smoothed interval between presented frames in microseconds (0 before the second frame).
 [[nodiscard]] uint64_t RecentFrameUs() noexcept;
+// Microseconds since the last presented frame (0 before the first one).
+[[nodiscard]] uint64_t SincePresentUs() noexcept;
 
 // KYTY_AB_PERIOD_FRAMES=N (measurement, default 0 = off): both arms of an A/B in one session. The
 // arm changes every N presented frames in the order 0 1 1 0 (cancels a linear drift), and each
