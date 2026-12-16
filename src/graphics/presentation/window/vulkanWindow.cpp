@@ -811,6 +811,13 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	                                ? exec_branches[0] != '0'
 	                                : properties2.properties.vendorID == 0x1002u;
 	LOGF("Vulkan EXEC regions: %s\n", graphics.exec_branches ? "per-lane branches" : "wave branches");
+	// Profile::bary_interp_once: on for AMD; KYTY_BARY_INTERP_ONCE=0 turns it off, any other value on.
+	const char* bary_interp_once = std::getenv("KYTY_BARY_INTERP_ONCE");
+	graphics.bary_interp_once    = bary_interp_once != nullptr && bary_interp_once[0] != '\0'
+	                                   ? bary_interp_once[0] != '0'
+	                                   : properties2.properties.vendorID == 0x1002u;
+	LOGF("Vulkan centroid/sample barycentrics: %s\n",
+	     graphics.bary_interp_once ? "one interpolation" : "one per component");
 	graphics.subgroup_size                 = properties11.subgroupSize;
 	graphics.vertex_subgroups_supported    = static_cast<bool>(properties11.subgroupSupportedStages & vk::ShaderStageFlagBits::eVertex);
 	graphics.min_subgroup_size             = subgroup_size_control.minSubgroupSize;

@@ -171,6 +171,8 @@ struct EmitterState {
 	uint32_t                   entry_label                           = 0;
 	uint32_t                   current_label                         = 0;
 	const IR::Block*           current_block                         = nullptr;
+	// Profile::bary_interp_once: the centroid and sample InterpolateAt* result and its block label.
+	std::array<std::array<uint32_t, 2>, 2> bary_interpolation {};
 	uint32_t                   pixel_valid_mask_variable             = 0;
 	uint32_t                   subgroup_local_invocation_id_variable = 0;
 	uint32_t                                         helper_invocation_variable            = 0;

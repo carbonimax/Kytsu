@@ -86,6 +86,11 @@ struct Profile {
 	// (scalar data cache) unless it runs S_DCACHE_INV, which keeps the plain path, as do coherent
 	// access and writes through a device address.
 	bool const_read_alias = false;
+	// A pixel shader reads its centroid (or sample) I and J from one InterpolateAtCentroid (or
+	// InterpolateAtSample) of BaryCoordKHR instead of one call per component: with two calls, each
+	// read on its own component, the AMD driver returned I for J. On for AMD;
+	// KYTY_BARY_INTERP_ONCE=0 turns it off, any other value on.
+	bool bary_interp_once = false;
 };
 
 // Descriptor range of a storage binding of `range` bytes whose shader leaves loads and plain stores

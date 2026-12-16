@@ -88,7 +88,16 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 		const auto bits    = state.builder.AllocateId();
 		// A covered single-sample fragment has its only sample at the pixel center.
 		if (sample || (centroid && !state.input_info.pixel->ps_single_sample)) {
+			// The frontend reads I and J one after the other in the entry block.
+			auto& shared = state.bary_interpolation[sample ? 1 : 0];
+			if (state.profile.bary_interp_once && shared[0] == state.current_label && shared[1] != 0) {
+				state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), value, shared[1],
+				                          component + 1u);
+				state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
+				return bits;
+			}
 			const auto coordinates = state.builder.AllocateId();
+			shared = {state.current_label, coordinates};
 			state.builder.RequireCapability(spv::CapabilityInterpolationFunction);
 			if (sample) {
 				const auto sample_id = state.builder.AllocateId();

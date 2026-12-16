@@ -2497,6 +2497,7 @@ const bool g_host_single_wave_atomic_barrier = [] {
 }();
 // Profile::const_read_alias of every compiled case: on unless KYTY_CONST_READ_ALIAS=0.
 bool g_host_const_read_alias = false;
+bool g_host_bary_interp_once = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
 ShaderRecompiler::IR::ResourcePlan LoadedResourcePlan(const char *name,
@@ -2774,6 +2775,7 @@ CompiledShader CompileFragmentCase(const GraphicsCase &test) {
   profile.exec_branches = g_host_exec_branches;
   profile.single_wave_atomic_barrier = g_host_single_wave_atomic_barrier;
   profile.const_read_alias = g_host_const_read_alias;
+  profile.bary_interp_once = g_host_bary_interp_once;
   options.profile = &profile;
   options.dump_ir = false;
   options.input_info.pixel = &pixel_info;
@@ -31138,6 +31140,11 @@ private:
       // The production gate of the per-lane EXEC branches (vulkanWindow.cpp).
       const char *const_read_alias = std::getenv("KYTY_CONST_READ_ALIAS");
       g_host_const_read_alias = const_read_alias == nullptr || const_read_alias[0] != '0';
+      // The production gate of the one-call centroid and sample barycentrics (vulkanWindow.cpp).
+      const char *bary_interp_once = std::getenv("KYTY_BARY_INTERP_ONCE");
+      g_host_bary_interp_once = bary_interp_once != nullptr && bary_interp_once[0] != '\0'
+                                    ? bary_interp_once[0] != '0'
+                                    : properties.properties.vendorID == 0x1002u;
       const char *exec_branches = std::getenv("KYTY_EXEC_BRANCHES");
       g_host_exec_branches = exec_branches != nullptr && exec_branches[0] != '\0'
                                  ? exec_branches[0] != '0'
@@ -58987,9 +58994,12 @@ GraphicsCase GraphicsPositionWExport() {
   return test;
 }
 
-GraphicsCase GraphicsPackedHalfCentroid() {
+GraphicsCase GraphicsPackedHalfCentroid(bool multisample = false) {
   GraphicsCase test;
-  test.name = "GraphicsPackedHalfCentroid";
+  test.name = multisample ? "GraphicsPackedHalfCentroid4x" : "GraphicsPackedHalfCentroid";
+  // 4x: the pixel is fully covered, so the centroid is still the pixel center, but the
+  // raw packed halves go through InterpolateAtCentroid instead of the single-sample path.
+  if (multisample) test.samples = vk::SampleCountFlagBits::e4;
   test.pixel_perspective_centroid_vgpr = 0;
   test.pixel_custom_interpolation_mask = 1;
   test.pixel_interpolator_settings = {0x420u};
@@ -59018,22 +59028,25 @@ GraphicsCase GraphicsPackedHalfCentroid() {
   return test;
 }
 
-GraphicsCase GraphicsPerspectiveSample(bool multisample) {
+GraphicsCase GraphicsPerspectiveSample(bool multisample, bool product = false) {
   GraphicsCase test;
-  test.name = multisample ? "GraphicsPerspectiveSample4x"
-                         : "GraphicsPerspectiveSample1x";
+  test.name = product ? (multisample ? "GraphicsPerspectiveSampleIJ4x" : "GraphicsPerspectiveSampleIJ1x")
+              : multisample ? "GraphicsPerspectiveSample4x"
+                            : "GraphicsPerspectiveSample1x";
   test.pixel_perspective_sample_vgpr = 0;
   test.samples = multisample ? vk::SampleCountFlagBits::e4
                             : vk::SampleCountFlagBits::e1;
   test.fragment_code = {
-      EncodeVop2(0x08, 2, Vgpr(0), 0), // I squared
+      EncodeVop2(0x08, 2, Vgpr(0), product ? 1 : 0), // I squared, or I * J
       EncodeVop2(0x08, 3, Vgpr(1), 1), // J squared
       EncodeExp0(0x00, 0xf), EncodeExp1(2, 3, 0, 1)};
   AppendEnd(&test.fragment_code);
   // The triangle gives I=x/2, J=y/2. Squaring before the 4x resolve
   // distinguishes sample interpolation (21/256) from pixel-center (1/16).
   const auto square = std::bit_cast<u32>(multisample ? 21.0f / 256.0f : 1.0f / 16.0f);
-  test.expected_pixel = {square, square, 0x3e800000u, 0x3e800000u};
+  // I * J averages to 1/16 over the 4x samples too; J read as I would give 21/256.
+  test.expected_pixel = {product ? std::bit_cast<u32>(1.0f / 16.0f) : square, square, 0x3e800000u,
+                         0x3e800000u};
   test.opcodes = {ShaderOpcode::V_MUL_F32, ShaderOpcode::EXP, ShaderOpcode::S_ENDPGM};
   return test;
 }
@@ -60859,8 +60872,10 @@ std::vector<GraphicsCase> MakeGraphicsCases() {
       GraphicsInterpolationExport(),
       GraphicsPositionWExport(),
       GraphicsPackedHalfCentroid(),
+      GraphicsPackedHalfCentroid(true),
       GraphicsPerspectiveSample(false),
       GraphicsPerspectiveSample(true),
+      GraphicsPerspectiveSample(true, true),
       GraphicsPackedHalfInputAlias(false),
       GraphicsPackedHalfInputAlias(true),
       GraphicsSmoothRawInputAlias(),
@@ -70025,8 +70040,10 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--centroid-only") == 0) {
     VulkanHarness vulkan;
     RunGraphicsCase(&vulkan, GraphicsPackedHalfCentroid());
+    RunGraphicsCase(&vulkan, GraphicsPackedHalfCentroid(true));
     RunGraphicsCase(&vulkan, GraphicsPerspectiveSample(false));
     RunGraphicsCase(&vulkan, GraphicsPerspectiveSample(true));
+    RunGraphicsCase(&vulkan, GraphicsPerspectiveSample(true, true));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--pixel-alias-only") == 0) {
