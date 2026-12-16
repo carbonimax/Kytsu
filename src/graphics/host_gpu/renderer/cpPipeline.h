@@ -22,8 +22,9 @@
 // a register write or a direct draw, before running commands from other threads, before any submit
 // or timeline wait of its own, before reading GPU-written memory and before faults it takes, so
 // labels, EOP/RELEASE_MEM, waits and flips keep their order and their point in the stream.
-// Dispatches, indirect draws, draws that write memory outside predictable buffer bindings (see
-// KYTY_QUEUE_WRITER_DRAWS below) and draws using the image heap run on the GPU thread as before,
+// Dispatches, indirect draws whose records the GPU reads (see KYTY_QUEUE_INDIRECT_DRAWS below for the
+// ones the GPU thread reads, and for indirect draw packets), draws that write memory outside
+// predictable buffer bindings (see KYTY_QUEUE_WRITER_DRAWS below) and draws using the image heap run on the GPU thread as before,
 // after a drain.
 // Only the back holds the render mutex for a queued draw; the front's lookups use the program
 // cache, which only the GPU thread touches, and the buffer tracker's own lock. A pixel permutation
@@ -36,6 +37,13 @@
 // unset); 2 = records executed inline on the GPU thread (checks that a record holds everything its
 // draw reads, no concurrency). Any other value is off.
 namespace Libs::Graphics::CpPipeline {
+
+// KYTY_QUEUE_INDIRECT_DRAWS=2: SH register locations and values patched for one CPU-walk record.
+struct WalkPatch {
+	std::array<uint32_t, 4> location {};
+	std::array<uint32_t, 4> value {};
+	uint32_t                count = 0;
+};
 
 struct DrawRecord {
 	bool             indexed = false;
@@ -56,6 +64,8 @@ struct DrawRecord {
 	bool     feedback_single_sample = true;
 	// Back -> front: program lookup again with this single-sample value.
 	bool relookup_single_sample = true;
+	// KYTY_QUEUE_INDIRECT_DRAWS=2: the user data the GPU thread patched for this CPU-walk record.
+	WalkPatch walk_patch;
 };
 
 using ExecuteFn  = void (*)(void* context, DrawRecord& record);
@@ -152,6 +162,36 @@ enum class Stat : uint32_t {
 };
 void Note(Stat stat) noexcept;
 void Report(double seconds) noexcept;
+
+// KYTY_QUEUE_INDIRECT_DRAWS (default 1; 0 = off): queues the draws of an indirect packet whose records the
+// GPU thread read (one draw per record, its patched SGPRs in the record's register copy) like direct
+// draws, and indirect draw packets do not drain (except while a GPU capture records): the handler
+// checks the queued writers' ranges (ReadHazard) before it reads the records or the count, and a draw
+// it does not queue (GPU-read records) drains first; empty records are skipped. Like the SRT walker's loads, a
+// record that a still-queued draw writes through a render target, not a buffer binding, is not
+// covered. Hot-switchable (KYTY_AB_FLAG=queue_indirect_draws).
+// 2 = 1 plus verify: the back checks that each such record's register copy holds the user-data values
+// the GPU thread patched for that record ("PERF cpindirect ... verify=checked/mismatches").
+[[nodiscard]] bool QueueIndirectDraws() noexcept;
+[[nodiscard]] bool VerifyIndirectDraws() noexcept;
+// Front: the patches of the current CPU-walk record (filled by the PM4 side, taken by the queued draw).
+WalkPatch& FrontWalkPatch() noexcept;
+// Back: compares a record's register copy with its patches.
+void CheckWalkPatch(const WalkPatch& patch, const HW::Shader& shaders) noexcept;
+
+// Verify: an indirect packet's count and records read without a drain, compared after one.
+void NoteIndirectReadCheck(bool same) noexcept;
+
+// KYTY_PERF_STATS ("PERF cpindirect" line): the draws left to the GPU thread for their arguments, by
+// class. With KYTY_CP_INDIRECT_PROF=1 also the GPU-thread time of their fallback split into drain wait,
+// program lookup and the rest, and the indirect packets' handler and drain times (timers on every
+// fallback draw: measurement only, they slow the arm that falls back).
+[[nodiscard]] bool IndirectProfEnabled() noexcept;
+enum class ArgsClass : uint32_t { Dump, GpuRecords, GpuRefused, Walk, WalkEmpty, Empty, Count };
+void NoteArgsFallback(ArgsClass c, uint64_t drain_ns, uint64_t lookup_ns, uint64_t rest_ns) noexcept;
+// Indirect draw packets: records per packet, the handler's time and the drain before it.
+void NoteIndirectPacket(uint32_t records, uint64_t handler_ns) noexcept;
+void NoteIndirectPacketDrain(uint64_t ns) noexcept;
 
 } // namespace Libs::Graphics::CpPipeline
 
