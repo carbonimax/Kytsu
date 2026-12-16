@@ -250,6 +250,11 @@ private:
 	friend struct BufferCacheTestAccess;
 	class HostImport;
 
+	// Tests only (BufferCacheTestAccess): called right after the tracker update of a written
+	// synchronization, before its copy is recorded (KYTY_WRITTEN_SYNC_DEFER: inside the packet handler).
+	inline static void (*s_written_defer_hook)(void* context, uint64_t vaddr, uint64_t size) = nullptr;
+	inline static void* s_written_defer_hook_context = nullptr;
+
 	// KYTY_MEM_IMPORT (GPU thread): the bytes of an imported buffer are guest memory, so publishing
 	// GPU writes is only waiting for them. Drops the GPU ownership of [vaddr, vaddr + size) once every
 	// GPU write to it completed; when one is still running, waits for it if `may_wait`, else stores

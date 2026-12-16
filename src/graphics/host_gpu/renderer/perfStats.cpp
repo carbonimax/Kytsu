@@ -5,6 +5,7 @@
 #include "common/onceValue.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
+#include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/guestStacks.h"
@@ -519,6 +520,7 @@ void MaybeReport() noexcept {
 	BufferCache::ReportImport(seconds);
 	BufferCache::ReportStreamReuse(seconds, n(Counter::Frames));
 	BufferCache::ReportWrittenDefer(seconds, n(Counter::Frames));
+	ImageSkipVerify::Report(seconds, n(Counter::Frames));
 	RenderContext::ReportUnmapWait(seconds, n(Counter::Frames));
 	RecorderHostCopy::Report(seconds, n(Counter::Frames));
 	CpSplitProf::Report(seconds);

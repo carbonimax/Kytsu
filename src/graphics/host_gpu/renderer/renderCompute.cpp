@@ -527,6 +527,25 @@ static void ChainDispatchBarrier(RenderContext& context, const CommandBuffer& bu
 	auto&      state    = buffer.DispatchChainState();
 	const auto epoch    = GuestSyncEpoch();
 	const auto decision = Decide(state, accesses, epoch);
+	const bool skip_verify = ImageSkipVerify::Enabled();
+	if (skip_verify) [[unlikely]] {
+		// The image barriers Image::Transit left to the chain while this dispatch committed its bindings.
+		auto& pending = ImageSkipVerify::PendingChainSkips();
+		for (const auto& skip: pending) {
+			SkippedImage checked {0, skip.generation, skip.buffer, skip.covered};
+			for (const auto& binding: bindings.images) {
+				if (binding.image_id && &context.GetTextureCache().GetImage(binding.image_id) == skip.image) {
+					checked.key = ImageKey(binding.image_id.index);
+					break;
+				}
+			}
+			const auto fault = CheckSkippedImage(state, checked, accesses,
+			                                     reinterpret_cast<uint64_t>(static_cast<VkCommandBuffer>(vk_buffer)),
+			                                     decision.barrier);
+			ImageSkipVerify::NoteChainCheck(static_cast<uint8_t>(fault), *skip.image, input.stage.program->shader_hash);
+		}
+		pending.clear();
+	}
 	if (verify) {
 		Add(Counter::Direct);
 		if (writes) {
@@ -588,6 +607,9 @@ static void ChainDispatchBarrier(RenderContext& context, const CommandBuffer& bu
 		state.guest_window.insert(state.guest_window.end(), guest.begin(), guest.end());
 	}
 	Commit(state, accesses, epoch, decision.barrier);
+	if (skip_verify) [[unlikely]] {
+		NoteChainImages(state, accesses);
+	}
 }
 
 void RenderExecutor::DispatchDirect(CommandBuffer& buffer,

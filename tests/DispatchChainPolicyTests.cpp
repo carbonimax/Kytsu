@@ -159,6 +159,54 @@ int main() {
 		State other;
 		Check(other.generation != state.generation, "chains of different command buffers never share a generation");
 	}
+	{
+		// KYTY_SKIP_REPEATED_IMAGE_BARRIERS_VERIFY: a skip is fine only when the chain really orders
+		// the image at the dispatch it was recorded for.
+		constexpr uint64_t Cmd   = 0x77;
+		const auto         image = ImageKey(9);
+		const auto         uses  = Make({{image, 0, UINT64_MAX, true}}, true);
+		const auto         other = Make({{BufferB, 0, 256, false}}, false);
+		State state;
+		Record(state, uses, 1); // the image's first transition, in a dispatch that lists it
+		NoteChainImages(state, uses);
+		const SkippedImage skip {image, state.generation, Cmd, true};
+		Check(CheckSkippedImage(state, skip, uses, Cmd, Barrier::None) == SkipFault::None, "an ordered skip passes");
+		Check(CheckSkippedImage(state, skip, other, Cmd, Barrier::None) == SkipFault::NotInDispatch,
+		      "a skip whose dispatch does not list the image must trigger");
+		Check(CheckSkippedImage(state, skip, other, Cmd, Barrier::ComputeToCompute) == SkipFault::None,
+		      "a compute barrier before the dispatch orders the chain's earlier dispatches");
+		Check(CheckSkippedImage(state, skip, uses, Cmd + 1, Barrier::None) == SkipFault::OtherBuffer,
+		      "a skip recorded for another command buffer must trigger");
+		SkippedImage uncovered = skip;
+		uncovered.covered      = false;
+		Check(CheckSkippedImage(state, uncovered, uses, Cmd, Barrier::None) == SkipFault::None,
+		      "the chain's hazard barrier orders older work on other subresources");
+		State reader;
+		const auto reads = Make({{image, 0, UINT64_MAX, false}}, false);
+		Record(reader, reads, 1); // a read-only first dispatch: no hazard barrier
+		NoteChainImages(reader, reads);
+		uncovered.generation = reader.generation;
+		Check(CheckSkippedImage(reader, uncovered, reads, Cmd, Barrier::None) == SkipFault::Range,
+		      "subresources the chain never transitioned, without a hazard barrier, must trigger");
+		Check(CheckSkippedImage(reader, uncovered, reads, Cmd, Barrier::ComputeToCompute) == SkipFault::Range,
+		      "a compute -> compute barrier does not order older non-dispatch work");
+		Check(CheckSkippedImage(reader, uncovered, reads, Cmd, Barrier::Hazard) == SkipFault::None,
+		      "a hazard barrier before the dispatch orders all earlier work");
+		State unlisted;
+		Record(unlisted, other, 1); // the first transition's dispatch did not list the image
+		NoteChainImages(unlisted, other);
+		const SkippedImage orphan {image, unlisted.generation, Cmd, true};
+		Check(CheckSkippedImage(unlisted, orphan, uses, Cmd, Barrier::None) == SkipFault::NotInChain,
+		      "an image no earlier dispatch of the chain listed must trigger");
+		const auto closed = state.generation;
+		state.Reset();
+		Record(state, uses, 1);
+		Check(state.verify_images.empty(), "closing the chain empties its image set");
+		Check(CheckSkippedImage(state, SkippedImage {image, closed, Cmd, true}, uses, Cmd, Barrier::None) == SkipFault::Closed,
+		      "a skip whose chain closed before the dispatch must trigger");
+		Check(CheckSkippedImage(State {}, skip, uses, Cmd, Barrier::None) == SkipFault::Closed,
+		      "a skip with no open chain must trigger");
+	}
 	std::printf("DispatchChainPolicyTests: ok\n");
 	return 0;
 }

@@ -16,12 +16,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <string_view>
+#include <unordered_map>
 #include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
 
@@ -341,6 +343,123 @@ bool SkipRepeatedImageBarriers() noexcept {
 	return enabled && !PerfStats::AbOff("repeated_image_barriers");
 }
 
+namespace ImageSkipVerify {
+namespace {
+
+std::atomic<uint64_t> g_chain_skips {0};
+std::atomic<uint64_t> g_commit_skips {0};
+std::atomic<uint64_t> g_commit_bad {0};
+std::array<std::atomic<uint64_t>, static_cast<size_t>(DispatchChain::SkipFault::Count)> g_faults {};
+std::atomic<uint32_t> g_logged {0};
+
+// Subresources transitioned (barrier or none needed) by chained dispatches of one chain, per image.
+struct Transitions {
+	uint64_t                           generation = 0;
+	std::vector<ImageSubresourceRange> ranges;
+};
+thread_local std::unordered_map<const Image*, Transitions> t_transitions;
+thread_local std::vector<ChainSkip>                         t_pending;
+
+ImageSubresourceRange Effective(const ImageInfo& info, std::optional<ImageSubresourceRange> range) {
+	auto r = range.value_or(ImageSubresourceRange {0, info.resources.levels, 0, info.resources.layers});
+	if (info.IsVolume()) {
+		r.base_layer  = 0;
+		r.layer_count = 1;
+	}
+	return r;
+}
+
+} // namespace
+
+bool Enabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SKIP_REPEATED_IMAGE_BARRIERS_VERIFY");
+		return value != nullptr && std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+std::vector<ChainSkip>& PendingChainSkips() noexcept {
+	return t_pending;
+}
+
+// A chained transition that was recorded (or needed no barrier) covers its subresources for the chain.
+static void NoteTransit(const Image& image, uint64_t generation, std::optional<ImageSubresourceRange> range) {
+	if (t_transitions.size() > 4096) {
+		t_transitions.clear();
+	}
+	auto& entry = t_transitions[&image];
+	if (entry.generation != generation) {
+		entry = {generation, {}};
+	}
+	entry.ranges.push_back(Effective(image.info, range));
+}
+
+static void NoteChainSkip(const Image& image, uint64_t generation, std::optional<ImageSubresourceRange> range,
+                          vk::CommandBuffer buffer) {
+	g_chain_skips.fetch_add(1, std::memory_order_relaxed);
+	const auto skipped = Effective(image.info, range);
+	bool       covered = false;
+	if (const auto found = t_transitions.find(&image); found != t_transitions.end() &&
+	                                                    found->second.generation == generation) {
+		for (const auto& r: found->second.ranges) {
+			covered |= r.base_level <= skipped.base_level &&
+			           skipped.base_level + skipped.level_count <= r.base_level + r.level_count &&
+			           r.base_layer <= skipped.base_layer &&
+			           skipped.base_layer + skipped.layer_count <= r.base_layer + r.layer_count;
+		}
+	}
+	t_pending.push_back({&image, generation, reinterpret_cast<uint64_t>(static_cast<VkCommandBuffer>(buffer)),
+	                     covered});
+}
+
+void NoteCommitSkip(bool state_matches) noexcept {
+	g_commit_skips.fetch_add(1, std::memory_order_relaxed);
+	if (!state_matches) {
+		g_commit_bad.fetch_add(1, std::memory_order_relaxed);
+		if (g_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+			std::printf("PERF imgskip violation: commit_state (tracked state is not the repeated transition's)\n");
+		}
+	}
+}
+
+void NoteChainCheck(uint8_t fault, const Image& image, uint64_t shader_hash) noexcept {
+	if (fault == 0 || fault >= g_faults.size()) {
+		return;
+	}
+	g_faults[fault].fetch_add(1, std::memory_order_relaxed);
+	static constexpr std::array<const char*, static_cast<size_t>(DispatchChain::SkipFault::Count)> names {
+	    "none", "closed", "buffer", "dispatch", "chain_set", "range"};
+	if (g_logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+		std::printf("PERF imgskip violation: %s image=0x%016" PRIx64 "+0x%" PRIx64 " format=%d levels=%u layers=%u "
+		            "shader=0x%016" PRIx64 "\n",
+		            names[fault], image.info.data.address, image.info.data.size,
+		            static_cast<int>(image.info.pixel_format), image.info.resources.levels,
+		            image.info.resources.layers, shader_hash);
+	}
+}
+
+void Report(double seconds, uint64_t frames) {
+	if (!Enabled()) {
+		return;
+	}
+	std::array<uint64_t, static_cast<size_t>(DispatchChain::SkipFault::Count)> f {};
+	uint64_t                                                                 faults = 0;
+	for (size_t i = 1; i < f.size(); i++) {
+		f[i] = g_faults[i].exchange(0, std::memory_order_relaxed);
+		faults += f[i];
+	}
+	const auto bad = g_commit_bad.exchange(0, std::memory_order_relaxed);
+	std::printf("PERF imgskip %.1fs: frames=%" PRIu64 " chain=%" PRIu64 " commit=%" PRIu64
+	            " violations=%" PRIu64 " (closed=%" PRIu64 " buffer=%" PRIu64 " dispatch=%" PRIu64
+	            " chain_set=%" PRIu64 " range=%" PRIu64 " commit_state=%" PRIu64 ")\n",
+	            seconds, frames, g_chain_skips.exchange(0, std::memory_order_relaxed),
+	            g_commit_skips.exchange(0, std::memory_order_relaxed), faults + bad, f[1], f[2], f[3], f[4], f[5],
+	            bad);
+}
+
+} // namespace ImageSkipVerify
+
 bool ResolveStencilCopyViaBuffer(GraphicContext& graphics) {
 	const char* env = std::getenv("KYTY_STENCIL_COPY_VIA_BUFFER");
 	if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0)) {
@@ -494,14 +613,24 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	if (chained) {
 		m_chain_generation = command.DispatchChainState().generation;
 	}
+	const bool verify = chained && ImageSkipVerify::Enabled();
 	if (barriers.empty()) {
+		if (verify) {
+			ImageSkipVerify::NoteTransit(*this, m_chain_generation, range);
+		}
 		return;
 	}
 	if (covered && std::ranges::all_of(barriers, [](const vk::ImageMemoryBarrier2& barrier) {
 		    return barrier.oldLayout == barrier.newLayout &&
 		           barrier.srcAccessMask == barrier.dstAccessMask;
 	    })) {
+		if (ImageSkipVerify::Enabled()) {
+			ImageSkipVerify::NoteChainSkip(*this, m_chain_generation, range, command_buffer);
+		}
 		return; // GetBarriers already left the state as the barrier would
+	}
+	if (verify) {
+		ImageSkipVerify::NoteTransit(*this, m_chain_generation, range);
 	}
 	m_scheduler.EndRendering();
 	vk::DependencyInfo dependency {};
