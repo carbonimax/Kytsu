@@ -340,7 +340,9 @@ private:
 	bool                          m_ps_emit_async = false;
 	// KYTY_PS_EMIT_ASYNC: the frames each target was drawn in, by registers (program lookup thread).
 	std::unordered_map<uint64_t, AsyncTargetHistory> m_ps_targets;
-	[[nodiscard]] bool PsTargetsDrawnBefore(const HW::Context& context, uint32_t colors) const;
+	// `depth_only`: a draw without color targets passes on its depth target alone (KYTY_TESS_PRETRANSLATE, as
+	// KYTY_ASYNC_TESS skips depth-only tessellation draws).
+	[[nodiscard]] bool PsTargetsDrawnBefore(const HW::Context& context, uint32_t colors, bool depth_only = false) const;
 	std::atomic<uint64_t>         m_frame {0};
 	PrefetchHook                  m_prefetch_hook    = nullptr;
 	void*                         m_prefetch_context = nullptr;

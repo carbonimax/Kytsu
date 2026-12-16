@@ -33,12 +33,14 @@
 // retired without unwinding (Common::SetFatalRetiresThread) and replaced; after 8 retired workers,
 // pretranslation stops for the session.
 //
-// KYTY_TESS_PRETRANSLATE=1 (default off; acts with KYTY_ASYNC_TESS, on by default): a tessellation
+// KYTY_TESS_PRETRANSLATE (default on, "0" = off; acts with KYTY_ASYNC_TESS, on by default): a tessellation
 // draw whose LS, HS or DS program has never been translated is skipped while these workers translate
 // the missing stages with the draw's own inputs (the tessellation layout needs the LS/HS pair and the
 // VGT registers, so they are not predicted at registration like pixel programs). The next draw takes
-// the translations and only emits SPIR-V on the draw thread. Tessellation jobs go before the pixel
-// ones; with KYTY_SHADER_PRETRANSLATE=0 the pool runs 2 workers for them.
+// the translations and only emits SPIR-V on the draw thread. As for skipped pixel emissions, only a
+// draw whose targets all hold a render from an earlier frame is skipped, and for at most
+// TESS_PRETRANSLATE_SKIP_FRAMES guest frames: then it waits. Tessellation jobs go before the pixel
+// ones and run at normal priority; with KYTY_SHADER_PRETRANSLATE=0 the pool runs 2 workers for them.
 //
 // KYTY_PS_PREP_ASYNC (default on, "0" = off; acts with KYTY_PS_EMIT_ASYNC): the workers also extract the
 // resource plan of a pixel program's first translation (it depends on the code and options only) and note
@@ -83,11 +85,12 @@ void Remember(uint64_t hash, std::span<const uint32_t> key, std::span<const uint
 // program cache key words; `options`: the draw thread's finished options for `info`. Ready: `out`
 // is the translation of `code`. Pending or Queue: skip the draw. Inline: translate it there.
 // `peek`: a later stage of a draw already skipped (TessPretranslatePeek): only queues a new key.
+// `frame`: the guest frame (skip cap); past the cap the call waits for the worker (Ready or Inline).
 [[nodiscard]] TessPretranslateTake TakeTess(uint64_t hash, std::span<const uint32_t> key,
                                             std::span<const uint32_t> code,
                                             const ShaderRecompiler::CompileOptions& options,
                                             const ShaderVertexInputInfo&            info,
-                                            ShaderRecompiler::TranslateResult& out, bool peek);
+                                            ShaderRecompiler::TranslateResult& out, bool peek, uint64_t frame);
 
 // A taken LS, HS or DS translation writes memory: its draw was skipped meanwhile ("PERF tesspre writes").
 void NoteTessWrites() noexcept;
