@@ -4,6 +4,9 @@
 
 #include <fmt/format.h>
 #include <xbyak/xbyak.h>
+#include <algorithm>
+#include <bit>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <new>
@@ -19,6 +22,47 @@ namespace {
 	EXIT("shader IR validation failed: %s", std::string(message).c_str());
 	std::abort();
 }
+
+// Instruction to its position in its block. Validation looks every operand up: open addressing
+// keeps that to one probe and no allocation per instruction.
+class InstPositions {
+public:
+	explicit InstPositions(size_t count)
+	    : m_slots(std::bit_ceil(count * 2u + 2u)), m_shift(64 - std::countr_zero(m_slots.size())) {}
+
+	bool Insert(const Inst* inst, size_t position) {
+		for (size_t index = Start(inst);; index = (index + 1u) & (m_slots.size() - 1u)) {
+			auto& slot = m_slots[index];
+			if (slot.inst == inst) return false;
+			if (slot.inst == nullptr) {
+				slot = {inst, position};
+				return true;
+			}
+		}
+	}
+
+	[[nodiscard]] const size_t* Find(const Inst* inst) const {
+		for (size_t index = Start(inst);; index = (index + 1u) & (m_slots.size() - 1u)) {
+			const auto& slot = m_slots[index];
+			if (slot.inst == inst) return &slot.position;
+			if (slot.inst == nullptr) return nullptr;
+		}
+	}
+
+private:
+	struct Slot {
+		const Inst* inst     = nullptr;
+		size_t      position = 0;
+	};
+
+	[[nodiscard]] size_t Start(const Inst* inst) const {
+		const auto key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(inst));
+		return static_cast<size_t>((key * 0x9e3779b97f4a7c15ull) >> m_shift);
+	}
+
+	std::vector<Slot> m_slots;
+	int               m_shift;
+};
 
 bool IsRegisterStatePseudo(ValueOpcode opcode) {
 	switch (opcode) {
@@ -235,7 +279,10 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 	}
 	std::unordered_map<const Block*, size_t>   block_indices;
 	std::unordered_set<uint32_t>               block_ids;
-	std::unordered_map<const Inst*, size_t>    instruction_positions;
+	size_t                                     instruction_count = 0;
+	for (const auto* block: program.blocks)
+		if (block != nullptr) instruction_count += block->Instructions().size();
+	InstPositions instruction_positions(instruction_count);
 	for (size_t block_index = 0; block_index < program.blocks.size(); block_index++) {
 		const auto* block = program.blocks[block_index];
 		if (block == nullptr || program.block_storage[block_index] == nullptr ||
@@ -253,7 +300,7 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 		}
 		size_t position = 0;
 		for (const auto& inst: *block) {
-			if (!instruction_positions.emplace(&inst, position++).second) {
+			if (!instruction_positions.Insert(&inst, position++)) {
 				return Fail("value IR instruction is duplicated");
 			}
 		}
@@ -263,13 +310,19 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 	}
 
 	for (size_t block_index = 0; block_index < program.blocks.size(); block_index++) {
-		const auto*                      block = program.blocks[block_index];
-		std::unordered_set<const Block*> predecessors;
-		for (const auto* predecessor: block->ImmPredecessors()) {
+		const auto* block        = program.blocks[block_index];
+		const auto  predecessors = block->ImmPredecessors();
+		// Blocks have few edges: linear scans beat a hash set built per block.
+		const auto  seen_before  = [](std::span<Block* const> list, size_t index) {
+			return std::find(list.begin(), list.begin() + static_cast<ptrdiff_t>(index), list[index]) !=
+			       list.begin() + static_cast<ptrdiff_t>(index);
+		};
+		for (size_t edge = 0; edge < predecessors.size(); edge++) {
+			const auto* predecessor = predecessors[edge];
 			if (predecessor == nullptr || !block_indices.contains(predecessor)) {
 				return Fail("value IR block has a foreign predecessor");
 			}
-			if (!predecessors.insert(predecessor).second) {
+			if (seen_before(predecessors, edge)) {
 				return Fail("value IR block predecessor is duplicated");
 			}
 			if (std::ranges::find(predecessor->ImmSuccessors(), block) ==
@@ -278,12 +331,13 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 			}
 		}
 
-		std::unordered_set<const Block*> successors;
-		for (const auto* successor: block->ImmSuccessors()) {
+		const auto successors = block->ImmSuccessors();
+		for (size_t edge = 0; edge < successors.size(); edge++) {
+			const auto* successor = successors[edge];
 			if (successor == nullptr || !block_indices.contains(successor)) {
 				return Fail("value IR block has a foreign successor");
 			}
-			if (!successors.insert(successor).second) {
+			if (seen_before(successors, edge)) {
 				return Fail("value IR block successor is duplicated");
 			}
 			if (std::ranges::find(successor->ImmPredecessors(), block) ==
@@ -292,12 +346,13 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 			}
 		}
 
-		std::unordered_set<const Block*> expected_successors;
-		const auto                       add_target = [&](const Block* target) {
+		std::vector<const Block*> expected_successors;
+		const auto                add_target = [&](const Block* target) {
 			if (!block_indices.contains(target)) {
 				return false;
 			}
-			expected_successors.insert(target);
+			if (std::ranges::find(expected_successors, target) == expected_successors.end())
+				expected_successors.push_back(target);
 			return true;
 		};
 		const auto& terminator = block->terminator;
@@ -339,7 +394,11 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 		     !block_indices.contains(terminator.continue_block))) {
 			return Fail("value IR structured control target is missing");
 		}
-		if (successors != expected_successors) {
+		// Both lists are free of duplicates, so equal sizes and inclusion mean equal sets.
+		if (successors.size() != expected_successors.size() ||
+		    !std::ranges::all_of(successors, [&](const Block* successor) {
+			    return std::ranges::find(expected_successors, successor) != expected_successors.end();
+		    })) {
 			return Fail("value IR terminator and successor graph disagree");
 		}
 
@@ -358,21 +417,24 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 				if (inst.NumArgs() == 0) {
 					return Fail("value IR Phi has no incoming values");
 				}
-				std::unordered_set<const Block*> incoming_blocks;
 				for (size_t arg_index = 0; arg_index < inst.NumArgs(); arg_index++) {
 					const auto* predecessor = inst.PhiBlock(arg_index);
 					if (predecessor == nullptr || !block_indices.contains(predecessor) ||
-					    !predecessors.contains(predecessor)) {
+					    std::ranges::find(predecessors, predecessor) == predecessors.end()) {
 						return Fail("value IR Phi has a foreign or non-predecessor parent");
 					}
-					if (!incoming_blocks.insert(predecessor).second) {
+					bool duplicate = false;
+					for (size_t earlier = 0; earlier < arg_index && !duplicate; earlier++)
+						duplicate = inst.PhiBlock(earlier) == predecessor;
+					if (duplicate) {
 						return Fail("value IR Phi parent is duplicated");
 					}
 					if (inst.Arg(arg_index).GetType() != inst.GetType()) {
 						return Fail("value IR Phi incoming type does not match its result");
 					}
 				}
-				if (incoming_blocks != predecessors) {
+				// The parents are distinct predecessors: they cover them all when the counts match.
+				if (inst.NumArgs() != predecessors.size()) {
 					return Fail("value IR Phi does not cover every predecessor");
 				}
 			} else {
@@ -554,7 +616,7 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 					                        TypeName(ArgTypeOf(inst.GetOpcode(), arg_index))));
 				}
 				if (const auto* definition = arg.TryInstruction();
-				    definition != nullptr && !instruction_positions.contains(definition)) {
+				    definition != nullptr && instruction_positions.Find(definition) == nullptr) {
 					return Fail("value IR argument has a foreign definition");
 				}
 				if (const auto* definition = arg.TryInstruction(); definition != nullptr) {
@@ -593,31 +655,37 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 		return Fail("value IR contains an unreachable block");
 	}
 
-	std::vector<std::vector<bool>> dominators(program.blocks.size(),
-	                                          std::vector<bool>(program.blocks.size(), true));
-	dominators.front().assign(program.blocks.size(), false);
-	dominators.front().front() = true;
-	bool changed               = true;
+	// Bit d of row b: block d dominates block b. The same iteration as with sets, a word at a time.
+	const size_t          block_count = program.blocks.size();
+	const size_t          words       = (block_count + 63u) / 64u;
+	const uint64_t        last_word   = ~uint64_t {0} >> ((64u - block_count % 64u) % 64u);
+	std::vector<uint64_t> dominators(block_count * words, ~uint64_t {0});
+	std::vector<uint64_t> next(words);
+	for (size_t row = 0; row < block_count; row++) dominators[row * words + words - 1u] = last_word;
+	std::fill_n(dominators.begin(), words, uint64_t {0});
+	dominators.front() = 1u;
+	bool changed       = true;
 	while (changed) {
 		changed = false;
-		for (size_t block_index = 1; block_index < program.blocks.size(); block_index++) {
-			std::vector<bool> next(program.blocks.size(), true);
+		for (size_t block_index = 1; block_index < block_count; block_index++) {
+			std::fill(next.begin(), next.end(), ~uint64_t {0});
+			next.back() = last_word;
 			for (const auto* predecessor: program.blocks[block_index]->ImmPredecessors()) {
-				const auto predecessor_index = block_indices.at(predecessor);
-				for (size_t candidate = 0; candidate < next.size(); candidate++) {
-					next[candidate] = next[candidate] && dominators[predecessor_index][candidate];
-				}
+				const auto* row = &dominators[block_indices.at(predecessor) * words];
+				for (size_t word = 0; word < words; word++) next[word] &= row[word];
 			}
-			next[block_index] = true;
-			if (next != dominators[block_index]) {
-				dominators[block_index] = std::move(next);
-				changed                 = true;
+			next[block_index / 64u] |= uint64_t {1} << (block_index % 64u);
+			auto* current = &dominators[block_index * words];
+			if (!std::equal(next.begin(), next.end(), current)) {
+				std::copy(next.begin(), next.end(), current);
+				changed = true;
 			}
 		}
 	}
 
 	const auto dominates = [&](const Block* definition, const Block* use) {
-		return dominators[block_indices.at(use)][block_indices.at(definition)];
+		const auto bit = block_indices.at(definition);
+		return ((dominators[block_indices.at(use) * words + bit / 64u] >> (bit % 64u)) & 1u) != 0u;
 	};
 
 	for (const auto* block: program.blocks) {
@@ -634,7 +702,7 @@ void ValidateProgram(const Program& program, bool require_ssa) {
 						return Fail("value IR Phi incoming definition does not dominate its edge");
 					}
 				} else if (definition->Parent() == block) {
-					if (instruction_positions.at(definition) >= instruction_positions.at(&inst)) {
+					if (*instruction_positions.Find(definition) >= *instruction_positions.Find(&inst)) {
 						return Fail("value IR instruction uses a same-block definition before it");
 					}
 				} else if (!dominates(definition->Parent(), block)) {
