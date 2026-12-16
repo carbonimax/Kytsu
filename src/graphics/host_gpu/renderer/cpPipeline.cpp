@@ -194,7 +194,7 @@ static uint64_t StallUs() noexcept {
 	static std::atomic<int64_t> stall_us_once {Common::OnceUnset};
 	return static_cast<uint64_t>(Common::Once(stall_us_once, [] {
 		const char* value = std::getenv("KYTY_CP_PIPELINE_STALL_MS");
-		return value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull : 0ull;
+		return value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull : 100000ull;
 	}));
 }
 

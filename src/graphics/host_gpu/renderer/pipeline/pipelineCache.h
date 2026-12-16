@@ -343,8 +343,9 @@ private:
 	// KYTY_PS_EMIT_ASYNC (default on, "0" turns it off; needs async pipelines and pixel pretranslation): new pre-translated
 	// pixel permutations are emitted by pretranslation workers while their draws are skipped.
 	bool                          m_ps_emit_async = false;
-	// KYTY_PIPELINE_WAIT_SCAN: a pipeline the CP back thread must wait for is created by a worker while
-	// the back thread keeps handing the queued draws' pipelines to the other workers.
+	// KYTY_PIPELINE_WAIT_SCAN (default on with async pipelines, "0" off): a pipeline the CP back thread
+	// must wait for is created by a worker while the back thread keeps handing the queued draws'
+	// pipelines to the other workers.
 	bool                          m_wait_scan = false;
 	// KYTY_PS_EMIT_ASYNC: the frames each target was drawn in, by registers (program lookup thread).
 	std::unordered_map<uint64_t, AsyncTargetHistory> m_ps_targets;

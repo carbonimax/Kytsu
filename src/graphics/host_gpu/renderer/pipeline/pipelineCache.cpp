@@ -1445,7 +1445,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			                 "their draws skipped meanwhile (KYTY_PS_EMIT_ASYNC)");
 		}
 		const char* wait_scan = std::getenv("KYTY_PIPELINE_WAIT_SCAN");
-		m_wait_scan           = wait_scan != nullptr && std::strcmp(wait_scan, "1") == 0;
+		m_wait_scan           = m_async && (wait_scan == nullptr || std::strcmp(wait_scan, "0") != 0);
 		if (m_wait_scan) {
 			PipelineCacheLog("Pipeline wait scan: a pipeline the back thread waits for is created by a worker, "
 			                 "the queued draws' pipelines started meanwhile (KYTY_PIPELINE_WAIT_SCAN)");
