@@ -532,7 +532,7 @@ static void ChainDispatchBarrier(RenderContext& context, const CommandBuffer& bu
 		// The image barriers Image::Transit left to the chain while this dispatch committed its bindings.
 		auto& pending = ImageSkipVerify::PendingChainSkips();
 		for (const auto& skip: pending) {
-			SkippedImage checked {0, skip.generation, skip.buffer, skip.covered};
+			SkippedImage checked {0, skip.generation, skip.buffer, skip.covered, skip.older};
 			for (const auto& binding: bindings.images) {
 				if (binding.image_id && &context.GetTextureCache().GetImage(binding.image_id) == skip.image) {
 					checked.key = ImageKey(binding.image_id.index);
@@ -742,14 +742,6 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 	// From here on, only this dispatch's own bindings, image layout transitions (ordered by their
 	// own tracked accesses), its barrier and the dispatch are recorded: a dispatch chain stays open.
 	// The image heap commit may record more, so it closes the chain first.
-	const int                        chain_mode = DispatchChainMode();
-	CommandBuffer::DispatchRecording recording(buffer, chain_mode != 0 && !program.info.uses_image_heap);
-	auto              vk_buffer        = buffer.Handle();
-	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
-	               std::span {&descriptor_stage, 1u});
-	if (HasShaderBufferWrites(input_info.stage)) {
-		CpSplitProf::NoteItemWrites();
-	}
 	bool has_storage_writes = bindings.shared_memory.buffer != nullptr ||
 	    HasShaderBufferWrites(input_info.stage);
 	has_storage_writes =
@@ -760,6 +752,15 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 		                           ShaderRecompiler::IR::ImageResourceClass::Storage;
 	                }) ||
 	    has_storage_writes;
+	const int                        chain_mode = DispatchChainMode();
+	CommandBuffer::DispatchRecording recording(buffer, chain_mode != 0 && !program.info.uses_image_heap,
+	                                           has_storage_writes);
+	auto              vk_buffer        = buffer.Handle();
+	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
+	               std::span {&descriptor_stage, 1u});
+	if (HasShaderBufferWrites(input_info.stage)) {
+		CpSplitProf::NoteItemWrites();
+	}
 	if (chain_mode != 0) {
 		ChainDispatchBarrier(m_context, buffer, vk_buffer, input_info, bindings, has_storage_writes,
 		                     m_chain_accesses, m_chain_guest_accesses);

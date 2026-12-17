@@ -343,6 +343,15 @@ bool SkipRepeatedImageBarriers() noexcept {
 	return enabled && !PerfStats::AbOff("repeated_image_barriers");
 }
 
+bool StorageImagesStayGeneral() noexcept {
+	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
+	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
+		const char* value = std::getenv("KYTY_STORAGE_IMAGES_STAY_GENERAL");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}));
+	return enabled && !PerfStats::AbOff("storage_images_stay_general");
+}
+
 namespace ImageSkipVerify {
 namespace {
 
@@ -396,7 +405,7 @@ static void NoteTransit(const Image& image, uint64_t generation, std::optional<I
 }
 
 static void NoteChainSkip(const Image& image, uint64_t generation, std::optional<ImageSubresourceRange> range,
-                          vk::CommandBuffer buffer) {
+                          vk::CommandBuffer buffer, bool older) {
 	g_chain_skips.fetch_add(1, std::memory_order_relaxed);
 	const auto skipped = Effective(image.info, range);
 	bool       covered = false;
@@ -410,7 +419,7 @@ static void NoteChainSkip(const Image& image, uint64_t generation, std::optional
 		}
 	}
 	t_pending.push_back({&image, generation, reinterpret_cast<uint64_t>(static_cast<VkCommandBuffer>(buffer)),
-	                     covered});
+	                     covered, older});
 }
 
 void NoteCommitSkip(bool state_matches) noexcept {
@@ -472,6 +481,17 @@ bool ResolveStencilCopyViaBuffer(GraphicContext& graphics) {
 	            !lost ? "no D32S8 attachment copies" : *lost ? "stencil lost" : "ok",
 	            lost.value_or(false) ? "on" : "off");
 	return lost.value_or(false);
+}
+
+bool Image::SampleInGeneral() const {
+	// Resident heaps sample their images in the read layout (ImageHeap).
+	if (info.IsDepth() || !(backing.usage & vk::ImageUsageFlagBits::eStorage) ||
+	    heap_refs.load(std::memory_order_relaxed) != 0u) {
+		return false;
+	}
+	const auto general = [](const VulkanImageState& s) { return s.layout == vk::ImageLayout::eGeneral; };
+	return backing.subresource_states.empty() ? general(backing.state)
+	                                          : std::ranges::all_of(backing.subresource_states, general);
 }
 
 Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
@@ -608,6 +628,17 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	const bool  covered = chained && SkipRepeatedImageBarriers() &&
 	                     DispatchChain::ChainOrdersImageRewrite(command.DispatchChainState(), true,
 	                                                            m_chain_generation);
+	// StorageImagesStayGeneral: a General barrier that only changes the shader access, left to the chain;
+	// so is one of an image whose earlier accesses all precede the chain (its hazard barrier orders them).
+	const bool stay_general   = chained && SkipRepeatedImageBarriers() && StorageImagesStayGeneral();
+	const bool access_covered = covered && stay_general &&
+	                            DispatchChain::ChainOrdersImageAccessChange(
+	                                command.DispatchChainState(), true, m_chain_generation,
+	                                backing.subresource_states.empty());
+	const bool older_covered =
+	    stay_general && DispatchChain::ChainOrdersOlderImageAccess(command.DispatchChainState(), true,
+	                                                              command.ChainedDispatchWrites(),
+	                                                              m_chain_generation);
 	const auto barriers =
 	    GetBarriers(destination_layout, destination_access, destination_stage, range);
 	if (chained) {
@@ -620,12 +651,23 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 		}
 		return;
 	}
-	if (covered && std::ranges::all_of(barriers, [](const vk::ImageMemoryBarrier2& barrier) {
-		    return barrier.oldLayout == barrier.newLayout &&
-		           barrier.srcAccessMask == barrier.dstAccessMask;
-	    })) {
+	// StorageImagesStayGeneral: in General, a barrier for the shader accesses of a chained dispatch
+	// only orders memory, which the chain already does (see access_covered and older_covered).
+	constexpr auto shader_access = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+	const auto     ordered = [&](const vk::ImageMemoryBarrier2& barrier) {
+		if (barrier.oldLayout != barrier.newLayout) {
+			return false;
+		}
+		if (covered && barrier.srcAccessMask == barrier.dstAccessMask) {
+			return true;
+		}
+		const bool general = barrier.oldLayout == vk::ImageLayout::eGeneral &&
+							 !(barrier.dstAccessMask & ~shader_access);
+		return general && (older_covered || (access_covered && !(barrier.srcAccessMask & ~shader_access)));
+	};
+	if ((covered || older_covered) && std::ranges::all_of(barriers, ordered)) {
 		if (ImageSkipVerify::Enabled()) {
-			ImageSkipVerify::NoteChainSkip(*this, m_chain_generation, range, command_buffer);
+			ImageSkipVerify::NoteChainSkip(*this, m_chain_generation, range, command_buffer, older_covered);
 		}
 		return; // GetBarriers already left the state as the barrier would
 	}

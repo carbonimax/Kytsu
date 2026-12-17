@@ -232,18 +232,23 @@ public:
 	[[nodiscard]] bool RecordsChainedDispatch(vk::CommandBuffer vk_buffer) const noexcept {
 		return m_dispatch_recording && m_buffer == vk_buffer;
 	}
+	// The chained dispatch being recorded writes memory (DispatchChain::Decide gives it the chain's
+	// hazard barrier if the chain has none yet).
+	[[nodiscard]] bool ChainedDispatchWrites() const noexcept { return m_dispatch_writes; }
 	void                                FlushDispatchChain() const;
 	class DispatchRecording {
 	public:
-		DispatchRecording(const CommandBuffer& buffer, bool active) noexcept
+		DispatchRecording(const CommandBuffer& buffer, bool active, bool writes) noexcept
 		    : m_buffer(buffer), m_active(active) {
 			if (m_active) {
 				m_buffer.m_dispatch_recording = true;
+				m_buffer.m_dispatch_writes    = writes;
 			}
 		}
 		~DispatchRecording() {
 			if (m_active) {
 				m_buffer.m_dispatch_recording = false;
+				m_buffer.m_dispatch_writes    = false;
 			}
 		}
 		DispatchRecording(const DispatchRecording&)            = delete;
@@ -309,6 +314,7 @@ private:
 	mutable uint64_t               m_draw_write_epoch = 0;
 	mutable DispatchChain::State   m_dispatch_chain;
 	mutable bool                   m_dispatch_recording = false;
+	mutable bool                   m_dispatch_writes    = false;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
