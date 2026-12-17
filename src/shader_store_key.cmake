@@ -22,12 +22,18 @@ set(KYTY_SHADER_STORE_KEY_FILES
 	src/graphics/guest_gpu/gpu_format.cpp
 	# Host features and their defaults.
 	src/graphics/host_gpu/graphicContext.h
-	# Buffer cache page constants baked into the SPIR-V.
-	src/graphics/host_gpu/renderer/cache/bufferCache.h
 	src/shader_store_key.cmake
 )
+# The address and buffer cache page constants the emitter bakes in (bufferCache.h, kernel/memory.h,
+# regionDefinitions.h) are keyed by value in ShaderStoreHostKey, so these files are not hashed.
+
 # Draw-time code of the hashed directories: it binds and creates from records but writes none.
 set(KYTY_SHADER_STORE_KEY_EXCLUDE
+	# GPU thread, flip, capture and profiling headers: translation reads none of their values.
+	src/graphics/guest_gpu/flipGcPolicy.h
+	src/graphics/guest_gpu/gpuCapture.h
+	src/graphics/guest_gpu/graphicsRun.h
+	src/graphics/guest_gpu/pssrProf.h
 	src/graphics/host_gpu/renderer/pipeline/asyncPipelinePolicy.h
 	src/graphics/host_gpu/renderer/pipeline/blendMapping.cpp
 	src/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
@@ -67,11 +73,26 @@ if(CMAKE_SCRIPT_MODE_FILE)
 	if(NOT sources)
 		message(FATAL_ERROR "shader_store_key.cmake: no source under ${ROOT}")
 	endif()
+	# Only these constants of the unhashed headers are keyed (ShaderStoreHostKey): another one used by
+	# hashed code must be added there and here first.
+	set(keyed BufferCache::CACHING_PAGEBITS BufferCache::CACHING_PAGESIZE BufferCache::CACHING_NUMPAGES
+	          kExtendedMemoryBase LOWER_ADDRESS_SIZE)
+	set(constant_regex "BufferCache::[A-Z_][A-Z0-9_]*|kExtendedMemory[A-Za-z]*|TRACKER_[A-Z_]+|LOWER_ADDRESS_SIZE")
 	# Paths count too, so that a move changes the key.
 	set(manifest "")
 	foreach(source IN LISTS sources)
 		file(SHA256 "${ROOT}/${source}" hash)
 		string(APPEND manifest "${source} ${hash}\n")
+		if(source MATCHES "^src/.*\\.(cpp|h|inc)$")
+			file(STRINGS "${ROOT}/${source}" lines REGEX "${constant_regex}")
+			string(REGEX MATCHALL "${constant_regex}" used "${lines}")
+			list(REMOVE_ITEM used ${keyed})
+			if(used)
+				list(REMOVE_DUPLICATES used)
+				message(FATAL_ERROR "shader_store_key.cmake: ${source} uses ${used}, not in the store key "
+				                    "(add it to ShaderStoreHostKey and to `keyed`)")
+			endif()
+		endif()
 	endforeach()
 	file(READ "${BUILD_FILE}" build)
 	string(APPEND manifest "build\n${build}")
