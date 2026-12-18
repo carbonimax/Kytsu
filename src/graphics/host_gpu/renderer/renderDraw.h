@@ -8,14 +8,11 @@ namespace Libs::Graphics {
 
 struct ShaderVertexInputInfo;
 
+// Host vertex and instance offsets of a draw. first_vertex/first_instance are the bases of a
+// CPU-decoded indirect record, which the packet also writes to the shader's user SGPRs.
 [[nodiscard]] std::pair<int32_t, uint32_t>
-ResolveDrawOffsets(uint32_t index_offset, const ShaderVertexInputInfo& vs_input_info);
-
-// Host offsets of one CPU-decoded indirect record, whose bases the packet also writes to the
-// shader's user SGPRs.
-[[nodiscard]] std::pair<int32_t, uint32_t>
-ResolveIndirectArgsOffsets(int32_t first_vertex, uint32_t first_instance,
-                           const ShaderVertexInputInfo& vs_input_info);
+ResolveDrawOffsets(uint32_t index_offset, const ShaderVertexInputInfo& vs_input_info,
+                   int32_t first_vertex = 0, uint32_t first_instance = 0);
 
 } // namespace Libs::Graphics
 
