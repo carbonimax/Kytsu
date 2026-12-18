@@ -1260,6 +1260,8 @@ struct TargetInputs {
 	HW::StencilMask                                            sm {};
 	float                                                      depth_clear   = 0.0f;
 	uint8_t                                                    stencil_clear = 0;
+	// ResolveStencilExport: the depth state also depends on DB_SHADER_CONTROL's stencil exports.
+	ShaderStencilExport                                        stencil_export = ShaderStencilExport::None;
 };
 
 template <typename T>
@@ -1274,8 +1276,11 @@ static void CopyBytes(T& kept, const T& current) {
 	std::memcpy(&kept, &current, sizeof(T));
 }
 
-static bool SameTargetInputs(const TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask) {
-	if (in.mrt_mask != mrt_mask || in.rt_mask != hw.GetRenderTargetMask()) return false;
+static bool SameTargetInputs(const TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask,
+                             ShaderStencilExport stencil_export) {
+	if (in.mrt_mask != mrt_mask || in.rt_mask != hw.GetRenderTargetMask() ||
+	    in.stencil_export != stencil_export)
+		return false;
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((mrt_mask & (1u << slot)) != 0 && !SameBytes(in.rt[slot], hw.GetRenderTarget(slot))) return false;
 	}
@@ -1287,8 +1292,10 @@ static bool SameTargetInputs(const TargetInputs& in, const HW::Context& hw, uint
 	       in.stencil_clear == stencil_clear;
 }
 
-static void CaptureTargetInputs(TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask) {
-	in.mrt_mask = mrt_mask;
+static void CaptureTargetInputs(TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask,
+                                ShaderStencilExport stencil_export) {
+	in.mrt_mask       = mrt_mask;
+	in.stencil_export = stencil_export;
 	in.rt_mask  = hw.GetRenderTargetMask();
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((mrt_mask & (1u << slot)) != 0) CopyBytes(in.rt[slot], hw.GetRenderTarget(slot));
@@ -1515,7 +1522,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		if (track) {
 			PerfStats::ScopedTimer key_timer(PerfStats::Counter::TgtKeyNs, prof);
 			if (split) mark[0] = Clock::now();
-			same = previous.valid && SameTargetInputs(previous.inputs, hw, state.mrt_mask);
+			same = previous.valid &&
+			       SameTargetInputs(previous.inputs, hw, state.mrt_mask,
+			                        ResolveStencilExport(hw, buffer.GetGraphics().stencil_export_enabled));
 			if (split) mark[1] = Clock::now();
 			// Mode 1: the replay checks the epoch under its own lock.
 			reusable = same && previous.kept && (reuse_mode == 1 || previous.epoch == cache.ImageIndexEpoch());
@@ -1654,7 +1663,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 		if (track && !reused) {
 			PerfStats::ScopedTimer key_timer(PerfStats::Counter::TgtKeyNs, prof);
-			CaptureTargetInputs(next.inputs, hw, state.mrt_mask);
+			CaptureTargetInputs(next.inputs, hw, state.mrt_mask,
+			                    ResolveStencilExport(hw, buffer.GetGraphics().stencil_export_enabled));
 		}
 		if (prof) {
 			const auto ns = static_cast<uint64_t>(
@@ -1908,7 +1918,8 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	    depth.desc.view_info.layer_count != 1 || color.desc.view_info.layer_count != 1 ||
 	    hw.GetBlendControl(0).enable || state.ps_input_info.ps_pixel_kill_enable ||
 	    state.ps_input_info.ps_depth_export_enable ||
-	    state.ps_input_info.ps_sample_mask_export_enable);
+	    state.ps_input_info.ps_sample_mask_export_enable ||
+	    state.ps_input_info.ps_stencil_export != ShaderStencilExport::None);
 	// In place: the guest converts its depth buffer into a color view of the same memory. Finding
 	// the color image replaces the depth image with a copy of its data, which is the whole copy.
 	if (color.desc.info.data.address == depth.desc.info.data.address) {
