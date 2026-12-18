@@ -9208,6 +9208,37 @@ void TestNewShaderRecompilerCfgPostEndTargetMergePS() {
   CheckSpirvBinaryValidates(result.spirv);
 }
 
+void TestNewShaderRecompilerCfgOutOfLineBlockPS() {
+  // An out-of-line block after s_endpgm, reached by a branch and returning by s_branch; the data
+  // word before it is reached by nothing and must stay undecoded.
+  const uint32_t shader[] = {
+      EncodeSopp(0x04, 3),      // 0x00 s_cbranch_scc0 0x10
+      EncodeSMovB32(0, 129),    // 0x04
+      0xbf810000u,              // 0x08 s_endpgm
+      0xffffffffu,              // 0x0c data
+      EncodeSMovB32(1, 129),    // 0x10 out-of-line block
+      EncodeSopp(0x02, 0xfffcu) // 0x14 s_branch 0x08
+  };
+
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.dump_ir = true;
+
+  auto result = RecompileForTest(shader, options);
+  Check((result.decoded_dump.find("0x00000010: S_MOV_B32") != std::string::npos) &&
+            (result.decoded_dump.find("0x00000014: S_BRANCH") != std::string::npos),
+        "out-of-line block after s_endpgm was not decoded");
+  Check((result.decoded_dump.find("0x0000000c:") == std::string::npos),
+        "unreached data word after s_endpgm was decoded");
+  Check((result.ir_dump.find("pc=0x00000010") != std::string::npos),
+        "out-of-line block did not reach IR blocks");
+  CheckSpirvBinaryValidates(result.spirv);
+  // Decoder users without a CFG (vertex write scan, tessellation split) keep stopping at s_endpgm.
+  ShaderRecompiler::Decoder::Program linear;
+  ShaderRecompiler::Decoder::DecodeProgram(shader, linear);
+  Check(linear.instructions.size() == 3u && linear.instructions.back().pc == 0x08u,
+        "plain decode went past s_endpgm");
+}
+
 void TestNewShaderRecompilerCfgIdenticalBranchTargets() {
   using namespace ShaderRecompiler;
 
@@ -19905,6 +19936,7 @@ int main(int argc, char **argv) {
   TestNewShaderRecompilerStructuredU64Phi();
   TestNewShaderRecompilerCfgTerminalExitMergePS();
   TestNewShaderRecompilerCfgPostEndTargetMergePS();
+  TestNewShaderRecompilerCfgOutOfLineBlockPS();
   TestNewShaderRecompilerCfgIdenticalBranchTargets();
   TestNewShaderRecompilerCfgLoopBreakContinue();
   TestNewShaderRecompilerCfgLoopHeaderDynamicScalarBufferLoadStructured();
