@@ -618,6 +618,17 @@ inline constexpr std::array<VideoOutFormatPolicy, 12> VIDEO_OUT_FORMAT_POLICIES 
 	return true;
 }
 
+// The host clear value for a depth clear of `format`. A D16 depth between 0 and 1 becomes its
+// nearest code plus a quarter LSB: a driver that rounds (as before) and one that truncates the
+// float (MoltenVK) then both store that code. 0, 1 and other formats are unchanged.
+[[nodiscard]] inline float HostDepthClear(vk::Format format, float depth) {
+	if (format != vk::Format::eD16Unorm || !(depth > 0.0f && depth < 1.0f)) {
+		return depth;
+	}
+	const float code = std::round(depth * 65535.0f);
+	return code >= 65535.0f ? 1.0f : (code + 0.25f) / 65535.0f;
+}
+
 [[nodiscard]] inline bool ImageRangeOverlaps(uint64_t left, uint64_t left_size, uint64_t right,
                                              uint64_t right_size) {
 	if (left_size == 0 || right_size == 0 || left > UINT64_MAX - left_size ||
