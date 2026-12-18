@@ -1099,10 +1099,15 @@ add_kyty_full_emulator_test(kernel_thread_tests "${KYTY_TESTS_DIR}/KernelThreadT
 target_link_libraries(kernel_thread_tests kyty_test_gtest)
 
 add_kyty_full_emulator_test(kernel_event_flag_tests "${KYTY_TESTS_DIR}/KernelEventFlagTests.cpp")
+target_sources(kernel_event_flag_tests PRIVATE "${KYTY_TESTS_DIR}/KernelSemaphoreTests.cpp")
 target_link_libraries(kernel_event_flag_tests kyty_test_gtest)
+
+add_kyty_full_emulator_test(video_dec2_tests "${KYTY_TESTS_DIR}/VideoDec2Tests.cpp")
+target_link_libraries(video_dec2_tests kyty_test_gtest)
 
 add_kyty_full_emulator_test(user_service_tests "${KYTY_TESTS_DIR}/UserServiceTests.cpp")
 target_link_libraries(user_service_tests kyty_test_gtest)
+target_sources(user_service_tests PRIVATE "${KYTY_TESTS_DIR}/TimeZoneTests.cpp")
 
 # These tests use exceptions.
 if(NOT KYTY_CLANG_CL)

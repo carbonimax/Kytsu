@@ -2159,29 +2159,28 @@ void TestPageTableStatsTrackRangeEdits() {
 	        "KernelMapNamedFlexibleMemory(stats)");
 	expect_used(2, 0, "flexible mapping across two table entries");
 
-	// The existing ABI estimate counts each fragment's touched 2 MiB entries independently.
 	void* middle = reinterpret_cast<void*>(base + page);
 	CheckOk(test, KernelSetVirtualRangeName(middle, page, "table_stats_middle"),
 	        "KernelSetVirtualRangeName(stats split)");
-	expect_used(4, 0, "name split");
+	expect_used(2, 0, "name split");
 	CheckOk(test, KernelSetVirtualRangeName(middle, page, "table_stats"),
 	        "KernelSetVirtualRangeName(stats merge)");
 	expect_used(2, 0, "name coalescing");
 	CheckOk(test, KernelMprotect(middle, page, both), "KernelMprotect(stats split)");
-	expect_used(4, 1, "protection split");
+	expect_used(2, 2, "protection split");
 	CheckOk(test, KernelMprotect(address, size, both), "KernelMprotect(stats merge)");
-	expect_used(2, 2, "protection coalescing");
+	expect_used(2, 3, "protection coalescing");
 	CheckOk(test, KernelMprotect(address, size, gpu_write), "KernelMprotect(GPU only)");
-	expect_used(0, 2, "GPU-only protection");
+	expect_used(2, 3, "GPU-only protection");
 	CheckOk(test, KernelMprotect(address, size, SceKernelProtCpuRw), "KernelMprotect(CPU only)");
 	expect_used(2, 0, "CPU-only protection");
 	CheckOk(test, KernelMprotect(address, size, 0), "KernelMprotect(no access)");
-	expect_used(0, 0, "no-access protection");
+	expect_used(2, 0, "no-access protection");
 	CheckOk(test, KernelMprotect(address, size, both), "KernelMprotect(restore stats access)");
 	CheckOk(test, KernelMunmap(base + page, page), "KernelMunmap(stats middle)");
-	expect_used(3, 3, "partial removal");
+	expect_used(2, 3, "partial removal");
 	CheckOk(test, KernelMunmap(base, page), "KernelMunmap(stats left)");
-	expect_used(2, 2, "exact removal");
+	expect_used(2, 3, "exact removal");
 	CheckOk(test, KernelMunmap(base + 2 * page, size - 2 * page), "KernelMunmap(stats right)");
 	expect_used(0, 0, "flexible cleanup");
 
@@ -2198,10 +2197,10 @@ void TestPageTableStatsTrackRangeEdits() {
 	        KernelMapNamedDirectMemory(&address, 3 * page, both, SceKernelMapFixed, physical, page,
 	                                   "direct_table_stats"),
 	        "KernelMapNamedDirectMemory(stats)");
-	expect_used(1, 1, "direct mapping");
+	expect_used(1, 2, "direct mapping");
 	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(direct_base + page), page, both),
 	        "KernelMprotect(unchanged direct stats subspan)");
-	expect_used(3, 3, "unchanged direct protection split");
+	expect_used(1, 2, "unchanged direct protection split");
 	address = reinterpret_cast<void*>(direct_base);
 	CheckOk(test,
 	        KernelMapNamedDirectMemory(&address, 3 * page, SceKernelProtCpuRw, SceKernelMapFixed,
@@ -2211,6 +2210,94 @@ void TestPageTableStatsTrackRangeEdits() {
 	CheckOk(test, KernelReleaseDirectMemory(physical, 3 * page),
 	        "KernelReleaseDirectMemory(stats cleanup)");
 	expect_used(0, 0, "direct cleanup");
+
+	constexpr uint64_t directory_span = 0x40000000;
+	address                           = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&address, 2 * directory_span, 0, directory_span),
+	        "KernelReserveVirtualRange(directory stats)");
+	const auto directory_base = reinterpret_cast<uint64_t>(address);
+	address = reinterpret_cast<void*>(directory_base + directory_span - table_span);
+	CheckOk(test,
+	        KernelMapNamedFlexibleMemory(&address, 2 * table_span, both, SceKernelMapFixed,
+	                                     "directory_stats"),
+	        "KernelMapNamedFlexibleMemory(directory stats)");
+	expect_used(2, 4, "flexible mapping across two directories");
+	CheckOk(test, KernelMunmap(directory_base, 2 * directory_span),
+	        "KernelMunmap(directory stats)");
+	expect_used(0, 0, "directory cleanup");
+
+	constexpr uint64_t large_size = 8 * table_span;
+	CheckOk(test,
+	        KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), large_size, table_span,
+	                                   SceKernelMtypeC, &physical),
+	        "KernelAllocateDirectMemory(large page stats)");
+	struct DirectCase {
+		const char* name;
+		uint64_t    address_offset;
+		uint64_t    size;
+		int         protection;
+		int         cpu;
+		int         gpu;
+	};
+	constexpr uint64_t unaligned = 0x10000;
+	for (const auto& direct: {
+	         DirectCase {"aligned direct mapping", 0, large_size, both, 8, 1},
+	         DirectCase {"unaligned direct mapping", unaligned, large_size, both, 9, 10},
+	         DirectCase {"direct mapping past one large page", 0, table_span + unaligned, both, 2, 2},
+	         DirectCase {"CPU-only aligned direct mapping", 0, large_size, SceKernelProtCpuRw, 8, 0},
+	     }) {
+		constexpr uint64_t reserved = large_size + table_span;
+		address                     = nullptr;
+		CheckOk(test, KernelReserveVirtualRange(&address, reserved, 0, directory_span),
+		        "KernelReserveVirtualRange(large page stats)");
+		const auto large_base = reinterpret_cast<uint64_t>(address);
+		address               = reinterpret_cast<void*>(large_base + direct.address_offset);
+		CheckOk(test,
+		        KernelMapNamedDirectMemory(&address, direct.size, direct.protection,
+		                                   SceKernelMapFixed, physical, page, "large_page_stats"),
+		        "KernelMapNamedDirectMemory(large page stats)");
+		expect_used(direct.cpu, direct.gpu, direct.name);
+		CheckOk(test, KernelMunmap(large_base, reserved), "KernelMunmap(large page stats)");
+		expect_used(0, 0, "large page cleanup");
+	}
+
+	address = nullptr;
+	CheckOk(test,
+	        KernelMapNamedDirectMemory(&address, large_size, both, 0, physical, table_span,
+	                                   "large_page_split"),
+	        "KernelMapNamedDirectMemory(large page split)");
+	const auto split_base = reinterpret_cast<uint64_t>(address);
+	middle                = reinterpret_cast<void*>(split_base + page);
+	CheckOk(test, KernelSetVirtualRangeName(middle, page, "large_page_middle"),
+	        "KernelSetVirtualRangeName(large page split)");
+	expect_used(8, 1, "named part of a large page");
+	CheckOk(test, KernelMprotect(middle, page, SceKernelProtCpuRead | gpu_read),
+	        "KernelMprotect(CPU access of a large page)");
+	expect_used(8, 1, "CPU access of a part of a large page");
+	for (const int access: {SceKernelProtCpuRead | gpu_write, SceKernelProtCpuRead}) {
+		CheckOk(test, KernelMprotect(middle, page, access),
+		        "KernelMprotect(GPU access of a large page)");
+		expect_used(8, 2, "GPU access of a part of a large page");
+	}
+	CheckOk(test, KernelMunmap(split_base, large_size), "KernelMunmap(large page split)");
+
+	address = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&address, table_span, 0, table_span),
+	        "KernelReserveVirtualRange(scattered large page)");
+	const auto         scattered = reinterpret_cast<uint64_t>(address);
+	constexpr uint64_t half      = table_span / 2;
+	for (const uint64_t part: {uint64_t {0}, half}) {
+		address = reinterpret_cast<void*>(scattered + part);
+		CheckOk(test,
+		        KernelMapNamedDirectMemory(&address, half, both, SceKernelMapFixed,
+		                                   physical + part * 3, page, "scattered_large_page"),
+		        "KernelMapNamedDirectMemory(scattered large page)");
+	}
+	expect_used(1, 2, "large page with scattered direct memory");
+	CheckOk(test, KernelMunmap(scattered, table_span), "KernelMunmap(scattered large page)");
+	expect_used(0, 0, "large page split cleanup");
+	CheckOk(test, KernelReleaseDirectMemory(physical, large_size),
+	        "KernelReleaseDirectMemory(large page stats)");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -3123,9 +3210,8 @@ void TestMunmapReservedSpanWithReleasedHole() {
 	        "KernelMunmap(full span with hole)");
 	ExpectUnmapped(test, base);
 	ExpectUnmapped(test, base + SceKernelPageSize * 2);
-	Check(test,
-	      Libs::LibKernel::Memory::KernelMunmap(base, SceKernelPageSize * 3) == ErrorAccess,
-	      "KernelMunmap accepted an entirely released span");
+	CheckOk(test, Libs::LibKernel::Memory::KernelMunmap(base, SceKernelPageSize * 3),
+	        "KernelMunmap(entirely released span)");
 
 	// Same with a committed mapping after the hole: it is released and its budget comes back.
 	const auto baseline = AvailableFlexibleMemory(test);
@@ -3466,16 +3552,55 @@ void TestMunmapRoundsToPages() {
 	const char*        test     = "MunmapRoundsToPages";
 	constexpr uint64_t page     = SceKernelPageSize;
 	const auto         baseline = AvailableFlexibleMemory(test);
-	const auto         base     = MapNamedFlexible(test, 2 * page, SceKernelProtCpuRw, "round");
-	Check(test, KernelMunmap(base + page / 4, page) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
-	      "munmap accepted an unaligned address");
-	CheckOk(test, KernelMunmap(base, 0x100), "unmap part of the first page");
-	ExpectUnmapped(test, base + 0x100);
-	ExpectRange(test, Query(test, base + page), base + page, base + 2 * page, SceKernelProtCpuRw, 1,
-	            0, 0, 1, "round");
-	CheckOk(test, KernelMunmap(base + page, 1), "unmap one byte of the second page");
-	ExpectUnmapped(test, base + page);
-	Check(test, AvailableFlexibleMemory(test) == baseline, "munmap leaked flexible budget");
+	struct Case {
+		uint64_t offset;
+		uint64_t length;
+		uint64_t pages;
+	};
+	for (const auto& [offset, length, pages]: {
+	         Case {0, page, 1},
+	         Case {0, 1, 1},
+	         Case {0, page + 1, 2},
+	         Case {1, 1, 1},
+	         Case {1, page, 2},
+	         Case {page - 1, 2, 2},
+	         Case {0, UINT64_MAX, 0},
+	         Case {1, UINT64_MAX - 1, 0},
+	         Case {2, UINT64_MAX, 1},
+	     }) {
+		const auto base = MapNamedFlexible(test, 4 * page, SceKernelProtCpuRw, "round");
+		CheckOk(test, KernelMunmap(base + page + offset, length), "unmap a part of four pages");
+		for (uint64_t i = 0; i < pages; ++i) {
+			ExpectUnmapped(test, base + (1 + i) * page);
+		}
+		ExpectRange(test, Query(test, base), base, base + (pages == 0 ? 4 : 1) * page,
+		            SceKernelProtCpuRw, 1, 0, 0, 1, "round");
+		ExpectRange(test, Query(test, base + 3 * page),
+		            base + (pages == 0 ? 0 : 1 + pages) * page, base + 4 * page,
+		            SceKernelProtCpuRw, 1, 0, 0, 1, "round");
+		CheckOk(test, KernelMunmap(base, 4 * page), "unmap the rest across the hole");
+		Check(test, AvailableFlexibleMemory(test) == baseline, "munmap leaked flexible budget");
+		CheckOk(test, KernelMunmap(base, 4 * page), "unmap pages without a mapping");
+	}
+
+	constexpr uint64_t address_end = 0x800000000000;
+	CheckOk(test, KernelMunmap(address_end - page, 1), "unmap the last page");
+	CheckOk(test, KernelMunmap(address_end, UINT64_MAX), "unmap nothing at the end");
+	const auto base = MapNamedFlexible(test, page, SceKernelProtCpuRw, "kept");
+	for (const auto& [address, length]: {
+	         std::pair {base, uint64_t {0}},
+	         {base, UINT64_MAX - page + 1},
+	         {uint64_t {0}, page},
+	         {uint64_t {1}, UINT64_MAX},
+	         {address_end, uint64_t {1}},
+	         {address_end - 1, uint64_t {2}},
+	         {UINT64_MAX - page + 1, page},
+	     }) {
+		Check(test, KernelMunmap(address, length) == Libs::LibKernel::KERNEL_ERROR_EINVAL,
+		      "munmap accepted an empty range or one outside the user addresses");
+	}
+	ExpectRange(test, Query(test, base), base, base + page, SceKernelProtCpuRw, 1, 0, 0, 1, "kept");
+	CheckOk(test, KernelMunmap(base, page), "unmap the kept page");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -4247,8 +4372,7 @@ void TestAutomaticMemoryReuseAndAliases() {
 	const auto         end      = static_cast<int64_t>(KernelGetDirectMemorySize());
 	int64_t            physical = -1;
 	CheckOk(test, UnmapAmmMemory(base, block), "AMM unmap empty range");
-	Check(test, KernelMunmap(base, block) == Libs::LibKernel::KERNEL_ERROR_EACCES,
-	      "kernel unmap unexpectedly accepted an empty range");
+	CheckOk(test, KernelMunmap(base, block), "kernel unmap empty range");
 	for (const auto [address, size] : {std::pair{base + 1, page}, {base, page - 1},
 	                                  {kExtendedMemoryBase - page, page},
 	                                  {kExtendedMemoryBase + kExtendedMemorySize - page, page * 2}})
@@ -7332,6 +7456,81 @@ void TestGuestTlsReadsUseThreadTcb() {
 	      "patched fs:[0] reads did not return the thread TCB");
 	std::printf("[host]    %-48s ok\n", test);
 }
+
+void TestGuestStackGuardReadsTheEmptyTcbField() {
+	const char*        test           = "GuestStackGuardReadsTheEmptyTcbField";
+	constexpr uint64_t CODE_SIZE      = 0x1000;
+	constexpr uint8_t  FS_PREFIX      = 0x64;
+	constexpr uint8_t  GUARD_FIELD    = 0x28;
+	constexpr uint8_t  OTHER_FIELD    = 0x10;
+	constexpr uint64_t GUARDED_VALUE  = 0x1122334455667788ull;
+	constexpr uint64_t CARRY_AND_ZERO = 0x41;
+	const auto         mapping        = Libs::LibKernel::Memory::AllocateProgramMemory(
+	    0x0000000907000000ull, CODE_SIZE, Common::VirtualMemory::Mode::ExecuteReadWrite,
+	    "stack_guard_test");
+	Check(test, mapping != 0, "failed to allocate stack guard test code");
+
+	Xbyak::CodeGenerator  code(CODE_SIZE, reinterpret_cast<void*>(mapping));
+	std::array<size_t, 5> accesses {};
+	size_t                access_count = 0;
+	const auto            emit_field   = [&](uint8_t rex, uint8_t opcode, uint8_t modrm,
+	                                         uint8_t field) {
+		for (const uint8_t byte: {FS_PREFIX, rex, opcode, modrm, uint8_t {0x25}, field,
+		                          uint8_t {0}, uint8_t {0}, uint8_t {0}}) {
+			code.db(byte);
+		}
+	};
+	const auto emit_access = [&](uint8_t rex, uint8_t opcode, uint8_t modrm) {
+		accesses[access_count++] = code.getSize();
+		emit_field(rex, opcode, modrm, GUARD_FIELD);
+	};
+	const auto store_flags = [&](uint32_t slot) {
+		code.pushfq();
+		code.pop(code.rax);
+		code.mov(code.qword[code.rdi + slot * 8], code.rax);
+	};
+	code.mov(code.rax, GUARDED_VALUE);
+	emit_access(0x48, 0x8b, 0x04);
+	code.mov(code.qword[code.rdi], code.rax);
+	code.mov(code.r9, GUARDED_VALUE);
+	emit_access(0x4c, 0x8b, 0x0c);
+	code.mov(code.qword[code.rdi + 8], code.r9);
+	code.xor_(code.ecx, code.ecx);
+	emit_access(0x48, 0x2b, 0x0c);
+	store_flags(2);
+	code.xor_(code.r10d, code.r10d);
+	emit_access(0x4c, 0x33, 0x14);
+	store_flags(3);
+	code.mov(code.rdx, GUARDED_VALUE);
+	emit_access(0x48, 0x3b, 0x14);
+	store_flags(4);
+	code.mov(code.qword[code.rdi + 40], code.rdx);
+	code.ret();
+	const auto other_field = code.getSize();
+	emit_field(0x48, 0x8b, 0x04, OTHER_FIELD);
+	Check(test, Xbyak::GetError() == 0, "failed to generate stack guard fixture");
+	Loader::RuntimeLinker::PatchGuestCode(mapping, code.getSize());
+	for (const auto access: accesses) {
+		Check(test, reinterpret_cast<const uint8_t*>(mapping)[access] != FS_PREFIX,
+		      "a stack guard access still uses the host's fs segment");
+	}
+	const auto* kept = reinterpret_cast<const uint8_t*>(mapping) + other_field;
+	Check(test, kept[0] == FS_PREFIX && kept[5] == OTHER_FIELD,
+	      "a load of another TCB field was replaced with the stack guard's value");
+	Check(test, Common::VirtualMemory::FlushInstructionCache(mapping, CODE_SIZE),
+	      "failed to flush stack guard test code");
+
+	std::array<uint64_t, 6> out {};
+	reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t*)>(mapping)(out.data());
+	Libs::LibKernel::Memory::FreeGuestMemory(mapping, CODE_SIZE);
+
+	Check(test, out[0] == 0 && out[1] == 0, "a stack guard load did not read the empty TCB field");
+	Check(test, (out[2] & CARRY_AND_ZERO) == 0x40 && (out[3] & CARRY_AND_ZERO) == 0x40,
+	      "an intact stack guard did not compare equal");
+	Check(test, (out[4] & CARRY_AND_ZERO) == 0 && out[5] == GUARDED_VALUE,
+	      "a changed stack guard compared equal or the compare wrote its register");
+	std::printf("[host]    %-48s ok\n", test);
+}
 #endif
 
 void TestGuestTlsGetAddrUsesPerThreadBlocks() {
@@ -7867,6 +8066,7 @@ int main(int argc, char** argv) {
 	RunTest(TestRelocationTargetBounds);
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestGuestTlsReadsUseThreadTcb);
+	RunTest(TestGuestStackGuardReadsTheEmptyTcbField);
 #endif
 	RunTest(TestGuestTlsGetAddrUsesPerThreadBlocks);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
