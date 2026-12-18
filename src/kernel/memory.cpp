@@ -1226,6 +1226,10 @@ bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 	return g_guest_address_space->TryReadBacking(vaddr, data, size);
 }
 
+bool IsBacked(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space->IsBacked(vaddr, size);
+}
+
 uint64_t BackingHostAddress(uint64_t vaddr, uint64_t size) {
 	uint64_t offset = 0;
 	if (g_guest_address_space == nullptr || !g_guest_address_space->BackingOffsetOf(vaddr, size, &offset)) {

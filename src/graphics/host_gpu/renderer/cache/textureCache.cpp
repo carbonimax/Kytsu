@@ -1547,6 +1547,16 @@ static bool SameMetadata(const ImageMetadataInfo& a, const ImageMetadataInfo& b)
 	       a.clear_register_valid == b.clear_register_valid && a.dcc_alpha_msb == b.dcc_alpha_msb;
 }
 
+// A texture descriptor can still name DCC or CMASK memory the game unmapped: one console line at
+// each power of two.
+static void NoteUnbackedColorMetadata(uint64_t address) {
+	static std::atomic<uint32_t> s_skipped {0};
+	if (const auto n = s_skipped.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: color metadata at 0x%016" PRIx64 " has no backing, texture kept (%u so far)\n",
+		            address, n);
+	}
+}
+
 TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
                                                                    uint32_t metadata_base_layer) {
 	ColorClearResult result {};
@@ -1652,6 +1662,7 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 			                            !image.IsBufferModified() && !image.IsCpuDirty();
 			// 2D-array attachment views select 2D layers or, of a volume, depth slices.
 			if (m_graphics.conditional_rendering_enabled &&
+			    LibKernel::Memory::IsBacked(viewed.address, viewed.size) &&
 			    count <= m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers &&
 			    (image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
 			    (m_graphics.GetFormatProperties(view.format).optimalTilingFeatures &
@@ -1711,8 +1722,10 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 		const auto address = run(slice);
 		uint8_t code = 0;
 		GpuCapture::Touch(address, sizeof(code));
+		// Unmapped metadata holds no clear to apply: the texture keeps its contents.
 		if (!LibKernel::Memory::TryReadBacking(address, &code, sizeof(code))) {
-			EXIT("TextureCache: failed to read color metadata backing\n");
+			NoteUnbackedColorMetadata(address);
+			continue;
 		}
 		if (slice < 4) {
 			result.codes |= uint32_t {code} << (8u * slice);
@@ -1729,7 +1742,9 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 		for (uint64_t offset = 0; uniform && offset < mip.size; offset += block.size()) {
 			const auto size = std::min<uint64_t>(block.size(), mip.size - offset);
 			if (!LibKernel::Memory::TryReadBacking(address + offset, block.data(), size)) {
-				EXIT("TextureCache: failed to read color metadata slice\n");
+				NoteUnbackedColorMetadata(address + offset);
+				uniform = false;
+				break;
 			}
 			uniform = std::memcmp(block.data(), codes.data(), size) == 0;
 		}
