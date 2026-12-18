@@ -758,7 +758,14 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			} else {
 				continue;
 			}
+			// Stores that check the shader's own NUM_RECORDS (runtime_records) keep that word.
+			const bool records = op == IR::ValueOpcode::GetBufferResource &&
+			                     std::ranges::any_of(inst.Uses(), [&](const IR::Use& use) {
+				                     return ir.memory_info[use.user->Flags<IR::MemoryFlags>().index]
+				                         .runtime_records;
+			                     });
 			for (size_t index = first; index < inst.NumArgs(); index++) {
+				if (records && index == 2u) continue;
 				inst.SetArg(index, IR::Value(0u));
 			}
 		}

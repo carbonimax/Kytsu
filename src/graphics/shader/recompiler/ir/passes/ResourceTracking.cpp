@@ -4933,6 +4933,62 @@ private:
 		return bound->source;
 	}
 
+	// A compute V# that only raw DWORD x1-x4 stores use, whose words are valid runtime values except
+	// NUM_RECORDS (a v_readfirstlane result), with an immediate word 3 without ADD_TID. It binds with
+	// NUM_RECORDS 0xffffffff: like any such descriptor, a written range to the end of the guest
+	// mapping that the buffer cache tracks as GPU-written. Each store also checks the shader's own
+	// count (MemoryInfo::runtime_records). Any other V# that is not a valid runtime value still fails.
+	uint32_t RuntimeRecordsStoreSource(const Inst& handle, uint32_t base_reg, uint32_t pc) {
+		if (m_program.stage != ShaderType::Compute || handle.Uses().empty()) return UINT32_MAX;
+		for (const auto& use: handle.Uses()) {
+			const auto& user = *use.user;
+			const auto store = user.GetOpcode();
+			if ((store != ValueOpcode::StoreBufferU32 && store != ValueOpcode::StoreBufferU32x2 &&
+			     store != ValueOpcode::StoreBufferU32x3 && store != ValueOpcode::StoreBufferU32x4) ||
+			    use.operand != 0u)
+				return UINT32_MAX;
+			const auto& memory = m_program.memory_info[user.Flags<MemoryFlags>().index];
+			if (memory.kind != ResourceKind::Buffer || memory.planning_only || memory.formatted ||
+			    memory.typed || memory.data_bits != 32u) return UINT32_MAX;
+		}
+		DescriptorSource descriptor;
+		MakeSource(handle, 4u, base_reg, descriptor, pc);
+		if (descriptor.dword_count != 4u || descriptor.indirect_descriptor) return UINT32_MAX;
+		// A word can reach a store in a loop through a Phi of one value.
+		for (const uint32_t word: {0u, 1u, 3u}) {
+			if (const auto invariant = ResolveInvariantPhi(m_program, descriptor.dwords[word]);
+			    !invariant.IsEmpty())
+				descriptor.dwords[word] = invariant.Resolve();
+		}
+		const auto word3 = descriptor.dwords[3].Resolve();
+		if (!word3.IsImmediate() || word3.GetType() != Type::U32 ||
+		    (word3.U32() & (1u << 23u)) != 0u) return UINT32_MAX; // ADD_TID
+		descriptor.dwords[3] = word3;
+		// The shader checks each store against NUM_RECORDS as it computes it: only a v_readfirstlane
+		// result (shifted or masked by immediates) is one value for the whole wave, as an SGPR is.
+		Value records = handle.Arg(2);
+		for (uint32_t step = 0;; ++step) {
+			records          = ResolveInvariantPhi(m_program, records);
+			const auto* inst = records.IsEmpty() ? nullptr : records.TryInstruction();
+			if (inst == nullptr || step == 8u) return UINT32_MAX;
+			const auto op = inst->GetOpcode();
+			if (op == ValueOpcode::ReadFirstLane) break;
+			if ((op != ValueOpcode::ShiftRightLogical32 && op != ValueOpcode::ShiftLeftLogical32 &&
+			     op != ValueOpcode::BitwiseAnd32) ||
+			    !inst->Arg(1).Resolve().IsImmediate())
+				return UINT32_MAX;
+			records = inst->Arg(0);
+		}
+		for (const uint32_t word: {0u, 1u, 3u}) {
+			if (descriptor.dwords[word].Resolve().GetType() != Type::U32 ||
+			    !ValidateRuntimeValue(m_program, descriptor.dwords[word])) return UINT32_MAX;
+		}
+		descriptor.dwords[2] = Value(UINT32_MAX);
+		for (const auto& use: handle.Uses())
+			m_program.memory_info[use.user->Flags<MemoryFlags>().index].runtime_records = true;
+		return InternSource(descriptor);
+	}
+
 	// True when each V# word's Phi web holds exactly one definition, a valid runtime value, the
 	// other non-Phi members being IAdd32 of a web Phi and an immediate, and at least one word takes
 	// such a step: one known V# advanced by a loop. A web that merges two definitions, a definition
@@ -5168,6 +5224,9 @@ private:
 				    (buffer == BufferAccess::Read || IsLoopSteppedDescriptor(*handle))) {
 					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 					return;
+				}
+				if (source == UINT32_MAX) {
+					source = RuntimeRecordsStoreSource(*handle, memory.resource * 4u, flags.pc);
 				}
 				if (source == UINT32_MAX) {
 					Fail(flags.pc,
