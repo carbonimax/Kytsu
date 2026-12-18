@@ -1112,6 +1112,7 @@ bool NewerOver(const Image& merged, const Image& cached) {
 void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 	auto& cached = cache.m_slot_images[cached_id];
 	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
+	cache.MarkDirtyIfEdgesModified(cached);
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
 	// guest bytes, including tail padding, before retiring the incompatible backing.
 	if (cached.SafeToDownload()) {
@@ -1152,7 +1153,8 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 
 TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& requested,
                                                          BindingType binding, ImageId cached_id,
-                                                         ImageId merged_id, bool exact_format) {
+                                                         ImageId merged_id, bool exact_format,
+                                                         bool heap) {
 	auto& cached = m_slot_images[cached_id];
 	if (!cached.registered) {
 		return {merged_id};
@@ -1253,6 +1255,33 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		if (requested.type != cached.info.type) {
 			return {merged_id};
+		}
+		// A raw block view of a BC image (or the reverse) has the same block extent: same image.
+		// A larger volume of the same format beside guest-only contents stays a separate image below.
+		const bool reshaped_guest_volume =
+		    requested.IsVolume() && cached.info.IsVolume() && !cached.IsGpuModified() &&
+		    requested.pixel_format == cached.info.pixel_format &&
+		    requested.data.size > cached.info.data.size;
+		const bool other_extent =
+		    requested.extent != cached.info.extent && requested.IsBlock() == cached.info.IsBlock() &&
+		    compatible_format && requested.resources == cached.info.resources &&
+		    !reshaped_guest_volume &&
+		    (requested.IsVolume() || requested.data.size == cached.info.data.size);
+		const bool shared_image = heap || cached.heap_refs.load(std::memory_order_relaxed) != 0u ||
+		                          cached.binding.is_bound || cached.binding.is_target;
+		const bool maybe_stale  = cached.IsGpuModified() && cached.IsMaybeCpuDirty();
+		if (!merged_id && other_extent && !shared_image && !maybe_stale &&
+		    (binding == BindingType::Texture || binding == BindingType::Storage) &&
+		    CanDownload(cached)) {
+			BcAlias::Resolve(*this, cached_id, {});
+			// One console line at each power of two.
+			static std::atomic<uint32_t> s_own_extent {0};
+			if (const auto n = s_own_extent.fetch_add(1, std::memory_order_relaxed) + 1;
+			    std::has_single_bit(n)) {
+				std::printf("Note: texture at a cached image of another extent got its own image (%u so far)\n",
+				            n);
+			}
+			return {};
 		}
 		if (requested.pixel_format != cached.info.pixel_format ||
 		    requested.data.size <= cached.info.data.size) {
@@ -2267,7 +2296,8 @@ ImageId TextureCache::FindImageLocked(CommandBuffer& command, ImageDesc& desc, b
 			keepable = false;
 			for (const auto candidate: candidates) {
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
-				const auto overlap = ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
+				const auto  overlap     = ResolveOverlap(merged_info, desc.type, candidate, result,
+				                                         exact_format, desc.heap);
 				if (overlap.image) {
 					result = overlap.image;
 				}
