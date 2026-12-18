@@ -359,7 +359,7 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 		}
 		// An edge write means the guest reused the memory: free the image without download.
 		MarkDirtyIfEdgesModified(*image);
-		if (image->SafeToDownload() && (image->info.HasStencil() || !DownloadImageMemory(id))) {
+		if (image->SafeToDownload() && (image->info.HasStencil() || !DownloadEvictedImage(id))) {
 			continue;
 		}
 		released_size += image->AccountedSize();
@@ -3143,6 +3143,18 @@ bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture
 	return true;
 }
 
+bool TextureCache::DownloadEvictedImage(ImageId id) {
+	if (!DownloadImageMemory(id, nullptr, false, true)) {
+		return false;
+	}
+	// Rare (memory pressure only): one console line at each power of two.
+	static std::atomic<uint32_t> s_trapped {0};
+	if (const auto n = s_trapped.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: evicted image write-back held guest accesses until it landed (%u so far)\n", n);
+	}
+	return true;
+}
+
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
@@ -3433,7 +3445,7 @@ void TextureCache::RunGarbageCollector() {
 			// An edge write means the guest reused the memory: free the image without download.
 			MarkDirtyIfEdgesModified(*owner);
 			if (owner->SafeToDownload() &&
-			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
+			    (!pressured || owner->info.HasStencil() || !DownloadEvictedImage(id))) {
 				continue;
 			}
 			--deletions;

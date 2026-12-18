@@ -400,6 +400,9 @@ private:
 	// `trap`: guest accesses to the image pages wait until the data lands (always with storage readback).
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, Buffer* staging = nullptr, bool capture = false,
 	                                       bool trap = false);
+	// Write-back of an image about to be freed: nothing watches its pages after the free, so guest
+	// accesses wait (trapped) until the older image bytes land instead of being replaced by them.
+	[[nodiscard]] bool DownloadEvictedImage(ImageId id);
 	// `written_back_only`: only the images whose shader writes a GL2 writeback writes back, trapped.
 	[[nodiscard]] bool DownloadQueuedImages(bool written_back_only = false);
 	// Shader writes reach guest memory at GL2 writebacks for guest-linear images, which the CPU reads
