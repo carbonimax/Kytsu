@@ -15,6 +15,13 @@ namespace Libs::Graphics::CpPipeline {
 	return recent_frame_us >= min_frame_us || (stall_us != 0 && since_present_us >= stall_us);
 }
 
+// The front waits for a free slot: `queued` records reach `slots`, or `stall_slots` while `stalled()`.
+// `stalled()` (a clock read) only runs once `slots` is reached.
+template <typename StalledFn>
+[[nodiscard]] constexpr bool QueueFull(uint64_t queued, uint64_t slots, uint64_t stall_slots, StalledFn&& stalled) {
+	return queued >= slots && (queued >= stall_slots || !stalled());
+}
+
 } // namespace Libs::Graphics::CpPipeline
 
 #endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CPENGAGEPOLICY_H_

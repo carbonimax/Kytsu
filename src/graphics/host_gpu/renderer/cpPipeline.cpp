@@ -15,6 +15,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -25,8 +26,10 @@ namespace {
 
 // Queue depth, and the ring it lives in: deeper only while Stalled() (KYTY_CP_PIPELINE_STALL_MS), so that
 // the back thread sees new pipelines further ahead during a long frame.
-constexpr uint64_t Slots      = 32;
-constexpr uint64_t StallSlots = 256;
+constexpr uint64_t Slots        = 32;
+// Outside a stall (KYTY_CP_PIPELINE_SLOTS): the front runs ahead through bursts while the back drains.
+constexpr uint64_t DefaultSlots = 128;
+constexpr uint64_t StallSlots   = 256;
 // Spin this long before sleeping on the other side (a draw's back part takes a few microseconds).
 constexpr auto SpinTime = std::chrono::microseconds(50);
 
@@ -216,6 +219,24 @@ bool Stalled() noexcept {
 	return stall_us != 0 && PerfStats::SincePresentUs() >= stall_us;
 }
 
+// KYTY_CP_PIPELINE_SLOTS=N (default 128, clamped to 32-256): queue depth outside a stall. Hot-switchable
+// (KYTY_AB_FLAG=cp_slots: arm 0 queues 32); the ring always holds StallSlots.
+static bool QueueFullAt(uint64_t queued) noexcept {
+	static std::atomic<int64_t> slots_once {Common::OnceUnset};
+	const auto slots = static_cast<uint64_t>(Common::Once(slots_once, [] {
+		const char* value = std::getenv("KYTY_CP_PIPELINE_SLOTS");
+		return static_cast<int64_t>(
+		    std::clamp<uint64_t>(value != nullptr ? std::strtoull(value, nullptr, 10) : DefaultSlots, Slots, StallSlots));
+	}));
+	// The flag name is compared once, so both A/B arms pay the same cost.
+	static std::atomic<int64_t> driven_once {Common::OnceUnset};
+	const auto driven = static_cast<bool>(Common::Once(driven_once, [] {
+		const char* flag = std::getenv("KYTY_AB_FLAG");
+		return flag != nullptr && std::strcmp(flag, "cp_slots") == 0;
+	}));
+	return QueueFull(queued, driven && PerfStats::AbArmOff() ? Slots : slots, StallSlots, Stalled);
+}
+
 void Init(void* context, ExecuteFn execute, RelookupFn relookup, FeedbackFn feedback) {
 	auto& s = S();
 	if (s.slots != nullptr || Mode() == 0) return;
@@ -302,10 +323,9 @@ bool InLookup() noexcept {
 DrawRecord& Acquire() noexcept {
 	auto&      s    = S();
 	const auto head = s.head.load(std::memory_order_relaxed);
-	const auto depth = [] { return Stalled() ? StallSlots : Slots; };
-	if (head - s.tail.load(std::memory_order_acquire) >= Slots && head - s.tail.load(std::memory_order_acquire) >= depth()) {
+	if (QueueFullAt(head - s.tail.load(std::memory_order_acquire))) {
 		const auto start = NowNs();
-		FrontWait([&] { return head - s.tail.load(std::memory_order_acquire) < depth(); });
+		FrontWait([&] { return !QueueFullAt(head - s.tail.load(std::memory_order_acquire)); });
 		s.full_waits.fetch_add(1, std::memory_order_relaxed);
 		s.full_wait_ns.fetch_add(NowNs() - start, std::memory_order_relaxed);
 	}
