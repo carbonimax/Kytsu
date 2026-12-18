@@ -125,7 +125,7 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 			note_kept(noted, "reads more than 4 KiB");
 			return false;
 		}
-		targets.push_back({address, resource.written});
+		targets.push_back({address, descriptor.GetSize(), resource.written});
 	}
 	// Only write-only metadata becomes a clear, and writes to other memory must still happen: the
 	// texture cache checks every target and marks the surfaces under one lock, all or none.

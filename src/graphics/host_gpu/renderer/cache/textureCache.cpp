@@ -3375,12 +3375,48 @@ bool TextureCache::ClearMetaSurfaces(std::span<const MetaClearTarget> targets) {
 	if (!any_written) {
 		return false;
 	}
+	bool whole_layers = true;
 	for (const auto& target: targets) {
 		if (target.written) {
-			m_surface_metas.find(target.address)->second.clear_mask.set();
+			auto& metadata = m_surface_metas.find(target.address)->second;
+			metadata.clear_mask.set();
+			whole_layers &= IsHtileLayerWrite(target.address, metadata.depth_address, target.size);
 		}
 	}
-	return true;
+	NoteComputeMetaClear(whole_layers, targets);
+	return whole_layers;
+}
+
+// The depth image that last bound this HTile range still owns it, and [address, address + size)
+// is a whole number of its HTile layers, at most all of them.
+bool TextureCache::IsHtileLayerWrite(uint64_t address, uint64_t depth_address, uint64_t size) {
+	bool whole = false;
+	ForEachImageInRegion(depth_address, 1, [&](ImageId, Image& image) {
+		TileSizeAlign layer {};
+		if (whole || !image.registered || image.depth_id || image.info.data.address != depth_address ||
+		    image.info.metadata.kind != ImageMetadataKind::Htile ||
+		    image.info.metadata.range.address != address ||
+		    !TileGetHtileSize(image.info.extent.width, image.info.extent.height, layer) || layer.size == 0) {
+			return;
+		}
+		whole = size != 0 && size % layer.size == 0 && size / layer.size <= image.info.resources.layers;
+	});
+	return whole;
+}
+
+// Accepted (dropped) and refused (run, clear still marked) compute HTile clears: one console line
+// at each power of two, the refusals with the sizes that decided them.
+void TextureCache::NoteComputeMetaClear(bool accepted, std::span<const MetaClearTarget> targets) {
+	static std::atomic<uint32_t> s_accepted {0};
+	static std::atomic<uint32_t> s_refused {0};
+	const auto n = (accepted ? s_accepted : s_refused).fetch_add(1, std::memory_order_relaxed) + 1;
+	if (!std::has_single_bit(n)) {
+		return;
+	}
+	const auto first = std::ranges::find_if(targets, [](const auto& target) { return target.written; });
+	std::printf("Note: compute HTile clear %s (%u so far): 0x%016" PRIx64 " size 0x%" PRIx64 "\n",
+	            accepted ? "dropped as a clear" : "runs, not whole HTile layers", n, first->address,
+	            first->size);
 }
 
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
@@ -3391,6 +3427,35 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	}
 	found->second.clear_mask.set(slice, is_clear);
 	return true;
+}
+
+bool TextureCache::ConsumeMetaClears(CommandBuffer& command, ImageId id, uint32_t base_layer,
+                                     uint32_t layer_count, vk::ImageAspectFlags aspects,
+                                     const vk::ClearDepthStencilValue& clear, bool load_clear) {
+	std::scoped_lock lock {m_lock};
+	const auto&      image = m_slot_images[id];
+	const auto       found = m_surface_metas.find(image.info.metadata.range.address);
+	if (image.info.metadata.kind != ImageMetadataKind::Htile || found == m_surface_metas.end()) {
+		return false;
+	}
+	auto& pending = found->second.clear_mask;
+	if (layer_count == 0 || base_layer >= pending.size() || layer_count > pending.size() - base_layer) {
+		return false;
+	}
+	bool all_pending = load_clear;
+	for (uint32_t layer = base_layer; layer < base_layer + layer_count; layer++) {
+		all_pending &= pending.test(layer);
+	}
+	vk::ClearValue value {};
+	value.depthStencil       = clear;
+	value.depthStencil.depth = HostDepthClear(image.backing.format, clear.depth);
+	for (uint32_t layer = base_layer; layer < base_layer + layer_count; layer++) {
+		if (!all_pending && aspects && pending.test(layer)) {
+			ClearImage(command, id, image.backing.format, {aspects, 0, 1, layer, 1}, value);
+		}
+		pending.reset(layer);
+	}
+	return all_pending;
 }
 
 bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {

@@ -662,21 +662,26 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		depth.desc.info.metadata.clear_word = std::bit_cast<uint32_t>(depth.depth_clear_value);
 		// The image keeps the clear value for pending HTile clears applied outside a depth bind.
 		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
-		const auto& metadata   = depth.desc.info.metadata;
-		const auto  aspects    = depth.desc.view_info.aspect;
-		const bool meta_clear =
-		    metadata.kind == ImageMetadataKind::Htile &&
-		    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
-		depth.load_clear_aspects = {};
-		if (depth.depth_clear_enable || (meta_clear && (aspects & vk::ImageAspectFlagBits::eDepth)))
-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
-		// Apply pending clears to compressed stencil as well as depth.
-		if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
-		if (meta_clear &&
-		    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
-			EXIT("failed to consume HTile clear state\n");
+		// Apply pending clears to compressed stencil as well as depth, on every layer the view
+		// renders: all pending clear at load, only some are cleared here.
+		const auto aspects      = depth.desc.view_info.aspect;
+		auto       meta_aspects = aspects;
+		if (!depth.desc.info.metadata.stencil_compressed) {
+			meta_aspects &= ~vk::ImageAspectFlags {vk::ImageAspectFlagBits::eStencil};
 		}
+		depth.load_clear_aspects = {};
+		const auto meta_layers = std::min(state.num_layers, depth.desc.view_info.layer_count);
+		// A load clear in a pass rendering fewer layers than the view also cleared the other
+		// layers (seen on AMD): use it only when the pass renders the whole view.
+		if (cache.ConsumeMetaClears(buffer, depth.image_id, depth.desc.view_info.base_layer, meta_layers,
+		                            meta_aspects, {depth.depth_clear_value, depth.stencil_clear_value},
+		                            meta_layers == depth.desc.view_info.layer_count)) {
+			depth.load_clear_aspects = meta_aspects;
+		}
+		if (depth.depth_clear_enable)
+			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
+		if (depth.stencil_clear_enable)
+			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
 		auto& image = cache.GetImage(depth.image_id);
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
 		const auto draw_writes = depth.AttachmentWriteAspects();
