@@ -366,13 +366,45 @@ void MountPoints::Umount(const std::string& folder_or_point) {
 	}
 }
 
-// Guests join mount points and names with extra slashes (e.g. "/addcont0//file").
+// Guests join mount points and names with extra slashes (e.g. "/addcont0//file"). Resolve
+// dot segments in the guest namespace so parent traversal cannot cross a mount boundary:
+// ".." at the guest root stays at the root, which no mount matches.
 static std::string NormalizeGuestPath(std::string_view mounted_name) {
-	std::string normalized = Common::FixFilenameSlash(mounted_name);
-	normalized.erase(std::unique(normalized.begin(), normalized.end(),
-	                             [](char a, char b) { return a == '/' && b == '/'; }),
-	                 normalized.end());
-	return normalized;
+	const std::string normalized = Common::FixFilenameSlash(mounted_name);
+	const bool        absolute   = !normalized.empty() && normalized[0] == '/';
+	const bool        trailing   = !normalized.empty() && normalized.back() == '/';
+	std::vector<std::string_view> components;
+	for (size_t pos = 0; pos < normalized.size();) {
+		while (pos < normalized.size() && normalized[pos] == '/') {
+			++pos;
+		}
+		const size_t start = pos;
+		while (pos < normalized.size() && normalized[pos] != '/') {
+			++pos;
+		}
+		const std::string_view component(normalized.data() + start, pos - start);
+		if (component.empty() || component == ".") {
+			continue;
+		}
+		if (component == "..") {
+			if (!components.empty()) {
+				components.pop_back();
+			}
+			continue;
+		}
+		components.push_back(component);
+	}
+	std::string result = absolute ? "/" : "";
+	for (size_t i = 0; i < components.size(); ++i) {
+		if (i != 0) {
+			result.push_back('/');
+		}
+		result.append(components[i]);
+	}
+	if (trailing && !result.empty() && result.back() != '/') {
+		result.push_back('/');
+	}
+	return result;
 }
 
 bool MountPoints::IsMountPoint(const std::string& point) {
@@ -1938,10 +1970,16 @@ int KYTY_SYSV_ABI KernelRmdir(const char* path) {
 
 	LOGF("\t path = %s\n", path);
 
-	const auto directory = Common::FixDirectorySlash(NormalizeGuestPath(path));
-	if (directory.ends_with("/./") || directory.ends_with("/../")) {
+	// Check the last component before NormalizeGuestPath resolves it away.
+	std::string_view raw_directory = path;
+	while (raw_directory.ends_with('/') || raw_directory.ends_with('\\')) {
+		raw_directory.remove_suffix(1);
+	}
+	if (const auto slash = raw_directory.find_last_of("/\\"); slash != std::string_view::npos &&
+	    (raw_directory.substr(slash + 1) == "." || raw_directory.substr(slash + 1) == "..")) {
 		return KERNEL_ERROR_EINVAL;
 	}
+	const auto directory = Common::FixDirectorySlash(NormalizeGuestPath(path));
 
 	if (g_mount_points->IsMountPoint(directory)) {
 		return KERNEL_ERROR_EBUSY;
