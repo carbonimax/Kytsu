@@ -8568,6 +8568,63 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  void CheckGuestProtectionWriteTracking() {
+    constexpr const char *name = "GuestProtectionWriteTracking";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr auto size = 2 * page;
+    constexpr int cpu_gpu_read_write = 0x33;
+    constexpr u32 stale = 0x11111111u;
+    constexpr u32 fresh = 0x22222222u;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, page, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, cpu_gpu_read_write, 0,
+                                                         direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    auto *second_page = static_cast<uint8_t *>(mapped) + page;
+    auto *word = reinterpret_cast<volatile u32 *>(second_page);
+    *word = stale;
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      const auto upload = [&] {
+        context.GetGpu().SendCommandSync([&] {
+          auto &scheduler = context.GetCommandScheduler();
+          scheduler.Begin(registers, user_config, shaders);
+          (void)cache.ObtainBuffer(base, size, false, false);
+          scheduler.Finish();
+        });
+      };
+      upload();
+      Require(name, "upload", !cache.IsRegionCpuModified(base + page, page),
+              "the buffer did not take the guest bytes");
+      Require(name, "protection",
+              LibKernel::Memory::KernelMprotect(second_page, page, cpu_gpu_read_write) == 0,
+              "sceKernelMprotect failed");
+      *word = fresh;
+      Require(name, "write after sceKernelMprotect", cache.IsRegionCpuModified(base + page, page),
+              "the cache keeps the old bytes: the protection change removed the write watch");
+      upload();
+      context.UnmapMemory(base, size);
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   void CheckBdaSyncUploads() {
     constexpr const char *name = "BdaSyncUploads";
     constexpr auto page = BufferCache::CACHING_PAGESIZE;
@@ -71010,6 +71067,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
     vulkan.CheckBdaSyncUploads();
+    vulkan.CheckGuestProtectionWriteTracking();
     vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", TRACKER_PAGE_SIZE, {});
     vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", TRACKER_PAGE_SIZE * 3 / 2, {0, 2, 8, 9, 11});
     vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", TRACKER_PAGE_SIZE * 3 / 2, {0, 1});
@@ -71319,6 +71377,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();
+  vulkan.CheckGuestProtectionWriteTracking();
   vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", TRACKER_PAGE_SIZE, {});
   vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", TRACKER_PAGE_SIZE * 3 / 2, {0, 2, 8, 9, 11});
   vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", TRACKER_PAGE_SIZE * 3 / 2, {0, 1});

@@ -146,6 +146,28 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size, bool reserved_target = 
 	GetGpuResources().UnmapMemory(vaddr, size);
 }
 
+// A guest protection change set `mode` on every host page of the range, which replaced the page
+// watches of the GPU caches: a CPU write to watched memory no longer faulted and the GPU kept the
+// old bytes. Watched pages get their watch back (write-watched: `mode` without write).
+static void RestoreGpuWatches(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
+		return;
+	}
+	const auto pages = GetGpuResources().RestoreGuestProtection(vaddr, size, mode);
+	// One console line at each power of two of the protection changes that restored watches.
+	static std::atomic<uint32_t> s_changes {0};
+	static std::atomic<uint64_t> s_pages {0};
+	if (pages == 0) {
+		return;
+	}
+	const auto total = s_pages.fetch_add(pages, std::memory_order_relaxed) + pages;
+	if (const auto n = s_changes.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: guest protection change kept GPU page watches (%u changes, %" PRIu64
+		            " pages so far)\n",
+		            n, total);
+	}
+}
+
 // Returns the number of ranges.
 static size_t UnmapGpuRangeBatch(const Graphics::RangeSet& set) {
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
@@ -3694,6 +3716,7 @@ static int ProtectMemory(const void* addr, size_t len, int prot) {
 			     " prot=0x%08x\n",
 			     range.start, range.size, prot);
 		}
+		RestoreGpuWatches(range.start, range.size, mode);
 		g_virtual_ranges->Protect(range.start, range.size, prot);
 	}
 	return OK;
