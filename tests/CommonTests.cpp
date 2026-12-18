@@ -249,6 +249,26 @@ TEST(Log, FileGetsPlainTextAndTheConsoleGetsEachLineOnce) {
 	    testing::ExitedWithCode(0), "");
 }
 
+TEST(StringUtils, JoinArgumentsQuotesEmptyArgumentsAndArgumentsWithSpaces) {
+	EXPECT_EQ(Common::JoinArguments({}, {"--user-name"}), "");
+	EXPECT_EQ(Common::JoinArguments({"--playgo-hack", "", "a\tb", "--present-mode", "Mailbox"},
+	                                {"--user-name"}),
+	          "--playgo-hack \"\" \"a\tb\" --present-mode Mailbox");
+}
+
+TEST(StringUtils, JoinArgumentsHidesTheValuesAfterHiddenOptionsAndPaths) {
+	EXPECT_EQ(Common::JoinArguments({"--user-name", "Player One", "--redzone"}, {"--user-name"}),
+	          "--user-name <hidden> --redzone");
+	EXPECT_EQ(Common::JoinArguments({"--redzone", "--user-name"}, {"--user-name"}),
+	          "--redzone --user-name");
+	EXPECT_EQ(Common::JoinArguments({"Player One"}, {"--user-name"}), "\"Player One\"");
+	EXPECT_EQ(Common::JoinArguments({"--game", "ABCD12345", "--gpu", "0"}, {"--user-name", "--game"}),
+	          "--game <hidden> --gpu 0");
+	EXPECT_EQ(Common::JoinArguments({"--printf-output-file", "logs\\run.txt", "--x", "D:/My Games/t"},
+	                                {}),
+	          "--printf-output-file <hidden> --x <hidden>");
+}
+
 TEST(StringUtils, PathRoundTripsUtf8) {
 	constexpr std::string_view Utf8 = "dir/\xc3\xa9-\xe6\x97\xa5.bin";
 	EXPECT_EQ(Common::PathToString(Common::PathFromUtf8(Utf8)), Utf8);
