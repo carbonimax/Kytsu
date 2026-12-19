@@ -359,7 +359,7 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 		}
 		// An edge write means the guest reused the memory: free the image without download.
 		MarkDirtyIfEdgesModified(*image);
-		if (image->SafeToDownload() && (image->info.HasStencil() || !DownloadImageMemory(id))) {
+		if (image->SafeToDownload() && (image->info.HasStencil() || !DownloadEvictedImage(id))) {
 			continue;
 		}
 		released_size += image->AccountedSize();
@@ -1547,6 +1547,16 @@ static bool SameMetadata(const ImageMetadataInfo& a, const ImageMetadataInfo& b)
 	       a.clear_register_valid == b.clear_register_valid && a.dcc_alpha_msb == b.dcc_alpha_msb;
 }
 
+// A texture descriptor can still name DCC or CMASK memory the game unmapped: one console line at
+// each power of two.
+static void NoteUnbackedColorMetadata(uint64_t address) {
+	static std::atomic<uint32_t> s_skipped {0};
+	if (const auto n = s_skipped.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: color metadata at 0x%016" PRIx64 " has no backing, texture kept (%u so far)\n",
+		            address, n);
+	}
+}
+
 TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
                                                                    uint32_t metadata_base_layer) {
 	ColorClearResult result {};
@@ -1652,6 +1662,7 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 			                            !image.IsBufferModified() && !image.IsCpuDirty();
 			// 2D-array attachment views select 2D layers or, of a volume, depth slices.
 			if (m_graphics.conditional_rendering_enabled &&
+			    LibKernel::Memory::IsBacked(viewed.address, viewed.size) &&
 			    count <= m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers &&
 			    (image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
 			    (m_graphics.GetFormatProperties(view.format).optimalTilingFeatures &
@@ -1711,8 +1722,10 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 		const auto address = run(slice);
 		uint8_t code = 0;
 		GpuCapture::Touch(address, sizeof(code));
+		// Unmapped metadata holds no clear to apply: the texture keeps its contents.
 		if (!LibKernel::Memory::TryReadBacking(address, &code, sizeof(code))) {
-			EXIT("TextureCache: failed to read color metadata backing\n");
+			NoteUnbackedColorMetadata(address);
+			continue;
 		}
 		if (slice < 4) {
 			result.codes |= uint32_t {code} << (8u * slice);
@@ -1729,7 +1742,9 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 		for (uint64_t offset = 0; uniform && offset < mip.size; offset += block.size()) {
 			const auto size = std::min<uint64_t>(block.size(), mip.size - offset);
 			if (!LibKernel::Memory::TryReadBacking(address + offset, block.data(), size)) {
-				EXIT("TextureCache: failed to read color metadata slice\n");
+				NoteUnbackedColorMetadata(address + offset);
+				uniform = false;
+				break;
 			}
 			uniform = std::memcmp(block.data(), codes.data(), size) == 0;
 		}
@@ -3143,6 +3158,18 @@ bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture
 	return true;
 }
 
+bool TextureCache::DownloadEvictedImage(ImageId id) {
+	if (!DownloadImageMemory(id, nullptr, false, true)) {
+		return false;
+	}
+	// Rare (memory pressure only): one console line at each power of two.
+	static std::atomic<uint32_t> s_trapped {0};
+	if (const auto n = s_trapped.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: evicted image write-back held guest accesses until it landed (%u so far)\n", n);
+	}
+	return true;
+}
+
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
@@ -3348,12 +3375,48 @@ bool TextureCache::ClearMetaSurfaces(std::span<const MetaClearTarget> targets) {
 	if (!any_written) {
 		return false;
 	}
+	bool whole_layers = true;
 	for (const auto& target: targets) {
 		if (target.written) {
-			m_surface_metas.find(target.address)->second.clear_mask.set();
+			auto& metadata = m_surface_metas.find(target.address)->second;
+			metadata.clear_mask.set();
+			whole_layers &= IsHtileLayerWrite(target.address, metadata.depth_address, target.size);
 		}
 	}
-	return true;
+	NoteComputeMetaClear(whole_layers, targets);
+	return whole_layers;
+}
+
+// The depth image that last bound this HTile range still owns it, and [address, address + size)
+// is a whole number of its HTile layers, at most all of them.
+bool TextureCache::IsHtileLayerWrite(uint64_t address, uint64_t depth_address, uint64_t size) {
+	bool whole = false;
+	ForEachImageInRegion(depth_address, 1, [&](ImageId, Image& image) {
+		TileSizeAlign layer {};
+		if (whole || !image.registered || image.depth_id || image.info.data.address != depth_address ||
+		    image.info.metadata.kind != ImageMetadataKind::Htile ||
+		    image.info.metadata.range.address != address ||
+		    !TileGetHtileSize(image.info.extent.width, image.info.extent.height, layer) || layer.size == 0) {
+			return;
+		}
+		whole = size != 0 && size % layer.size == 0 && size / layer.size <= image.info.resources.layers;
+	});
+	return whole;
+}
+
+// Accepted (dropped) and refused (run, clear still marked) compute HTile clears: one console line
+// at each power of two, the refusals with the sizes that decided them.
+void TextureCache::NoteComputeMetaClear(bool accepted, std::span<const MetaClearTarget> targets) {
+	static std::atomic<uint32_t> s_accepted {0};
+	static std::atomic<uint32_t> s_refused {0};
+	const auto n = (accepted ? s_accepted : s_refused).fetch_add(1, std::memory_order_relaxed) + 1;
+	if (!std::has_single_bit(n)) {
+		return;
+	}
+	const auto first = std::ranges::find_if(targets, [](const auto& target) { return target.written; });
+	std::printf("Note: compute HTile clear %s (%u so far): 0x%016" PRIx64 " size 0x%" PRIx64 "\n",
+	            accepted ? "dropped as a clear" : "runs, not whole HTile layers", n, first->address,
+	            first->size);
 }
 
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
@@ -3364,6 +3427,35 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	}
 	found->second.clear_mask.set(slice, is_clear);
 	return true;
+}
+
+bool TextureCache::ConsumeMetaClears(CommandBuffer& command, ImageId id, uint32_t base_layer,
+                                     uint32_t layer_count, vk::ImageAspectFlags aspects,
+                                     const vk::ClearDepthStencilValue& clear, bool load_clear) {
+	std::scoped_lock lock {m_lock};
+	const auto&      image = m_slot_images[id];
+	const auto       found = m_surface_metas.find(image.info.metadata.range.address);
+	if (image.info.metadata.kind != ImageMetadataKind::Htile || found == m_surface_metas.end()) {
+		return false;
+	}
+	auto& pending = found->second.clear_mask;
+	if (layer_count == 0 || base_layer >= pending.size() || layer_count > pending.size() - base_layer) {
+		return false;
+	}
+	bool all_pending = load_clear;
+	for (uint32_t layer = base_layer; layer < base_layer + layer_count; layer++) {
+		all_pending &= pending.test(layer);
+	}
+	vk::ClearValue value {};
+	value.depthStencil       = clear;
+	value.depthStencil.depth = HostDepthClear(image.backing.format, clear.depth);
+	for (uint32_t layer = base_layer; layer < base_layer + layer_count; layer++) {
+		if (!all_pending && aspects && pending.test(layer)) {
+			ClearImage(command, id, image.backing.format, {aspects, 0, 1, layer, 1}, value);
+		}
+		pending.reset(layer);
+	}
+	return all_pending;
 }
 
 bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
@@ -3433,7 +3525,7 @@ void TextureCache::RunGarbageCollector() {
 			// An edge write means the guest reused the memory: free the image without download.
 			MarkDirtyIfEdgesModified(*owner);
 			if (owner->SafeToDownload() &&
-			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
+			    (!pressured || owner->info.HasStencil() || !DownloadEvictedImage(id))) {
 				continue;
 			}
 			--deletions;

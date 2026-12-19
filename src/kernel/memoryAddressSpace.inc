@@ -201,6 +201,33 @@ public:
 		    [](uint64_t, uint64_t) {});
 	}
 
+	// The first mapping of [vaddr, vaddr + size) when mappings cover all of it, else m_maps.end().
+	auto CoveringMapUnlocked(uint64_t vaddr, uint64_t size) {
+		const auto end   = vaddr + size;
+		auto       first = m_maps.upper_bound(vaddr);
+		if (first == m_maps.begin()) {
+			return m_maps.end();
+		}
+		--first;
+		auto current = vaddr;
+		for (auto mapping = first; current < end; ++mapping) {
+			if (mapping == m_maps.end() || current < mapping->second.vaddr ||
+			    current >= mapping->second.vaddr + mapping->second.size) {
+				return m_maps.end();
+			}
+			current = std::min(end, mapping->second.vaddr + mapping->second.size);
+		}
+		return first;
+	}
+
+	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) {
+		if (size == 0 || UINT64_MAX - vaddr < size) {
+			return false;
+		}
+		std::shared_lock lock(m_mutex);
+		return CoveringMapUnlocked(vaddr, size) != m_maps.end();
+	}
+
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 		if (data == nullptr || size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
@@ -216,22 +243,12 @@ public:
 		}
 #endif
 		const auto end   = vaddr + size;
-		auto       first = m_maps.upper_bound(vaddr);
-		if (first == m_maps.begin()) {
+		const auto first = CoveringMapUnlocked(vaddr, size);
+		if (first == m_maps.end()) {
 			return false;
 		}
-		--first;
-		auto current = vaddr;
-		for (auto mapping = first; current < end; ++mapping) {
-			if (mapping == m_maps.end() || current < mapping->second.vaddr ||
-			    current >= mapping->second.vaddr + mapping->second.size) {
-				return false;
-			}
-			current = std::min(end, mapping->second.vaddr + mapping->second.size);
-		}
-
 		auto* destination = static_cast<uint8_t*>(data);
-		current = vaddr;
+		auto  current     = vaddr;
 		for (auto mapping = first; current < end; ++mapping) {
 			const auto& entry  = mapping->second;
 			const auto  bytes  = std::min(end, entry.vaddr + entry.size) - current;
@@ -884,6 +901,10 @@ public:
 
 	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
 		return m_backing->TryReadBacking(vaddr, data, size);
+	}
+
+	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) {
+		return m_backing->IsBacked(vaddr, size);
 	}
 
 	// KYTY_MEM_IMPORT: see GuestBackingStore::ContiguousOffset; never for ranges with private mappings.

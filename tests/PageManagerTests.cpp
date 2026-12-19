@@ -244,6 +244,45 @@ void TestWatchAndUnwatch(uint64_t base = 0x0000000200010000ull) {
   Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
 }
 
+// A guest protection change sets its mode on every page; RestoreProtection then gives the watched
+// pages their watch back (write-watched: the guest mode without write) and leaves the others.
+void TestGuestProtectionKeepsWatchers() {
+  using Mode = Common::VirtualMemory::Mode;
+  PageManager manager;
+  constexpr auto page_size = TRACKER_PAGE_SIZE;
+  constexpr auto region_size = TRACKER_REGION_SIZE;
+  auto *memory = Allocate(region_size * 2);
+  const auto base = reinterpret_cast<uint64_t>(memory);
+  const auto boundary = (base + region_size) & ~(region_size - 1);
+  const auto first = boundary - 2 * page_size;
+  const auto page = [&](uint64_t index) {
+    return reinterpret_cast<void *>(first + index * page_size);
+  };
+  const auto guest_protect = [&](Mode mode) {
+    Check(Common::VirtualMemory::Protect(first, page_size * 5, mode), "guest protection failed");
+    return manager.RestoreProtection(first, page_size * 5, mode, true);
+  };
+
+  manager.UpdatePageWatchers<true>(first + page_size, page_size * 2);
+  manager.UpdatePageWatchers<true, true>(first + page_size * 3, page_size);
+  Check(guest_protect(Mode::ReadWrite) == 3 && IsWritable(page(0)) &&
+            Protection(page(1)) == PAGE_READONLY && Protection(page(2)) == PAGE_READONLY &&
+            Protection(page(3)) == PAGE_NOACCESS && IsWritable(page(4)),
+        "a writable guest protection removed a page watcher");
+  Check(guest_protect(Mode::Read) == 1 && Protection(page(0)) == PAGE_READONLY &&
+            Protection(page(1)) == PAGE_READONLY && Protection(page(3)) == PAGE_NOACCESS &&
+            Protection(page(4)) == PAGE_READONLY,
+        "a read-only guest protection was not applied");
+  Check(guest_protect(Mode::NoAccess) == 0 && Protection(page(0)) == PAGE_NOACCESS &&
+            Protection(page(1)) == PAGE_NOACCESS && Protection(page(4)) == PAGE_NOACCESS,
+        "a watcher made an inaccessible guest page readable");
+
+  Check(guest_protect(Mode::ReadWrite) == 3, "watches were not restored after NoAccess");
+  manager.UpdatePageWatchers<false>(first + page_size, page_size * 2);
+  manager.UpdatePageWatchers<false, true>(first + page_size * 3, page_size);
+  Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
+}
+
 void TestSharedWatcherCounts() {
   PageManager manager;
   constexpr auto page_size = TRACKER_PAGE_SIZE;
@@ -815,6 +854,7 @@ int main(int argc, char **argv) {
   TestSubpageWatchersShareHostPage();
   TestWatchAndUnwatch();
   TestWatchAndUnwatch(Libs::LibKernel::Memory::kExtendedMemoryBase);
+  TestGuestProtectionKeepsWatchers();
   TestSharedWatcherCounts();
   TestCrossRegionRange();
   TestBatchedWatcherRanges();
