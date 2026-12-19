@@ -4,6 +4,7 @@
 #include "common/onceValue.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 #include "graphics/host_gpu/renderer/cpPendingWrites.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
@@ -70,6 +71,16 @@ struct State {
 	std::atomic<uint64_t> verify_faults {0};
 	std::atomic<uint64_t> verify_mismatches {0};
 	std::atomic<uint64_t> pending_faults {0};
+	// "PERF cpindirect" (GPU thread only).
+	std::array<std::array<uint64_t, 4>, static_cast<size_t>(ArgsClass::Count)> args {}; // count, drain, lookup, rest
+	std::array<uint64_t, 5> packet_hist {}; // records 1, 2-3, 4-15, 16-63, 64+
+	uint64_t                packet_records = 0, packet_ns = 0, packet_drains = 0, packet_drain_ns = 0;
+	// KYTY_QUEUE_INDIRECT_DRAWS=2 (back thread).
+	std::atomic<uint64_t> walk_checked {0};
+	std::atomic<uint64_t> walk_unchecked {0};
+	std::atomic<uint64_t> walk_mismatches {0};
+	std::atomic<uint64_t> read_checks {0};
+	std::atomic<uint64_t> read_diffs {0};
 };
 
 uint64_t NowNs() noexcept {
@@ -188,7 +199,7 @@ int Mode() noexcept {
 	const auto mode = static_cast<int>(Common::Once(mode_once, [] {
 		const char* value = std::getenv("KYTY_CP_PIPELINE");
 		const int   m     = value != nullptr ? std::atoi(value) : 1;
-		return m == 1 || m == 2 ? m : 0;
+		return m == 0 || m == 2 ? m : 1;
 	}));
 	return mode;
 }
@@ -393,6 +404,89 @@ bool QueueWriterDraws() noexcept {
 	return WriterDrawsMode() == 1 && !PerfStats::AbOff("queue_writer_draws");
 }
 
+static int IndirectDrawsMode() noexcept {
+	static std::atomic<int64_t> mode_once {Common::OnceUnset};
+	return static_cast<int>(Common::Once(mode_once, [] {
+		const char* value = std::getenv("KYTY_QUEUE_INDIRECT_DRAWS");
+		const int   m     = value != nullptr ? std::atoi(value) : 1;
+		return m == 0 || m == 2 ? m : 1;
+	}));
+}
+
+bool QueueIndirectDraws() noexcept {
+	return IndirectDrawsMode() != 0 && !PerfStats::AbOff("queue_indirect_draws");
+}
+
+bool VerifyIndirectDraws() noexcept {
+	return IndirectDrawsMode() == 2;
+}
+
+WalkPatch& FrontWalkPatch() noexcept {
+	static thread_local WalkPatch patch;
+	return patch;
+}
+
+void CheckWalkPatch(const WalkPatch& patch, const HW::Shader& shaders) noexcept {
+	auto& s = S();
+	for (uint32_t i = 0; i < patch.count; i++) {
+		const auto location = patch.location[i];
+		const auto& vs      = shaders.GetVs();
+		const uint32_t* slot = nullptr;
+		if (location >= Pm4::SPI_SHADER_USER_DATA_GS_0 &&
+		    location < Pm4::SPI_SHADER_USER_DATA_GS_0 + HW::UserSgprInfo::SGPRS_MAX) {
+			slot = &vs.gs_user_sgpr.value[location - Pm4::SPI_SHADER_USER_DATA_GS_0];
+		} else if (location >= Pm4::SPI_SHADER_USER_DATA_HS_0 &&
+		           location < Pm4::SPI_SHADER_USER_DATA_HS_0 + HW::UserSgprInfo::SGPRS_MAX) {
+			slot = &vs.hs_user_sgpr.value[location - Pm4::SPI_SHADER_USER_DATA_HS_0];
+		}
+		if (slot == nullptr) {
+			s.walk_unchecked.fetch_add(1, std::memory_order_relaxed);
+			continue;
+		}
+		s.walk_checked.fetch_add(1, std::memory_order_relaxed);
+		if (*slot != patch.value[i] && s.walk_mismatches.fetch_add(1, std::memory_order_relaxed) < 16) {
+			std::printf("CpPipeline: verify: queued indirect record has 0x%08x at SH 0x%x, patched 0x%08x\n", *slot,
+			            location, patch.value[i]);
+		}
+	}
+}
+
+void NoteIndirectReadCheck(bool same) noexcept {
+	auto& s = S();
+	s.read_checks.fetch_add(1, std::memory_order_relaxed);
+	if (!same && s.read_diffs.fetch_add(1, std::memory_order_relaxed) < 16) {
+		std::printf("CpPipeline: verify: indirect records or count changed across a drain\n");
+	}
+}
+
+bool IndirectProfEnabled() noexcept {
+	static std::atomic<int64_t> once {Common::OnceUnset};
+	return static_cast<bool>(Common::Once(once, [] {
+		const char* value = std::getenv("KYTY_CP_INDIRECT_PROF");
+		return PerfStats::Enabled() && value != nullptr && std::atoi(value) != 0;
+	}));
+}
+
+void NoteArgsFallback(ArgsClass c, uint64_t drain_ns, uint64_t lookup_ns, uint64_t rest_ns) noexcept {
+	auto& a = S().args[static_cast<size_t>(c)];
+	a[0]++;
+	a[1] += drain_ns;
+	a[2] += lookup_ns;
+	a[3] += rest_ns;
+}
+
+void NoteIndirectPacket(uint32_t records, uint64_t handler_ns) noexcept {
+	auto& s = S();
+	s.packet_hist[records <= 1 ? 0 : records <= 3 ? 1 : records <= 15 ? 2 : records <= 63 ? 3 : 4]++;
+	s.packet_records += records;
+	s.packet_ns += handler_ns;
+}
+
+void NoteIndirectPacketDrain(uint64_t ns) noexcept {
+	S().packet_drains++;
+	S().packet_drain_ns += ns;
+}
+
 void NotePendingWrite(uint64_t address, uint64_t size, bool shadow) noexcept {
 	auto& s = S();
 	if (t_pending.Size() >= 64) {
@@ -509,6 +603,30 @@ void Report(double seconds) noexcept {
 	            " back_busy=%.0fms\n",
 	            seconds, st[0], st[1], st[2], st[3], st[4], st[5], st[6], drains, ms(drain), fulls, ms(full),
 	            take(s.relookups), ms(take(s.back_busy_ns)));
+	{
+		// Not atomic: the GPU thread writes them and also reports.
+		static constexpr const char* Names[] = {"dump", "gpu", "gpu_refused", "walk", "walk_empty", "empty"};
+		std::printf("PERF cpindirect %.1fs:", seconds);
+		for (size_t i = 0; i < std::size(Names); i++) {
+			auto& a = s.args[i];
+			std::printf(" %s=%" PRIu64 "(%.1f/%.1f/%.1fms)", Names[i], a[0], ms(a[1]), ms(a[2]), ms(a[3]));
+			a = {};
+		}
+		std::printf(" packets=%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 "/%" PRIu64 " records=%" PRIu64
+		            " handler=%.1fms packet_drains=%" PRIu64 "(%.1fms)",
+		            s.packet_hist[0], s.packet_hist[1], s.packet_hist[2], s.packet_hist[3], s.packet_hist[4],
+		            s.packet_records, ms(s.packet_ns), s.packet_drains, ms(s.packet_drain_ns));
+		if (VerifyIndirectDraws()) {
+			// Cumulative: the first mismatches are printed once.
+			std::printf(" verify=%" PRIu64 "/%" PRIu64 " unchecked=%" PRIu64 " reads=%" PRIu64 "/%" PRIu64,
+			            s.walk_checked.load(std::memory_order_relaxed), s.walk_mismatches.load(std::memory_order_relaxed),
+			            s.walk_unchecked.load(std::memory_order_relaxed), s.read_checks.load(std::memory_order_relaxed),
+			            s.read_diffs.load(std::memory_order_relaxed));
+		}
+		std::printf("\n");
+		s.packet_hist    = {};
+		s.packet_records = s.packet_ns = s.packet_drains = s.packet_drain_ns = 0;
+	}
 	if (WriterDrawsMode() != 0) {
 		std::printf("PERF cpwriters %.1fs: queued=%" PRIu64 " ranges=%" PRIu64 " hazards=%" PRIu64 " stale=%" PRIu64
 		            " walk_redos=%" PRIu64 " queued_faults=%" PRIu64 " verify: writers=%" PRIu64 " hits=%" PRIu64
