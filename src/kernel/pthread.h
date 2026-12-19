@@ -55,6 +55,14 @@ struct KernelTimesec {
 	uint32_t dst_sec;
 };
 
+struct HostTimeZone {
+	int64_t standard_sec;
+	int64_t daylight_sec;
+	int64_t daylight_shift_sec;
+};
+
+HostTimeZone GetHostTimeZone(int64_t utc_time);
+
 using PthreadAttr       = PthreadAttrPrivate*;
 using Pthread           = PthreadPrivate*;
 using KernelCpumask     = uint64_t;
@@ -203,7 +211,7 @@ int KYTY_SYSV_ABI      KernelClockGettime(KernelClockid clock_id, KernelTimespec
 int KYTY_SYSV_ABI      KernelGettimeofday(KernelTimeval* tp);
 int KYTY_SYSV_ABI      KernelGettimezone(KernelTimezone* tz);
 int KYTY_SYSV_ABI      KernelConvertLocaltimeToUtc(int64_t local_time, int64_t reserved,
-                                                   int64_t* utc_time, KernelTimezone* timezone,
+                                                   int64_t* utc_time, KernelTimesec* st,
                                                    int32_t* dst_seconds);
 int KYTY_SYSV_ABI      KernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_time,
                                                    KernelTimesec* st, uint64_t* dst_sec);
@@ -266,6 +274,7 @@ int KYTY_SYSV_ABI pthread_attr_setstack(LibKernel::PthreadAttr* attr, void* addr
 int KYTY_SYSV_ABI pthread_attr_setstacksize(LibKernel::PthreadAttr* attr, size_t stack_size);
 int KYTY_SYSV_ABI pthread_cond_broadcast(LibKernel::PthreadCond* cond);
 int KYTY_SYSV_ABI pthread_cond_signal(LibKernel::PthreadCond* cond);
+int KYTY_SYSV_ABI pthread_cond_destroy(LibKernel::PthreadCond* cond);
 int KYTY_SYSV_ABI pthread_cond_init(LibKernel::PthreadCond*           cond,
                                     const LibKernel::PthreadCondattr* attr);
 int KYTY_SYSV_ABI pthread_condattr_init(LibKernel::PthreadCondattr* attr);
@@ -284,6 +293,8 @@ int KYTY_SYSV_ABI pthread_mutex_timedlock(LibKernel::PthreadMutex*         mutex
 int KYTY_SYSV_ABI pthread_mutex_unlock(LibKernel::PthreadMutex* mutex);
 int KYTY_SYSV_ABI pthread_rwlock_rdlock(LibKernel::PthreadRwlock* rwlock);
 int KYTY_SYSV_ABI pthread_rwlock_unlock(LibKernel::PthreadRwlock* rwlock);
+int KYTY_SYSV_ABI pthread_rwlock_tryrdlock(LibKernel::PthreadRwlock* rwlock);
+int KYTY_SYSV_ABI pthread_rwlock_trywrlock(LibKernel::PthreadRwlock* rwlock);
 int KYTY_SYSV_ABI pthread_rwlock_wrlock(LibKernel::PthreadRwlock* rwlock);
 int KYTY_SYSV_ABI pthread_rwlock_destroy(LibKernel::PthreadRwlock* rwlock);
 int KYTY_SYSV_ABI pthread_rwlock_init(LibKernel::PthreadRwlock*           rwlock,
