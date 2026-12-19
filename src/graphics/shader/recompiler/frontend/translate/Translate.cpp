@@ -1307,10 +1307,18 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		// the indices; the hardware passes them only in the user SGPRs the packet patches.
 		const auto vertex_stage_index = [&](IR::StageInputKind kind) {
 			const auto* vertex = options.input_info.vertex;
-			if (!vertex->indirect_draw) {
-				return builtin(kind);
-			}
 			const bool instance = kind == IR::StageInputKind::InstanceIndex;
+			if (!vertex->indirect_draw) {
+				// A recognized prolog SGPR is also in the Vulkan draw's offset (ResolveDrawOffsets),
+				// so gl_VertexIndex/gl_InstanceIndex hold it. The prolog adds it again: seed the
+				// index VGPRs without it, as the hardware does.
+				const auto offset_sgpr =
+				    instance ? result.info.instance_offset_sgpr : result.info.vertex_offset_sgpr;
+				const auto index = builtin(kind);
+				return offset_sgpr < 0 ? index
+				                       : entry_ir.ISub(index, entry_ir.GetUserData(
+				                                                  static_cast<IR::ScalarReg>(offset_sgpr)));
+			}
 			const auto slot =
 			    instance ? vertex->indirect_offsets.instance : vertex->indirect_offsets.vertex;
 			const auto base = builtin(instance ? IR::StageInputKind::BaseInstance
