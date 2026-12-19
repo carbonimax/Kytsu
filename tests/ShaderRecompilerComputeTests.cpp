@@ -19799,6 +19799,175 @@ public:
     return written ? 0 : 1;
   }
 
+  void CheckTextureExtents() {
+    constexpr const char *name = "TextureExtents";
+    constexpr uintptr_t base = 0x0000000206c00000ull;
+    constexpr uint64_t allocation_size = 0x80000;
+    constexpr uint64_t alignment = 0x10000;
+    constexpr float paint = 0.375f;
+    constexpr float repaint = 0.625f;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                alignment, 0, &direct_offset) == 0,
+            "texture allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture mapping failed");
+    std::memset(mapped, 0, allocation_size);
+    struct Case {
+      vk::Extent3D large, reduced;
+    };
+    for (const auto &[large, reduced] :
+         {Case{{32, 32, 1}, {30, 32, 1}}, Case{{32, 32, 8}, {32, 32, 5}}}) {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      const auto find = [&](BindingType type, vk::Extent3D extent, bool heap = false,
+                            bool integer = false) {
+        const bool volume = extent.depth > 1;
+        TextureCache::ImageDesc desc{};
+        desc.type = type;
+        desc.heap = heap;
+        desc.info.data = {base, 0};
+        desc.info.pixel_format = integer ? vk::Format::eR32Uint : vk::Format::eR32Sfloat;
+        desc.info.guest_format =
+            integer ? Prospero::BufferFormat::k32UInt : Prospero::BufferFormat::k32Float;
+        desc.info.type = volume ? Prospero::ImageType::kColor3D : Prospero::ImageType::kColor2D;
+        desc.info.extent = extent;
+        desc.info.resources = {1, 1};
+        desc.info.samples = 1;
+        desc.info.tile_mode = Prospero::TileMode::kRenderTarget;
+        desc.info.UpdateSize();
+        desc.view_info.format = desc.info.pixel_format;
+        desc.view_info.type = volume ? vk::ImageViewType::e3D : vk::ImageViewType::e2D;
+        desc.view_info.usage = type == BindingType::Storage ? vk::ImageUsageFlagBits::eStorage
+                               : type == BindingType::Texture ? vk::ImageUsageFlagBits::eSampled
+                                                              : vk::ImageUsageFlagBits::eColorAttachment;
+        const auto id = cache.FindImage(desc);
+        if (type != BindingType::RenderTarget)
+          (void)cache.FindTexture(id, desc);
+        return id;
+      };
+      const auto holds = [&](ImageId id, vk::Extent3D extent) {
+        const vk::Offset3D last{static_cast<int32_t>(extent.width) - 1,
+                                static_cast<int32_t>(extent.height) - 1,
+                                static_cast<int32_t>(extent.depth) - 1};
+        return cache.GetImage(id).backing.extent == extent &&
+               ReadCachedTexel(name, context, id, last) ==
+                   std::vector<u32>{std::bit_cast<u32>(paint)};
+      };
+
+      const auto written = find(BindingType::Storage, large);
+      vk::ClearValue clear{};
+      clear.color.float32 = std::array{paint, 0.f, 0.f, 0.f};
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), written,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, large.depth}, clear);
+      Require(name, "shared image",
+              holds(written, large) && find(BindingType::RenderTarget, reduced) == written &&
+                  find(BindingType::Texture, reduced, true) == written,
+              "a render target or an image heap entry did not keep the larger image");
+      const auto smaller = find(BindingType::Texture, reduced);
+      Require(name, "smaller texture", holds(smaller, reduced),
+              "a smaller texture got a view of the larger image or lost its contents");
+      const auto restored = find(BindingType::RenderTarget, large);
+      Require(name, "larger render target", holds(restored, large),
+              "a larger render target did not grow the image or lost its contents");
+      auto &shared = cache.GetImage(restored);
+      shared.heap_refs = 1u;
+      Require(name, "image heap owner", find(BindingType::Texture, reduced) == restored,
+              "a smaller texture replaced an image that an image heap holds");
+      shared.heap_refs = 0u;
+      shared.binding.is_bound = true;
+      Require(name, "same draw", find(BindingType::Texture, reduced) == restored,
+              "a smaller texture replaced an image of the same draw");
+      shared.binding.is_bound = false;
+      shared.MarkGpuModified(false);
+      shared.MarkMaybeCpuDirty();
+      Require(name, "possible guest write",
+              find(BindingType::Texture, reduced) == restored && holds(restored, large),
+              "a possible guest write discarded the contents of the image");
+      for (const bool block : {false, true}) {
+        if (large.depth != 1)
+          break;
+        const uint64_t address = base + (block ? 0x50800u : 0x40800u);
+        const auto describe = [&](vk::Format format, Prospero::BufferFormat guest_format,
+                                  vk::Extent3D extent) {
+          auto desc = MakeLinearDesc(address, 0, format, guest_format,
+                                     Prospero::ImageType::kColor2D, extent, 1, 8, 1);
+          desc.info.pitch = 0;
+          desc.info.UpdateSize();
+          return desc;
+        };
+        auto wide = describe(vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt,
+                             {512, 1, 1});
+        const auto source = cache.FindImage(wide);
+        (void)cache.FindTexture(source, wide);
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), source,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        cache.InvalidateMemory(address - sizeof(u32), sizeof(u32));
+        const std::vector<u32> stored{0x11111111u, 0x22222222u};
+        LibKernel::Memory::WriteBacking(address, stored.data(), 2 * sizeof(u32));
+        auto narrow = block ? describe(vk::Format::eBc1RgbaUnormBlock,
+                                       Prospero::BufferFormat::kBc1UNorm, {2000, 4, 1})
+                            : describe(wide.info.pixel_format, wide.info.guest_format,
+                                       {500, 1, 1});
+        const auto replacement = cache.FindImage(narrow);
+        (void)cache.FindTexture(replacement, narrow);
+        auto first = ReadCachedTexel(name, context, replacement, {},
+                                     block ? vk::Extent3D{4, 4, 1} : vk::Extent3D{1, 1, 1});
+        first.resize(stored.size());
+        Require(name, block ? "guest write beside a block alias" : "guest write to an edge page",
+                !TextureCacheTestAccess::Contains(cache, source) && first == stored,
+                "a replaced image overwrote a guest write to its untracked edge page");
+      }
+      for (const bool integer : {false, true}) {
+        if (large.depth == 1)
+          break;
+        clear.color.float32[0] = paint;
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(),
+            find(BindingType::Storage, large),
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, large.depth}, clear);
+        const auto shallow = find(BindingType::Storage, reduced);
+        clear.color.float32[0] = repaint;
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), shallow,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, reduced.depth}, clear);
+        const vk::Extent3D deeper{large.width - 2u, large.height, large.depth};
+        const auto other = find(BindingType::Texture, deeper, false, integer);
+        const auto texel = [&](uint32_t depth) {
+          return ReadCachedTexel(name, context, other, {0, 0, static_cast<int32_t>(depth) - 1});
+        };
+        Require(name, integer ? "deeper texture of another format" : "deeper texture",
+                cache.GetImage(other).backing.extent == deeper &&
+                    texel(reduced.depth) == std::vector<u32>{std::bit_cast<u32>(repaint)} &&
+                    texel(large.depth) == std::vector<u32>{std::bit_cast<u32>(paint)},
+                "a deeper texture got a view of the smaller image or lost its contents");
+      }
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "texture unmap failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "texture release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckSampledDccClear() {
     constexpr const char *name = "SampledDccClear";
     constexpr uintptr_t base = 0x0000000205000000ull;
@@ -27495,6 +27664,101 @@ public:
               wave_ids[0] != wave_ids[1] && wave_keys[0] != wave_keys[1],
               "wave32 and wave64 pixel programs shared a cache key");
 
+      constexpr u32 exported_test_value = 0x5a;
+      constexpr u32 exported_operation_value = 0xa5;
+      static const auto stencil_pixel = [] {
+        std::vector<u32> code;
+        AppendVMovU32(&code, 0, 0);
+        AppendVMovLiteral(&code, 1, exported_operation_value << 8u | exported_test_value);
+        AppendVMovLiteral(&code, 2, 0x3f800000u);
+        code.push_back(EncodeExp0(0x08, 0x2, false));
+        code.push_back(EncodeExp1(0, 1, 0, 0));
+        code.push_back(EncodeExp0(0x00, 0xf));
+        code.push_back(EncodeExp1(2, 2, 2, 2));
+        AppendEnd(&code);
+        return code;
+      }();
+      const auto stencil_pixel_address = reinterpret_cast<uint64_t>(stencil_pixel.data());
+      ShaderMapUserData(stencil_pixel_address,
+          {.type = Prospero::ShaderBinaryType::kPs,
+           .code_size_bytes = static_cast<uint32_t>(stencil_pixel.size() * sizeof(u32))});
+      shaders.SetPsShaderBase(stencil_pixel_address);
+      struct StencilExportCase {
+        const char *label;
+        HW::DepthShaderControl control;
+        vk::CompareOp compare;
+        Prospero::StencilOp pass;
+        uint8_t test, compare_mask, write_mask, operation;
+        uint8_t initial, exported, from_registers;
+        ShaderStencilExport use;
+      };
+      using Prospero::StencilOp;
+      const std::array stencil_export_cases{
+          StencilExportCase{"operation value",
+              {.shader_z_behavior = 1, .shader_stencil_op_export_enable = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceOp, 0x11, 0xff, 0xff, 0x00,
+              0x35, 0xa5, 0x00, ShaderStencilExport::Operation},
+          StencilExportCase{"masked operation value", {.shader_stencil_op_export_enable = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceOp, 0x11, 0xff, 0x0f, 0x00,
+              0x3b, 0x35, 0x30, ShaderStencilExport::Operation},
+          StencilExportCase{"test value comparison", {.shader_stencil_test_export_enable = true},
+              vk::CompareOp::eEqual, StencilOp::kZero, 0x11, 0xff, 0xff, 0x00,
+              0x5a, 0x00, 0x5a, ShaderStencilExport::Test},
+          StencilExportCase{"test value replacement", {.shader_stencil_test_export_enable = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceTest, 0x11, 0xff, 0xff, 0x00,
+              0x35, 0x5a, 0x11, ShaderStencilExport::Test},
+          StencilExportCase{"operation value beside a register comparison",
+              {.shader_stencil_op_export_enable = true},
+              vk::CompareOp::eEqual, StencilOp::kReplaceOp, 0x08, 0x08, 0x01, 0x00,
+              0xb9, 0xb8, 0xb8, ShaderStencilExport::None},
+          StencilExportCase{"early tests",
+              {.shader_stencil_op_export_enable = true, .depth_before_shader = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceOp, 0x11, 0xff, 0xff, 0x42,
+              0x35, 0x42, 0x42, ShaderStencilExport::None},
+      };
+      const bool stencil_export_supported = m_runtime_context.stencil_export_enabled;
+      for (const auto &test : stencil_export_cases) {
+        const auto pass = static_cast<uint8_t>(test.pass);
+        auto control = stencil_control;
+        control.stencilfunc = control.stencilfunc_bf = static_cast<uint8_t>(test.compare);
+        registers.SetDepthControl(control);
+        registers.SetStencilControl({0, pass, 0, 0, pass, 0});
+        registers.SetStencilMask({test.test, test.compare_mask, test.write_mask, test.operation,
+                                  test.test, test.compare_mask, test.write_mask, test.operation});
+        registers.SetDepthShaderControl(test.control);
+        registers.SetTargetOutputMode(0, 0);
+        const bool uses_export = stencil_export_supported && test.use != ShaderStencilExport::None;
+        Require(name, "pixel stage activity for a stencil export", refresh().ps_active == uses_export,
+                test.label);
+        registers.SetTargetOutputMode(0, 4);
+        native_programs();
+        Require(name, "pixel stencil export selection",
+                pixel.ps_stencil_export ==
+                        (stencil_export_supported ? test.use : ShaderStencilExport::None) &&
+                    pixel.ps_early_z == (!uses_export && (test.control.depth_before_shader ||
+                                                          test.control.shader_z_behavior == 1)),
+                test.label);
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+        vk::ClearValue clear{};
+        clear.depthStencil = vk::ClearDepthStencilValue{0.625f, test.initial};
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
+            {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+             0, 1, 0, 1}, clear);
+        draw(pipeline(true, 2, 2));
+        const auto result = read_stencil();
+        const std::span stencil_bytes{reinterpret_cast<const uint8_t *>(result.data()),
+                                      extent * extent};
+        const auto expected = uses_export ? test.exported : test.from_registers;
+        Require(name, "pixel stencil export result",
+                std::ranges::all_of(stencil_bytes, [&](uint8_t value) { return value == expected; }),
+                test.label);
+      }
+      registers.SetDepthShaderControl({});
+      registers.SetDepthControl(stencil_control);
+      shaders.SetPsShaderBase(pixel_address);
+      native_programs();
+      depth.stencil_test_enable = false;
+
       static const auto waterfall_vertex = [&] {
         std::vector<u32> code;
         AppendVMovU32(&code, 9, 0);
@@ -30979,6 +31243,7 @@ private:
         m_physical_device.getImageFormatProperties2(block_texel_view_info);
     context.supports_block_texel_view =
         block_texel_view_props.result == vk::Result::eSuccess;
+    m_runtime_context.stencil_export_enabled = m_stencil_export_supported;
 
     vk::PhysicalDeviceDriverProperties driver{};
     vk::PhysicalDeviceProperties2 driver_query{};
@@ -31591,6 +31856,16 @@ private:
       device_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
     }
     if (m_barycentric_supported) device_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    const auto available_extensions =
+        m_physical_device.enumerateDeviceExtensionProperties().value;
+    m_stencil_export_supported = std::ranges::any_of(
+        available_extensions, [](const vk::ExtensionProperties &extension) {
+          return std::strcmp(extension.extensionName.data(),
+                             VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) == 0;
+        });
+    if (m_stencil_export_supported) {
+      device_extensions.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+    }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.data();
@@ -31924,6 +32199,7 @@ private:
   Buffer m_bda_pagetable_buffer;
   Buffer m_fault_buffer;
   GraphicContext m_runtime_context{};
+  bool m_stencil_export_supported = false;
   std::unique_ptr<RenderContext> m_renderer;
 };
 
@@ -70630,6 +70906,11 @@ int main(int argc, char **argv) {
     vulkan.CheckVolumeShapeReuse();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--texture-extent-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckTextureExtents();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--dcc-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorColorMetadataClear();
@@ -70644,6 +70925,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
+    vulkan.CheckTextureExtents();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
@@ -71038,6 +71320,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
+    vulkan.CheckTextureExtents();
     vulkan.CheckDepthBitsCopy();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();
