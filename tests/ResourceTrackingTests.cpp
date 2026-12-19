@@ -8348,6 +8348,65 @@ void TestGuardedWaterfallBufferRecords() {
   }
 }
 
+void TestRuntimeRecordsBufferStore() {
+  // A compute V# whose NUM_RECORDS is a v_readfirstlane result, the other words being valid runtime
+  // values and word 3 an immediate without ADD_TID: its DWORD stores bind the host-readable words
+  // with NUM_RECORDS 0xffffffff and check the shader's own count. Any other such V# stays fatal.
+  enum class Variant { Stores, LaneAddress, LaneRecords, RuntimeWord3, AddTid, Load, Graphics };
+  const auto build = [](Variant variant) {
+    auto fixture = std::make_unique<Fixture>(variant == Variant::Graphics ? ShaderType::Pixel
+                                                                          : ShaderType::Compute);
+    auto &f = *fixture;
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    auto count = f.Emit(
+        ValueOpcode::ShiftRightLogical32,
+        {f.Emit(ValueOpcode::ReadFirstLane,
+                {f.Emit(ValueOpcode::IAdd32, {lane, Value(160u)}), Value(true)}),
+         Value(2u)});
+    // The address word takes a V_MOV/V_READFIRSTLANE round trip, as compilers emit it.
+    auto base = f.Emit(ValueOpcode::ReadFirstLane,
+                       {f.Emit(ValueOpcode::IAdd32, {f.UserData(0), Value(0x100u)}), Value(true)});
+    if (variant == Variant::LaneAddress) base = f.Emit(ValueOpcode::IAdd32, {base, lane});
+    // A per-lane count is not one value for the wave, as an SGPR is.
+    if (variant == Variant::LaneRecords) count = f.Emit(ValueOpcode::ShiftRightLogical32, {lane, Value(2u)});
+    const auto word1 = f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(1), Value(0x40000u)});
+    const auto word3 = variant == Variant::RuntimeWord3 ? f.UserData(3)
+                       : Value(variant == Variant::AddTid ? 0x16204u | (1u << 23u) : 0x16204u);
+    const auto handle = f.Buffer({base, word1, count, word3});
+    MemoryInfo memory{.kind = ResourceKind::Buffer, .idxen = true};
+    for (const uint32_t pc : {0x20u, 0x28u})
+      f.Emit(ValueOpcode::StoreBufferU32, {handle, lane, Value(0u), Value(0u), lane, Value(true)},
+             f.AddMemory(memory, pc));
+    if (variant == Variant::Load)
+      f.Emit(ValueOpcode::LoadBufferU32, {handle, lane, Value(0u), Value(0u), Value(true)},
+             f.AddMemory(memory, 0x30u));
+    return fixture;
+  };
+  auto fixture = build(Variant::Stores);
+  fixture->PlanAndTrack();
+  const auto &program = fixture->program;
+  Check(program.info.buffers.size() == 1u && program.info.buffers[0].written &&
+            program.memory_info[0].kind == ResourceKind::Buffer &&
+            program.memory_info[0].runtime_records && program.memory_info[1].runtime_records &&
+            program.memory_info[0].resource == 0u && program.memory_info[1].resource == 0u,
+        "stores through a V# with a lane-computed record count were not bound as one buffer");
+  auto plan = ExtractResourcePlan(fixture->program);
+  std::array<uint32_t, 2> user_data{0x12340000u, 0x0002u};
+  SrtRuntime runtime{.user_data = user_data};
+  DescriptorValue value;
+  Check(EvaluateSrtDescriptor(plan, runtime, program.info.buffers[0].source, value) &&
+            value.dwords[0] == 0x12340100u && value.dwords[1] == 0x40002u &&
+            value.dwords[2] == 0xffffffffu && value.dwords[3] == 0x16204u,
+        "the host binding of a lane-computed record count did not take NUM_RECORDS 0xffffffff");
+  for (const auto variant : {Variant::LaneAddress, Variant::LaneRecords, Variant::RuntimeWord3, Variant::AddTid,
+                             Variant::Load, Variant::Graphics}) {
+    auto invalid = build(variant);
+    CheckFatal([&] { invalid->PlanAndTrack(); },
+               "pc=0x00000020 buffer descriptor is not a valid runtime value",
+               "a lane-computed V# outside the store-only record count shape was bound");
+  }
+}
+
 void TestGpuSelectedBufferRecords() {
   namespace Prospero = Libs::Graphics::Prospero;
   using Libs::Graphics::DstSel;
@@ -11909,6 +11968,11 @@ int main(int argc, char **argv) {
       std::printf("srt walk reuse tests passed\n");
       return 0;
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--runtime-records-only") {
+      TestRuntimeRecordsBufferStore();
+      std::printf("runtime record count buffer store tests passed\n");
+      return 0;
+    }
     const auto Run = [](const char *name, auto test) {
       try {
         test();
@@ -11976,6 +12040,7 @@ int main(int argc, char **argv) {
       TestGuardedWaterfallBufferRecords();
     });
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
+    Run("runtime record count buffer store", TestRuntimeRecordsBufferStore);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
     Run("packed material buffer store", TestPackedMaterialBufferStore);
     Run("unbounded key buffer store table", TestUnboundedKeyBufferStoreTable);

@@ -1271,6 +1271,7 @@ if(BUILD_TESTING)
 	# Its buffer-cache GC cases set the memory thresholds themselves (see buffer_cache_dirty_gc).
 	set_tests_properties(shader_recompiler_compute PROPERTIES ENVIRONMENT KYTY_BUFFER_IDLE_FRAMES=0)
 	add_test(NAME shader_recompiler_mad_f32 COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-f32-only)
+	add_test(NAME shader_recompiler_runtime_records_store COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --runtime-records-store-only)
 	add_test(NAME shader_recompiler_movrel COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --movrel-only)
 	add_test(NAME shader_recompiler_movrel_array COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --movrel-only)
 	add_test(NAME shader_recompiler_dpp_row_xor COMMAND ${CMAKE_COMMAND} -E env KYTY_DPP_ROW_XOR=1 $<TARGET_FILE:shader_recompiler_compute_tests> --dpp-row-only)
