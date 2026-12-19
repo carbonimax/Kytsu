@@ -152,12 +152,35 @@ struct Decision {
 	return recording && state.pending && image_generation == state.generation;
 }
 
+// KYTY_STORAGE_IMAGES_STAY_GENERAL: a General -> General image barrier that only changes the shader
+// read/write access orders memory alone. When the whole image is tracked as one state, its last
+// transition (the one image_generation names) covered every subresource, so every earlier access
+// of the image since then is a dispatch of this chain, which the chain orders against the next
+// one by their image accesses (Decide). Per-subresource states may hold older accesses: kept.
+[[nodiscard]] inline bool ChainOrdersImageAccessChange(const State& state, bool recording,
+                                                      uint64_t image_generation, bool whole_image) noexcept {
+	return whole_image && ChainOrdersImageRewrite(state, recording, image_generation);
+}
+
+// KYTY_STORAGE_IMAGES_STAY_GENERAL: a chained dispatch binds an image that no dispatch of this chain
+// transitioned (image_generation is not the chain's), so every earlier access of the image was
+// recorded before the chain opened (any other command closes it). The chain's hazard barrier
+// (ALL_COMMANDS -> COMPUTE over all memory) orders that work before this dispatch: it is already
+// recorded, or Decide records it right before a writing dispatch of a chain that has none. An image
+// barrier that keeps the layout then adds nothing.
+[[nodiscard]] inline bool ChainOrdersOlderImageAccess(const State& state, bool recording, bool writes,
+                                                     uint64_t image_generation) noexcept {
+	return recording && image_generation != state.generation &&
+	       (writes || (state.pending && state.hazard_done));
+}
+
 // KYTY_SKIP_REPEATED_IMAGE_BARRIERS_VERIFY: an image barrier left to the chain, as recorded at the skip.
 struct SkippedImage {
 	uint64_t key        = 0;     // ImageKey of the image in the dispatch's bindings (0: not bound there)
 	uint64_t generation = 0;     // chain generation at the skip
 	uint64_t buffer     = 0;     // command buffer the skip was recorded for
 	bool     covered    = false; // a transition earlier in this chain covered the skipped subresources
+	bool     older      = false; // ChainOrdersOlderImageAccess: left to the chain's hazard barrier
 };
 
 enum class SkipFault : uint8_t {
@@ -175,6 +198,16 @@ enum class SkipFault : uint8_t {
 [[nodiscard]] inline SkipFault CheckSkippedImage(const State& state, const SkippedImage& skip,
                                                  const Accesses& next, uint64_t buffer,
                                                  Barrier barrier) noexcept {
+	if (skip.older) {
+		// The first dispatch of a chain is checked before the chain opens (state not pending yet).
+		if (state.generation != skip.generation) {
+			return SkipFault::Closed;
+		}
+		if (buffer != skip.buffer) {
+			return SkipFault::OtherBuffer;
+		}
+		return barrier == Barrier::Hazard || state.hazard_done ? SkipFault::None : SkipFault::Range;
+	}
 	if (!state.pending || state.generation != skip.generation) {
 		return SkipFault::Closed;
 	}

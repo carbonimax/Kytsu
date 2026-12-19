@@ -1829,7 +1829,12 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
 				              range, vk_buffer);
 			} else {
-				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
+				// An image a storage binding left in General is read there: leaving General costs a
+				// layout change now and another one at its next storage binding.
+				const auto layout = StorageImagesStayGeneral() && image.SampleInGeneral()
+				                        ? vk::ImageLayout::eGeneral
+				                        : image.ReadLayout();
+				image.Transit(layout, vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			}
 			binding.layout = image.backing.state.layout;
 			if (binding.first_sample) {
