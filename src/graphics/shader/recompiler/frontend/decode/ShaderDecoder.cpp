@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "graphics/shader/recompiler/frontend/decode/ExportOps.h"
 #include "graphics/shader/recompiler/frontend/decode/ImageOps.h"
 #include "graphics/shader/recompiler/frontend/decode/MemoryOps.h"
@@ -459,7 +460,51 @@ Program DecodeFrontProgram(std::span<const uint32_t> front) {
 	return result;
 }
 
-void DecodeProgram(std::span<const uint32_t> code, Program& program) {
+namespace {
+
+// Blocks a compiler placed after the first S_ENDPGM, reached only by a branch: linear decoding stops
+// at that S_ENDPGM, so they are decoded by following the branch targets past `end_word`, each run
+// ending at S_ENDPGM, S_BRANCH or S_SETPC_B64. Words no branch reaches stay undecoded (a gap the CFG
+// skips). A program with no target past `end_word` is left exactly as decoded.
+void DecodeOutOfLineBlocks(std::span<const uint32_t> code, Program& program, uint32_t end_word) {
+	std::vector<uint32_t> pending;
+	const auto queue = [&](const Instruction& inst) {
+		const auto target = inst.branch_target / sizeof(uint32_t);
+		if (IsDirectBranch(inst.opcode) && target >= end_word && target < code.size())
+			pending.push_back(static_cast<uint32_t>(target));
+	};
+	for (const auto& inst: program.instructions) queue(inst);
+	if (pending.empty()) return;
+	const auto linear_count = program.instructions.size();
+	// Per word past end_word: 1 = covered by a decoded instruction, 2 = its first word.
+	std::vector<uint8_t> words(code.size() - end_word);
+	while (!pending.empty()) {
+		auto word = pending.back();
+		pending.pop_back();
+		for (;;) {
+			if (word >= code.size()) EXIT("shader decode reached the code boundary before S_ENDPGM");
+			// Already decoded, or inside an instruction (the CFG then rejects the target).
+			if (words[word - end_word] != 0) break;
+			auto& inst = program.instructions.emplace_back();
+			DecodeInstruction(code, word, inst);
+			program.has_swap_pc |= inst.opcode == Opcode::S_SWAPPC_B64;
+			for (uint32_t i = 0; i < inst.word_count && word + i < code.size(); ++i)
+				words[word + i - end_word] = i == 0 ? 2 : 1;
+			queue(inst);
+			word += inst.word_count;
+			if (inst.opcode == Opcode::S_ENDPGM || inst.opcode == Opcode::S_BRANCH ||
+			    inst.opcode == Opcode::S_SETPC_B64)
+				break;
+		}
+	}
+	LOGF("shader decode: %zu instructions in blocks after the S_ENDPGM at pc 0x%08x\n",
+	     program.instructions.size() - linear_count, end_word * 4u);
+	std::ranges::sort(program.instructions, {}, &Instruction::pc);
+}
+
+} // namespace
+
+void DecodeProgram(std::span<const uint32_t> code, Program& program, bool out_of_line_blocks) {
 	program.instructions.clear();
 	program.instructions.reserve(code.size());
 	program.code = code;
@@ -483,6 +528,7 @@ void DecodeProgram(std::span<const uint32_t> code, Program& program) {
 		}
 		if (inst.opcode == Opcode::S_ENDPGM &&
 		    (word_index >= code.size() || branch_targets.empty() || !branch_targets[word_index])) {
+			if (out_of_line_blocks) DecodeOutOfLineBlocks(code, program, word_index);
 			return;
 		}
 	}
