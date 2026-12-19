@@ -4024,6 +4024,194 @@ public:
     std::printf("[host]    %-32s ok\n", "GpuMappedRangeLifecycle");
   }
 
+  void CheckStencilAssociationOwner() {
+    constexpr const char *name = "StencilAssociationOwner";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t plane_size = 0x10000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "stencil association allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "stencil association mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      const auto depth_target = [&](uint64_t depth, uint64_t stencil) {
+        auto desc = MakeLinearDesc(base + depth, plane_size, vk::Format::eD32SfloatS8Uint,
+                                   Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+                                   {128, 128, 1}, 1, 4, 1);
+        desc.type = TextureCache::BindingType::DepthTarget;
+        desc.info.stencil = {base + stencil, plane_size};
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      const auto associate = [&](TextureCache::ImageDesc desc) {
+        const auto id = cache.FindImage(desc);
+        TextureCacheTestAccess::AssociateStencil(cache, id, desc.info.stencil);
+        return id;
+      };
+
+      const auto first = depth_target(0x00000, 0x10000);
+      const auto first_id = associate(first);
+      const auto first_planes = cache.GetImage(first_id).stencil_ids;
+      Require(name, "first target", first_planes.size() == 1 &&
+          cache.GetImage(first_planes[0]).depth_id == first_id,
+          "the first depth target has no stencil association");
+
+      const auto second = depth_target(0x20000, 0x00000);
+      const auto second_id = associate(second);
+      Require(name, "depth image kept", !cache.GetImage(first_id).depth_id &&
+          cache.GetImage(first_id).info.IsDepth() &&
+          cache.GetImage(first_id).info.HasStencil() &&
+          cache.GetImage(first_id).stencil_ids == first_planes,
+          "a depth image became the stencil association of another depth target");
+      const auto second_planes = cache.GetImage(second_id).stencil_ids;
+      Require(name, "own association", second_planes.size() == 1 && second_planes[0] != first_id &&
+          cache.GetImage(second_planes[0]).depth_id == second_id &&
+          cache.GetImage(second_planes[0]).info.data == second.info.stencil,
+          "the second depth target has no stencil association of its own");
+
+      cache.UnmapMemory(first.info.data.address, first.info.data.size);
+      scheduler.Finish();
+      Require(name, "retired together",
+          !TextureCacheTestAccess::Contains(cache, first_id) &&
+              !TextureCacheTestAccess::Contains(cache, first_planes[0]) &&
+              TextureCacheTestAccess::Contains(cache, second_id),
+          "a retired depth image left its stencil association behind");
+
+      auto standalone = MakeLinearDesc(base + 0x50000, plane_size, vk::Format::eS8Uint,
+                                       Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+                                       {128, 128, 1}, 1, 1, 1);
+      standalone.type = TextureCache::BindingType::DepthTarget;
+      standalone.info.stencil = standalone.info.data;
+      standalone.view_info.aspect = vk::ImageAspectFlagBits::eStencil;
+      standalone.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      const auto standalone_id = cache.FindImage(standalone);
+      const auto third_id = associate(depth_target(0x40000, 0x50000));
+      Require(name, "standalone stencil adopted",
+          cache.GetImage(third_id).stencil_ids == std::vector{standalone_id} &&
+              cache.GetImage(standalone_id).depth_id == third_id,
+          "a standalone stencil target did not become the stencil association");
+
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "stencil association release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckHtileClearAcrossDepthFormats() {
+    constexpr const char *name = "HtileClearAcrossDepthFormats";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t depth_size = 0x4000;
+    constexpr uint64_t depth_htile = base + 0x80000;
+    constexpr uint64_t depth_stencil_htile = base + 0x90000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "HTile clear allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "HTile clear mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      const auto linear = [&](uint64_t offset, vk::Format format) {
+        return MakeLinearDesc(base + offset, depth_size, format, Prospero::BufferFormat::k32Float,
+                              Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+      };
+      const auto depth_target = [&](uint64_t offset, vk::Format format, uint64_t htile) {
+        auto desc = linear(offset, format);
+        desc.type = TextureCache::BindingType::DepthTarget;
+        desc.info.metadata.kind = ImageMetadataKind::Htile;
+        desc.info.metadata.range = {htile, 0x1000};
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        if (format == vk::Format::eD32SfloatS8Uint) {
+          desc.info.stencil = {base + offset + 0x10000, 0x1000};
+          desc.view_info.aspect |= vk::ImageAspectFlagBits::eStencil;
+        }
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      const auto bind = [&](TextureCache::ImageDesc desc) {
+        const auto id = cache.FindImage(desc);
+        (void)cache.FindDepthTarget(id, desc);
+        return id;
+      };
+      const auto depth = depth_target(0, vk::Format::eD32Sfloat, depth_htile);
+      const auto depth_stencil =
+          depth_target(0, vk::Format::eD32SfloatS8Uint, depth_stencil_htile);
+
+      const auto depth_id = bind(depth);
+      const bool initial_clear = cache.IsMetaCleared(depth_htile, 0) &&
+                                 cache.TouchMeta(depth_htile, 0, false);
+      const auto depth_stencil_id = bind(depth_stencil);
+      Require(name, "format change", initial_clear && depth_stencil_id != depth_id &&
+          !TextureCacheTestAccess::Contains(cache, depth_id),
+          "the depth/stencil binding did not replace the depth image");
+      Require(name, "clear of the unbound depth HTile", cache.ClearMeta(depth_htile),
+          "the depth HTile was forgotten when its surface was bound with stencil");
+      (void)bind(depth);
+      Require(name, "depth clear pending", cache.IsMetaCleared(depth_htile, 0) &&
+          !cache.IsMetaCleared(depth_stencil_htile, 0) && cache.TouchMeta(depth_htile, 0, false),
+          "the depth binding lost the clear of its HTile");
+      Require(name, "clear of the unbound depth/stencil HTile", cache.ClearMeta(depth_stencil_htile),
+          "the depth/stencil HTile was forgotten when its surface was bound without stencil");
+      (void)bind(depth_stencil);
+      Require(name, "depth/stencil clear pending", cache.IsMetaCleared(depth_stencil_htile, 0) &&
+          !cache.IsMetaCleared(depth_htile, 0),
+          "the depth/stencil binding lost its clear or repeated a consumed one");
+
+      auto storage = linear(0, vk::Format::eR32Sfloat);
+      storage.type = TextureCache::BindingType::Storage;
+      storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      (void)cache.FindImage(storage);
+      Require(name, "storage replacement",
+          !cache.IsMeta(depth_htile) && !cache.IsMeta(depth_stencil_htile),
+          "a storage replacement kept the HTile state of the depth surface");
+
+      (void)bind(depth);
+      (void)bind(depth_stencil);
+      const auto other = depth_target(0x40000, vk::Format::eD32Sfloat, depth_htile);
+      (void)bind(other);
+      cache.UnmapMemory(depth.info.data.address, depth_size);
+      Require(name, "HTile of another surface",
+          cache.IsMeta(depth_htile) && !cache.IsMeta(depth_stencil_htile),
+          "a retired surface kept its HTile or released one that another surface had bound");
+      cache.UnmapMemory(other.info.data.address, depth_size);
+      Require(name, "last surface", !cache.IsMeta(depth_htile),
+          "the last depth image kept its HTile state");
+
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "HTile clear release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckStreamBufferRing() {
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
@@ -18122,6 +18310,23 @@ public:
         FillCase{.fill = 0x40404040u, .texel = {0, 0x3c000000u}, .eliminate_fast_clear = true},
         FillCase{.fill = 0x40404040u, .texel = {0, 0x3c000000u}, .reuse_mips = true,
                  .dcc_mips = true},
+        FillCase{.fill = 0xc0c0c0c0u, .texel = {UINT32_MAX},
+                 .layout = Prospero::ChannelLayout::k32, .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0xc0c0c0c0u, .texel = {0x7fffffffu},
+                 .layout = Prospero::ChannelLayout::k32, .type = Prospero::ChannelType::kSInt},
+        FillCase{.fill = 0x40404040u, .texel = {0, 0xffff0000u},
+                 .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x40404040u, .texel = {0xffff0000u},
+                 .layout = Prospero::ChannelLayout::k16_16, .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x80808080u, .texel = {0x3fffffffu},
+                 .layout = Prospero::ChannelLayout::k10_10_10_2,
+                 .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x80808080u, .texel = {0x007f7f7fu},
+                 .layout = Prospero::ChannelLayout::k8_8_8_8,
+                 .type = Prospero::ChannelType::kSInt},
+        FillCase{.fill = 0x40404040u, .texel = {0x7f000000u},
+                 .layout = Prospero::ChannelLayout::k8_8_8_8,
+                 .type = Prospero::ChannelType::kSNorm},
     };
     EnsureRuntimeContext();
     // Astro's generic metadata fill, through S_ENDPGM; trailing debug data is omitted.
@@ -18336,9 +18541,15 @@ public:
                   "materialization retained a clear key or changed an unselected slice");
         };
 
+        const bool integer = type == Prospero::ChannelType::kUInt ||
+                             type == Prospero::ChannelType::kSInt;
         const auto paint = [&] {
           vk::ClearValue clear{};
-          clear.color.float32 = std::array{1.0f, 0.0f, 1.0f, 1.0f};
+          if (integer) {
+            clear.color.uint32 = std::array{1u, 0u, 1u, 1u};
+          } else {
+            clear.color.float32 = std::array{1.0f, 0.0f, 1.0f, 1.0f};
+          }
           TextureCacheTestAccess::ClearImage(
               texture_cache, scheduler.Current(), color.image_id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, selected_layer, 1}, clear);
@@ -18441,6 +18652,13 @@ public:
           painted = {0x0000ffffu, 0xffffffffu};
         } else if (fill_case.cmask) {
           painted = {0xffff00ffu};
+        } else if (layout == Prospero::ChannelLayout::k8_8_8_8) {
+          painted = {integer ? 0x01010001u : 0x7f7f007fu};
+        } else if (layout == Prospero::ChannelLayout::k10_10_10_2) {
+          painted = {0x40100001u};
+        } else if (integer) {
+          painted = {1u};
+          if (bytes_per_pixel == 8) painted.push_back(0x00010001u);
         } else if (bytes_per_pixel <= 4) {
           const uint32_t one = type == Prospero::ChannelType::kFloat ? 0x3c00u : 0xffffu;
           painted = {bytes_per_pixel == 2 ? one | (one << 16u) : one};
@@ -18506,7 +18724,7 @@ public:
         Require(name, "complete raw native fill after partial fill", read_texel() == expected,
                 "completing a GPU-written metadata fill did not restore its clear");
         if (layout == Prospero::ChannelLayout::k16_16_16_16 && !fill_case.cmask &&
-            !fill_case.reuse_unorm) {
+            !fill_case.reuse_unorm && !integer) {
           auto video = color.desc;
           video.type = BindingType::VideoOut;
           paint();
@@ -21848,6 +22066,34 @@ public:
                       cache.FindTexture(binding.image_id, binding.desc) != nullptr,
                   std::string(storage ? "storage" : "sampled") + " view of face " +
                       std::to_string(face) + " did not select the packed array layer");
+        }
+      }
+      auto single_slice = packed_face;
+      single_slice.dwords[3] ^= (static_cast<uint32_t>(Prospero::ImageType::kColor2DArray) ^
+                                 static_cast<uint32_t>(Prospero::ImageType::kColor2D)) << 28u;
+      auto slice_resource = face_resource;
+      for (bool storage : {false, true}) {
+        slice_resource.resource_class = storage ? ShaderRecompiler::IR::ImageResourceClass::Storage
+                                                : ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        slice_resource.read = !storage;
+        slice_resource.written = storage;
+        for (const auto dimension : {ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+                                     ShaderRecompiler::Decoder::ImageDimension::Dim2DArray}) {
+          if (storage && dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2DArray) {
+            continue;
+          }
+          slice_resource.dimension = dimension;
+          for (const uint32_t base_array : {0u, 3u}) {
+            single_slice.dwords[4] = base_array << 16u;
+            const auto binding =
+                RenderExecutorTestAccess::ResolveTexture(executor, slice_resource, single_slice);
+            Require(name, "single-slice view", binding.image_id == owner.image_id &&
+                        binding.desc.view_info.base_layer == 0 &&
+                        binding.desc.view_info.layer_count == 1 &&
+                        cache.FindTexture(binding.image_id, binding.desc) != nullptr,
+                    std::string(storage ? "storage" : "sampled") + " view of a 2D T# with BASE_ARRAY " +
+                        std::to_string(base_array) + " did not select its only slice");
+          }
         }
       }
 
@@ -40831,6 +41077,38 @@ TestCase VectorFloatSpecialOps() {
            O::V_CVT_PKNORM_U16_F32, O::V_MAD_MIXLO_F16, O::V_MAD_MIXHI_F16,
            O::V_CUBEID_F32, O::V_CUBESC_F32, O::V_CUBETC_F32, O::V_CUBEMA_F32,
            O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
+}
+
+TestCase PackedNormOfNanIsZero() {
+  using O = ShaderOpcode;
+
+  constexpr u32 one = 0x3f800000u, minus_one = 0xbf800000u, quiet_nan = 0x7fc12345u,
+                signaling_nan = 0x7fa00000u, negative_nan = 0xffc00001u,
+                infinity = 0x7f800000u, minus_infinity = 0xff800000u;
+  constexpr std::array pairs = {
+      std::array{quiet_nan, one},          std::array{minus_one, quiet_nan},
+      std::array{signaling_nan, one},      std::array{negative_nan, quiet_nan},
+      std::array{infinity, minus_infinity}};
+  TestCase test;
+  test.name = "PackedNormOfNanIsZero";
+  for (u32 i = 0; i < pairs.size(); i++) {
+    for (u32 component = 0; component < 2u; component++) {
+      test.initial.push_back(pairs[i][component]);
+      AppendVMovU32(&test.code, 30, (i * 2u + component) * 4u);
+      AppendBufferLoadDword(&test.code, 1 + component, 30);
+    }
+    AppendVop3(&test.code, 0x368, 3, Vgpr(1), Vgpr(2));
+    AppendVop3(&test.code, 0x369, 4, Vgpr(1), Vgpr(2));
+    AppendStoreVgpr(&test.code, 3, i * 2u);
+    AppendStoreVgpr(&test.code, 4, i * 2u + 1u);
+  }
+  AppendEnd(&test.code);
+  test.expected = {0x7fff0000u, 0xffff0000u, 0x00008001u, 0x00000000u,
+                   0x7fff0000u, 0xffff0000u, 0x00000000u, 0x00000000u,
+                   0x80017fffu, 0x0000ffffu};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_CVT_PKNORM_I16_F32,
+                  O::V_CVT_PKNORM_U16_F32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
 }
 
 TestCase MadMixF16LiteralHalfSourceUsesOpsel() {
@@ -60797,6 +61075,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(Vop1SwapBaselineMove);
   AddCase(Vop1MoveRelDestinationSkipsLaneSpill);
   AddCase(VectorFloatSpecialOps);
+  AddCase(PackedNormOfNanIsZero);
   AddCase(CubeIdCapturedNegationAndOutputScale);
   AddCase(MadMixF16LiteralHalfSourceUsesOpsel);
   AddCase(MadMixF16NegHiIsAbsAndNegIsIndependent);
@@ -70592,6 +70871,16 @@ int main(int argc, char **argv) {
     vulkan.CheckStreamBufferRing();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--stencil-association-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckStencilAssociationOwner();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--htile-depth-formats-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckHtileClearAcrossDepthFormats();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-layout-only") == 0) {
     CheckStorageTextureLinearUploadLayout();
     CheckStorageTextureDepthTileUploadLayout();
@@ -70761,6 +71050,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunCase(&vulkan, CubeIdCapturedNegationAndOutputScale());
     RunCase(&vulkan, VectorFloatSpecialOps());
+    RunCase(&vulkan, PackedNormOfNanIsZero());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--zero-stride-oob-only") == 0) {
@@ -71365,6 +71655,8 @@ int main(int argc, char **argv) {
   vulkan.CheckDescriptorHeapLargeSet();
   vulkan.CheckGpuMappedRangeLifecycle();
   vulkan.CheckStreamBufferRing();
+  vulkan.CheckStencilAssociationOwner();
+  vulkan.CheckHtileClearAcrossDepthFormats();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);

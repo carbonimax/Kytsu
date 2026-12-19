@@ -2752,7 +2752,7 @@ void TestBoundedComputeImageLoop() {
       Check(first == 0u ? indirect->key_count.Resolve() == count.Resolve()
                         : indirect->selector_first == Value(first) && !indirect->signed_count,
             "bounded compute loop lost its runtime image count");
-    if (first != 0u)
+    if (first != 0u && !post_test)
       for (const auto word : words)
         Check(!word.Instruction()->HasUses() &&
                   fixture.program.memory_info[word.Instruction()->Flags<MemoryFlags>().index].planning_only,
@@ -2827,10 +2827,13 @@ void TestBoundedComputeImageLoop() {
   CheckFatal([&] { post_test_plan(PostTest::Unsigned, 0u); }, "not a valid runtime value",
              "post-tested image loop accepted a zero unsigned bound");
   // A nonzero immediate start below the bound enumerates [first, bound).
-  post_test_plan(PostTest::Unsigned, 6u, 1u);
-  for (const auto first : {6u, UINT32_MAX})
-    CheckFatal([&] { post_test_plan(PostTest::Unsigned, 6u, first); }, "not a valid runtime value",
-               "post-tested image loop accepted an initial value at or past its bound");
+  for (const auto post : {PostTest::Signed, PostTest::Unsigned}) {
+    for (const auto first : {1u, 5u})
+      post_test_plan(post, 6u, first);
+    for (const auto first : {6u, 0x80000000u, UINT32_MAX})
+      CheckFatal([&] { post_test_plan(post, 6u, first); }, "not a valid runtime value",
+                 "post-tested image loop accepted an initial value outside its bound");
+  }
   CheckFatal([&] { post_test_plan(PostTest::Signed, 6u, 0u, Variant::WrongStep); },
              "not a valid runtime value", "post-tested image loop accepted a two-step induction");
 
@@ -8123,6 +8126,42 @@ void TestBoundedBufferRecords(uint32_t d32_components) {
         Check(source.indirect_descriptor->table_scalar && source.indirect_descriptor->key_count.IsEmpty(),
               "unproved loop did not use the bounded descriptor table");
     }
+  }
+  const auto unproven = MakeBufferRecordFixture(1u, true, false, 0u, false, false, d32_components);
+  const auto unproven_plan = ExtractResourcePlan(unproven->program);
+  const auto selectable = [&](const std::array<uint32_t, 4>& words) {
+    return MaterializeResources(unproven_plan, runtime, snapshot, specialization) &&
+           std::ranges::any_of(snapshot.buffers, [&](const auto& buffer) {
+             return std::equal(words.begin(), words.end(), buffer.dwords.begin());
+           });
+  };
+  struct Probe {
+    uint32_t member;
+    std::array<uint32_t, 4> other, usable;
+  };
+  const auto formatted_words = (format << 12u) | DstSel(4, 5, 6, 1);
+  for (const auto& [member, other, usable] : {
+           Probe{160u, {0x200001u, 8u << 16u, 16u, formatted_words}, {0x200000u, 8u << 16u, 16u, formatted_words}},
+           Probe{160u, {0x00001081u, 0x0001d22cu, 0xcb550000u, 0x00020050u},
+                 {0x210000u, 8u << 16u, 16u, formatted_words}},
+           Probe{176u, {0x49770000u, 0x00010020u, 0x08000000u, 0x30005004u}, {0x220000u, 3u << 16u, 16u, 0x5204u}}}) {
+    const bool probed = std::ranges::any_of(unproven_plan.info.buffers, [&](const auto& buffer) {
+      const auto& source = unproven_plan.descriptor_sources[buffer.source];
+      return source.indirect_descriptor && source.indirect_descriptor->table_immediate == member;
+    });
+    Check(probed == (member == 176u || d32_components == 0u),
+          "an unproven key was not read from the descriptor table");
+    if (!probed) continue;
+    const auto words = memory.words.begin() + (table_offset + 192u + 64u + member) / 4u;
+    memory.words[0] = 4u;
+    std::ranges::copy(other, words);
+    Check(!selectable(other) && !snapshot.buffers.empty(),
+          "a table entry that the access cannot use became a candidate");
+    Check(MaterializeResources(unproven_plan, runtime, snapshot, specialization),
+          "a table entry that the access cannot use stopped the shader");
+    std::ranges::copy(usable, words);
+    Check(selectable(usable), "a usable entry of an unproven key was lost");
+    std::fill_n(words, 4u, 0xdeadbeefu);
   }
 }
 

@@ -46,8 +46,7 @@ inline constexpr auto EmitCompositeExtractU32x4 = EmitCompositeExtractU32x2;
 inline constexpr auto EmitGlslPackHalf2x16 =
     EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32, uint32_t>;
 uint32_t              EmitPackHalf2x16(EmitterState& state, uint32_t pair);
-inline constexpr auto EmitPackSnorm2x16 =
-    EmitGlsl<GLSLstd450PackSnorm2x16, IR::Type::U32, uint32_t>;
+uint32_t              EmitPackSnorm2x16(EmitterState& state, uint32_t arg0);
 inline constexpr auto EmitPackUnorm2x16 =
     EmitGlsl<GLSLstd450PackUnorm2x16, IR::Type::U32, uint32_t>;
 uint32_t              EmitPackFloat2x16Rtz(EmitterState& state, uint32_t arg0, uint32_t arg1);
