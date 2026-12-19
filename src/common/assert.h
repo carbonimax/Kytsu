@@ -20,6 +20,24 @@ namespace Common {
 using RetireHandler = void (*)(std::string_view report);
 void SetFatalRetiresThread(RetireHandler on_retire) noexcept;
 
+// For the life of the scope, a fatal stop on this thread first calls `writer(context)`, which writes
+// what it describes itself (Log::WriteToConsoleAndLog, a file), then writes the report. Scopes
+// nest; the innermost one is used. If the writer itself stops, the original report is written
+// before the writer's own.
+using DbgReportContextWriter = void (*)(const void* context);
+
+class DbgReportContext final {
+public:
+	DbgReportContext(DbgReportContextWriter writer, const void* context) noexcept;
+	~DbgReportContext();
+	DbgReportContext(const DbgReportContext&)            = delete;
+	DbgReportContext& operator=(const DbgReportContext&) = delete;
+
+private:
+	DbgReportContextWriter m_previous_writer;
+	const void*            m_previous_context;
+};
+
 } // namespace Common
 
 #ifndef KYTY_FINAL
