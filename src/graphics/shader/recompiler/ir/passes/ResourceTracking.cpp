@@ -4981,13 +4981,59 @@ private:
 			records = inst->Arg(0);
 		}
 		for (const uint32_t word: {0u, 1u, 3u}) {
-			if (descriptor.dwords[word].Resolve().GetType() != Type::U32 ||
-			    !ValidateRuntimeValue(m_program, descriptor.dwords[word])) return UINT32_MAX;
+			if (descriptor.dwords[word].Resolve().GetType() != Type::U32) return UINT32_MAX;
+		}
+		const bool host_words = !std::ranges::all_of(std::array {0u, 1u}, [&](uint32_t word) {
+			return ValidateRuntimeValue(m_program, descriptor.dwords[word]);
+		});
+		if (host_words) {
+			// The address words may also come from uniform buffer loads at a constant offset
+			// (OffsetLoadSource's host loads), guarded by lane-dependent factors of the lane read's
+			// mask. Each store's mask must imply every lane read's mask and the loads' masks, and
+			// no other store may overwrite a loaded word. Stores through this V# bind its sentinel
+			// range, which the host ends before any later table it read; one starting on such a
+			// table fails there (BufferResource::host_load_words).
+			std::vector<HostLoad>    loads;
+			std::vector<const Inst*> lane_reads;
+			for (const uint32_t word: {0u, 1u}) {
+				if (!ValidateRuntimeValue(m_program, descriptor.dwords[word], RuntimeValueType::Any, &loads))
+					return UINT32_MAX;
+				LaneReads(descriptor.dwords[word], lane_reads);
+			}
+			for (const auto& use: handle.Uses()) {
+				const auto mask = StoreMask(*use.user);
+				if (std::ranges::any_of(lane_reads, [&](const Inst* lane) { return !Implies(mask, lane->Arg(1)); }) ||
+				    HostLoadsStale(mask, loads, &handle))
+					return UINT32_MAX;
+			}
 		}
 		descriptor.dwords[2] = Value(UINT32_MAX);
 		for (const auto& use: handle.Uses())
 			m_program.memory_info[use.user->Flags<MemoryFlags>().index].runtime_records = true;
-		return InternSource(descriptor);
+		const auto source = InternSource(descriptor);
+		if (host_words) {
+			m_host_load_sources.insert(source);
+			// One console line at each power of two: stores this path translates that stopped before.
+			static std::atomic<uint32_t> s_accepted {0};
+			if (const auto n = s_accepted.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n))
+				std::printf("Note: buffer store binds a V# whose address comes from host loads and whose "
+				            "record count only the shader computes (pc 0x%x, %u so far)\n",
+				            pc, n);
+		}
+		return source;
+	}
+
+	// Every first-lane read in the expression of `value`.
+	static void LaneReads(Value value, std::vector<const Inst*>& out) {
+		std::vector<Value>              pending {value};
+		std::unordered_set<const Inst*> visited;
+		while (!pending.empty()) {
+			const auto* inst = pending.back().Resolve().TryInstruction();
+			pending.pop_back();
+			if (inst == nullptr || !visited.insert(inst).second) continue;
+			if (inst->GetOpcode() == ValueOpcode::ReadFirstLane) out.push_back(inst);
+			for (size_t arg = 0; arg < inst->NumArgs(); ++arg) pending.push_back(inst->Arg(arg));
+		}
 	}
 
 	// True when each V# word's Phi web holds exactly one definition, a valid runtime value, the
@@ -5047,7 +5093,21 @@ private:
 		});
 	}
 
-	bool MayOverwrite(const Inst& load) const {
+	static Value StoreMask(const Inst& access) {
+		const auto last = access.Arg(access.NumArgs() - 1u).Resolve();
+		return last.GetType() == Type::U1 ? last : Value(true);
+	}
+
+	bool SameHandle(const Inst& left, const Inst& right) const {
+		if (left.GetOpcode() != right.GetOpcode() || left.NumArgs() != right.NumArgs()) return false;
+		for (size_t arg = 0; arg < left.NumArgs(); ++arg)
+			if (!EquivalentValue(m_program, left.Arg(arg), right.Arg(arg))) return false;
+		return true;
+	}
+
+	// `bound`: stores through an equivalent V# are skipped (RuntimeRecordsStoreSource: they bind its
+	// sentinel range, which ends before the tables the host read).
+	bool MayOverwrite(const Inst& load, const Inst* bound = nullptr) const {
 		if (m_shader_writes == ShaderWrites::Address) return true;
 		const auto&  source = *load.Arg(0).ResolveInstruction();
 		AffineOffset table;
@@ -5059,6 +5119,7 @@ private:
 				if (access != BufferAccess::Write && access != BufferAccess::Atomic) return false;
 				const auto* handle = inst.Arg(0).ResolveInstruction();
 				if (handle == nullptr) return true;
+				if (bound != nullptr && SameHandle(*handle, *bound)) return false;
 				auto        address = handle->Arg(0);
 				const auto* lane    = address.Resolve().TryInstruction();
 				if (lane != nullptr && lane->GetOpcode() == ValueOpcode::ReadFirstLane &&
@@ -5083,6 +5144,17 @@ private:
 		});
 	}
 
+	// A host load's value is the guest's only on lanes where `mask` implies its EXEC and every lane
+	// read mask on its path, and when no store may overwrite its word first.
+	bool HostLoadsStale(Value mask, const std::vector<HostLoad>& loads, const Inst* bound = nullptr) const {
+		return std::ranges::any_of(loads, [&](const HostLoad& host) {
+			return !Implies(mask, host.load->Arg(4)) ||
+			       std::ranges::any_of(host.lane_masks,
+			                           [&](Value lane_mask) { return !Implies(mask, lane_mask); }) ||
+			       MayOverwrite(*host.load, bound);
+		});
+	}
+
 	uint32_t OffsetLoadSource(const Inst& access, const Inst& handle, uint32_t base_reg,
 	                          uint32_t pc) {
 		DescriptorSource descriptor;
@@ -5093,16 +5165,7 @@ private:
 			                          &loads))
 				return UINT32_MAX;
 		}
-		const auto last  = access.Arg(access.NumArgs() - 1u).Resolve();
-		const auto mask  = last.GetType() == Type::U1 ? last : Value(true);
-		const bool stale = std::ranges::any_of(loads, [&](const HostLoad& host) {
-			return !Implies(mask, host.load->Arg(4)) ||
-			       std::ranges::any_of(
-			           host.lane_masks,
-			           [&](Value lane_mask) { return !Implies(mask, lane_mask); }) ||
-			       MayOverwrite(*host.load);
-		});
-		if (stale) return UINT32_MAX;
+		if (HostLoadsStale(StoreMask(access), loads)) return UINT32_MAX;
 		// One console line at each power of two: stores this path translates that stopped before.
 		static std::atomic<uint32_t> s_accepted {0};
 		if (const auto n = s_accepted.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n))
@@ -5336,6 +5399,7 @@ private:
 			if (resource == UINT32_MAX) {
 				Fail(flags.pc, "buffer resource limit exceeded");
 			}
+			if (m_host_load_sources.contains(source)) m_info.buffers[resource].host_load_words = true;
 			AddHandlePatch(handle, resource, flags.pc);
 			AddMemoryPatch(flags.index, resource, 0, false, flags.pc);
 			return;
@@ -5448,6 +5512,7 @@ private:
 	std::vector<Inst*>                         m_scalar_reads;
 	ShaderInfo                                 m_info;
 	std::vector<DescriptorSource>              m_sources;
+	std::unordered_set<uint32_t>               m_host_load_sources; // RuntimeRecordsStoreSource: address from host loads
 	std::vector<HandlePatch>                   m_handle_patches;
 	std::vector<MemoryPatch>                   m_memory_patches;
 	std::vector<IndirectDescriptorPlan>             m_indirect_descriptors;
