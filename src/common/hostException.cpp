@@ -259,7 +259,11 @@ static void SignalHandler(int signal_number, siginfo_t* signal_info, void* nativ
 	} else {
 		info.type                   = ExceptionType::AccessViolation;
 		info.access_violation_type  = DecodeAccess(context);
+#if defined(__APPLE__) && defined(__aarch64__)
+		info.access_violation_vaddr = info.far;
+#else
 		info.access_violation_vaddr = reinterpret_cast<uint64_t>(signal_info->si_addr);
+#endif
 	}
 
 	const auto handler = g_handler.load(std::memory_order_acquire);
