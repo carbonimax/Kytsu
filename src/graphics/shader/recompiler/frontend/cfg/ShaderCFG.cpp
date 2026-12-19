@@ -1480,6 +1480,13 @@ Graph BuildGraph(const Decoder::Program& program) {
 	}
 
 	SortUnique(labels);
+	// The end of a block that is followed by words no branch reaches (out-of-line blocks decoded past
+	// S_ENDPGM, Decoder::DecodeProgram) starts no block. A label inside an instruction still fails.
+	std::erase_if(labels, [&](uint32_t pc) {
+		if (pc == end_pc) return false;
+		const auto next = std::ranges::upper_bound(program.instructions, pc, {}, &Instruction::pc);
+		return next != program.instructions.begin() && pc >= InstructionEndPc(*std::prev(next));
+	});
 	graph.blocks.reserve(labels.size());
 	for (uint32_t i = 0; i < labels.size(); i++) {
 		const auto start = labels[i];
