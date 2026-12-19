@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -123,14 +124,17 @@ struct PageManager::Impl {
 		uint16_t write_watchers  = 0;
 		uint8_t  access_watchers = 0;
 
-		[[nodiscard]] Common::VirtualMemory::Mode Perms() const noexcept {
+		// `guest`: the protection the guest set; watches only take access away from it.
+		[[nodiscard]] Common::VirtualMemory::Mode
+		Perms(Common::VirtualMemory::Mode guest = Common::VirtualMemory::Mode::ReadWrite) const noexcept {
+			using Common::VirtualMemory::Mode;
 			if (access_watchers != 0) {
-				return Common::VirtualMemory::Mode::NoAccess;
+				return Mode::NoAccess;
 			}
 			if (write_watchers != 0) {
-				return Common::VirtualMemory::Mode::Read;
+				return static_cast<Mode>(static_cast<uint32_t>(guest) & ~static_cast<uint32_t>(Mode::Write));
 			}
-			return Common::VirtualMemory::Mode::ReadWrite;
+			return guest;
 		}
 
 		template <int delta, bool is_read>
@@ -447,15 +451,18 @@ void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
 	m_impl->UpdatePageWatchers<track, is_read>(vaddr, size);
 }
 
-void PageManager::RestoreProtection(uint64_t vaddr, uint64_t size) noexcept {
+uint64_t PageManager::RestoreProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode guest,
+                                        bool lock_regions) noexcept {
 	using Mode       = Common::VirtualMemory::Mode;
 	const auto begin = Common::AlignDown(vaddr, PAGE_SIZE);
 	const auto end   = Common::AlignUp(vaddr + size, PAGE_SIZE);
+	uint64_t   restored  = 0;
 	uint64_t   run_begin = 0;
-	Mode       run_mode  = Mode::ReadWrite;
+	Mode       run_mode  = guest;
 	bool       in_run    = false;
 	const auto flush     = [&](uint64_t at) {
         if (in_run) {
+            restored += (at - run_begin) / PAGE_SIZE;
             Impl::ForEachOutsideStacks(run_begin, at - run_begin, run_mode, [](uint64_t b, uint64_t n, Mode m) {
                 if (!Common::VirtualMemory::Protect(b, n, m)) {
                     Fatal("protection restore failed at 0x%016" PRIx64, b);
@@ -464,24 +471,33 @@ void PageManager::RestoreProtection(uint64_t vaddr, uint64_t size) noexcept {
             in_run = false;
         }
 	};
-	for (auto address = begin; address < end; address += PAGE_SIZE) {
-		const auto* region = m_impl->FindRegion(address);
-		const auto  mode   = region != nullptr
-		                         ? region->pages[(address % REGION_SIZE) / PAGE_SIZE].Perms()
-		                         : Mode::ReadWrite;
-		if (mode == Mode::ReadWrite) {
-			flush(address);
-			continue;
+	// Pages without a region or a watcher already hold `guest`: only watched pages are protected.
+	for (auto chunk = begin; chunk < end;) {
+		const auto chunk_end = std::min(end, Common::AlignDown(chunk, REGION_SIZE) + REGION_SIZE);
+		if (auto* region = m_impl->FindRegion(chunk); region != nullptr) {
+			std::optional<SpinGuard> lock;
+			if (lock_regions) {
+				lock.emplace(region->lock);
+			}
+			for (auto address = chunk; address < chunk_end; address += PAGE_SIZE) {
+				const auto mode = region->pages[(address % REGION_SIZE) / PAGE_SIZE].Perms(guest);
+				if (mode == guest) {
+					flush(address);
+					continue;
+				}
+				if (in_run && mode == run_mode) {
+					continue;
+				}
+				flush(address);
+				run_begin = address;
+				run_mode  = mode;
+				in_run    = true;
+			}
+			flush(chunk_end);
 		}
-		if (in_run && mode == run_mode) {
-			continue;
-		}
-		flush(address);
-		run_begin = address;
-		run_mode  = mode;
-		in_run    = true;
+		chunk = chunk_end;
 	}
-	flush(end);
+	return restored;
 }
 
 template void PageManager::UpdatePageWatchers<true, true>(uint64_t, uint64_t);

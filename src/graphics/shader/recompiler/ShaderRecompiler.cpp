@@ -758,7 +758,14 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			} else {
 				continue;
 			}
+			// Stores that check the shader's own NUM_RECORDS (runtime_records) keep that word.
+			const bool records = op == IR::ValueOpcode::GetBufferResource &&
+			                     std::ranges::any_of(inst.Uses(), [&](const IR::Use& use) {
+				                     return ir.memory_info[use.user->Flags<IR::MemoryFlags>().index]
+				                         .runtime_records;
+			                     });
 			for (size_t index = first; index < inst.NumArgs(); index++) {
+				if (records && index == 2u) continue;
 				inst.SetArg(index, IR::Value(0u));
 			}
 		}
@@ -828,6 +835,33 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		result.ir_dump      = std::move(ir_dump);
 	}
 	return result;
+}
+
+void DescribeFatalShader(const FatalShader&                                shader,
+                         const std::function<void(std::string_view text)>& write) {
+	write(fmt::format("--- Shader ---\nShaderRecompiler {} decoded RDNA2: hash=0x{:016x}\n",
+	                  StageName(shader.stage), shader.hash));
+	if (shader.code.empty()) {
+		return;
+	}
+	Decoder::Program decoded;
+	if (!shader.back_code.empty() || shader.stage == ShaderType::Local) {
+		decoded = Decoder::DecodeFrontProgram(shader.code);
+	} else {
+		Decoder::DecodeProgram(shader.code, decoded);
+	}
+	write(Decoder::ProgramToString(decoded));
+	if (!shader.back_code.empty()) {
+		// Decoded on its own: the fused decode refuses S_GETPC_B64 in the back half.
+		Decoder::Program back;
+		Decoder::DecodeProgram(shader.back_code, back);
+		const auto back_pc = static_cast<uint32_t>(decoded.code.size() * sizeof(uint32_t));
+		for (auto& inst: back.instructions) {
+			inst.pc += back_pc;
+			inst.branch_target += back_pc;
+		}
+		write("back half:\n" + Decoder::ProgramToString(back));
+	}
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler

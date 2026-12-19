@@ -77,6 +77,11 @@ public:
 	void RestorePageProtection(uint64_t vaddr, uint64_t size) noexcept {
 		m_page_manager.RestoreProtection(vaddr, size);
 	}
+	// After a guest protection change (sceKernelMprotect): watched pages get their watch back.
+	// Returns the pages protected.
+	uint64_t RestoreGuestProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
+		return m_page_manager.RestoreProtection(vaddr, size, mode, true);
+	}
 	[[nodiscard]] bool DescribeNearestMapping(uint64_t vaddr, uint64_t* begin,
 	                                           uint64_t* end) const noexcept;
 	void               MapMemory(uint64_t vaddr, uint64_t size);

@@ -1069,11 +1069,36 @@ void TestUtimes() {
             stat.st_mtim.tv_sec == 1700000000 && stat.st_mtim.tv_nsec == 654321000,
         "sceKernelUtimes preserves microseconds");
 
+  const auto mount_root = FileSystem::GetRealFilename("/savedata0");
+  const auto outside = mount_root.parent_path() / (mount_root.filename().string() + "-utimes-outside.dat");
+  Common::File outside_file;
+  Check(outside_file.Create(outside), "create outside utimes fixture");
+  outside_file.Close();
+  SetUnixWriteTime(outside, 1600000000000000000);
+  const auto outside_before = Common::File::GetTimes(outside);
+  const std::string escaped = "/savedata0/../" + outside.filename().string();
+  const auto outside_after_check = utimes(escaped.c_str(), times);
+  const auto outside_after = Common::File::GetTimes(outside);
+  Check(outside_after_check == Kernel::KERNEL_ERROR_ENOENT && outside_before && outside_after &&
+            outside_before->access_ns == outside_after->access_ns &&
+            outside_before->write_ns == outside_after->write_ns,
+        "sceKernelUtimes rejects traversal outside the guest namespace");
+  Check(Common::File::DeleteFile(outside), "remove outside utimes fixture");
+
   constexpr char DirPath[] = "/savedata0/utimes-dir";
   Check(FileSystem::KernelMkdir(DirPath, 0777) == OK, "create utimes directory fixture");
   Check(utimes(DirPath, times) == OK && FileSystem::KernelStat(DirPath, &stat) == OK &&
             stat.st_mtim.tv_sec == 1700000000,
         "sceKernelUtimes updates directory times");
+  const std::string contained = std::string(DirPath) + "/../utimes-save.dat";
+  Check(utimes(contained.c_str(), times) == OK && FileSystem::KernelStat(Path, &stat) == OK &&
+            stat.st_mtim.tv_sec == 1700000000,
+        "sceKernelUtimes resolves parent components inside the guest namespace");
+  for (const char *suffix : {"/..", "/../", "/..//", "/.", "/.//", "\\.."}) {
+    Check(FileSystem::KernelRmdir((std::string(DirPath) + suffix).c_str()) ==
+              Kernel::KERNEL_ERROR_EINVAL,
+          "sceKernelRmdir rejects a final dot component");
+  }
   update_current(DirPath, "sceKernelUtimes without times updates directories");
   Check(FileSystem::KernelRmdir(DirPath) == OK, "remove utimes directory fixture");
 
@@ -1505,6 +1530,17 @@ void CheckMountRoot(const std::filesystem::path &root) {
         "resolve mount descendant");
   Check(FileSystem::GetRealFilename("/app01/rpf.cache").empty(),
         "mount prefix must end at a path component");
+  // Parent components resolve in the guest namespace and never reach the host above the mount.
+  Check(FileSystem::GetRealFilename("/app0/sub/../rpf.cache") == root / "rpf.cache" &&
+            FileSystem::GetRealFilename("/app0/./sub/..//rpf.cache") == root / "rpf.cache",
+        "resolve dot segments inside the mount");
+  for (const char *escape : {"/app0/../..", "/app0/..", "/app0/../../rpf.cache",
+                             "/app0/..\\..\\rpf.cache", "/app0/../app01/rpf.cache"}) {
+    Check(FileSystem::GetRealFilename(escape).empty(), "parent traversal stays in the guest namespace");
+  }
+  Check(FileSystem::KernelOpen("/app0/../..", 0, 0) < 0 &&
+            FileSystem::KernelOpen("/app0/../../rpf.cache", 0, 0) < 0,
+        "open rejects parent traversal out of the mount");
 
   for (const char *path : {"/app0", "/app0/"}) {
     for (const int flags : {0, 0x00020000}) {

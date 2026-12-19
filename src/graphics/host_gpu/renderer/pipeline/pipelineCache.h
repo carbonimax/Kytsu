@@ -183,6 +183,12 @@ void              ResetDrawStateForLookup(DrawRenderState& state, vk::PrimitiveT
 [[nodiscard]] const char* DrawStateLookupDiff(const DrawRenderState& state,
                                               const DrawRenderState& reference, size_t& offset);
 
+// Common::DbgReportContext writer for a ShaderRecompiler::FatalShader: a fatal stop while a shader is
+// translated, specialized or compiled writes its decoded listing to <shader log folder>/fatal/, next
+// to the other shader dumps; the console and log get its stage, hash and file name (or the whole
+// listing if the file cannot be created).
+void WriteFatalShader(const void* context);
+
 struct PipelineCacheFeedback {
 	bool valid = false;
 	bool hit   = false;

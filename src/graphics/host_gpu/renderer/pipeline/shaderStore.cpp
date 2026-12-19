@@ -3,7 +3,10 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
+#include "kernel/memory.h"
 #include "shaderStoreKey.h"
 
 #include <algorithm>
@@ -477,6 +480,11 @@ std::vector<uint8_t> ShaderStoreHostKey(const GraphicContext& graphics) {
 	      graphics.early_and_late_fragment_tests_enabled, graphics.f16_rte_native,
 	      graphics.dpp_quad_ops);
 	key.Raw(properties.pipelineCacheUUID.data(), properties.pipelineCacheUUID.size());
+	// The constants the emitter bakes into the guest address lookup (get_bda_pointer), by value: their
+	// headers are not hashed.
+	const std::array<uint64_t, 4> address_constants {BufferCache::CACHING_PAGEBITS, BufferCache::CACHING_NUMPAGES,
+	                                                 LibKernel::Memory::kExtendedMemoryBase, LOWER_ADDRESS_SIZE};
+	key.Raw(address_constants.data(), sizeof(address_constants));
 	for (const char* name: ShaderEnvironment) {
 		const char* value = std::getenv(name);
 		std::string entry = std::string(name) + "=" + (value != nullptr ? value : "");

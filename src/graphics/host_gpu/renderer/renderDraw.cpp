@@ -58,6 +58,7 @@
 #include <span>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -662,21 +663,26 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		depth.desc.info.metadata.clear_word = std::bit_cast<uint32_t>(depth.depth_clear_value);
 		// The image keeps the clear value for pending HTile clears applied outside a depth bind.
 		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
-		const auto& metadata   = depth.desc.info.metadata;
-		const auto  aspects    = depth.desc.view_info.aspect;
-		const bool meta_clear =
-		    metadata.kind == ImageMetadataKind::Htile &&
-		    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
-		depth.load_clear_aspects = {};
-		if (depth.depth_clear_enable || (meta_clear && (aspects & vk::ImageAspectFlagBits::eDepth)))
-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
-		// Apply pending clears to compressed stencil as well as depth.
-		if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
-		if (meta_clear &&
-		    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
-			EXIT("failed to consume HTile clear state\n");
+		// Apply pending clears to compressed stencil as well as depth, on every layer the view
+		// renders: all pending clear at load, only some are cleared here.
+		const auto aspects      = depth.desc.view_info.aspect;
+		auto       meta_aspects = aspects;
+		if (!depth.desc.info.metadata.stencil_compressed) {
+			meta_aspects &= ~vk::ImageAspectFlags {vk::ImageAspectFlagBits::eStencil};
 		}
+		depth.load_clear_aspects = {};
+		const auto meta_layers = std::min(state.num_layers, depth.desc.view_info.layer_count);
+		// A load clear in a pass rendering fewer layers than the view also cleared the other
+		// layers (seen on AMD): use it only when the pass renders the whole view.
+		if (cache.ConsumeMetaClears(buffer, depth.image_id, depth.desc.view_info.base_layer, meta_layers,
+		                            meta_aspects, {depth.depth_clear_value, depth.stencil_clear_value},
+		                            meta_layers == depth.desc.view_info.layer_count)) {
+			depth.load_clear_aspects = meta_aspects;
+		}
+		if (depth.depth_clear_enable)
+			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
+		if (depth.stencil_clear_enable)
+			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
 		auto& image = cache.GetImage(depth.image_id);
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
 		const auto draw_writes = depth.AttachmentWriteAspects();
@@ -1463,6 +1469,12 @@ static bool PredictTargets(const CpPipeline::DrawRecord& record, DrawRenderState
 
 static void CheckResolvedDrawState(const DrawRenderState& state);
 
+// KYTY_PERF_STATS ("PERF cpindirect"), GPU thread: the class PipelineDraw gave the draw it left to the
+// GPU thread for its arguments, and the program lookup time of its body (RunArgsFallback).
+static thread_local CpPipeline::ArgsClass t_args_class     = CpPipeline::ArgsClass::Count;
+static thread_local bool                  t_args_timing    = false;
+static thread_local uint64_t              t_args_lookup_ns = 0;
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                        DrawRenderState& state, CpPipeline::DrawRecord* record,
                                             DrawPrepared prepared) {
@@ -1472,7 +1484,12 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	const auto ps_address = buffer.GetShaders().GetPs().ps_regs.data_addr;
 	if (prepared == DrawPrepared::No) {
 		CpSplitProf::LookupScope lookup;
+		const auto t0 = t_args_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		RefreshShaders(buffer, state, GuessSingleSample(ps_address), true);
+		if (t_args_timing) {
+			t_args_lookup_ns += static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		}
 	}
 	// Vertex programs the host cannot run are not compiled.
 	if (!state.vertex_info[0].stage) {
@@ -2465,14 +2482,47 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig& ucfg,
 	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
 }
 
+// KYTY_PERF_STATS ("PERF cpindirect"): drain and body of a draw PipelineDraw left to the GPU thread
+// for its arguments, counted by class (timed with KYTY_CP_INDIRECT_PROF).
+template <typename Body>
+static bool RunArgsFallback(Body&& body) {
+	const auto c = std::exchange(t_args_class, CpPipeline::ArgsClass::Count);
+	if (c == CpPipeline::ArgsClass::Count || !PerfStats::Enabled()) {
+		CpPipeline::Drain();
+		return body();
+	}
+	if (!CpPipeline::IndirectProfEnabled()) {
+		CpPipeline::Drain();
+		const bool done = body();
+		CpPipeline::NoteArgsFallback(c == CpPipeline::ArgsClass::GpuRecords && !done ? CpPipeline::ArgsClass::GpuRefused : c,
+		                             0, 0, 0);
+		return done;
+	}
+	const auto now = [] { return std::chrono::steady_clock::now(); };
+	const auto ns  = [](auto d) {
+		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+	};
+	const auto t0 = now();
+	CpPipeline::Drain();
+	const auto t1    = now();
+	t_args_lookup_ns = 0;
+	t_args_timing    = true;
+	const bool done  = body();
+	t_args_timing    = false;
+	const auto whole = ns(now() - t1);
+	const bool refused = c == CpPipeline::ArgsClass::GpuRecords && !done; // the CPU walk follows
+	CpPipeline::NoteArgsFallback(refused ? CpPipeline::ArgsClass::GpuRefused : c, ns(t1 - t0), t_args_lookup_ns,
+	                             whole - std::min(whole, t_args_lookup_ns));
+	return done;
+}
+
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer,
                                const DrawIndexArgs& args) {
 	CpSplitProf::ItemScope split_item(CpSplitProf::ItemKind::Draw);
 	if (CpPipeline::FrontActive() && PipelineDraw(buffer, &args, nullptr)) {
 		return true;
 	}
-	CpPipeline::Drain();
-	return DrawIndexBody(buffer, args, nullptr, nullptr, DrawPrepared::No);
+	return RunArgsFallback([&] { return DrawIndexBody(buffer, args, nullptr, nullptr, DrawPrepared::No); });
 }
 
 // `prepared`, or a value-initialized local state, which KYTY_DRAW_STATE_IN_PLACE=0 builds in both cases.
@@ -2598,8 +2648,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	if (CpPipeline::FrontActive() && PipelineDraw(buffer, nullptr, &args)) {
 		return true;
 	}
-	CpPipeline::Drain();
-	return DrawAutoBody(buffer, args, nullptr, nullptr, DrawPrepared::No);
+	return RunArgsFallback([&] { return DrawAutoBody(buffer, args, nullptr, nullptr, DrawPrepared::No); });
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -2965,8 +3014,22 @@ bool RenderExecutor::PipelineDraw(CommandBuffer& buffer,
 	const auto indirect = indexed ? index_args->indirect.address : auto_args->indirect.address;
 	const bool empty    = indexed ? index_args->index_count == 0 || index_args->instance_count == 0
 	                              : auto_args->vertex_count == 0 || auto_args->instance_count == 0;
-	if (source != DrawOffsetSource::DrawState || indirect != 0 || empty ||
-	    graphics_debug_dump_enabled()) {
+	// KYTY_QUEUE_INDIRECT_DRAWS: a record the GPU thread read; its patched SGPRs are in the shader
+	// registers, copied into the record like the SET_SH_REG values of a direct draw.
+	const bool walk  = source == DrawOffsetSource::IndirectArgs;
+	const bool dump  = graphics_debug_dump_enabled();
+	const bool queue_walk = walk && CpPipeline::QueueIndirectDraws();
+	if (queue_walk && empty && !dump) {
+		// Draws nothing: no drain (its body would only run the scheduler's pending operations, which the
+		// next draw runs).
+		if (PerfStats::Enabled()) {
+			CpPipeline::NoteArgsFallback(CpPipeline::ArgsClass::WalkEmpty, 0, 0, 0);
+		}
+		return true;
+	}
+	if ((walk && !queue_walk) || indirect != 0 || empty || dump) {
+		using C          = CpPipeline::ArgsClass;
+		t_args_class     = dump ? C::Dump : indirect != 0 ? C::GpuRecords : walk ? (empty ? C::WalkEmpty : C::Walk) : C::Empty;
 		CpPipeline::Note(CpPipeline::Stat::FallbackArgs);
 		return false;
 	}
@@ -3078,6 +3141,9 @@ bool RenderExecutor::PipelineDraw(CommandBuffer& buffer,
 	record.shaders               = buffer.GetShaders();
 	record.guessed_single_sample = guessed;
 	record.packet_epoch          = StreamPacketEpoch();
+	if (CpPipeline::VerifyIndirectDraws()) {
+		record.walk_patch = walk ? std::exchange(CpPipeline::FrontWalkPatch(), {}) : CpPipeline::WalkPatch {};
+	}
 	CopySnapshots(record);
 	CpPipeline::Note(CpPipeline::Stat::Queued);
 	CpPipeline::Publish();
@@ -3095,6 +3161,9 @@ void RenderExecutor::PipelineExecute(void* context, CpPipeline::DrawRecord& reco
 		// reaches its own miss, not only at the miss (records published since are looked at once).
 		Common::LockGuard lock(self->m_context.GetMutex());
 		PipelinePrefetch(self);
+	}
+	if (CpPipeline::VerifyIndirectDraws()) {
+		CpPipeline::CheckWalkPatch(record.walk_patch, buffer.GetShaders());
 	}
 	if (record.indexed) {
 		self->DrawIndexBody(buffer, record.index_args, &record.state, &record,

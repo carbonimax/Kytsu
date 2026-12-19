@@ -577,10 +577,28 @@ struct TextureCacheTestAccess {
     return cache.DownloadImageMemory(id);
   }
 
-  static void RegisterHtileMeta(TextureCache &cache, uint64_t address) {
+  // An HTile range owned by a registered depth image of `depth`'s shape.
+  static void RegisterHtileMeta(TextureCache &cache, ImageInfo depth,
+                                GuestRange range) {
+    depth.metadata.kind = ImageMetadataKind::Htile;
+    depth.metadata.range = range;
     std::lock_guard lock(cache.m_lock);
-    auto &metadata = cache.m_surface_metas[address];
+    auto &metadata = cache.m_surface_metas[range.address];
     metadata.clear_mask.reset();
+    metadata.depth_address = depth.data.address;
+    (void)cache.InsertImage(depth);
+  }
+
+  // The owning depth image moves to another HTile range; the entry stays.
+  static void MoveHtileOwner(TextureCache &cache, uint64_t address,
+                             uint64_t new_address) {
+    std::lock_guard lock(cache.m_lock);
+    cache.ForEachImageInRegion(cache.m_surface_metas.at(address).depth_address, 1,
+                               [&](ImageId, Image &image) {
+                                 if (image.info.metadata.range.address == address) {
+                                   image.info.metadata.range.address = new_address;
+                                 }
+                               });
   }
 
   static TileManager &Tiler(TextureCache &cache) { return cache.m_tiler; }
@@ -4004,6 +4022,194 @@ public:
     scheduler.Finish();
     context.ShutdownGpu();
     std::printf("[host]    %-32s ok\n", "GpuMappedRangeLifecycle");
+  }
+
+  void CheckStencilAssociationOwner() {
+    constexpr const char *name = "StencilAssociationOwner";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t plane_size = 0x10000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "stencil association allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "stencil association mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      const auto depth_target = [&](uint64_t depth, uint64_t stencil) {
+        auto desc = MakeLinearDesc(base + depth, plane_size, vk::Format::eD32SfloatS8Uint,
+                                   Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+                                   {128, 128, 1}, 1, 4, 1);
+        desc.type = TextureCache::BindingType::DepthTarget;
+        desc.info.stencil = {base + stencil, plane_size};
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      const auto associate = [&](TextureCache::ImageDesc desc) {
+        const auto id = cache.FindImage(desc);
+        TextureCacheTestAccess::AssociateStencil(cache, id, desc.info.stencil);
+        return id;
+      };
+
+      const auto first = depth_target(0x00000, 0x10000);
+      const auto first_id = associate(first);
+      const auto first_planes = cache.GetImage(first_id).stencil_ids;
+      Require(name, "first target", first_planes.size() == 1 &&
+          cache.GetImage(first_planes[0]).depth_id == first_id,
+          "the first depth target has no stencil association");
+
+      const auto second = depth_target(0x20000, 0x00000);
+      const auto second_id = associate(second);
+      Require(name, "depth image kept", !cache.GetImage(first_id).depth_id &&
+          cache.GetImage(first_id).info.IsDepth() &&
+          cache.GetImage(first_id).info.HasStencil() &&
+          cache.GetImage(first_id).stencil_ids == first_planes,
+          "a depth image became the stencil association of another depth target");
+      const auto second_planes = cache.GetImage(second_id).stencil_ids;
+      Require(name, "own association", second_planes.size() == 1 && second_planes[0] != first_id &&
+          cache.GetImage(second_planes[0]).depth_id == second_id &&
+          cache.GetImage(second_planes[0]).info.data == second.info.stencil,
+          "the second depth target has no stencil association of its own");
+
+      cache.UnmapMemory(first.info.data.address, first.info.data.size);
+      scheduler.Finish();
+      Require(name, "retired together",
+          !TextureCacheTestAccess::Contains(cache, first_id) &&
+              !TextureCacheTestAccess::Contains(cache, first_planes[0]) &&
+              TextureCacheTestAccess::Contains(cache, second_id),
+          "a retired depth image left its stencil association behind");
+
+      auto standalone = MakeLinearDesc(base + 0x50000, plane_size, vk::Format::eS8Uint,
+                                       Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+                                       {128, 128, 1}, 1, 1, 1);
+      standalone.type = TextureCache::BindingType::DepthTarget;
+      standalone.info.stencil = standalone.info.data;
+      standalone.view_info.aspect = vk::ImageAspectFlagBits::eStencil;
+      standalone.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      const auto standalone_id = cache.FindImage(standalone);
+      const auto third_id = associate(depth_target(0x40000, 0x50000));
+      Require(name, "standalone stencil adopted",
+          cache.GetImage(third_id).stencil_ids == std::vector{standalone_id} &&
+              cache.GetImage(standalone_id).depth_id == third_id,
+          "a standalone stencil target did not become the stencil association");
+
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "stencil association release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckHtileClearAcrossDepthFormats() {
+    constexpr const char *name = "HtileClearAcrossDepthFormats";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t depth_size = 0x4000;
+    constexpr uint64_t depth_htile = base + 0x80000;
+    constexpr uint64_t depth_stencil_htile = base + 0x90000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "HTile clear allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "HTile clear mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      const auto linear = [&](uint64_t offset, vk::Format format) {
+        return MakeLinearDesc(base + offset, depth_size, format, Prospero::BufferFormat::k32Float,
+                              Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+      };
+      const auto depth_target = [&](uint64_t offset, vk::Format format, uint64_t htile) {
+        auto desc = linear(offset, format);
+        desc.type = TextureCache::BindingType::DepthTarget;
+        desc.info.metadata.kind = ImageMetadataKind::Htile;
+        desc.info.metadata.range = {htile, 0x1000};
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        if (format == vk::Format::eD32SfloatS8Uint) {
+          desc.info.stencil = {base + offset + 0x10000, 0x1000};
+          desc.view_info.aspect |= vk::ImageAspectFlagBits::eStencil;
+        }
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      const auto bind = [&](TextureCache::ImageDesc desc) {
+        const auto id = cache.FindImage(desc);
+        (void)cache.FindDepthTarget(id, desc);
+        return id;
+      };
+      const auto depth = depth_target(0, vk::Format::eD32Sfloat, depth_htile);
+      const auto depth_stencil =
+          depth_target(0, vk::Format::eD32SfloatS8Uint, depth_stencil_htile);
+
+      const auto depth_id = bind(depth);
+      const bool initial_clear = cache.IsMetaCleared(depth_htile, 0) &&
+                                 cache.TouchMeta(depth_htile, 0, false);
+      const auto depth_stencil_id = bind(depth_stencil);
+      Require(name, "format change", initial_clear && depth_stencil_id != depth_id &&
+          !TextureCacheTestAccess::Contains(cache, depth_id),
+          "the depth/stencil binding did not replace the depth image");
+      Require(name, "clear of the unbound depth HTile", cache.ClearMeta(depth_htile),
+          "the depth HTile was forgotten when its surface was bound with stencil");
+      (void)bind(depth);
+      Require(name, "depth clear pending", cache.IsMetaCleared(depth_htile, 0) &&
+          !cache.IsMetaCleared(depth_stencil_htile, 0) && cache.TouchMeta(depth_htile, 0, false),
+          "the depth binding lost the clear of its HTile");
+      Require(name, "clear of the unbound depth/stencil HTile", cache.ClearMeta(depth_stencil_htile),
+          "the depth/stencil HTile was forgotten when its surface was bound without stencil");
+      (void)bind(depth_stencil);
+      Require(name, "depth/stencil clear pending", cache.IsMetaCleared(depth_stencil_htile, 0) &&
+          !cache.IsMetaCleared(depth_htile, 0),
+          "the depth/stencil binding lost its clear or repeated a consumed one");
+
+      auto storage = linear(0, vk::Format::eR32Sfloat);
+      storage.type = TextureCache::BindingType::Storage;
+      storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      (void)cache.FindImage(storage);
+      Require(name, "storage replacement",
+          !cache.IsMeta(depth_htile) && !cache.IsMeta(depth_stencil_htile),
+          "a storage replacement kept the HTile state of the depth surface");
+
+      (void)bind(depth);
+      (void)bind(depth_stencil);
+      const auto other = depth_target(0x40000, vk::Format::eD32Sfloat, depth_htile);
+      (void)bind(other);
+      cache.UnmapMemory(depth.info.data.address, depth_size);
+      Require(name, "HTile of another surface",
+          cache.IsMeta(depth_htile) && !cache.IsMeta(depth_stencil_htile),
+          "a retired surface kept its HTile or released one that another surface had bound");
+      cache.UnmapMemory(other.info.data.address, depth_size);
+      Require(name, "last surface", !cache.IsMeta(depth_htile),
+          "the last depth image kept its HTile state");
+
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "HTile clear release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   void CheckStreamBufferRing() {
@@ -8080,6 +8286,15 @@ public:
     constexpr uint64_t read_write_meta = 0x0000000204202000ull;
     constexpr uint64_t write_only_meta = 0x0000000204202100ull;
     constexpr uint64_t mixed_meta = 0x0000000204202200ull;
+    constexpr uint64_t single_meta = 0x0000000204202400ull;
+    constexpr uint64_t layered_meta = 0x0000000204202500ull;
+    constexpr uint64_t moved_meta = 0x0000000204202600ull;
+    constexpr uint64_t paired_meta = 0x0000000204202700ull;
+    // One HTile layer of a 256x128 depth image (one 32 KiB block).
+    constexpr uint64_t layer_size = 0x8000;
+    constexpr uint32_t layer_records = layer_size / 16;
+    constexpr uint32_t image_layers = 3;
+    constexpr uint32_t viewed_layers = 2;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -8088,10 +8303,31 @@ public:
     HW::Shader shaders{};
     scheduler.Begin(registers, user_config, shaders);
     auto &texture_cache = context.GetTextureCache();
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_only_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_write_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, write_only_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, mixed_meta);
+    ImageInfo depth{};
+    depth.data = {0x0000000204210000ull, 0x10000};
+    depth.pixel_format = vk::Format::eD16Unorm;
+    depth.guest_format = Prospero::BufferFormat::k16UNorm;
+    depth.type = Prospero::ImageType::kColor2D;
+    depth.extent = {256, 128, 1};
+    depth.resources = {1, 1};
+    depth.pitch = 256;
+    depth.bytes_per_block = 2;
+    depth.samples = 1;
+    depth.tile_mode = Prospero::TileMode::kDepth;
+    depth.UpdateSize();
+    for (const auto address : {read_only_meta, read_write_meta, write_only_meta,
+                               mixed_meta, single_meta, moved_meta,
+                               paired_meta}) {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, depth,
+                                                {address, layer_size});
+    }
+    TextureCacheTestAccess::MoveHtileOwner(texture_cache, moved_meta,
+                                           moved_meta + layer_size);
+    depth.data.size *= image_layers;
+    depth.resources.layers = image_layers;
+    depth.UpdateSize();
+    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, depth,
+                                              {layered_meta, layer_size * viewed_layers});
 
     // An empty dispatch must not inspect even an unreadable shader address.
     shaders.SetCsShader({.data_addr = 1});
@@ -8117,7 +8353,7 @@ public:
     const auto MakeInput = [](uint64_t address, bool read, bool written,
                               ShaderRecompiler::IR::CompiledShaderInfo &program,
                               ShaderRecompiler::IR::ResourceSnapshot &snapshot,
-                              uint32_t records = 8) {
+                              uint32_t records = layer_records) {
       program.stage = ShaderType::Compute;
       ShaderRecompiler::IR::BufferResource resource{};
       resource.read = read;
@@ -8182,6 +8418,62 @@ public:
             write_only_consumed &&
                 texture_cache.IsMetaCleared(write_only_meta, 0),
             "a metadata write-only fill was not consumed as a clear");
+
+    // A fill at an HTile base always marks the pending clear; the dispatch is dropped only when it
+    // writes whole HTile layers of the depth image that owns the range.
+    const auto ConsumesFill = [&](uint64_t address, uint32_t records) {
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      const auto input =
+          MakeInput(address, false, true, program, snapshot, records);
+      const bool consumed =
+          RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input,
+                                                               command);
+      Require(name, "clear kept", texture_cache.IsMetaCleared(address, 0),
+              "a fill at an HTile base did not mark a pending clear");
+      (void)texture_cache.TouchMeta(address, 0, false);
+      return consumed;
+    };
+    Require(name, "part of a layer preserved",
+            !ConsumesFill(single_meta, layer_records / 4),
+            "a fill smaller than an HTile layer was dropped");
+    Require(name, "write past the layers preserved",
+            !ConsumesFill(single_meta, layer_records * 2) &&
+                !ConsumesFill(layered_meta, layer_records * (image_layers + 1)),
+            "a fill larger than the image's HTile was dropped");
+    Require(name, "moved owner preserved",
+            !ConsumesFill(moved_meta, layer_records),
+            "a fill of a range its depth image left was dropped");
+    Require(name, "whole layers consumed",
+            ConsumesFill(layered_meta, layer_records) &&
+                ConsumesFill(layered_meta, layer_records * image_layers),
+            "a fill of whole HTile layers was not consumed");
+
+    const auto ConsumesFills = [&](uint32_t first_records,
+                                   uint32_t second_records) {
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      (void)MakeInput(single_meta, false, true, program, snapshot,
+                      first_records);
+      const auto input = MakeInput(paired_meta, false, true, program, snapshot,
+                                   second_records);
+      const bool consumed =
+          RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input,
+                                                               command);
+      const bool first = texture_cache.IsMetaCleared(single_meta, 0);
+      const bool second = texture_cache.IsMetaCleared(paired_meta, 0);
+      (void)texture_cache.TouchMeta(single_meta, 0, false);
+      (void)texture_cache.TouchMeta(paired_meta, 0, false);
+      return std::array{consumed, first, second};
+    };
+    Require(name, "two whole ranges consumed",
+            ConsumesFills(layer_records, layer_records) ==
+                std::array{true, true, true},
+            "a dispatch that fills two HTile ranges did not clear both");
+    Require(name, "second range kept",
+            ConsumesFills(layer_records, layer_records / 4) ==
+                std::array{false, true, true},
+            "a dispatch that fills part of a second range was dropped");
     texture_cache.UnmapMemory(read_write_meta,
                               write_only_meta - read_write_meta);
     Require(name, "unmapped metadata range",
@@ -8238,7 +8530,7 @@ public:
         0x0000000204203600ull, 0x0000000204203700ull, 0x0000000204203800ull,
         0x0000000204203900ull};
     for (const auto meta : metas) {
-      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, meta);
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, depth, {meta, layer_size});
     }
     const auto consume = [&](uint64_t meta, uint32_t read_records, bool dma, bool gds) {
       ShaderRecompiler::IR::CompiledShaderInfo program{};
@@ -8462,6 +8754,63 @@ public:
                 LibKernel::Memory::KernelReleaseDirectMemory(direct, pages * page) == 0,
             "guest allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckGuestProtectionWriteTracking() {
+    constexpr const char *name = "GuestProtectionWriteTracking";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr auto size = 2 * page;
+    constexpr int cpu_gpu_read_write = 0x33;
+    constexpr u32 stale = 0x11111111u;
+    constexpr u32 fresh = 0x22222222u;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, page, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, cpu_gpu_read_write, 0,
+                                                         direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    auto *second_page = static_cast<uint8_t *>(mapped) + page;
+    auto *word = reinterpret_cast<volatile u32 *>(second_page);
+    *word = stale;
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      const auto upload = [&] {
+        context.GetGpu().SendCommandSync([&] {
+          auto &scheduler = context.GetCommandScheduler();
+          scheduler.Begin(registers, user_config, shaders);
+          (void)cache.ObtainBuffer(base, size, false, false);
+          scheduler.Finish();
+        });
+      };
+      upload();
+      Require(name, "upload", !cache.IsRegionCpuModified(base + page, page),
+              "the buffer did not take the guest bytes");
+      Require(name, "protection",
+              LibKernel::Memory::KernelMprotect(second_page, page, cpu_gpu_read_write) == 0,
+              "sceKernelMprotect failed");
+      *word = fresh;
+      Require(name, "write after sceKernelMprotect", cache.IsRegionCpuModified(base + page, page),
+              "the cache keeps the old bytes: the protection change removed the write watch");
+      upload();
+      context.UnmapMemory(base, size);
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[host]    %-32s ok\n", name);
   }
 
   void CheckBdaSyncUploads() {
@@ -14685,6 +15034,47 @@ public:
                   std::memcmp(reinterpret_cast<const void *>(base + 0x800), &reused,
                               sizeof(reused)) == 0,
               "the GC wrote an image back over the guest's write to its untracked edge");
+      // Under pressure the GC writes an evicted image back: a guest store before the copy lands
+      // waits for it instead of being replaced by the older image bytes.
+      const auto evicted = textures.FindImage(desc);
+      constexpr u32 image_value = 0x3c5a3c5au;
+      constexpr u32 guest_value = 0x51515151u;
+      Require(name, "evicted image clear",
+              textures.ClearImageFromBuffer(scheduler.Current(), desc.info.data.address,
+                                            desc.info.data.size, image_value),
+              "failed to write the evicted image");
+      TextureCacheTestAccess::ConfigureGarbageCollection(textures, std::array{evicted}, 81, 0);
+      std::binary_semaphore parked{0};
+      scheduler.DeferPriorityOperation([&] { parked.acquire(); });
+      textures.RunGarbageCollector();
+      scheduler.Flush();
+      auto *evicted_memory = reinterpret_cast<void *>(desc.info.data.address);
+      Libs::LibKernel::Memory::InstallGpuResources(&context);
+      const auto faults = g_handled_gpu_faults.load();
+      std::atomic<bool> stored{false};
+      std::binary_semaphore started{0};
+      std::jthread guest([&] {
+        started.release();
+        std::memcpy(evicted_memory, &guest_value, sizeof(guest_value));
+        stored = true;
+      });
+      started.acquire();
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      const bool store_waited = !stored;
+      parked.release();
+      guest.join();
+      const auto store_faults = g_handled_gpu_faults.load() - faults;
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      std::array<u32, 2> landed{};
+      std::memcpy(landed.data(), evicted_memory, sizeof(landed));
+      Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+      Require(name, "guest store after an eviction",
+              !TextureCacheTestAccess::Contains(textures, evicted) && store_waited &&
+                  store_faults > 0 && store_faults < 16 &&
+                  landed == std::array{guest_value, image_value} &&
+                  !TextureCacheTestAccess::WriteBacksPending(textures),
+              "the write-back of an evicted image replaced a later guest store");
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     }
@@ -16752,6 +17142,104 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // BUFFER_STORE_DWORD through a V# the shader builds: its base from a user pointer and a header
+  // DWORD read at +108 (through a V_MOV/V_READFIRSTLANE round trip), stride 4, and NUM_RECORDS
+  // from lane data (readfirstlane(lane + s2) >> 2). The binding takes the host-readable words;
+  // stores past the shader's count are dropped, and the written bytes reach a later CPU read.
+  void CheckRuntimeRecordsStore() {
+    constexpr const char *name = "RuntimeRecordsStore";
+    constexpr uintptr_t base = 0x0000000204e00000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr u32 header = 3u, sentinel = 0xa5a5a5a5u;
+    constexpr auto output = base + 0x100u + header * 32u;
+    constexpr u32 word3 = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+    // One DWORD per element (stride 4), then one DWORDX4 per element (stride 16).
+    std::array<std::vector<u32>, 2> codes;
+    for (const bool wide : {false, true}) {
+    auto &code = codes[wide];
+    code = {
+        EncodeSmem0(0x00, 10, 0), EncodeSmem1(108, 125), // s_load_dword s10, s[0:1], 108
+        EncodeVop2(0x25, 1, 2, 0),                        // v1 = s2 + lane
+        EncodeVop1(0x02, 6, Vgpr(1)),                     // s6 = readfirstlane(v1)
+        EncodeSop2(0x20, 6, 6, InlineU32(2)),             // s6 >>= 2 (NUM_RECORDS)
+        EncodeSopp(0x0c, 0),                              // s_waitcnt
+        EncodeSop2(0x1e, 10, 10, InlineU32(5)),           // s10 <<= 5
+        EncodeSop2(0x00, 8, 0, 10),                       // s8 = s0 + s10
+        EncodeSop2(0x04, 9, 1, InlineU32(0)),             // s9 = s1 + carry
+        EncodeSop2(0x00, 8, 8, 255), 0x100u,              // s8 += 0x100
+        EncodeSop2(0x04, 9, 9, InlineU32(0)),
+        EncodeSop2(0x10, 5, 9, 255), wide ? 0x100000u : 0x40000u, // s5 = s9 | stride
+        EncodeVop1(0x01, 2, 8),                           // v2 = s8
+        EncodeVop1(0x02, 4, Vgpr(2)),                     // s4 = readfirstlane(v2)
+        EncodeSop1(0x03, 7, 255), word3,                  // s7 = word 3
+        EncodeVop2(0x25, 3, InlineU32(1), 0),             // v3 = lane + 1
+        EncodeVop2(0x25, 4, InlineU32(2), 0),             // v4..v6 = lane + 2..4
+        EncodeVop2(0x25, 5, InlineU32(3), 0),
+        EncodeVop2(0x25, 6, InlineU32(4), 0),
+        EncodeMubuf0(wide ? 0x1eu : 0x1cu, 0, true, false), EncodeMubuf1(3, 1, 0)}; // at index lane
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    }
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 &&
+            mapped == reinterpret_cast<void *>(base), "mapping failed");
+    std::vector<u32> fill(size / sizeof(u32), sentinel);
+    fill[108 / sizeof(u32)] = header;
+    Require(name, "backing", LibKernel::Memory::TryWriteBacking(base, fill.data(), size),
+            "guest memory could not be written");
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &shaders = processor.GetShCtx();
+      for (const bool wide : {false, true})
+      for (const u32 records : {40u, 0u, 64u}) {
+        const u32 width = wide ? 4u : 1u;
+        cache.FillBuffer(output, 64u * width * sizeof(u32), sentinel, false);
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(codes[wide].data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 4});
+        shaders.SetCsUserSgpr(0, static_cast<u32>(base));
+        shaders.SetCsUserSgpr(1, static_cast<u32>(base >> 32u));
+        shaders.SetCsUserSgpr(2, records * 4u);
+        shaders.SetCsUserSgpr(3, 0u);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        Require(name, "GPU-written ownership",
+                records == 0u || cache.HasGpuDirtyBytes(output, records * width * sizeof(u32)),
+                "the stores did not mark their bytes GPU-written");
+        cache.ReadMemory(output, 64u * width * sizeof(u32));
+        std::vector<u32> actual(64u * width);
+        Require(name, "readback", LibKernel::Memory::TryReadBacking(output, actual.data(), actual.size() * sizeof(u32)),
+                "output was unreadable");
+        for (u32 i = 0; i < actual.size(); ++i) {
+          const auto expected = i / width < records ? i / width + i % width + 1u : sentinel;
+          Require(name, "shader record count", actual[i] == expected,
+                  "width=" + std::to_string(width) + " records=" + std::to_string(records) + " word " + std::to_string(i) + " expected " +
+                      Hex(expected) + ", got " + Hex(actual[i]));
+        }
+      }
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckZeroStrideBufferBinding() {
     constexpr const char *name = "ZeroStrideBufferBinding";
     constexpr uintptr_t base = 0x0000000204c00000ull;
@@ -17920,6 +18408,23 @@ public:
         FillCase{.fill = 0x40404040u, .texel = {0, 0x3c000000u}, .eliminate_fast_clear = true},
         FillCase{.fill = 0x40404040u, .texel = {0, 0x3c000000u}, .reuse_mips = true,
                  .dcc_mips = true},
+        FillCase{.fill = 0xc0c0c0c0u, .texel = {UINT32_MAX},
+                 .layout = Prospero::ChannelLayout::k32, .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0xc0c0c0c0u, .texel = {0x7fffffffu},
+                 .layout = Prospero::ChannelLayout::k32, .type = Prospero::ChannelType::kSInt},
+        FillCase{.fill = 0x40404040u, .texel = {0, 0xffff0000u},
+                 .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x40404040u, .texel = {0xffff0000u},
+                 .layout = Prospero::ChannelLayout::k16_16, .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x80808080u, .texel = {0x3fffffffu},
+                 .layout = Prospero::ChannelLayout::k10_10_10_2,
+                 .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x80808080u, .texel = {0x007f7f7fu},
+                 .layout = Prospero::ChannelLayout::k8_8_8_8,
+                 .type = Prospero::ChannelType::kSInt},
+        FillCase{.fill = 0x40404040u, .texel = {0x7f000000u},
+                 .layout = Prospero::ChannelLayout::k8_8_8_8,
+                 .type = Prospero::ChannelType::kSNorm},
     };
     EnsureRuntimeContext();
     // Astro's generic metadata fill, through S_ENDPGM; trailing debug data is omitted.
@@ -18134,9 +18639,15 @@ public:
                   "materialization retained a clear key or changed an unselected slice");
         };
 
+        const bool integer = type == Prospero::ChannelType::kUInt ||
+                             type == Prospero::ChannelType::kSInt;
         const auto paint = [&] {
           vk::ClearValue clear{};
-          clear.color.float32 = std::array{1.0f, 0.0f, 1.0f, 1.0f};
+          if (integer) {
+            clear.color.uint32 = std::array{1u, 0u, 1u, 1u};
+          } else {
+            clear.color.float32 = std::array{1.0f, 0.0f, 1.0f, 1.0f};
+          }
           TextureCacheTestAccess::ClearImage(
               texture_cache, scheduler.Current(), color.image_id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, selected_layer, 1}, clear);
@@ -18239,6 +18750,13 @@ public:
           painted = {0x0000ffffu, 0xffffffffu};
         } else if (fill_case.cmask) {
           painted = {0xffff00ffu};
+        } else if (layout == Prospero::ChannelLayout::k8_8_8_8) {
+          painted = {integer ? 0x01010001u : 0x7f7f007fu};
+        } else if (layout == Prospero::ChannelLayout::k10_10_10_2) {
+          painted = {0x40100001u};
+        } else if (integer) {
+          painted = {1u};
+          if (bytes_per_pixel == 8) painted.push_back(0x00010001u);
         } else if (bytes_per_pixel <= 4) {
           const uint32_t one = type == Prospero::ChannelType::kFloat ? 0x3c00u : 0xffffu;
           painted = {bytes_per_pixel == 2 ? one | (one << 16u) : one};
@@ -18304,7 +18822,7 @@ public:
         Require(name, "complete raw native fill after partial fill", read_texel() == expected,
                 "completing a GPU-written metadata fill did not restore its clear");
         if (layout == Prospero::ChannelLayout::k16_16_16_16 && !fill_case.cmask &&
-            !fill_case.reuse_unorm) {
+            !fill_case.reuse_unorm && !integer) {
           auto video = color.desc;
           video.type = BindingType::VideoOut;
           paint();
@@ -19965,6 +20483,94 @@ public:
     Require(name, "release",
             Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
             "texture release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckUnmappedColorMetadata() {
+    constexpr const char *name = "UnmappedColorMetadata";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t metadata_size = 0x48000;
+    constexpr uint64_t dcc_address = base + 0x3fc0000;
+    constexpr uint64_t tail_address = base + 0x4000000;
+    constexpr uint64_t allocation_size = 0x4010000;
+    constexpr uint64_t alignment = 0x10000;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                alignment, 0, &direct_offset) == 0,
+            "texture and metadata allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture and metadata mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      const ShaderTextureResource descriptor{{static_cast<uint32_t>(base >> 8u),
+          0xc4700000u, 0x021bc3bfu, 0x91b00facu, 0, 0x00700000u,
+          0x006b0000u | (static_cast<uint32_t>(dcc_address >> 8u) << 24u),
+          static_cast<uint32_t>(dcc_address >> 16u)}};
+      ShaderRecompiler::IR::DescriptorValue value{};
+      value.dword_count = 8;
+      std::copy_n(descriptor.fields, 8, value.dwords.begin());
+      ShaderRecompiler::IR::ImageResource resource{};
+      resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      resource.numeric_class = Prospero::TextureNumericClass::Float;
+      resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      resource.read = true;
+      const auto check_opaque_black = [&](const char *stage) {
+        const auto binding = RenderExecutorTestAccess::ResolveTexture(executor, resource, value);
+        Require(name, stage,
+                binding.desc.info.metadata.range == GuestRange{dcc_address, metadata_size} &&
+                    cache.FindTexture(binding.image_id, binding.desc) != nullptr &&
+                    ReadCachedTexel(name, context, binding.image_id, {3839, 2159, 0}) ==
+                        std::vector<u32>{0, 0x3c000000u},
+                "the texture does not hold its opaque black clear");
+      };
+
+      WriteMetadata(context, dcc_address, metadata_size, 0x40404040u);
+      check_opaque_black("mapped metadata");
+      const auto [metadata, metadata_offset] =
+          context.GetBufferCache().ObtainBuffer(dcc_address, metadata_size, true);
+      metadata->Fill(metadata_offset, metadata_size, 0);
+      Require(name, "metadata tail unmap",
+              Libs::LibKernel::Memory::KernelMunmap(tail_address, alignment) == 0,
+              "metadata tail unmap failed");
+      Require(name, "GPU-written metadata",
+              context.GetBufferCache().IsRegionGpuModified(
+                  dcc_address, tail_address - dcc_address),
+              "the unmap read back the mapped part of the metadata");
+      check_opaque_black("partly unmapped GPU-written metadata");
+      check_opaque_black("partly unmapped metadata");
+      Require(name, "metadata unmap",
+              Libs::LibKernel::Memory::KernelMunmap(dcc_address, tail_address - dcc_address) == 0,
+              "metadata unmap failed");
+      check_opaque_black("unmapped metadata");
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, dcc_address - base);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, dcc_address - base) == 0,
+            "texture unmap failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "texture and metadata release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -21727,6 +22333,34 @@ public:
                       cache.FindTexture(binding.image_id, binding.desc) != nullptr,
                   std::string(storage ? "storage" : "sampled") + " view of face " +
                       std::to_string(face) + " did not select the packed array layer");
+        }
+      }
+      auto single_slice = packed_face;
+      single_slice.dwords[3] ^= (static_cast<uint32_t>(Prospero::ImageType::kColor2DArray) ^
+                                 static_cast<uint32_t>(Prospero::ImageType::kColor2D)) << 28u;
+      auto slice_resource = face_resource;
+      for (bool storage : {false, true}) {
+        slice_resource.resource_class = storage ? ShaderRecompiler::IR::ImageResourceClass::Storage
+                                                : ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        slice_resource.read = !storage;
+        slice_resource.written = storage;
+        for (const auto dimension : {ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+                                     ShaderRecompiler::Decoder::ImageDimension::Dim2DArray}) {
+          if (storage && dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2DArray) {
+            continue;
+          }
+          slice_resource.dimension = dimension;
+          for (const uint32_t base_array : {0u, 3u}) {
+            single_slice.dwords[4] = base_array << 16u;
+            const auto binding =
+                RenderExecutorTestAccess::ResolveTexture(executor, slice_resource, single_slice);
+            Require(name, "single-slice view", binding.image_id == owner.image_id &&
+                        binding.desc.view_info.base_layer == 0 &&
+                        binding.desc.view_info.layer_count == 1 &&
+                        cache.FindTexture(binding.image_id, binding.desc) != nullptr,
+                    std::string(storage ? "storage" : "sampled") + " view of a 2D T# with BASE_ARRAY " +
+                        std::to_string(base_array) + " did not select its only slice");
+          }
         }
       }
 
@@ -24597,6 +25231,76 @@ public:
                   std::bit_cast<uint32_t>(0.625f), std::bit_cast<uint32_t>(0.625f)},
               "layer86 clear missed, repeated, or changed adjacent layer85");
       DestroyBuffer(&high_slice_readback);
+
+      constexpr uint32_t layered_base = 85;
+      constexpr uint32_t layered_count = 2;
+      constexpr uint32_t layered_pending_masks = 1u << layered_count;
+      constexpr uint32_t layered_passes = layered_pending_masks + 1;
+      const auto layered_htile = high_slice_target.htile_data_base_addr;
+      const auto layered_extent = high_slice.desc.info.extent;
+      auto layered_target = high_slice_target;
+      layered_target.depth_view.slice_start = layered_base;
+      registers.SetDepthRenderTarget(layered_target);
+      RenderColorInfo single_layer_color{};
+      single_layer_color.desc = MakeLinearDesc(
+          base + 0x4c0000, layered_extent.width * layered_extent.height * sizeof(uint32_t),
+          vk::Format::eR8G8B8A8Unorm, Prospero::BufferFormat::k8_8_8_8UNorm,
+          Prospero::ImageType::kColor2D, layered_extent, 1, sizeof(uint32_t), 1);
+      single_layer_color.desc.type = BindingType::RenderTarget;
+      single_layer_color.desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      single_layer_color.image_id = texture_cache.FindImage(single_layer_color.desc);
+      auto layered_readback = CreateHostBuffer(
+          name, layered_passes * layered_count * sizeof(uint32_t),
+          vk::BufferUsageFlagBits::eTransferDst, {});
+      std::vector<uint32_t> layered_expected;
+      for (uint32_t pass = 0; pass < layered_passes; ++pass) {
+        const bool single_layer_pass = pass == layered_pending_masks;
+        const auto pending = single_layer_pass ? layered_pending_masks - 1 : pass;
+        const auto rendered_layers = single_layer_pass ? 1u : layered_count;
+        vk::ClearValue prior_depth{};
+        prior_depth.depthStencil.depth = 0.625f;
+        TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(),
+            high_slice.image_id, {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 87},
+            prior_depth);
+        bool marked = texture_cache.ClearMeta(layered_htile);
+        for (uint32_t layer = 0; layer < layered_count; ++layer) {
+          const bool cleared = (pending >> layer) & 1u;
+          marked &= texture_cache.TouchMeta(layered_htile, layered_base + layer, cleared);
+          layered_expected.push_back(std::bit_cast<uint32_t>(
+              cleared && layer < rendered_layers ? 0.375f : 0.625f));
+        }
+        RenderDepthInfo layered{};
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(
+            executor, scheduler.Current(), layered);
+        const auto rendering = RenderExecutorTestAccess::AcquireRenderTargets(
+            executor, scheduler.Current(), &single_layer_color, single_layer_pass ? 1 : 0,
+            layered);
+        Require(name, "layered HTile clear setup",
+                marked && layered.image_id == high_slice.image_id &&
+                    layered.desc.view_info.base_layer == layered_base &&
+                    layered.desc.view_info.layer_count == layered_count &&
+                    rendering.num_layers == rendered_layers,
+                "the layered depth view was not bound as requested");
+        Require(name, "layered HTile clear consumption",
+                !texture_cache.IsMetaCleared(layered_htile, layered_base) &&
+                    texture_cache.IsMetaCleared(layered_htile, layered_base + 1) ==
+                        single_layer_pass &&
+                    texture_cache.IsMetaCleared(layered_htile, layered_base - 1),
+                "a rendered layer kept its pending clear or an unrendered layer lost it");
+        scheduler.Current().BeginRendering(rendering);
+        scheduler.EndRendering();
+        RenderExecutorTestAccess::ResetBindings(executor);
+        const vk::BufferImageCopy copy{pass * layered_count * sizeof(uint32_t), 0, 0,
+            {vk::ImageAspectFlagBits::eDepth, 0, layered_base, layered_count}, {}, {1, 1, 1}};
+        texture_cache.GetImage(high_slice.image_id).Download(
+            std::span{&copy, 1}, layered_readback.buffer, 0, layered_readback.size);
+      }
+      scheduler.Current().Handle().pipelineBarrier2(readback_dependency);
+      scheduler.Finish();
+      Require(name, "layered HTile clear contents",
+              ReadBuffer(name, layered_readback, layered_expected.size()) == layered_expected,
+              "a pending layer was not cleared or a rendered layer was cleared again");
+      DestroyBuffer(&layered_readback);
       registers.SetDepthClearValue(0.0f);
 
       // DB override copies run with depth and stencil tests disabled.
@@ -40747,6 +41451,38 @@ TestCase VectorFloatSpecialOps() {
            O::V_CVT_PKNORM_U16_F32, O::V_MAD_MIXLO_F16, O::V_MAD_MIXHI_F16,
            O::V_CUBEID_F32, O::V_CUBESC_F32, O::V_CUBETC_F32, O::V_CUBEMA_F32,
            O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
+}
+
+TestCase PackedNormOfNanIsZero() {
+  using O = ShaderOpcode;
+
+  constexpr u32 one = 0x3f800000u, minus_one = 0xbf800000u, quiet_nan = 0x7fc12345u,
+                signaling_nan = 0x7fa00000u, negative_nan = 0xffc00001u,
+                infinity = 0x7f800000u, minus_infinity = 0xff800000u;
+  constexpr std::array pairs = {
+      std::array{quiet_nan, one},          std::array{minus_one, quiet_nan},
+      std::array{signaling_nan, one},      std::array{negative_nan, quiet_nan},
+      std::array{infinity, minus_infinity}};
+  TestCase test;
+  test.name = "PackedNormOfNanIsZero";
+  for (u32 i = 0; i < pairs.size(); i++) {
+    for (u32 component = 0; component < 2u; component++) {
+      test.initial.push_back(pairs[i][component]);
+      AppendVMovU32(&test.code, 30, (i * 2u + component) * 4u);
+      AppendBufferLoadDword(&test.code, 1 + component, 30);
+    }
+    AppendVop3(&test.code, 0x368, 3, Vgpr(1), Vgpr(2));
+    AppendVop3(&test.code, 0x369, 4, Vgpr(1), Vgpr(2));
+    AppendStoreVgpr(&test.code, 3, i * 2u);
+    AppendStoreVgpr(&test.code, 4, i * 2u + 1u);
+  }
+  AppendEnd(&test.code);
+  test.expected = {0x7fff0000u, 0xffff0000u, 0x00008001u, 0x00000000u,
+                   0x7fff0000u, 0xffff0000u, 0x00000000u, 0x00000000u,
+                   0x80017fffu, 0x0000ffffu};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_CVT_PKNORM_I16_F32,
+                  O::V_CVT_PKNORM_U16_F32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
 }
 
 TestCase MadMixF16LiteralHalfSourceUsesOpsel() {
@@ -60713,6 +61449,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(Vop1SwapBaselineMove);
   AddCase(Vop1MoveRelDestinationSkipsLaneSpill);
   AddCase(VectorFloatSpecialOps);
+  AddCase(PackedNormOfNanIsZero);
   AddCase(CubeIdCapturedNegationAndOutputScale);
   AddCase(MadMixF16LiteralHalfSourceUsesOpsel);
   AddCase(MadMixF16NegHiIsAbsAndNegIsIndependent);
@@ -69209,6 +69946,19 @@ int main(int argc, char **argv) {
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
   CheckDrawStateInPlaceReset();
+  if (argc == 3 && std::strcmp(argv[1], "--fatal-shader-only") == 0) {
+    // Ends the process (exit code 321) on purpose, to show the fatal-stop report of a shader: a
+    // console line naming <argv[2]>/fatal/shader_0123456789abcdef.txt, which holds the listing.
+    Config::ConfigOptions config;
+    config.printf_direction  = Config::LogDirection::Silent;
+    config.shader_log_folder = argv[2];
+    Config::Load(config);
+    const uint32_t code[] = {0xbe800380u /* s_mov_b32 s0, 0 */, 0xbf810000u /* s_endpgm */};
+    const ShaderRecompiler::FatalShader shader {
+        .stage = ShaderType::Pixel, .hash = 0x0123456789abcdefull, .code = code};
+    const Common::DbgReportContext context(WriteFatalShader, &shader);
+    EXIT("fatal shader report test stop\n");
+  }
   if (argc == 2 && std::strcmp(argv[1], "--aliased-mrt-control-only") == 0) {
     VulkanHarness vulkan(VulkanHarness::Mode::PortableGraphics);
     vulkan.CheckAliasedRenderTargets(VulkanHarness::AliasedMrtCase::Control);
@@ -70508,6 +71258,16 @@ int main(int argc, char **argv) {
     vulkan.CheckStreamBufferRing();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--stencil-association-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckStencilAssociationOwner();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--htile-depth-formats-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckHtileClearAcrossDepthFormats();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-layout-only") == 0) {
     CheckStorageTextureLinearUploadLayout();
     CheckStorageTextureDepthTileUploadLayout();
@@ -70677,6 +71437,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunCase(&vulkan, CubeIdCapturedNegationAndOutputScale());
     RunCase(&vulkan, VectorFloatSpecialOps());
+    RunCase(&vulkan, PackedNormOfNanIsZero());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--zero-stride-oob-only") == 0) {
@@ -70914,6 +71675,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--dcc-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorColorMetadataClear();
+    vulkan.CheckUnmappedColorMetadata();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--compute-meta-clear-only") == 0) {
@@ -70926,6 +71688,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
     vulkan.CheckTextureExtents();
+    vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
@@ -70942,6 +71705,11 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--zero-stride-binding-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckZeroStrideBufferBinding();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--runtime-records-store-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckRuntimeRecordsStore();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--layered-image-only") == 0) {
@@ -70987,6 +71755,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
     vulkan.CheckBdaSyncUploads();
+    vulkan.CheckGuestProtectionWriteTracking();
     vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", TRACKER_PAGE_SIZE, {});
     vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", TRACKER_PAGE_SIZE * 3 / 2, {0, 2, 8, 9, 11});
     vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", TRACKER_PAGE_SIZE * 3 / 2, {0, 1});
@@ -71284,6 +72053,8 @@ int main(int argc, char **argv) {
   vulkan.CheckDescriptorHeapLargeSet();
   vulkan.CheckGpuMappedRangeLifecycle();
   vulkan.CheckStreamBufferRing();
+  vulkan.CheckStencilAssociationOwner();
+  vulkan.CheckHtileClearAcrossDepthFormats();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);
@@ -71291,11 +72062,13 @@ int main(int argc, char **argv) {
   CheckTessellationIndirectBases();
   vulkan.CheckOrderedDispatch();
   vulkan.CheckZeroStrideBufferBinding();
+  vulkan.CheckRuntimeRecordsStore();
   RunStorageBoundsTests(vulkan);
   CheckCoherentPairStoreUnalignedBase(vulkan);
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();
+  vulkan.CheckGuestProtectionWriteTracking();
   vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", TRACKER_PAGE_SIZE, {});
   vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", TRACKER_PAGE_SIZE * 3 / 2, {0, 2, 8, 9, 11});
   vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", TRACKER_PAGE_SIZE * 3 / 2, {0, 1});
@@ -71321,6 +72094,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
     vulkan.CheckTextureExtents();
+    vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckDepthBitsCopy();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();

@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/pssrProf.h"
 #include "graphics/host_gpu/renderer/cache/recorderHostCopy.h"
+#include "graphics/host_gpu/renderer/cpPendingWrites.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -1422,7 +1423,20 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			CpSplitProf::Packet(opcode, KYTY_PM4_R(packet_header));
 		}
 		if (flip_block || !IsPipelinedPacket(opcode, KYTY_PM4_R(packet_header))) {
-			CpPipeline::Drain();
+			const bool indirect_draw = !flip_block && (opcode == Pm4::IT_DRAW_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_INDIRECT ||
+			                                           opcode == Pm4::IT_DRAW_INDIRECT_MULTI ||
+			                                           opcode == Pm4::IT_DRAW_INDEX_INDIRECT_MULTI);
+			// KYTY_QUEUE_INDIRECT_DRAWS: an indirect draw packet does not drain. Its handler checks the
+			// queued writers' ranges before it reads the records or the count, and a draw it does not
+			// queue drains first.
+			if (!indirect_draw || !CpPipeline::QueueIndirectDraws() || GpuCapture::Recording()) {
+				const bool     timed       = indirect_draw && CpPipeline::IndirectProfEnabled();
+				const uint64_t drain_start = timed ? EopNowNs() : 0;
+				CpPipeline::Drain();
+				if (indirect_draw && PerfStats::Enabled()) {
+					CpPipeline::NoteIndirectPacketDrain(timed ? EopNowNs() - drain_start : 0);
+				}
+			}
 			NoteStreamPacket(); // labels, waits, DMA, dispatches, events: the guest may rewrite memory
 			if (reprotect_batch && (flip_block || IsSyncPointPacket(opcode)) &&
 			    g_gpu_state != nullptr) {
@@ -1602,13 +1616,21 @@ void CommandProcessor::DrawIndexOffset(uint32_t index_offset, uint32_t index_cou
 static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters registers,
                                      uint32_t vertex_offset, uint32_t instance_offset,
                                      uint32_t first_index, uint32_t draw_index) {
-	const auto write = [&](uint32_t location, uint32_t value) {
+	// KYTY_QUEUE_INDIRECT_DRAWS=2: the queued draw of this record takes the patches for the back's check.
+	auto& patch = CpPipeline::FrontWalkPatch();
+	patch.count = 0;
+	const bool verify = CpPipeline::VerifyIndirectDraws();
+	const auto write  = [&](uint32_t location, uint32_t value) {
 		if (location == Pm4::SH_NOP) {
 			return;
 		}
 		EXIT_NOT_IMPLEMENTED(location >= Pm4::SH_NUM ||
 		                     g_hw_sh_indirect_func[location] == nullptr);
 		g_hw_sh_indirect_func[location](cp, location, value);
+		if (verify) {
+			patch.location[patch.count] = location;
+			patch.value[patch.count++]  = value;
+		}
 	};
 	write(registers.vertex_offset, vertex_offset);
 	write(registers.instance_offset, instance_offset);
@@ -1652,6 +1674,10 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                                                : sizeof(vk::DrawIndirectCommand)));
 
 	GpuCapture::Touch(reinterpret_cast<uint64_t>(count_addr), sizeof(uint32_t));
+	// KYTY_QUEUE_INDIRECT_DRAWS: the packet did not drain; a queued writer draw of these bytes runs first.
+	if (count_addr != nullptr) {
+		(void)CpPipeline::ReadHazard(reinterpret_cast<uint64_t>(count_addr), sizeof(uint32_t));
+	}
 	const auto draw_count = count_addr == nullptr
 	                            ? max_count_or_count
 	                            : std::min(uint32_t {*count_addr}, max_count_or_count);
@@ -1659,10 +1685,29 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		return;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::IndirectDraws, draw_count);
+	struct PacketTimer {
+		uint32_t records;
+		uint64_t start = CpPipeline::IndirectProfEnabled() ? EopNowNs() : 0;
+		~PacketTimer() {
+			if (PerfStats::Enabled()) CpPipeline::NoteIndirectPacket(records, start != 0 ? EopNowNs() - start : 0);
+		}
+	} packet_timer {draw_count};
 
 	auto&      executor  = m_renderer.GetRenderExecutor();
 	const auto args_addr = m_draw_indirect_args_base_addr + data_offset;
 	GpuCapture::Touch(args_addr, uint64_t {draw_count} * stride_in_bytes);
+	(void)CpPipeline::ReadHazard(args_addr, uint64_t {draw_count} * stride_in_bytes);
+	// KYTY_QUEUE_INDIRECT_DRAWS=2: the count and records read without a drain equal those after one.
+	if (CpPipeline::VerifyIndirectDraws()) {
+		const auto           size = uint64_t {draw_count} * stride_in_bytes;
+		std::vector<uint8_t> before(size);
+		std::memcpy(before.data(), reinterpret_cast<const void*>(args_addr), size);
+		CpPipeline::Drain();
+		const bool same_count =
+		    count_addr == nullptr || std::min(uint32_t {*count_addr}, max_count_or_count) == draw_count;
+		CpPipeline::NoteIndirectReadCheck(
+		    same_count && std::memcmp(before.data(), reinterpret_cast<const void*>(args_addr), size) == 0);
+	}
 	struct IndirectScope {
 		IndirectScope() { CpSplitProf::SetIndirect(true); }
 		~IndirectScope() { CpSplitProf::SetIndirect(false); }
@@ -1704,12 +1749,12 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	                         (mesh_gpu && IndirectDrawOffsets(registers, records.offsets)) ||
 	                         vertex_records();
 	if (gpu_records && (!indexed || m_index_buffer_size != 0) &&
-	    (indexed ? executor.DrawIndex(CurrentBuffer(),
+	    (indexed ? executor.DrawIndex(DrawBuffer(),
 	                                  {.index_count         = m_index_buffer_size,
 	                                   .index_addr          = IndexAddress(0),
 	                                   .index_type_and_size = m_index_type_and_size,
 	                                   .indirect            = records})
-	             : executor.DrawAuto(CurrentBuffer(), {.indirect = records}))) {
+	             : executor.DrawAuto(DrawBuffer(), {.indirect = records}))) {
 		return;
 	}
 
@@ -1719,7 +1764,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		if (!indexed) {
 			const auto& args = *reinterpret_cast<const vk::DrawIndirectCommand*>(addr);
 			PatchIndirectDrawOffsets(*this, registers, args.firstVertex, args.firstInstance, 0, i);
-			executor.DrawAuto(CurrentBuffer(), {.vertex_count   = args.vertexCount,
+			executor.DrawAuto(DrawBuffer(), {.vertex_count   = args.vertexCount,
 			                                    .instance_count = args.instanceCount,
 			                                    .first_vertex   = args.firstVertex,
 			                                    .first_instance = args.firstInstance,
@@ -1730,7 +1775,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		const auto& args = *reinterpret_cast<const vk::DrawIndexedIndirectCommand*>(addr);
 		PatchIndirectDrawOffsets(*this, registers, static_cast<uint32_t>(args.vertexOffset),
 		                         args.firstInstance, args.firstIndex, i);
-		executor.DrawIndex(CurrentBuffer(), {.index_count = std::min(args.indexCount, max_indices),
+		executor.DrawIndex(DrawBuffer(), {.index_count = std::min(args.indexCount, max_indices),
 		                                     .index_addr  = IndexAddress(args.firstIndex),
 		                                     .instance_count      = args.instanceCount,
 		                                     .index_type_and_size = m_index_type_and_size,

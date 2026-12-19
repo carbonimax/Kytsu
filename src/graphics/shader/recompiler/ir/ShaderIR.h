@@ -80,6 +80,9 @@ struct MemoryInfo {
 	bool                    offen                                                 = false;
 	bool                    coherent                                              = false;
 	bool                    planning_only                                         = false;
+	// A store whose V# NUM_RECORDS only the shader computes: the binding takes 0xffffffff and the
+	// shader checks the store against its own count (ResourceTracking, EmitStoreMemory).
+	bool                    runtime_records                                       = false;
 
 	[[nodiscard]] bool IsCoherentBufferPairLoad(ValueOpcode opcode) const {
 		return kind == ResourceKind::Buffer && opcode == ValueOpcode::LoadBufferU32x2 && coherent &&

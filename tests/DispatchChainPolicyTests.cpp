@@ -148,6 +148,12 @@ int main() {
 		Check(ChainOrdersImageRewrite(state, true, state.generation), "transitioned in this chain: the chain orders it");
 		Check(!ChainOrdersImageRewrite(state, false, state.generation), "outside a chained dispatch: the image barrier stays");
 		Check(!ChainOrdersImageRewrite(state, true, 0), "transitioned outside a chain: the image barrier stays");
+		Check(ChainOrdersImageAccessChange(state, true, state.generation, true),
+		      "an access change of a whole image transitioned in this chain: the chain orders it");
+		Check(!ChainOrdersImageAccessChange(state, true, state.generation, false),
+		      "per-subresource states may hold accesses from before the chain: the image barrier stays");
+		Check(!ChainOrdersImageAccessChange(state, true, 0, true),
+		      "an access change of an image transitioned outside a chain: the image barrier stays");
 		const auto rewrite = Record(state, Make({{ImageKey(5), 0, UINT64_MAX, true}}, true), 1);
 		Check(rewrite.barrier == Barrier::ComputeToCompute && rewrite.reason == Reason::Conflict,
 		      "the chain orders the rewrite of an image written since its last barrier");
@@ -158,6 +164,36 @@ int main() {
 		Check(!ChainOrdersImageRewrite(state, true, closed), "transitioned in a closed chain: the image barrier stays");
 		State other;
 		Check(other.generation != state.generation, "chains of different command buffers never share a generation");
+	}
+	{
+		// An image no dispatch of the chain transitioned: its accesses precede the chain, which the
+		// chain's hazard barrier orders, recorded before this dispatch or by Decide for a writer.
+		State state;
+		Check(ChainOrdersOlderImageAccess(state, true, true, 0), "a writer opening a chain gets the hazard barrier");
+		Check(!ChainOrdersOlderImageAccess(state, true, false, 0), "a reader opening a chain has no barrier");
+		Check(!ChainOrdersOlderImageAccess(state, false, true, 0), "outside a chained dispatch: the image barrier stays");
+		Record(state, Make({{BufferB, 0, 256, false}}, false), 1); // read-only chain: no hazard barrier yet
+		Check(!ChainOrdersOlderImageAccess(state, true, false, 0), "a reader in a chain without hazard barrier");
+		Check(ChainOrdersOlderImageAccess(state, true, true, 0), "a writer gets the chain's hazard barrier");
+		Record(state, Make({{ImageKey(3), 0, UINT64_MAX, true}}, true), 1);
+		Check(state.hazard_done, "a writer records the chain's hazard barrier");
+		Check(ChainOrdersOlderImageAccess(state, true, false, 0), "a reader after the chain's hazard barrier");
+		Check(!ChainOrdersOlderImageAccess(state, true, false, state.generation),
+		      "an image transitioned in this chain is the chain's own ordering, not the hazard barrier's");
+		SkippedImage older {ImageKey(8), state.generation, 0x55, false, true};
+		Check(CheckSkippedImage(state, older, Make({}, false), 0x55, Barrier::None) == SkipFault::None,
+		      "a skip left to the recorded hazard barrier passes");
+		State reader;
+		Record(reader, Make({{BufferB, 0, 256, false}}, false), 1);
+		SkippedImage early {ImageKey(8), reader.generation, 0x55, false, true};
+		Check(CheckSkippedImage(reader, early, Make({}, false), 0x55, Barrier::None) == SkipFault::Range,
+		      "a skip with no hazard barrier in the chain must trigger");
+		Check(CheckSkippedImage(reader, early, Make({}, true), 0x55, Barrier::Hazard) == SkipFault::None,
+		      "a skip before the chain's hazard barrier passes");
+		State fresh;
+		SkippedImage first {ImageKey(8), fresh.generation, 0x55, false, true};
+		Check(CheckSkippedImage(fresh, first, Make({}, true), 0x55, Barrier::Hazard) == SkipFault::None,
+		      "a skip at the writer that opens the chain passes");
 	}
 	{
 		// KYTY_SKIP_REPEATED_IMAGE_BARRIERS_VERIFY: a skip is fine only when the chain really orders

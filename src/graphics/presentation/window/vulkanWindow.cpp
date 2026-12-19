@@ -1415,6 +1415,10 @@ void WindowContext::CreateVulkan() {
 
 	LOGF("Select device: %s, max push descriptors=%u\n", device_properties.deviceName.data(),
 	     graphic_ctx.max_push_descriptors);
+	const auto api = device_properties.apiVersion;
+	LOGF("Device driver: %s %s, Vulkan %u.%u.%u\n", driver_properties.driverName.data(),
+	     driver_properties.driverInfo.data(), VK_VERSION_MAJOR(api), VK_VERSION_MINOR(api),
+	     VK_VERSION_PATCH(api));
 	// The heap order is up to the driver: name the device-local heap for the VMA heap lines.
 	const auto& memory = graphic_ctx.physical_device_memory_properties;
 	for (uint32_t heap = 0; heap < memory.memoryHeapCount; heap++) {

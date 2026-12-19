@@ -145,12 +145,24 @@ public:
 	// One bound buffer of a compute dispatch that may be a metadata clear.
 	struct MetaClearTarget {
 		uint64_t address = 0;
+		uint64_t size    = 0; // bytes the binding reaches
 		bool     written = false;
 	};
 	// Marks every written target's metadata cleared only if every written target is metadata and
-	// no read-only one is, and at least one is written; otherwise changes nothing.
+	// no read-only one is, and at least one is written; otherwise changes nothing. Returns true
+	// (the dispatch can be dropped) only when, in addition, every written target covers whole
+	// HTile layers of the depth image that owns it: the recorded range is the last bound view's,
+	// so a real clear may be larger or smaller, and a write past the layers reaches reused memory.
 	[[nodiscard]] bool ClearMetaSurfaces(std::span<const MetaClearTarget> targets);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	// Applies the pending HTile clears of layers [base_layer, base_layer + layer_count) of a depth
+	// target and forgets them. True when every layer was pending: the caller clears the whole view
+	// at load. Otherwise the pending layers are cleared here, with `aspects` (none: only forgotten).
+	// `load_clear` false (the pass renders fewer layers than the view): never a load clear, which
+	// could reach the layers the pass does not render; pending layers are always cleared here.
+	[[nodiscard]] bool ConsumeMetaClears(CommandBuffer& command, ImageId id, uint32_t base_layer,
+	                                     uint32_t layer_count, vk::ImageAspectFlags aspects,
+	                                     const vk::ClearDepthStencilValue& clear, bool load_clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
@@ -401,6 +413,12 @@ private:
 	// `trap`: guest accesses to the image pages wait until the data lands (always with storage readback).
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, Buffer* staging = nullptr, bool capture = false,
 	                                       bool trap = false);
+	// ClearMetaSurfaces, under m_lock.
+	[[nodiscard]] bool IsHtileLayerWrite(uint64_t address, uint64_t depth_address, uint64_t size);
+	static void        NoteComputeMetaClear(bool accepted, std::span<const MetaClearTarget> targets);
+	// Write-back of an image about to be freed: nothing watches its pages after the free, so guest
+	// accesses wait (trapped) until the older image bytes land instead of being replaced by them.
+	[[nodiscard]] bool DownloadEvictedImage(ImageId id);
 	// `written_back_only`: only the images whose shader writes a GL2 writeback writes back, trapped.
 	[[nodiscard]] bool DownloadQueuedImages(bool written_back_only = false);
 	// Shader writes reach guest memory at GL2 writebacks for guest-linear images, which the CPU reads

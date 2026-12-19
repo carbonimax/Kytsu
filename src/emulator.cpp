@@ -38,7 +38,7 @@ extern "C" int __llvm_profile_write_file(void); // NOLINT
 
 namespace Emulator {
 
-static void PrintSystemInfo() {
+static void PrintSystemInfo(const std::vector<std::string>& arguments) {
 	const Common::SystemInfo info = Common::GetSystemInfo();
 
 #if defined(__APPLE__)
@@ -51,14 +51,22 @@ static void PrintSystemInfo() {
 	static constexpr auto platform_name = "Unknown";
 #endif
 
+	// Values naming the game, its content, the user or a host path stay out of pasted logs.
+	static const std::vector<std::string_view> HIDDEN_VALUE_OPTIONS = {
+	    "--game",       "--guest-exec",        "--game-patch",         "--addcont-dir",
+	    "--addcont",    "--user-name",         "--launch-activity",    "--dlss-folder",
+	    "--fsr-folder", "--shader-log-folder", "--printf-output-file", "--command-buffer-dump-folder"};
+
 	LOGF("Build\n"
 	     "  version: %s\n\n"
+	     "Arguments\n"
+	     "  %s\n\n"
 	     "Host\n"
 	     "  os:      %s\n"
 	     "  cpu:     %s\n"
 	     "  threads: %u\n\n",
-	     KYTY_BUILD_LABEL, platform_name, info.ProcessorName.c_str(),
-	     std::thread::hardware_concurrency());
+	     KYTY_BUILD_LABEL, Common::JoinArguments(arguments, HIDDEN_VALUE_OPTIONS).c_str(),
+	     platform_name, info.ProcessorName.c_str(), std::thread::hardware_concurrency());
 }
 
 // KYTY_MEM_IMPORT_TITLES=ID[=MODE][,ID[=MODE]...] (local configuration, default empty): the import
@@ -243,7 +251,7 @@ void Run(const RunOptions& options) {
 	Common::Subsystems subsystems(true);
 	Init(options.config, param_json, subsystems);
 
-	PrintSystemInfo();
+	PrintSystemInfo(options.arguments);
 	const auto title_id = TitleId();
 	if (!title_id.empty()) {
 		Log::WriteToConsoleAndLog(fmt::format("Title ID: {}\n", title_id));
