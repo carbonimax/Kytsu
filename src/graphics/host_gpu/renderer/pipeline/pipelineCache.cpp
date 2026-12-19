@@ -2199,6 +2199,14 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		mesh.output_primitive_id = object_primitive_id;
 		mesh.host_subgroup_size = m_graphics.subgroup_size;
 		const auto& limits      = m_graphics.mesh_shader_properties;
+		const bool  layered      = ShaderRecompiler::IR::DecodePositionExportComponent(
+		                               vertex_info[0].pa_cl_vs_out_cntl, 1, 2)
+		                               .layer;
+		mesh.layer_window =
+		    layered && limits.maxMeshOutputLayers <
+		                   m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers
+		        ? limits.maxMeshOutputLayers
+		        : 0u;
 		const auto  logical_threads =
 		    mesh.threads_num[0] * mesh.threads_num[1] * mesh.threads_num[2];
 		const auto host_threads = ((logical_threads + mesh.wave_size - 1u) / mesh.wave_size) *
@@ -2235,6 +2243,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		vertex_info[0].indirect_offsets = state.indirect_offsets;
 		vertex_info[0].indirect_draw    = true;
 	}
+	bool         mesh_layer_window = mesh_active && vertex_info[0].mesh.layer_window != 0;
 	ShaderParams pixel_params;
 	if (pixel_active) {
 		std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
@@ -2250,6 +2259,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		pixel_info.object_primitive_id = object_primitive_id;
+		pixel_info.mesh_layer_window   = mesh_layer_window;
 		// Early and late tests only for draws that write neither depth nor stencil: killing shaders
 		// that also wrote depth left square artifacts under that mode (cause not established).
 		const auto& depth_control = context.GetDepthControl();
@@ -2406,8 +2416,27 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			}
 		}
 	}
+	// Draws the guest's layers in one pass where windows of maxMeshOutputLayers are not safe.
+	const auto drop_layer_window = [&](std::atomic_bool* warned, const char* reason) {
+		if (warned != nullptr && !warned->exchange(true, std::memory_order_relaxed)) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Warning: drawing a layered mesh shader {} in one pass; layers at or above "
+			    "maxMeshOutputLayers are undefined (shader 0x{:016x}).\n",
+			    reason, vertex_params[0].hash));
+		}
+		vertex_info[0].mesh.layer_window = 0;
+		pixel_info.mesh_layer_window     = false;
+		mesh_layer_window                = false;
+	};
+	// A sixth user clip plane takes the push-constant dword of the layer window.
+	using ShaderRecompiler::IR::PushData;
+	if (mesh_layer_window && PushData::UserClipPlaneDword + 4u * std::bit_width(last_stage.user_clip_planes) >
+	                             PushData::MeshLayerBaseDword) {
+		static std::atomic_bool warned = false;
+		drop_layer_window(&warned, "with user clip plane 5");
+	}
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
-	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
+	    mesh_active, object_primitive_id, last_stage.user_clip_planes, mesh_layer_window);
 	for (auto& stage: vertex_info) {
 		stage.raw_parameter_mask = 0;
 	}
@@ -2494,6 +2523,30 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 	cache.tess_defer = false;
 	cache.vs_defer   = nullptr;
+	// A window culls by the primitive's layer, so a program exporting none would draw in every window.
+	// Each window also runs the mesh program again, which would repeat its writes to memory.
+	if (mesh_layer_window && !cache.tess_deferred && vertex_info[0].stage.program != nullptr) {
+		const auto& program = *vertex_info[0].stage.program;
+		const bool  writes  = ShaderRecompiler::IR::WritesGuestMemory(program);
+		const bool  exports_layer =
+		    std::ranges::any_of(program.info.outputs, [](const auto& output) {
+			    return output.kind == ShaderRecompiler::IR::StageOutputKind::Layer;
+		    });
+		// shortcut: a dropped draw looks its programs up twice each time and stores the unused windowed
+		// ones; remember the answer per shader if this shows up in a profile.
+		if (writes || !exports_layer) {
+			static std::atomic_bool warned = false;
+			drop_layer_window(exports_layer && writes ? &warned : nullptr, "that writes memory");
+			push_data = PushData::GraphicsWindow(mesh_active, object_primitive_id,
+			                                     last_stage.user_clip_planes);
+			if (pixel_active) {
+				m_program_cache->Get(pixel_params, pixel_info, push_data);
+			}
+			for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
+				m_program_cache->Get(vertex_params[i], vertex_info[i], push_data);
+			}
+		}
+	}
 	if (cache.tess_deferred) {
 		state.tess_deferred = true;
 		vertex_info[0].stage = {};
