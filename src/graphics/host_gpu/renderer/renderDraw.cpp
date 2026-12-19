@@ -63,48 +63,32 @@
 
 namespace Libs::Graphics {
 
-std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
-	                                           const ShaderVertexInputInfo& vs_input_info) {
-	auto     vertex_offset   = static_cast<int32_t>(index_offset);
-	uint32_t instance_offset = 0;
+std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t                     index_offset,
+                                                const ShaderVertexInputInfo& vs_input_info,
+                                                int32_t first_vertex, uint32_t first_instance) {
+	// A table that stayed native reads memory itself and adds the patched SGPRs: passing the
+	// bases as well would apply them twice.
 	if (!vs_input_info.fetch_embedded) {
-		return {vertex_offset, instance_offset};
+		return {static_cast<int32_t>(index_offset), 0};
 	}
 
 	EXIT_IF(!vs_input_info.stage);
 	const auto& program   = *vs_input_info.stage.program;
 	const auto& resources = *vs_input_info.stage.resources;
-	if (index_offset == 0 &&
-	    program.info.vertex_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
-		const auto index =
-		    static_cast<uint32_t>(program.info.vertex_offset_sgpr) - program.user_data_base;
-		if (index < resources.user_data.size()) {
-			vertex_offset = static_cast<int32_t>(resources.user_data[index]);
-		}
-	}
-	if (program.info.instance_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
-		const auto index =
-		    static_cast<uint32_t>(program.info.instance_offset_sgpr) - program.user_data_base;
-		if (index < resources.user_data.size()) {
-			instance_offset = resources.user_data[index];
-		}
-	}
-
-	return {vertex_offset, instance_offset};
-}
-
-std::pair<int32_t, uint32_t> ResolveIndirectArgsOffsets(int32_t first_vertex, uint32_t first_instance,
-                                                        const ShaderVertexInputInfo& vs_input_info) {
-	// Only rewritten fetches read host vertex attributes, whose index includes the Vulkan bases.
-	// A table that stayed native reads memory itself and adds the patched SGPRs: passing the
-	// bases as well would apply them twice.
-	const bool rewritten = vs_input_info.fetch_embedded && vs_input_info.stage.program != nullptr &&
-	                       std::ranges::any_of(vs_input_info.stage.program->info.vertex_fetch_components,
-	                                           [](uint8_t components) { return components != 0; });
-	if (!rewritten) {
-		return {0, 0};
-	}
-	return {first_vertex, first_instance};
+	// The translator takes a recognized prolog SGPR off the index VGPRs, so the host index must
+	// carry it, also when the fetch yields only constants. Rewritten fetches read host attributes,
+	// whose index includes the Vulkan bases.
+	const auto rewritten    = std::ranges::any_of(program.info.vertex_fetch_components,
+	                                              [](uint8_t components) { return components != 0; });
+	const auto fetch_offset = [&](int32_t sgpr, uint32_t first) {
+		const auto index = static_cast<uint32_t>(sgpr) - program.user_data_base;
+		return index < resources.user_data.size() ? resources.user_data[index]
+		       : rewritten                        ? first
+		                                          : 0u;
+	};
+	return {static_cast<int32_t>(index_offset + fetch_offset(program.info.vertex_offset_sgpr,
+	                                                         static_cast<uint32_t>(first_vertex))),
+	        fetch_offset(program.info.instance_offset_sgpr, first_instance)};
 }
 
 static std::atomic<uint32_t> g_draw_state_log_count   = 0;
@@ -2462,13 +2446,10 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig& ucfg,
 		}
 		return DrawEmitInfo {.indirect = indirect};
 	}
-	if (source == DrawOffsetSource::IndirectArgs) {
-		const auto [vertex_offset, instance_offset] =
-		    ResolveIndirectArgsOffsets(first_vertex, first_instance, vs);
-		return DrawEmitInfo {vertex_offset, instance_offset};
-	}
-	const auto [vertex_offset, instance_offset] = ResolveDrawOffsets(ucfg.GetIndexOffset(), vs);
-	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
+	const auto index_offset = source == DrawOffsetSource::IndirectArgs ? 0u : ucfg.GetIndexOffset();
+	const auto [vertex_offset, instance_offset] =
+	    ResolveDrawOffsets(index_offset, vs, first_vertex, first_instance);
+	return DrawEmitInfo {vertex_offset, instance_offset};
 }
 
 // KYTY_PERF_STATS ("PERF cpindirect"): drain and body of a draw PipelineDraw left to the GPU thread

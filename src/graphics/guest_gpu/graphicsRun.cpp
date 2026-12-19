@@ -1716,8 +1716,9 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	m_num_instances_addr = args_addr + static_cast<uint64_t>(draw_count - 1) * stride_in_bytes +
 	                       offsetof(vk::DrawIndirectCommand, instanceCount);
 	// With no SGPRs to patch, the GPU reads the records if the shaders allow. Shaders apply
-	// the records' offsets only through those SGPRs; Vulkan applies them, which matches
-	// while they are zero. With KYTY_MESH_INDIRECT_GPU, a mesh-emulated draw's task shader also
+	// the records' offsets only through those SGPRs: the index VGPRs leave Vulkan's bases out,
+	// but a rewritten fetch still reads its attributes at them, which matches only while they
+	// equal the SGPRs its prolog adds. With KYTY_MESH_INDIRECT_GPU, a mesh-emulated draw's task shader also
 	// writes the records' bases to the patched vertex/instance user-data slots.
 	DrawIndirectArgs records {args_addr, draw_count, stride_in_bytes};
 	const bool       patched = registers.vertex_offset != Pm4::SH_NOP ||

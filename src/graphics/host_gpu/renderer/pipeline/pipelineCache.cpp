@@ -2256,9 +2256,11 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			vertex_info[0].indirect_draw    = true;
 		}
 	} else if (vertex_info[0].logical_stage == (tess_active ? ShaderType::Local : ShaderType::Vertex) &&
-	           state.indirect_offsets != ShaderIndirectOffsets {} && m_graphics.draw_parameters_enabled) {
-		// KYTY_INDIRECT_DRAW_GPU: the vertex (or tessellation local) shader loads the patched
-		// user-data slots from Vulkan's bases (upstream a5b3673a).
+	           state.indirect_count != 0 && m_graphics.draw_parameters_enabled) {
+		// GPU-read records: the vertex (or tessellation local) shader loads the patched user-data
+		// slots from Vulkan's bases (KYTY_INDIRECT_DRAW_GPU, upstream a5b3673a), and its index
+		// VGPRs start without the bases, also when the packet patches no slot: the hardware passes
+		// the bases only through patched slots, and a fetch prolog adds the SGPRs the title set.
 		vertex_info[0].indirect_offsets = state.indirect_offsets;
 		vertex_info[0].indirect_draw    = true;
 	}
