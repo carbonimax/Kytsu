@@ -361,6 +361,12 @@ private:
 	// KYTY_IMAGE_CHURN_OPT=2: compares image's native contents with its guest bytes on the GPU.
 	void                        VerifyGuestMirror(Image& image, const char* where);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
+	// A replacement that does not contain the retired image's subresources starts from guest
+	// memory after the retired image's GPU bytes are published there; false keeps the copy path.
+	[[nodiscard]] bool          RetireThroughGuestMemory(ImageId replacement, ImageId retired);
+	// Writes the GPU-written stencil planes of depth back to guest memory where possible.
+	void                        PublishStencil(const Image& depth);
+	[[nodiscard]] bool          HasGpuModifiedStencil(const Image& depth) const;
 	// `view` (texture lookups): KYTY_REFRESH_SKIP_SAME may keep the native image (DeferRefresh).
 	void                        RefreshImage(ImageId id, const ImageViewInfo* view = nullptr);
 	[[nodiscard]] bool          DeferRefresh(Image& image, const ImageViewInfo& view);
