@@ -26832,6 +26832,8 @@ public:
     constexpr uint64_t fetch_vertex_address = index_address + 0x1000;
     constexpr uint64_t fetch_instance_address = fetch_vertex_address + 0x1000;
     constexpr uint64_t fetch_table_address = fetch_instance_address + 0x1000;
+    constexpr uint64_t fetch_marker_address = fetch_table_address + 0x1000;
+    constexpr uint64_t fetch_marker_table_address = fetch_marker_address + 0x100;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -26906,6 +26908,20 @@ public:
       constexpr u32 second_buffer = 1u, instance_rate = 1u << 26u;
       fetch_tables[9] = second_buffer | instance_rate;
       std::memcpy(reinterpret_cast<void *>(fetch_table_address),
+                  fetch_tables.data(), sizeof(fetch_tables));
+      // Every element of this table's two buffers holds the marker.
+      for (uint32_t element = 0; element < 16; element++) {
+        const std::array<u32, 4> record{0x3f800000u, 0, 0, 0};
+        std::memcpy(reinterpret_cast<void *>(fetch_marker_address + element * 16),
+                    record.data(), sizeof(record));
+      }
+      for (u32 slot = 0; slot < 2; slot++) {
+        ShaderBufferResource descriptor{{0, 0, 0, 0}};
+        std::copy_n(fetch_tables.begin() + slot * 4, 4, descriptor.fields);
+        descriptor.UpdateAddress48(fetch_marker_address);
+        std::copy_n(descriptor.fields, 4, fetch_tables.begin() + slot * 4);
+      }
+      std::memcpy(reinterpret_cast<void *>(fetch_marker_table_address),
                   fetch_tables.data(), sizeof(fetch_tables));
     }
     resources.MapMemory(depth_address, allocation_size);
@@ -28385,6 +28401,69 @@ public:
         }
       }
       user_config.SetIndexOffset(0);
+
+      // Records the GPU reads without a patched SGPR: the hardware ignores their bases, and the
+      // prolog adds the SGPRs the title set (vertex 7, instance 5) to indices that start at 0.
+      // Every fetched element holds the marker, so VertexID 8/9 with InstanceID 6 alone decide
+      // coverage, whatever the bases.
+      if (!m_draw_parameters_enabled) {
+        std::printf("EmbeddedFetchGpuRecords: skipped, no shaderDrawParameters\n");
+        m_skipped_cases++;
+      } else {
+        LibKernel::Memory::InstallGpuResources(&context);
+        constexpr uint64_t gpu_records_page = depth_address + 0x38000;
+        constexpr uint64_t gpu_records_address = gpu_records_page + 0x100;
+        constexpr uint32_t stride = 32;
+        const vk::DrawIndexedIndirectCommand gpu_records[]{
+            {3, 2, 0, 0, 0}, {3, 2, 0, 7, 5}, {3, 2, 0, 3, 2}};
+        for (u32 i = 0; i < 3; i++) {
+          std::memcpy(reinterpret_cast<void *>(gpu_records_address + i * stride),
+                      &gpu_records[i], sizeof(gpu_records[i]));
+        }
+        (void)context.GetBufferCache().ObtainBuffer(
+            gpu_records_page, BufferCache::CACHING_PAGESIZE * 2, false);
+        const std::array<u32, 3 * stride / 4> zeros{};
+        Require("EmbeddedFetchGpuRecords", "CPU backing",
+                LibKernel::Memory::TryWriteBacking(gpu_records_address, zeros.data(),
+                                                   sizeof(zeros)),
+                "the CPU copy of the arguments could not be cleared");
+        const auto set_tables = [&](uint64_t table) {
+          for (const auto [sgpr, value] :
+               {std::pair<u32, u32>{0, static_cast<u32>(table)},
+                {1, static_cast<u32>(table >> 32u)},
+                {2, static_cast<u32>(table + 32)},
+                {3, static_cast<u32>((table + 32) >> 32u)}}) {
+            shaders.SetGsUserSgpr(sgpr, value);
+          }
+        };
+        set_tables(fetch_marker_table_address);
+        shaders.SetGsUserSgpr(4, 7);
+        shaders.SetGsUserSgpr(5, 5);
+        for (const auto [label, record] :
+             {std::pair<const char *, u32>{"bases 0", 0}, {"bases equal to the SGPRs", 1},
+              {"other bases", 2}}) {
+          TextureCacheTestAccess::ClearImage(
+              cache, scheduler.Current(), sparse_color.image_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+          const bool drawn = RenderExecutorTestAccess::DrawIndex(
+              executor, scheduler.Current(),
+              {.index_count = 3,
+               .index_addr = reinterpret_cast<const void *>(index_address),
+               .index_type_and_size = 1,
+               .indirect = {gpu_records_address + record * stride, 1, stride}});
+          const auto pixels = ReadCachedTexel(
+              name, context, sparse_color.image_id, {}, {extent, extent, 1});
+          for (size_t component = 0; component < pixels.size(); component++) {
+            Require("EmbeddedFetchGpuRecords", label,
+                    drawn && pixels[component] ==
+                                 (component % 4 == 3 ? 0x3f800000u : 0x3e800000u),
+                    "VertexID/InstanceID of GPU-read records kept their bases or lost the "
+                    "SGPRs their prolog adds");
+          }
+        }
+        set_tables(fetch_table_address);
+        LibKernel::Memory::InstallGpuResources(nullptr);
+      }
 
       // Mesh (NGG) indirect draws take their records from the GPU copy; the CPU backing holds
       // zeros. Subgroups carry two triangles, and only vertex ids 8/9 with instance id 5 cover
