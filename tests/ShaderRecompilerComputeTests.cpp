@@ -68933,6 +68933,19 @@ int main(int argc, char **argv) {
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
   CheckDrawStateInPlaceReset();
+  if (argc == 3 && std::strcmp(argv[1], "--fatal-shader-only") == 0) {
+    // Ends the process (exit code 321) on purpose, to show the fatal-stop report of a shader: a
+    // console line naming <argv[2]>/fatal/shader_0123456789abcdef.txt, which holds the listing.
+    Config::ConfigOptions config;
+    config.printf_direction  = Config::LogDirection::Silent;
+    config.shader_log_folder = argv[2];
+    Config::Load(config);
+    const uint32_t code[] = {0xbe800380u /* s_mov_b32 s0, 0 */, 0xbf810000u /* s_endpgm */};
+    const ShaderRecompiler::FatalShader shader {
+        .stage = ShaderType::Pixel, .hash = 0x0123456789abcdefull, .code = code};
+    const Common::DbgReportContext context(WriteFatalShader, &shader);
+    EXIT("fatal shader report test stop\n");
+  }
   if (argc == 2 && std::strcmp(argv[1], "--aliased-mrt-control-only") == 0) {
     VulkanHarness vulkan(VulkanHarness::Mode::PortableGraphics);
     vulkan.CheckAliasedRenderTargets(VulkanHarness::AliasedMrtCase::Control);

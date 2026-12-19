@@ -217,6 +217,29 @@ void DumpShaderOriginal(const char* stage_name, uint64_t shader_hash,
 	file.Write(code.data(), code.size_bytes());
 }
 
+} // namespace
+
+void WriteFatalShader(const void* context) {
+	const auto& shader = *static_cast<const ShaderRecompiler::FatalShader*>(context);
+	const auto  name   = fmt::format("shader_{:016x}.txt", shader.hash);
+	const auto  path   = Config::GetShaderLogFolder() / "fatal" / name;
+	Common::File::CreateDirectories(path.parent_path());
+	Common::File file(path);
+	if (file.IsInvalid()) {
+		ShaderRecompiler::DescribeFatalShader(shader, [](std::string_view text) { Log::WriteToConsoleAndLog(text); });
+		return;
+	}
+	bool header = true;
+	ShaderRecompiler::DescribeFatalShader(shader, [&](std::string_view text) {
+		if (std::exchange(header, false)) {
+			Log::WriteToConsoleAndLog(fmt::format("{}decoded listing in <shader log folder>/fatal/{}\n", text, name));
+		}
+		file.Write(text.data(), static_cast<uint32_t>(text.size()));
+	});
+}
+
+namespace {
+
 bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
                          const std::vector<uint32_t>& spirv, bool maintenance8_enabled) {
 	if (!Config::ShaderValidationEnabled()) {
@@ -801,6 +824,10 @@ struct PipelineCache::ProgramCache {
 				return bind(*permutation);
 			}
 		}
+		// Past the hit path: a fatal stop from here on writes this shader's listing.
+		const ShaderRecompiler::FatalShader fatal_shader {
+		    .stage = options.stage, .hash = params.hash, .code = params.code, .back_code = params.back_code};
+		const Common::DbgReportContext fatal_context(WriteFatalShader, &fatal_shader);
 
 		// KYTY_PS_EMIT_ASYNC: the permutation of this draw's specialization may be on a worker already.
 		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {

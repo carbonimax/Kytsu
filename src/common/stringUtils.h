@@ -42,6 +42,28 @@ inline bool EqualNoCase(std::string_view lhs, std::string_view rhs) {
 	return true;
 }
 
+// The arguments joined by spaces, quoted where empty or holding a space or tab. The value after
+// any of hidden_value_options, and any argument holding a path separator, is written <hidden>.
+inline std::string JoinArguments(const std::vector<std::string>&      arguments,
+                                 const std::vector<std::string_view>& hidden_value_options) {
+	std::string text;
+	for (size_t i = 0; i < arguments.size(); i++) {
+		if (!text.empty()) {
+			text += ' ';
+		}
+		const auto& argument = arguments[i];
+		if ((i != 0 && std::ranges::find(hidden_value_options, arguments[i - 1]) !=
+		                   hidden_value_options.end()) ||
+		    argument.find_first_of("/\\") != std::string::npos) {
+			text += "<hidden>";
+			continue;
+		}
+		const bool quote = argument.empty() || argument.find_first_of(" \t") != std::string::npos;
+		text += quote ? '"' + argument + '"' : argument;
+	}
+	return text;
+}
+
 inline std::string ToLower(std::string_view text) {
 	std::string ret(text);
 	std::transform(ret.begin(), ret.end(), ret.begin(),
