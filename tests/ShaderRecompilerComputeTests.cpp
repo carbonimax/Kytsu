@@ -17240,6 +17240,150 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // The same store-only record count, but the V# address comes from a header read by
+  // BUFFER_LOAD_DWORD at offsets 24 and 108 (vector loads at a uniform address), added in VGPRs
+  // with a carry chain and read back by V_READFIRSTLANE under a narrowed EXEC. Each active lane
+  // then swaps a[lane] and a[63 - lane]: two loads through that V# (GPU address, bounded by the
+  // shader's count) before two stores through it (the sentinel binding). Checks the first
+  // dispatch on memory the cache never saw, a second one reading the first's writes, a CPU write
+  // in between, both header layouts and the count's bounds on loads and stores.
+  void CheckRuntimeRecordsHostLoads() {
+    constexpr const char *name = "RuntimeRecordsHostLoads";
+    constexpr uintptr_t base = 0x0000000205a00000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr u32 word3 = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+    std::vector<u32> code = {
+        EncodeSMovB32(8, 0),                                     // header V# s[8:11]
+        EncodeSop2(0x10, 9, 1, 255), 0x01000000u,                // stride 256
+        EncodeSop1(0x03, 10, InlineU32(1)),                      // one record
+        EncodeSop1(0x03, 11, 255), word3,
+        EncodeMubuf0(0x0c, 24, false, false), EncodeMubuf1(5, 2, 0),  // v5 = header[24]
+        EncodeMubuf0(0x0c, 108, false, false), EncodeMubuf1(4, 2, 0), // v4 = header[108]
+        EncodeSopp(0x0c, 0),                                     // s_waitcnt
+        EncodeVopc(0xc4, 3, 0),                                  // vcc = s3 > lane
+        EncodeSop1(0x24, 20, 106),                               // s_and_saveexec_b64 s[20:21], vcc
+        EncodeVop2(0x1a, 4, InlineU32(5), 4),                    // v4 <<= 5
+        EncodeVop2(0x1b, 1, InlineU32(16), 5),                   // v1 = v5 & 16
+        EncodeVopc(0xc5, InlineU32(0), 1),                       // vcc = v1 != 0
+        EncodeVop2(0x01, 4, InlineU32(0), 4),                    // v4 = vcc ? v4 : 0
+        EncodeSop2(0x00, 16, 0, 255), 0x100u,                    // s[16:17] = s[0:1] + 0x100
+        EncodeSop2(0x04, 17, 1, InlineU32(0)),
+        EncodeVop3BWord0(0x30f, 7, 106), EncodeVop3Word1(16, Vgpr(4)), // v7 = s16 + v4, carry in vcc
+        EncodeVop1(0x01, 9, InlineU32(0)),                       // v9 = 0
+        EncodeVop2(0x28, 8, 17, 9),                              // v8 = s17 + v9 + vcc
+        EncodeVop1(0x02, 4, Vgpr(7)),                            // s4 = readfirstlane(v7)
+        EncodeVop1(0x02, 5, Vgpr(8)),                            // s5 = readfirstlane(v8)
+        EncodeSop2(0x10, 5, 5, 255), 0x40000u,                   // stride 4
+        EncodeVop2(0x25, 10, 2, 0),                              // v10 = s2 + lane
+        EncodeVop1(0x02, 6, Vgpr(10)),                           // s6 = readfirstlane(v10)
+        EncodeSop2(0x20, 6, 6, InlineU32(2)),                    // s6 >>= 2 (NUM_RECORDS)
+        EncodeSop1(0x03, 7, 255), word3,
+        EncodeVop2(0x26, 11, InlineU32(63), 0),                  // v11 = 63 - lane
+        EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(12, 1, 0),  // v12 = a[lane]
+        EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(13, 1, 11), // v13 = a[63 - lane]
+        EncodeSopp(0x0c, 0),
+        EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(13, 1, 0),  // a[lane] = v13
+        EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(12, 1, 11)}; // a[63 - lane] = v12
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 &&
+            mapped == reinterpret_cast<void *>(base), "mapping failed");
+    // Header: +24 flags (bit 4 selects the +108 count), +108 count; arrays at +0x100 (no flag)
+    // and +0x100 + 16 * 32 (flag). Every other word holds its own index plus a tag.
+    std::vector<u32> memory(size / sizeof(u32));
+    for (u32 i = 0; i < memory.size(); ++i) memory[i] = 0x10000000u + i;
+    memory[24 / 4] = 0x10u;
+    memory[108 / 4] = 16u;
+    Require(name, "backing", LibKernel::Memory::TryWriteBacking(base, memory.data(), size),
+            "guest memory could not be written");
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &shaders = processor.GetShCtx();
+      const auto dispatch = [&](u32 records, u32 lanes) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 4});
+        shaders.SetCsUserSgpr(0, static_cast<u32>(base));
+        shaders.SetCsUserSgpr(1, static_cast<u32>(base >> 32u));
+        shaders.SetCsUserSgpr(2, records * 4u);
+        shaders.SetCsUserSgpr(3, lanes);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+      };
+      // The swap on the CPU model: loads past the count read zero, stores past it are dropped.
+      const auto model = [&](u32 first, u32 records, u32 lanes) {
+        auto *a = memory.data() + first / 4u;
+        for (u32 lane = 0; lane < lanes; ++lane) {
+          const u32 other = 63u - lane;
+          const u32 x = lane < records ? a[lane] : 0u, y = other < records ? a[other] : 0u;
+          if (lane < records) a[lane] = y;
+          if (other < records) a[other] = x;
+        }
+      };
+      const auto check = [&](const char *step, u32 first, u32 records) {
+        const auto address = base + first;
+        Require(name, "GPU-written ownership",
+                records == 0u || cache.HasGpuDirtyBytes(address, records * sizeof(u32)),
+                std::string(step) + ": the stores did not mark their bytes GPU-written");
+        cache.ReadMemory(address, 80u * sizeof(u32));
+        std::vector<u32> actual(80u);
+        Require(name, "readback", LibKernel::Memory::TryReadBacking(address, actual.data(), actual.size() * sizeof(u32)),
+                "output was unreadable");
+        for (u32 i = 0; i < actual.size(); ++i) {
+          const auto expected = memory[first / 4u + i];
+          Require(name, step, actual[i] == expected,
+                  "word " + std::to_string(i) + " expected " + Hex(expected) + ", got " + Hex(actual[i]));
+        }
+      };
+      constexpr u32 flagged = 0x100u + 16u * 32u;
+      dispatch(64u, 32u); // never-seen memory: the loads read the CPU values
+      model(flagged, 64u, 32u);
+      check("first dispatch", flagged, 64u);
+      dispatch(64u, 32u); // reads the first dispatch's writes
+      model(flagged, 64u, 32u);
+      check("second dispatch", flagged, 64u);
+      for (u32 i = 0; i < 64u; ++i) memory[flagged / 4u + i] = 0x20000000u + i;
+      LibKernel::Memory::WriteBacking(base + flagged, memory.data() + flagged / 4u, 64u * sizeof(u32));
+      Require(name, "CPU write", context.InvalidateMemory(base + flagged, 64u * sizeof(u32)),
+              "the CPU write was not taken");
+      dispatch(40u, 20u);
+      model(flagged, 40u, 20u);
+      check("after a CPU write", flagged, 40u);
+      // Without bit 4 the array starts at +0x100: 40 records, so lanes below 24 load a zero
+      // partner and drop their second store.
+      memory[24 / 4] = 0u;
+      LibKernel::Memory::WriteBacking(base + 24u, &memory[24 / 4], sizeof(u32));
+      Require(name, "header write", context.InvalidateMemory(base + 24u, sizeof(u32)),
+              "the header write was not taken");
+      dispatch(40u, 32u);
+      model(0x100u, 40u, 32u);
+      check("unflagged header", 0x100u, 40u);
+      dispatch(0u, 32u); // no record: nothing loads or stores
+      check("no record", 0x100u, 0u);
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckZeroStrideBufferBinding() {
     constexpr const char *name = "ZeroStrideBufferBinding";
     constexpr uintptr_t base = 0x0000000204c00000ull;
@@ -71688,6 +71832,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--runtime-records-store-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRuntimeRecordsStore();
+    vulkan.CheckRuntimeRecordsHostLoads();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--layered-image-only") == 0) {
@@ -72041,6 +72186,7 @@ int main(int argc, char **argv) {
   vulkan.CheckOrderedDispatch();
   vulkan.CheckZeroStrideBufferBinding();
   vulkan.CheckRuntimeRecordsStore();
+  vulkan.CheckRuntimeRecordsHostLoads();
   RunStorageBoundsTests(vulkan);
   CheckCoherentPairStoreUnalignedBase(vulkan);
   vulkan.CheckNullTextureDescriptors();

@@ -1471,10 +1471,11 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 					// is not coherent with the dispatch's vector writes, so the values captured at
 					// dispatch start are a valid result), so a table at the start of its own range
 					// is allowed; later tables still end the range so it never grows past the
-					// existing limits.
+					// existing limits. A V# whose address words come from host buffer loads gets no
+					// such exception: the dispatch's vector loads see its own writes.
 					for (const auto* reader: stages) {
-						const bool own_compute_reads =
-						    reader == stage && program.stage == ShaderType::Compute;
+						const bool own_compute_reads = reader == stage && program.stage == ShaderType::Compute &&
+						                               !metadata.host_load_words;
 						for (const auto [read_address, read_size]: reader->runtime->resources->specialization_reads) {
 							if (read_size == 0) continue;
 							if (read_address > address) {

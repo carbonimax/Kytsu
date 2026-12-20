@@ -143,6 +143,9 @@ struct BufferResource {
 	// Accessed through an 8- or 16-bit view: the descriptor keeps the exact range
 	// (Spirv::StorageDeviceRange).
 	bool                   subword            = false;
+	// A runtime-records store V# whose address words come from host buffer loads (ResourceTracking
+	// RuntimeRecordsStoreSource): its sentinel write range may not start on a table the host read.
+	bool                   host_load_words    = false;
 
 	bool operator==(const BufferResource& other) const = default;
 };
