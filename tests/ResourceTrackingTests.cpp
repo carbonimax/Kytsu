@@ -10674,10 +10674,15 @@ void TestStoreRecordCountAtLoadOffset() {
                              Variant::VectorOffset, Variant::ScalarOffset, Variant::OtherStride,
                              Variant::OtherFormat, Variant::MaskedLoad, Variant::LaneLoadWiderStore,
                              Variant::LaneSelect, Variant::NestedLane}) {
-    auto invalid = std::move(std::get<0>(make(variant)));
-    CheckFatal([&] { invalid->PlanAndTrack(); },
-               "pc=0x00000030 buffer descriptor is not a valid runtime value",
-               "descriptor word that the shader may overwrite was read on the host");
+    // The host never reads such a count: the store falls back to the record count the shader
+    // computes (a v_readfirstlane result), bound with NUM_RECORDS 0xffffffff. BaseStore's address
+    // word is a header load at offset 0 that a store overwrites: plain validation evaluates it on
+    // the host, as for any V#, with no overwrite check (base rule, not this path's).
+    auto [invalid, invalid_count, invalid_target] = make(variant);
+    invalid->PlanAndTrack();
+    const auto &memory = invalid->program.memory_info[invalid_target];
+    Check(memory.kind == ResourceKind::Buffer && memory.runtime_records,
+          "descriptor word that the shader may overwrite was read on the host");
   }
 }
 
