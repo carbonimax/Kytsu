@@ -53685,6 +53685,46 @@ TestCase ImageLoadDepthBits() {
   return test;
 }
 
+TestCase ImageGatherPacked111110UNorm() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "ImageGatherPacked111110UNorm";
+  AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(0.5f));
+  AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(0.5f));
+  // One gather4_lz per channel; the swizzle covers a red field, a blue field, one and zero.
+  for (u32 channel = 0; channel < 4; ++channel) {
+    test.code.push_back(EncodeMimg0(0x47, 1u << channel));
+    test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+    for (u32 component = 0; component < 4; ++component) {
+      AppendStoreVgpr(&test.code, component, channel * 4 + component);
+    }
+  }
+  AppendEnd(&test.code);
+  test.image_width = test.image_height = 2;
+  constexpr u32 packed = 1024u | (257u << 22u);
+  test.sampled_image_rgba = {packed, packed, packed, packed};
+  test.sampled_image_format = vk::Format::eR32Uint;
+  test.sampled_image_dwords_per_pixel = 1;
+  test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k11_11_10UNorm);
+  test.user_data[1] |= 1u << 30u;
+  test.user_data[2] = 1u << 14u;
+  test.user_data[8] = 0x92u;
+  test.user_data[9] = 0x00fff000u;
+  test.user_data[10] = 0x0a500000u;
+  test.user_data[50] = 16u * sizeof(u32);
+  test.user_data[51] = 3u << 28u;
+  test.has_user_data = true;
+  test.image_descriptor_swizzle = DstSel(4, 6, 1, 0);
+  test.expected_force_point_sampler = true;
+  for (const float value : {1024.0f / 2047.0f, 257.0f / 1023.0f, 1.0f, 0.0f}) {
+    for (u32 i = 0; i < 4; ++i) test.expected.push_back(std::bit_cast<u32>(value));
+  }
+  test.expected_float_tolerance = 0.000005f;
+  test.opcodes = {O::V_MOV_B32, O::IMAGE_GATHER4, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"OpImageGather", "OpBitFieldUExtract", "OpConvertUToF", "OpFDiv"};
+  return test;
+}
+
 TestCase ImageLoadR128IgnoresAdjacentMaskSgprs() {
   using O = ShaderOpcode;
 
@@ -62062,6 +62102,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(ImageSamplePacked8<false>);
   AddCase(ImageSamplePacked8<true>);
   AddCase(ImageSamplePacked8<false, true>);
+  AddCase(ImageGatherPacked111110UNorm);
   AddCase(ImageSampleSrgb8_8<0>);
   AddCase(ImageSampleSrgb8_8<1>);
   AddCase(ImageSampleSrgb8_8<2>);
@@ -70910,6 +70951,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageSamplePacked8<false>());
     RunCase(&vulkan, ImageSamplePacked8<true>());
     RunCase(&vulkan, ImageSamplePacked8<false, true>());
+    RunCase(&vulkan, ImageGatherPacked111110UNorm());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--unmapped-texture-only") == 0) {
