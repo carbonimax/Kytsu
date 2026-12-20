@@ -8487,6 +8487,8 @@ void TestRuntimeRecordsHostLoadStore() {
   std::array<uint32_t, 4> user_data{0u, 0u, 0x1000u, 0u};
   SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
                      .read_specialization_memory = ReadLinearTestMemory};
+  // The walker loads the header words straight from guest memory.
+  FakeGuestMemory fake(ReadLinearTestMemory, &memory);
   for (const bool flagged : {true, false}) {
     memory.words[24 / 4] = flagged ? 0x10u : 0x8u;
     DescriptorValue value;
