@@ -568,6 +568,19 @@ static JsonValue* KYTY_SYSV_ABI JsonValueIntCtor(JsonValue* self, int64_t value)
 	return self;
 }
 
+// Value(uint64_t), Value::set(const Array&), Value::getUInteger() and String::operator==(const char*)
+// follow Prosperismo (github.com/medfa12/prosperismo-public, 2f0abd4e).
+static JsonValue* KYTY_SYSV_ABI JsonValueUIntCtor(JsonValue* self, uint64_t value) {
+	PRINT_NAME();
+
+	JsonValueInit(self);
+	if (self != nullptr) {
+		self->type     = JsonValueTypeUInteger;
+		self->uinteger = value;
+	}
+	return self;
+}
+
 static JsonValue* KYTY_SYSV_ABI JsonValueDoubleCtor(JsonValue* self, double value) {
 	PRINT_NAME();
 
@@ -632,6 +645,18 @@ static void KYTY_SYSV_ABI JsonValueSetObject(JsonValue* self, const JsonObject* 
 		JsonValueClear(self);
 		self->type   = JsonValueTypeObject;
 		self->object = object;
+	}
+}
+
+static void KYTY_SYSV_ABI JsonValueSetArray(JsonValue* self, const JsonArray* value) {
+	PRINT_NAME();
+
+	if (self != nullptr) {
+		// The source may be this value's array or one of its descendants.
+		auto* array = new JsonArray {JsonArrayCopy(value, self)};
+		JsonValueClear(self);
+		self->type  = JsonValueTypeArray;
+		self->array = array;
 	}
 }
 
@@ -763,6 +788,18 @@ static const int64_t* KYTY_SYSV_ABI JsonValueGetInteger(const JsonValue* self) {
 	return &zero;
 }
 
+// Returns a reference, like getInteger().
+static const uint64_t* KYTY_SYSV_ABI JsonValueGetUInteger(const JsonValue* self) {
+	PRINT_NAME();
+
+	static const uint64_t zero = 0;
+	if (self != nullptr &&
+	    (self->type == JsonValueTypeInteger || self->type == JsonValueTypeUInteger)) {
+		return &self->uinteger;
+	}
+	return &zero;
+}
+
 static const double* KYTY_SYSV_ABI JsonValueGetReal(const JsonValue* self) {
 	PRINT_NAME();
 
@@ -867,6 +904,12 @@ static const char* KYTY_SYSV_ABI JsonStringCStr(const JsonString* self) {
 	PRINT_NAME();
 
 	return JsonStringImpl(self)->c_str();
+}
+
+static bool KYTY_SYSV_ABI JsonStringEqualsCString(const JsonString* self, const char* other) {
+	PRINT_NAME();
+
+	return other != nullptr && *JsonStringImpl(self) == other;
 }
 
 static size_t KYTY_SYSV_ABI JsonStringLength(const JsonString* self) {
@@ -1113,6 +1156,10 @@ LIB_DEFINE(InitNet_1_Json2) {
 	LIB_FUNC("dFCphqnd+a4", LibJson2::JsonValueSetObject);
 	LIB_FUNC("zQtLRTqceMY", LibJson2::JsonArrayPushBack);
 	LIB_FUNC("0lLK8+kDqmE", LibJson2::JsonValueIntCtor);
+	LIB_FUNC("x4AUdbhpRB0", LibJson2::JsonValueUIntCtor);
+	LIB_FUNC("195ad-jAsTU", LibJson2::JsonValueSetArray);
+	LIB_FUNC("sn4HNCtNRzY", LibJson2::JsonValueGetUInteger);
+	LIB_FUNC("VbFjEs--uiA", LibJson2::JsonStringEqualsCString);
 	LIB_FUNC("urOpESTBZmo", LibJson2::JsonObjectAssign);
 	LIB_FUNC("zTwZdI8AZ5Y", LibJson2::JsonValueGetBoolean);
 	LIB_FUNC("R7FDWtcN6f8", LibJson2::JsonValueSerialize);

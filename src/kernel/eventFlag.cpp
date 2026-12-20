@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::LibKernel::EventFlag {
@@ -37,6 +39,8 @@ public:
 	void Set(uint64_t bits);
 	void Clear(uint64_t bits);
 	int  Cancel(uint64_t bits);
+
+	[[nodiscard]] const std::string& Name() const { return m_name; }
 
 private:
 	// A waiting thread, on its stack. Whoever releases it decides its outcome.
@@ -101,6 +105,24 @@ bool ValidWait(uint64_t bits, uint32_t mode) {
 		}
 	}
 	return valid;
+}
+
+// Live flags with their open count (create + each open), and the flag each name opens. Several
+// flags may share a name: the name opens the first one until it is closed or deleted.
+// Based on Prosperismo (github.com/medfa12/prosperismo-public, 2f0abd4e).
+std::mutex                                       g_registry_mutex;
+std::unordered_map<KernelEventFlag, int>         g_open_counts;
+std::unordered_map<std::string, KernelEventFlag> g_names;
+
+// Under g_registry_mutex. False when ef is not a live flag.
+bool UnregisterLocked(KernelEventFlag ef) {
+	if (g_open_counts.erase(ef) == 0) {
+		return false;
+	}
+	if (auto it = g_names.find(ef->Name()); it != g_names.end() && it->second == ef) {
+		g_names.erase(it);
+	}
+	return true;
 }
 
 // A timed wait sleeps ceil(timeout / tick) + 1 ticks of 1 ms from the last tick: at least the
@@ -255,7 +277,13 @@ int KYTY_SYSV_ABI KernelCreateEventFlag(KernelEventFlag* ef, const char* name, u
 		return KERNEL_ERROR_ENAMETOOLONG;
 	}
 
-	*ef = new KernelEventFlagPrivate(name, attr, init_pattern);
+	auto* flag = new KernelEventFlagPrivate(name, attr, init_pattern);
+	{
+		std::lock_guard lock(g_registry_mutex);
+		g_open_counts.emplace(flag, 1);
+		g_names.try_emplace(name, flag);
+	}
+	*ef = flag;
 
 	LOGF("\tEventFlag create: %s\n", name);
 
@@ -267,6 +295,51 @@ int KYTY_SYSV_ABI KernelDeleteEventFlag(KernelEventFlag ef) {
 
 	if (ef == nullptr) {
 		return KERNEL_ERROR_ESRCH;
+	}
+	{
+		std::lock_guard lock(g_registry_mutex);
+		if (!UnregisterLocked(ef)) {
+			return KERNEL_ERROR_ESRCH;
+		}
+	}
+
+	// Outside the registry lock: the destructor waits for the released waiters to leave.
+	delete ef;
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelOpenEventFlag(KernelEventFlag* ef, const char* name) {
+	PRINT_NAME();
+
+	if (ef == nullptr || name == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	std::lock_guard lock(g_registry_mutex);
+	const auto      it = g_names.find(name);
+	if (it == g_names.end()) {
+		return KERNEL_ERROR_ESRCH;
+	}
+	g_open_counts[it->second]++;
+	*ef = it->second;
+
+	return OK;
+}
+
+int KYTY_SYSV_ABI KernelCloseEventFlag(KernelEventFlag ef) {
+	PRINT_NAME();
+
+	{
+		std::lock_guard lock(g_registry_mutex);
+		const auto      it = g_open_counts.find(ef);
+		if (it == g_open_counts.end()) {
+			return KERNEL_ERROR_ESRCH;
+		}
+		if (--it->second > 0) {
+			return OK;
+		}
+		UnregisterLocked(ef);
 	}
 
 	delete ef;

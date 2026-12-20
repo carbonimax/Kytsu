@@ -262,6 +262,27 @@ TEST(KernelThread, EmptyLockAttributesAreRejectedOrUseTheDefaults) {
 	EXPECT_EQ(PthreadMutexattrDestroy(&mutex_attr), OK);
 }
 
+TEST(KernelThread, MutexattrProtocolRoundTrips) {
+	using namespace Libs::LibKernel;
+	PthreadMutexattr attr     = nullptr;
+	int              protocol = -1;
+	ASSERT_EQ(PthreadMutexattrInit(&attr), OK);
+	EXPECT_EQ(PthreadMutexattrGetprotocol(&attr, &protocol), OK);
+	EXPECT_EQ(protocol, 0);
+	for (int value: {1, 2, 0}) {
+		EXPECT_EQ(PthreadMutexattrSetprotocol(&attr, value), OK);
+		EXPECT_EQ(PthreadMutexattrGetprotocol(&attr, &protocol), OK);
+		EXPECT_EQ(protocol, value);
+		EXPECT_EQ(Libs::Posix::pthread_mutexattr_setprotocol(&attr, value), 0);
+		protocol = -1;
+		EXPECT_EQ(Libs::Posix::pthread_mutexattr_getprotocol(&attr, &protocol), 0);
+		EXPECT_EQ(protocol, value);
+	}
+	EXPECT_EQ(PthreadMutexattrGetprotocol(&attr, nullptr), KERNEL_ERROR_EINVAL);
+	EXPECT_EQ(PthreadMutexattrDestroy(&attr), OK);
+	EXPECT_EQ(PthreadMutexattrGetprotocol(nullptr, &protocol), KERNEL_ERROR_EINVAL);
+}
+
 struct SelfQuery {
 	LibKernel::PthreadKey  key    = 0;
 	LibKernel::PthreadAttr attr   = nullptr;

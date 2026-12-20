@@ -990,6 +990,15 @@ if(KYTY_NOTO_SANS_DIR)
 	target_compile_definitions(font_tests PRIVATE KYTY_NOTO_SANS_DIR="${KYTY_NOTO_SANS_DIR}")
 endif()
 
+add_executable(hle_import_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/HleImportTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libJson2.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libTextToSpeech2.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(hle_import_tests common nlohmann_json::nlohmann_json kyty_test_gtest)
+target_include_directories(hle_import_tests PRIVATE ${inc_headers})
+
 add_executable(splash_animation_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SplashAnimationTests.cpp")
 target_link_libraries(splash_animation_tests kyty_test_gtest)
 target_include_directories(splash_animation_tests PRIVATE ${inc_headers})
@@ -1266,6 +1275,8 @@ if(BUILD_TESTING)
 	add_test(NAME voice COMMAND $<TARGET_FILE:voice_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
+	add_test(NAME hle_import COMMAND $<TARGET_FILE:hle_import_tests>)
+	add_test(NAME kernel_event_flag COMMAND $<TARGET_FILE:kernel_event_flag_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	# Its buffer-cache GC cases set the memory thresholds themselves (see buffer_cache_dirty_gc).
@@ -1576,6 +1587,8 @@ if(BUILD_TESTING)
 		voice_tests
 		playgo_tests
 		vr_tracker2_tests
+		hle_import_tests
+		kernel_event_flag_tests
 		psml_tests
 		user_service_tests
 	)
