@@ -7470,6 +7470,69 @@ void TestPerspectiveSampleInputs() {
   }
 }
 
+// SPI_PS_INPUT_ADDR lays the VGPRs out when SPI_PS_INPUT_ENA enables only part of it: inputs in
+// ADDR alone keep their slots, so the enabled ones after them stay in place.
+void TestPsInputAddrWiderThanEna() {
+  using namespace ShaderRecompiler::IR;
+  constexpr uint32_t ena = 0x00008002u;  // persp center, POS_FIXED_PT
+  constexpr uint32_t addr = 0x0000b003u; // + persp sample, front face, ancillary
+  // Center I/J in v2-v3 (after the sample pair), front face v4, ancillary v5, POS_FIXED_PT v6.
+  const std::vector<uint32_t> shader = {EncodeExp0(0x00, 0xf), EncodeExp1(2, 3, 6, 6),
+                                        EncodeSopp(0x01)};
+  HW::PixelShaderInfo regs{};
+  regs.ps_regs.data_addr = reinterpret_cast<uint64_t>(shader.data());
+  ShaderMappedData mapped{};
+  mapped.code_size_bytes = shader.size() * sizeof(uint32_t);
+  ShaderMapUserData(regs.ps_regs.data_addr, mapped);
+  HW::ShaderRegisters sh{};
+  sh.ps_input_ena = ena;
+  sh.ps_input_addr = addr;
+  sh.m_cbShaderMask = 0xf;
+  const std::array<Prospero::ColorComponentMapping, 8> mappings{};
+  ShaderPixelInputInfo pixel{};
+  (void)PrepareProgram(regs, sh, mappings, pixel);
+  Check(pixel.ps_perspective_sample_vgpr == UINT32_MAX && pixel.ps_perspective_center_vgpr == 2 &&
+            pixel.ps_perspective_centroid_vgpr == UINT32_MAX && pixel.ps_system_input_base == 4 &&
+            !pixel.ps_pos_x && pixel.ps_front_face && pixel.ps_ancillary && pixel.ps_pos_fixed_pt &&
+            !pixel.ps_sample_shading,
+        "pixel inputs were not laid out by SPI_PS_INPUT_ADDR");
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.input_info.pixel = &pixel;
+  const auto result = RecompileForTest(shader, options);
+  Check(ProgramHasInput(result.program, StageInputKind::BaryCoordSmooth) &&
+            ProgramHasInput(result.program, StageInputKind::FragCoord) &&
+            !ProgramHasInput(result.program, StageInputKind::PackedAncillary),
+        "ADDR-only inputs moved the enabled center I/J or POS_FIXED_PT VGPRs");
+  bool fixed_pt = false;
+  for (const auto *block : result.program.blocks) {
+    for (const auto &inst : *block) fixed_pt |= inst.GetOpcode() == ValueOpcode::ConvertU32F32;
+  }
+  Check(fixed_pt, "POS_FIXED_PT after ADDR-only front face and ancillary was not read from v6");
+  CheckSpirvBinaryValidates(result.spirv);
+
+  // The binary's register defaults predict the same layout.
+  const ShaderRegister cx[] = {{Pm4::SPI_PS_INPUT_ENA, ena},
+                               {Pm4::SPI_PS_INPUT_ADDR, addr},
+                               {Pm4::SPI_PS_IN_CONTROL, 0}};
+  const ShaderRegister sh_regs[] = {{Pm4::SPI_SHADER_PGM_RSRC2_PS, 0}};
+  ShaderMappedData defaults{};
+  defaults.type = Prospero::ShaderBinaryType::kPs;
+  defaults.cx_registers = cx;
+  defaults.num_cx_registers = 3;
+  defaults.sh_registers = sh_regs;
+  defaults.num_sh_registers = 1;
+  ShaderPixelInputInfo predicted{};
+  uint32_t user_data_count = 0;
+  Check(ShaderPredictPixelProgram(defaults, predicted, user_data_count) &&
+            predicted.ps_perspective_sample_vgpr == pixel.ps_perspective_sample_vgpr &&
+            predicted.ps_perspective_center_vgpr == pixel.ps_perspective_center_vgpr &&
+            predicted.ps_system_input_base == pixel.ps_system_input_base &&
+            predicted.ps_front_face == pixel.ps_front_face &&
+            predicted.ps_ancillary == pixel.ps_ancillary &&
+            predicted.ps_pos_fixed_pt == pixel.ps_pos_fixed_pt,
+        "the predicted pixel program refused or misplaced SPI_PS_INPUT_ADDR-only inputs");
+}
+
 void TestPsInputCountRegisterDecode() {
   HW::Context context;
   // NUM_INTERP is 3 while bit 14 is an independent control flag that must be
@@ -20192,6 +20255,7 @@ int main(int argc, char **argv) {
   TestVop3F16InterpolationTranslation();
   TestPerspectiveCentroidInputs();
   TestPerspectiveSampleInputs();
+  TestPsInputAddrWiderThanEna();
   TestGraphicsCreateInterpolantMapping();
   TestNewShaderRecompilerPixelPipelineEntry();
   TestComputeLdsAllocationIdentity();
