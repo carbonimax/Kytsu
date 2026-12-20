@@ -16509,6 +16509,13 @@ public:
       RenderColorInfo whole{};
       RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(),
                                                          whole, 1);
+      // Nothing uploads the zeroed guest bytes before the resolve: define the other subresources.
+      const auto &whole_resources = whole.desc.info.resources;
+      TextureCacheTestAccess::ClearImage(context.GetTextureCache(), scheduler.Current(),
+                                         whole.image_id,
+                                         {vk::ImageAspectFlagBits::eColor, 0,
+                                          whole_resources.levels, 0, whole_resources.layers},
+                                         vk::ClearValue{});
       const auto &layout = whole.desc.info.mip_layout;
       const auto side = mip ? extent / 2 : extent;
       set_target(1, destination + (mip ? layout[1].offset : layout[0].size / 2), side, 1, 1);
