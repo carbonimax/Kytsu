@@ -318,12 +318,18 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::Buffers: {
 				const std::array used {info.buffer_u8, info.buffer_u16, true, info.buffer_int64_atomics};
 				constexpr std::array names {"buffers_u8", "buffers_u16", "buffers", "buffers_u64"};
+				// Runtime-records stores (ResourceTracking) share their V# with loads through its
+				// device address: the bound view must not be assumed apart from that pointer.
+				const bool aliased = info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics ||
+				                     (info.uses_dma && std::ranges::any_of(state.program.memory_info, [](const IR::MemoryInfo& memory) {
+					                     return memory.runtime_records;
+				                     }));
 				for (uint32_t alias = 0; alias < used.size(); ++alias) {
 					if (!used[alias]) continue;
 					auto& buffer = state.storage_buffers[alias];
 					const auto type = StorageBufferType(state, buffer, 8u << alias);
 					buffer.variable = Define(ArrayType(type), names[alias]);
-					if (info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics) {
+					if (aliased) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
 					}
 					// RDNA2 stores publish to L2 even without GLC; every alias of the buffer
@@ -338,7 +344,7 @@ void DefineDescriptors(EmitterState& state) {
 					state.builder.AddAnnotation(spv::OpDecorate, state.const_read_variable, spv::DecorationNonWritable);
 					state.builder.AddAnnotation(spv::OpDecorate, state.const_read_variable, spv::DecorationAliased);
 					for (const auto& buffer: state.storage_buffers) {
-						if (buffer.variable != 0 && !(info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics)) {
+						if (buffer.variable != 0 && !aliased) {
 							state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
 						}
 					}

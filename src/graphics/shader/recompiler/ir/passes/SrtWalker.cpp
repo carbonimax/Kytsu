@@ -88,6 +88,19 @@ bool IsRuntimeSelect(ValueOpcode op) {
 	       op == ValueOpcode::SelectF32;
 }
 
+// True when `value` is a factor of the LogicalAnd tree `mask`: true on every lane a first-lane
+// read under `mask` reads. Used only where the host cannot evaluate `value` (a lane-dependent
+// guard such as the dispatch bounds test), so no value the host knows changes.
+bool IsMaskFactor(Value value, Value mask, uint32_t depth = 0) {
+	value = value.Resolve();
+	mask  = mask.Resolve();
+	if (mask.IsEmpty() || depth > 8u) return false;
+	if (value == mask) return true;
+	const auto* inst = mask.TryInstruction();
+	return inst != nullptr && inst->GetOpcode() == ValueOpcode::LogicalAnd && inst->NumArgs() == 2u &&
+	       (IsMaskFactor(value, inst->Arg(0), depth + 1u) || IsMaskFactor(value, inst->Arg(1), depth + 1u));
+}
+
 bool IsRuntimeUniformOp(ValueOpcode op) {
 	switch (op) {
 		case ValueOpcode::ConditionRef:
@@ -391,6 +404,17 @@ private:
 			}
 			return finish(Validate(inst->Arg(1)));
 		}
+		// A lane-dependent factor of the lane read's mask is true on the lane it reads. Only with
+		// the host-load collector, whose callers check that the access's mask implies every lane
+		// read's mask.
+		if (m_host_loads != nullptr && !m_active_mask.IsEmpty() && IsRuntimeSelect(op) &&
+		    inst->NumArgs() == 3 && IsMaskFactor(inst->Arg(0), m_active_mask) &&
+		    !Validate(inst->Arg(0))) {
+			if (m_type != RuntimeValueType::Any && !Validate(inst->Arg(2), false)) {
+				return finish(false);
+			}
+			return finish(Validate(inst->Arg(1)));
+		}
 		if (op == ValueOpcode::UndefU1 || op == ValueOpcode::UndefU32 || op == ValueOpcode::Void) {
 			return finish(false);
 		}
@@ -466,7 +490,9 @@ private:
 				}
 				const auto guard = inst->Arg(4).Resolve();
 				return finish(Validate(inst->Arg(0)) &&
-				              ((!m_active_mask.IsEmpty() && guard == m_active_mask) || Validate(guard)));
+				              ((!m_active_mask.IsEmpty() && guard == m_active_mask) ||
+				               (m_host_loads != nullptr && IsMaskFactor(guard, m_active_mask)) ||
+				               Validate(guard)));
 			}
 		} else if (op == ValueOpcode::CompositeExtractU64) {
 			const auto index = inst->NumArgs() == 2 ? inst->Arg(1).Resolve() : Value {};
@@ -774,7 +800,12 @@ WalkerCompiler::Operand WalkerCompiler::Analyze(uint32_t index) {
 		case ValueOpcode::SelectU32:
 		case ValueOpcode::SelectF32: {
 			const auto predicate = arg(inst.Arg(0));
-			if (predicate.kind == Kind::Unknown) return {};
+			if (predicate.kind == Kind::Unknown) {
+				// An unknown factor of the lane read's mask is true on the lane it reads.
+				if (node.context == 0 || !IsMaskFactor(inst.Arg(0), m_masks[node.context])) return {};
+				node.masked = true;
+				return arg(inst.Arg(1));
+			}
 			if (predicate.kind == Kind::Constant) return arg(inst.Arg(predicate.value != 0u ? 1 : 2));
 			node.args = {predicate, arg(inst.Arg(1)), arg(inst.Arg(2))};
 			return node.args[1].kind == Kind::Unknown && node.args[2].kind == Kind::Unknown ? Operand {} : self;
@@ -839,7 +870,13 @@ WalkerCompiler::Operand WalkerCompiler::AnalyzeRead(Node& node, const auto& arg,
 	if (!IsRawRead(m_plan, inst) || handle == nullptr) return {};
 	const bool vector = inst.GetOpcode() == ValueOpcode::LoadBufferU32;
 	if (vector) {
-		const auto guard = arg(inst.Arg(4));
+		auto guard = arg(inst.Arg(4));
+		// An unknown factor of the lane read's mask is true on the lane it reads.
+		if (guard.kind == Kind::Unknown && node.context != 0 &&
+		    IsMaskFactor(inst.Arg(4), m_masks[node.context])) {
+			node.masked = true;
+			guard       = {Kind::Constant, 1u};
+		}
 		if (guard.kind == Kind::Unknown) return {};
 		if (guard.kind == Kind::Constant && guard.value == 0u) return {Kind::Constant, 0u};
 		node.args.push_back(guard);

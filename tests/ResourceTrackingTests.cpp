@@ -8407,6 +8407,105 @@ void TestRuntimeRecordsBufferStore() {
   }
 }
 
+void TestRuntimeRecordsHostLoadStore() {
+  // The same store-only record count, with the V# address built from a header that uniform buffer
+  // loads read at offsets 24 and 108 under the dispatch bounds (a lane-dependent EXEC the lane
+  // read's mask implies), added with a carry chain. It binds with NUM_RECORDS 0xffffffff and
+  // host_load_words; a load through the same V# stays on the GPU-address path. Shapes whose host
+  // values could differ from the guest's stay fatal.
+  enum class Variant { Stores, MaskNotImplied, HeaderStore, UnalignedOffset, LaneAddress, NoFactor };
+  const auto build = [](Variant variant) {
+    auto fixture = std::make_unique<Fixture>();
+    auto &f = *fixture;
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const auto inside = f.Emit(ValueOpcode::ULessThan32, {lane, Value(48u)});
+    const auto header = [&](uint32_t offset, uint32_t pc) {
+      const auto table = f.Buffer({f.UserData(2), f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(3), Value(0x01000000u)}),
+                                   Value(1u), Value(0x16204u)});
+      const auto loaded = f.Emit(ValueOpcode::LoadBufferU32, {table, Value(0u), Value(0u), Value(0u), inside},
+                                 f.AddMemory({.kind = ResourceKind::Buffer, .offset = offset}, pc));
+      return f.Emit(ValueOpcode::SelectU32, {inside, loaded, Value(0u)});
+    };
+    const auto flags = header(24u, 0x5cu);
+    const auto count = header(variant == Variant::UnalignedOffset ? 106u : 108u, 0x64u);
+    const auto below = f.Emit(ValueOpcode::ULessThan32, {lane, Value(40u)});
+    const auto active = variant == Variant::NoFactor ? below : f.Emit(ValueOpcode::LogicalAnd, {below, inside});
+    const auto offset = f.Emit(
+        ValueOpcode::SelectU32,
+        {f.Emit(ValueOpcode::INotEqual32, {f.Emit(ValueOpcode::BitwiseAnd32, {flags, Value(16u)}), Value(0u)}),
+         f.Emit(ValueOpcode::ShiftLeftLogical32, {count, Value(5u)}), Value(0u)});
+    const auto carry = [&](Value sum, Value term, Value mask) {
+      const auto wrapped = f.Emit(ValueOpcode::ULessThan32, {sum, term});
+      return f.Emit(ValueOpcode::SelectU32,
+                    {mask.IsEmpty() ? wrapped : f.Emit(ValueOpcode::LogicalAnd, {mask, wrapped}), Value(1u), Value(0u)});
+    };
+    const auto low0 = f.Emit(ValueOpcode::IAdd32, {f.UserData(2), Value(0x100u)});
+    const auto high0 = f.Emit(ValueOpcode::IAdd32, {f.UserData(3), carry(low0, f.UserData(2), {})});
+    auto low = f.Emit(ValueOpcode::IAdd32, {low0, offset});
+    const auto high = f.Emit(ValueOpcode::IAdd32, {high0, carry(low, low0, active)});
+    if (variant == Variant::LaneAddress) low = f.Emit(ValueOpcode::IAdd32, {low, lane});
+    const auto first = [&](Value value) {
+      return f.Emit(ValueOpcode::ReadFirstLane, {f.Emit(ValueOpcode::SelectU32, {active, value, Value(0u)}), active});
+    };
+    const auto word0 = first(low);
+    const auto word1 = f.Emit(ValueOpcode::BitwiseOr32, {first(high), Value(0x40000u)});
+    const auto records = f.Emit(
+        ValueOpcode::ShiftRightLogical32,
+        {f.Emit(ValueOpcode::ReadFirstLane, {f.Emit(ValueOpcode::IAdd32, {lane, Value(160u)}), active}), Value(2u)});
+    const auto store_mask = variant == Variant::MaskNotImplied ? inside : active;
+    MemoryInfo memory{.kind = ResourceKind::Buffer, .idxen = true};
+    for (const uint32_t pc : {0x18cu, 0x194u})
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {f.Buffer({word0, word1, records, Value(0x16204u)}), lane, Value(0u), Value(0u), lane, store_mask},
+             f.AddMemory(memory, pc));
+    f.Emit(ValueOpcode::LoadBufferU32,
+           {f.Buffer({word0, word1, records, Value(0x16204u)}), lane, Value(0u), Value(0u), active},
+           f.AddMemory(memory, 0x128u));
+    // A store whose base is the header's, at a lane index, may overwrite a loaded word.
+    if (variant == Variant::HeaderStore)
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {f.Buffer({f.UserData(2), f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(3), Value(0x40000u)}),
+                        Value(64u), Value(0x16204u)}),
+              lane, Value(0u), Value(0u), lane, active},
+             f.AddMemory(memory, 0x1a0u));
+    return fixture;
+  };
+  auto fixture = build(Variant::Stores);
+  fixture->PlanAndTrack();
+  const auto &program = fixture->program;
+  const auto resource = program.memory_info[2].resource;
+  Check(program.memory_info[2].kind == ResourceKind::Buffer && program.memory_info[2].runtime_records &&
+            program.memory_info[3].runtime_records && program.memory_info[3].resource == resource &&
+            resource < program.info.buffers.size() && program.info.buffers[resource].written &&
+            program.info.buffers[resource].host_load_words &&
+            program.memory_info[4].kind == ResourceKind::IndirectBuffer,
+        "stores through a V# built from header loads were not bound as one host-load buffer");
+  auto plan = ExtractResourcePlan(fixture->program);
+  LinearTestMemory memory;
+  memory.words[24 / 4] = 0x10u;
+  memory.words[108 / 4] = 3u;
+  std::array<uint32_t, 4> user_data{0u, 0u, 0x1000u, 0u};
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                     .read_specialization_memory = ReadLinearTestMemory};
+  // The walker loads the header words straight from guest memory.
+  FakeGuestMemory fake(ReadLinearTestMemory, &memory);
+  for (const bool flagged : {true, false}) {
+    memory.words[24 / 4] = flagged ? 0x10u : 0x8u;
+    DescriptorValue value;
+    Check(EvaluateSrtDescriptor(plan, runtime, program.info.buffers[resource].source, value) &&
+              value.dwords[0] == (flagged ? 0x1160u : 0x1100u) && value.dwords[1] == 0x40000u &&
+              value.dwords[2] == 0xffffffffu && value.dwords[3] == 0x16204u,
+          "the host did not evaluate a V# address built from header loads");
+  }
+  for (const auto variant : {Variant::MaskNotImplied, Variant::HeaderStore, Variant::UnalignedOffset,
+                             Variant::LaneAddress, Variant::NoFactor}) {
+    auto invalid = build(variant);
+    CheckFatal([&] { invalid->PlanAndTrack(); },
+               "pc=0x0000018c buffer descriptor is not a valid runtime value",
+               "a V# built from header loads whose host value may differ from the guest's was bound");
+  }
+}
+
 void TestGpuSelectedBufferRecords() {
   namespace Prospero = Libs::Graphics::Prospero;
   using Libs::Graphics::DstSel;
@@ -11975,6 +12074,7 @@ int main(int argc, char **argv) {
     }
     if (argc > 1 && std::string_view(argv[1]) == "--runtime-records-only") {
       TestRuntimeRecordsBufferStore();
+      TestRuntimeRecordsHostLoadStore();
       std::printf("runtime record count buffer store tests passed\n");
       return 0;
     }
@@ -12046,6 +12146,7 @@ int main(int argc, char **argv) {
     });
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
     Run("runtime record count buffer store", TestRuntimeRecordsBufferStore);
+    Run("runtime record count host-load store", TestRuntimeRecordsHostLoadStore);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
     Run("packed material buffer store", TestPackedMaterialBufferStore);
     Run("unbounded key buffer store table", TestUnboundedKeyBufferStoreTable);
