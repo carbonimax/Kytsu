@@ -547,7 +547,7 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 		handoff.opcode = Decoder::Opcode::S_ENDPGM;
 		handoff.src_count = 0;
 	} else {
-		Decoder::DecodeProgram(code, source.decoded);
+		Decoder::DecodeProgram(code, source.decoded, true);
 	}
 	if (source.decoded.has_swap_pc) {
 		PrepareCallTargets(source, options);
