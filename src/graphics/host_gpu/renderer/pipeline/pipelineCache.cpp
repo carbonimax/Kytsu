@@ -2186,12 +2186,24 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 	}
 	const auto& db = sh.db_shader_control;
+	const auto  stencil_export =
+	    ResolveStencilExport(context, command.GetGraphics().stencil_export_enabled);
+	if (db.shader_stencil_test_export_enable || db.shader_stencil_op_export_enable) [[unlikely]] {
+		// One console line at each power of two, per kind.
+		static std::atomic<uint32_t> s_asked {0}, s_exported {0};
+		auto& counter = stencil_export != ShaderStencilExport::None ? s_exported : s_asked;
+		if (const auto n = counter.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+			std::printf("Note: pixel shader stencil export %s (%u draws so far)\n",
+			            &counter == &s_exported ? "passed to the host" : "kept on the registers", n);
+		}
+	}
 	// Without color outputs, a pixel shader still runs for its depth or coverage side effects.
 	const bool pixel_active =
 	    pixel_regs.ps_regs.data_addr != 0 &&
 	    (color_output_mask != 0 || db.shader_kill_enable || db.shader_z_export_enable ||
 	     db.shader_mask_export_enable || db.shader_dual_export_enable ||
-	     db.shader_execute_on_noop || sh.AlphaToMask());
+	     stencil_export != ShaderStencilExport::None || db.shader_execute_on_noop ||
+	     sh.AlphaToMask());
 	state.ps_active = pixel_active;
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	std::array<ShaderParams, 3> vertex_params;
@@ -2279,6 +2291,8 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		pixel_info.object_primitive_id = object_primitive_id;
+		pixel_info.ps_stencil_export   = stencil_export;
+		pixel_info.ps_early_z = pixel_info.ps_early_z && stencil_export == ShaderStencilExport::None;
 		// Early and late tests only for draws that write neither depth nor stencil: killing shaders
 		// that also wrote depth left square artifacts under that mode (cause not established).
 		const auto& depth_control = context.GetDepthControl();

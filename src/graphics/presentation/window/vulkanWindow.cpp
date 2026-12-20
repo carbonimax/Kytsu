@@ -691,6 +691,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	    early_late_extension && early_late.shaderEarlyAndLateFragmentTests == VK_TRUE;
 	LOGF("Vulkan early and late fragment tests: %s\n",
 	     graphics.early_and_late_fragment_tests_enabled ? "true" : "false");
+	// No feature struct: without the extension, pixel shader stencil exports keep the register values.
+	graphics.stencil_export_enabled =
+	    HasExtension(device_extensions, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+	LOGF("Vulkan shader stencil export: %s\n", graphics.stencil_export_enabled ? "true" : "false");
 	const bool ray_query_enabled = ray_query_extensions &&
 	                               acceleration_structure.accelerationStructure && ray_query.rayQuery;
 	const bool barycentric_supported =
@@ -1474,7 +1478,8 @@ void WindowContext::CreateVulkan() {
 		                             VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
 		                             VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
 		                             VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
-		                             VK_AMD_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXTENSION_NAME}) {
+		                             VK_AMD_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXTENSION_NAME,
+		                             VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME}) {
 			if (HasExtension(available_extensions, extension)) {
 				device_extensions.push_back(extension);
 			}
