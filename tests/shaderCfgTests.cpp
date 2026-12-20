@@ -4057,6 +4057,34 @@ void TestNewShaderRecompilerCapturedVop1SdwaByteConvert() {
   Check(decoded.word_count == 2u &&
             decoded.opcode == ShaderRecompiler::Decoder::Opcode::UNSUPPORTED,
         "V_CVT_F16_U16 accepted unimplemented SDWA byte sign extension");
+
+  // V_CVT_F32_UBYTE1/2/3 take the same SDWA source selectors as UBYTE0: the byte is taken
+  // from the selected field (here word 0 of v9).
+  for (uint32_t byte = 1; byte < 4; ++byte) {
+    const uint32_t ubyte[] = {
+        0x7e0822f9u + (byte << 9u), 0x00040609u, // v_cvt_f32_ubyteN v4, v9.word0
+        EncodeExp0(0x00, 0x1), EncodeExp1(4, 0, 0, 0), EncodeSopp(0x01),
+    };
+    auto ubyte_result = RecompileForTest(ubyte, options);
+    Check(ubyte_result.decoded_dump.find("V_CVT_F32_UBYTE" + std::to_string(byte) +
+                                         " v4, v9.sdwa(sel=4,sext=0)") != std::string::npos,
+          "V_CVT_F32_UBYTE1-3 SDWA instruction was not decoded");
+    bool byte_extract = false;
+    size_t byte_converts = 0;
+    for (const auto *block : ubyte_result.program.blocks) {
+      for (const auto &inst : *block) {
+        byte_extract |=
+            inst.GetOpcode() == ShaderRecompiler::IR::ValueOpcode::BitFieldUExtract &&
+            inst.Arg(1).IsImmediate() && inst.Arg(1).U32() == byte * 8u;
+        byte_converts +=
+            inst.GetOpcode() == ShaderRecompiler::IR::ValueOpcode::ConvertF32U32;
+      }
+    }
+    // Bytes 2 and 3 of a 16-bit field are zero and may fold to a constant.
+    Check((byte != 1 || byte_extract) && (byte != 1 || byte_converts != 0u),
+          "V_CVT_F32_UBYTE1 SDWA did not extract bits 8-15 of the selected word");
+    CheckSpirvBinaryValidates(ubyte_result.spirv);
+  }
 }
 
 void TestNewShaderRecompilerCapturedFractF64() {
