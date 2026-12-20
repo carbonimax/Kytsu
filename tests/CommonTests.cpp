@@ -380,7 +380,9 @@ TEST(StringUtils, JoinArgumentsHidesTheValuesAfterHiddenOptionsAndPaths) {
 	EXPECT_EQ(Common::JoinArguments({"--printf-output-file", "logs\\run.txt", "--x", "D:/My Games/t"},
 	                                {}),
 	          "--printf-output-file <hidden> --x <hidden>");
-}
+	EXPECT_EQ(Common::JoinArguments({"--mic", "My Headset", "--guest-exec", "a.elf", "Player", "-v"},
+	                                {"--mic", "--guest-exec"}, "--guest-exec"),
+	          "--mic <hidden> --guest-exec <hidden> <hidden> <hidden>");}
 
 TEST(StringUtils, PathRoundTripsUtf8) {
 	constexpr std::string_view Utf8 = "dir/\xc3\xa9-\xe6\x97\xa5.bin";

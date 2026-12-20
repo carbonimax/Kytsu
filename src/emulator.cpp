@@ -51,11 +51,13 @@ static void PrintSystemInfo(const std::vector<std::string>& arguments) {
 	static constexpr auto platform_name = "Unknown";
 #endif
 
-	// Values naming the game, its content, the user or a host path stay out of pasted logs.
+	// Values naming the game, its content, the user, a host device or a host path stay out of
+	// pasted logs, and so do the guest program's own arguments after --guest-exec.
 	static const std::vector<std::string_view> HIDDEN_VALUE_OPTIONS = {
 	    "--game",       "--guest-exec",        "--game-patch",         "--addcont-dir",
 	    "--addcont",    "--user-name",         "--launch-activity",    "--dlss-folder",
-	    "--fsr-folder", "--shader-log-folder", "--printf-output-file", "--command-buffer-dump-folder"};
+	    "--fsr-folder", "--shader-log-folder", "--printf-output-file", "--command-buffer-dump-folder",
+	    "--mic"};
 
 	LOGF("Build\n"
 	     "  version: %s\n\n"
@@ -65,7 +67,8 @@ static void PrintSystemInfo(const std::vector<std::string>& arguments) {
 	     "  os:      %s\n"
 	     "  cpu:     %s\n"
 	     "  threads: %u\n\n",
-	     KYTY_BUILD_LABEL, Common::JoinArguments(arguments, HIDDEN_VALUE_OPTIONS).c_str(),
+	     KYTY_BUILD_LABEL,
+	     Common::JoinArguments(arguments, HIDDEN_VALUE_OPTIONS, "--guest-exec").c_str(),
 	     platform_name, info.ProcessorName.c_str(), std::thread::hardware_concurrency());
 }
 
