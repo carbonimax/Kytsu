@@ -540,6 +540,12 @@ uint32_t UnpackImageGather(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uin
 	    (ctx.state.program.info.images[mem.resource].shader_swizzle >> (component * 3u)) & 7u;
 	const auto numeric_class = ctx.state.program.info.images[mem.resource].numeric_class;
 	const auto vector_type   = ImageVectorType(ctx.state, numeric_class, 4);
+	const bool packed_unorm  = info.packed_bitfield && info.type == Format::ComponentType::Unorm;
+	if (selector < 4u && packed_unorm) {
+		const auto value = ConstantF32Value(ctx.state, selector == 1u ? 1.0f : 0.0f);
+		return ctx.state.builder.Constant(spv::OpConstantComposite, TypeF32Vector(ctx.state, 4),
+		                                  value, value, value, value);
+	}
 	if (selector < 4u) {
 		uint32_t value;
 		switch (info.type) {
@@ -558,8 +564,22 @@ uint32_t UnpackImageGather(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uin
 		return Binary(ctx.state, spv::OpFMul, vector_type, gathered, scales);
 	}
 
-	return ExtractPackedImageComponent(ctx.state, info, gathered, TypeU32Vector(ctx.state, 4),
-	                                   (selector - 4u) % info.component_count);
+	const auto source_component = (selector - 4u) % info.component_count;
+	const auto extracted = ExtractPackedImageComponent(ctx.state, info, gathered,
+	                                                   TypeU32Vector(ctx.state, 4), source_component);
+	if (!packed_unorm) return extracted;
+	// A packed UNorm gather returns one raw word per texel: normalize each texel's field.
+	uint32_t normalized[4] {};
+	for (uint32_t texel = 0; texel < 4u; texel++) {
+		const auto raw = ctx.state.builder.AllocateId();
+		ctx.state.builder.AddFunction(spv::OpCompositeExtract, TypeU32(ctx.state), raw, extracted,
+		                              texel);
+		normalized[texel] = NormalizeFormatComponent(ctx.state, info, source_component, raw);
+	}
+	const auto result = ctx.state.builder.AllocateId();
+	ctx.state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(ctx.state, 4), result,
+	                              normalized[0], normalized[1], normalized[2], normalized[3]);
+	return Unary(ctx.state, spv::OpBitcast, TypeF32Vector(ctx.state, 4), result);
 }
 
 uint32_t SamplePackedUnormLz(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t coord) {
@@ -928,19 +948,23 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	if (image_info.needs_sampler &&
 	    image.conversion_format == Prospero::BufferFormat::k11_11_10UNorm) {
-		if (op != IR::ValueOpcode::ImageSampleRaw ||
+		if ((op != IR::ValueOpcode::ImageSampleRaw && op != IR::ValueOpcode::ImageGatherRaw) ||
 		    image.dimension != ImageDimension::Dim2D ||
 		    mem.image_dimension != ImageDimension::Dim2D || mem.data_bits != 32u ||
 		    mem.image_sample_flags != Decoder::ImageSampleFlagLevelZero ||
 		    image.indirect_root != IR::ImageResource::NoIndirectImage ||
 		    !state.program.info.samplers.at(mem.sampler).indirect_resources.empty()) {
-			ctx.Fail(inst, "packed UNorm sampling requires a direct 2D sample_lz");
+			ctx.Fail(inst, "packed UNorm sampling requires a direct 2D sample_lz or gather4_lz");
 			return;
 		}
-		const auto coord = CoordF32(ctx, mem, *address, Layout(mem).coord, 2u);
-		ctx.Define(inst, ResultVector(ctx, SamplePackedUnormLz(ctx, mem, coord),
-		                              Prospero::TextureNumericClass::Float, false, mem));
-		return;
+		if (op == IR::ValueOpcode::ImageSampleRaw) {
+			const auto coord = CoordF32(ctx, mem, *address, Layout(mem).coord, 2u);
+			ctx.Define(inst, ResultVector(ctx, SamplePackedUnormLz(ctx, mem, coord),
+			                              Prospero::TextureNumericClass::Float, false, mem));
+			return;
+		}
+		// A gather returns four unfiltered texels: the ordinary gather path, decoded by
+		// UnpackImageGather.
 	}
 	if (op == IR::ValueOpcode::ImageQueryLod) {
 		state.builder.RequireCapability(spv::CapabilityImageQuery);

@@ -4057,6 +4057,34 @@ void TestNewShaderRecompilerCapturedVop1SdwaByteConvert() {
   Check(decoded.word_count == 2u &&
             decoded.opcode == ShaderRecompiler::Decoder::Opcode::UNSUPPORTED,
         "V_CVT_F16_U16 accepted unimplemented SDWA byte sign extension");
+
+  // V_CVT_F32_UBYTE1/2/3 take the same SDWA source selectors as UBYTE0: the byte is taken
+  // from the selected field (here word 0 of v9).
+  for (uint32_t byte = 1; byte < 4; ++byte) {
+    const uint32_t ubyte[] = {
+        0x7e0822f9u + (byte << 9u), 0x00040609u, // v_cvt_f32_ubyteN v4, v9.word0
+        EncodeExp0(0x00, 0x1), EncodeExp1(4, 0, 0, 0), EncodeSopp(0x01),
+    };
+    auto ubyte_result = RecompileForTest(ubyte, options);
+    Check(ubyte_result.decoded_dump.find("V_CVT_F32_UBYTE" + std::to_string(byte) +
+                                         " v4, v9.sdwa(sel=4,sext=0)") != std::string::npos,
+          "V_CVT_F32_UBYTE1-3 SDWA instruction was not decoded");
+    bool byte_extract = false;
+    size_t byte_converts = 0;
+    for (const auto *block : ubyte_result.program.blocks) {
+      for (const auto &inst : *block) {
+        byte_extract |=
+            inst.GetOpcode() == ShaderRecompiler::IR::ValueOpcode::BitFieldUExtract &&
+            inst.Arg(1).IsImmediate() && inst.Arg(1).U32() == byte * 8u;
+        byte_converts +=
+            inst.GetOpcode() == ShaderRecompiler::IR::ValueOpcode::ConvertF32U32;
+      }
+    }
+    // Bytes 2 and 3 of a 16-bit field are zero and may fold to a constant.
+    Check((byte != 1 || byte_extract) && (byte != 1 || byte_converts != 0u),
+          "V_CVT_F32_UBYTE1 SDWA did not extract bits 8-15 of the selected word");
+    CheckSpirvBinaryValidates(ubyte_result.spirv);
+  }
 }
 
 void TestNewShaderRecompilerCapturedFractF64() {
@@ -7442,6 +7470,69 @@ void TestPerspectiveSampleInputs() {
   }
 }
 
+// SPI_PS_INPUT_ADDR lays the VGPRs out when SPI_PS_INPUT_ENA enables only part of it: inputs in
+// ADDR alone keep their slots, so the enabled ones after them stay in place.
+void TestPsInputAddrWiderThanEna() {
+  using namespace ShaderRecompiler::IR;
+  constexpr uint32_t ena = 0x00008002u;  // persp center, POS_FIXED_PT
+  constexpr uint32_t addr = 0x0000b003u; // + persp sample, front face, ancillary
+  // Center I/J in v2-v3 (after the sample pair), front face v4, ancillary v5, POS_FIXED_PT v6.
+  const std::vector<uint32_t> shader = {EncodeExp0(0x00, 0xf), EncodeExp1(2, 3, 6, 6),
+                                        EncodeSopp(0x01)};
+  HW::PixelShaderInfo regs{};
+  regs.ps_regs.data_addr = reinterpret_cast<uint64_t>(shader.data());
+  ShaderMappedData mapped{};
+  mapped.code_size_bytes = shader.size() * sizeof(uint32_t);
+  ShaderMapUserData(regs.ps_regs.data_addr, mapped);
+  HW::ShaderRegisters sh{};
+  sh.ps_input_ena = ena;
+  sh.ps_input_addr = addr;
+  sh.m_cbShaderMask = 0xf;
+  const std::array<Prospero::ColorComponentMapping, 8> mappings{};
+  ShaderPixelInputInfo pixel{};
+  (void)PrepareProgram(regs, sh, mappings, pixel);
+  Check(pixel.ps_perspective_sample_vgpr == UINT32_MAX && pixel.ps_perspective_center_vgpr == 2 &&
+            pixel.ps_perspective_centroid_vgpr == UINT32_MAX && pixel.ps_system_input_base == 4 &&
+            !pixel.ps_pos_x && pixel.ps_front_face && pixel.ps_ancillary && pixel.ps_pos_fixed_pt &&
+            !pixel.ps_sample_shading,
+        "pixel inputs were not laid out by SPI_PS_INPUT_ADDR");
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.input_info.pixel = &pixel;
+  const auto result = RecompileForTest(shader, options);
+  Check(ProgramHasInput(result.program, StageInputKind::BaryCoordSmooth) &&
+            ProgramHasInput(result.program, StageInputKind::FragCoord) &&
+            !ProgramHasInput(result.program, StageInputKind::PackedAncillary),
+        "ADDR-only inputs moved the enabled center I/J or POS_FIXED_PT VGPRs");
+  bool fixed_pt = false;
+  for (const auto *block : result.program.blocks) {
+    for (const auto &inst : *block) fixed_pt |= inst.GetOpcode() == ValueOpcode::ConvertU32F32;
+  }
+  Check(fixed_pt, "POS_FIXED_PT after ADDR-only front face and ancillary was not read from v6");
+  CheckSpirvBinaryValidates(result.spirv);
+
+  // The binary's register defaults predict the same layout.
+  const ShaderRegister cx[] = {{Pm4::SPI_PS_INPUT_ENA, ena},
+                               {Pm4::SPI_PS_INPUT_ADDR, addr},
+                               {Pm4::SPI_PS_IN_CONTROL, 0}};
+  const ShaderRegister sh_regs[] = {{Pm4::SPI_SHADER_PGM_RSRC2_PS, 0}};
+  ShaderMappedData defaults{};
+  defaults.type = Prospero::ShaderBinaryType::kPs;
+  defaults.cx_registers = cx;
+  defaults.num_cx_registers = 3;
+  defaults.sh_registers = sh_regs;
+  defaults.num_sh_registers = 1;
+  ShaderPixelInputInfo predicted{};
+  uint32_t user_data_count = 0;
+  Check(ShaderPredictPixelProgram(defaults, predicted, user_data_count) &&
+            predicted.ps_perspective_sample_vgpr == pixel.ps_perspective_sample_vgpr &&
+            predicted.ps_perspective_center_vgpr == pixel.ps_perspective_center_vgpr &&
+            predicted.ps_system_input_base == pixel.ps_system_input_base &&
+            predicted.ps_front_face == pixel.ps_front_face &&
+            predicted.ps_ancillary == pixel.ps_ancillary &&
+            predicted.ps_pos_fixed_pt == pixel.ps_pos_fixed_pt,
+        "the predicted pixel program refused or misplaced SPI_PS_INPUT_ADDR-only inputs");
+}
+
 void TestPsInputCountRegisterDecode() {
   HW::Context context;
   // NUM_INTERP is 3 while bit 14 is an independent control flag that must be
@@ -7637,6 +7728,29 @@ void TestPixelAncillaryLayerInput() {
   Check(SpirvContainsOpcode(loop_result.spirv, 246u),
         "ancillary regression did not retain its scalar loop");
   CheckSpirvBinaryValidates(loop_result.spirv);
+
+  // The sample index read after two nested scalar loops, then the register overwritten under a
+  // lane-dependent EXEC: what is left of the word is reached through the loops' trivial phis.
+  const uint32_t nested_loops[] = {
+      EncodeSMovB32(2, 128),
+      EncodeSMovB32(3, 128),
+      EncodeSop2(0x00, 3, 3, 129),
+      EncodeSopc(0x0a, 3, 131),
+      EncodeSopp(0x05, 0xfffdu),
+      EncodeSop2(0x00, 2, 2, 129),
+      EncodeSopc(0x0a, 2, 131),
+      EncodeSopp(0x05, 0xfff9u),
+      EncodeVop3Word0(0x148, 6), EncodeVop3Word1(5 + 256, 128 + 8, 128 + 4),
+      EncodeVopc(0x01, 128, 2),
+      EncodeSop1(0x24, 8, 106),
+      EncodeVop1(0x01, 5, 6 + 256),
+      EncodeExp0(0x00, 0x3), EncodeExp1(5, 6, 0, 0), EncodeSopp(0x01),
+  };
+  auto nested_result = RecompileForTest(nested_loops, options);
+  Check(ProgramHasInput(nested_result.program, StageInputKind::SampleId) &&
+            !ProgramHasInput(nested_result.program, StageInputKind::PackedAncillary),
+        "overwrite after nested loops retained the ancillary register value");
+  CheckSpirvBinaryValidates(nested_result.spirv);
 
   const uint32_t unused[] = {EncodeSopp(0x01)};
   auto unused_result = RecompileForTest(unused, options);
@@ -20164,6 +20278,7 @@ int main(int argc, char **argv) {
   TestVop3F16InterpolationTranslation();
   TestPerspectiveCentroidInputs();
   TestPerspectiveSampleInputs();
+  TestPsInputAddrWiderThanEna();
   TestGraphicsCreateInterpolantMapping();
   TestNewShaderRecompilerPixelPipelineEntry();
   TestComputeLdsAllocationIdentity();
