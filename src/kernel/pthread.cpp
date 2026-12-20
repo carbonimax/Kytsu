@@ -1655,6 +1655,23 @@ int KYTY_SYSV_ABI PthreadMutexattrSettype(PthreadMutexattr* attr, int type) {
 	return KERNEL_ERROR_EINVAL;
 }
 
+// The attribute keeps the host constant; report the guest value.
+int KYTY_SYSV_ABI PthreadMutexattrGetprotocol(PthreadMutexattr* attr, int* protocol) {
+	// PRINT_NAME();
+
+	if (attr == nullptr || *attr == nullptr || protocol == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
+
+	switch ((*attr)->pprotocol) {
+		case PTHREAD_PRIO_INHERIT: *protocol = 1; break;
+		case PTHREAD_PRIO_PROTECT: *protocol = 2; break;
+		default: *protocol = 0; break;
+	}
+
+	return OK;
+}
+
 int KYTY_SYSV_ABI PthreadMutexattrSetprotocol([[maybe_unused]] PthreadMutexattr* attr,
                                               int                                protocol) {
 	// PRINT_NAME();
@@ -4561,6 +4578,12 @@ int KYTY_SYSV_ABI pthread_mutexattr_setprotocol(LibKernel::PthreadMutexattr* att
 	PRINT_NAME();
 
 	return POSIX_PTHREAD_CALL(LibKernel::PthreadMutexattrSetprotocol(attr, protocol));
+}
+
+int KYTY_SYSV_ABI pthread_mutexattr_getprotocol(LibKernel::PthreadMutexattr* attr, int* protocol) {
+	PRINT_NAME();
+
+	return POSIX_PTHREAD_CALL(LibKernel::PthreadMutexattrGetprotocol(attr, protocol));
 }
 
 int KYTY_SYSV_ABI pthread_mutexattr_destroy(LibKernel::PthreadMutexattr* attr) {

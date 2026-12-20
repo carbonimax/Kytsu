@@ -459,6 +459,51 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	return OK;
 }
 
+static void FdEventResetFunc(KernelEqueueEvent* event) {
+	EXIT_IF(event == nullptr);
+	event->triggered = false;
+}
+
+// Based on Prosperismo (github.com/medfa12/prosperismo-public, 2f0abd4e), keeping the size in data.
+// shortcut: the descriptor is reported ready once, at registration (our file I/O is synchronous);
+// track real readiness when a title waits on a socket or pipe this way.
+static int AddFdEvent(KernelEqueue eq, int fd, size_t size, void* udata, int16_t filter) {
+	KernelEqueueEvent event {};
+	event.event.ident       = static_cast<uintptr_t>(fd);
+	event.event.filter      = filter;
+	event.event.flags       = EV_ADD;
+	event.event.data        = static_cast<intptr_t>(size);
+	event.event.udata       = udata;
+	event.filter.reset_func = FdEventResetFunc;
+	event.triggered         = true;
+
+	return KernelAddEvent(eq, event);
+}
+
+int KYTY_SYSV_ABI KernelAddReadEvent(KernelEqueue eq, int fd, size_t size, void* udata) {
+	PRINT_NAME();
+
+	return AddFdEvent(eq, fd, size, udata, KERNEL_EVFILT_READ);
+}
+
+int KYTY_SYSV_ABI KernelDeleteReadEvent(KernelEqueue eq, int fd) {
+	PRINT_NAME();
+
+	return KernelDeleteEvent(eq, static_cast<uintptr_t>(fd), KERNEL_EVFILT_READ);
+}
+
+int KYTY_SYSV_ABI KernelAddWriteEvent(KernelEqueue eq, int fd, size_t size, void* udata) {
+	PRINT_NAME();
+
+	return AddFdEvent(eq, fd, size, udata, KERNEL_EVFILT_WRITE);
+}
+
+int KYTY_SYSV_ABI KernelDeleteWriteEvent(KernelEqueue eq, int fd) {
+	PRINT_NAME();
+
+	return KernelDeleteEvent(eq, static_cast<uintptr_t>(fd), KERNEL_EVFILT_WRITE);
+}
+
 int KYTY_SYSV_ABI KernelAddUserEvent(KernelEqueue eq, int id) {
 	PRINT_NAME();
 

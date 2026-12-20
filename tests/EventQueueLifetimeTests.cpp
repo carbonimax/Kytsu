@@ -578,6 +578,35 @@ void TestConcurrentDelete() {
 	}
 }
 
+void TestFdEventsAreReadyOnceFromRegistration() {
+	EventQueue::KernelEqueue queue = EventQueue::KERNEL_EQUEUE_INVALID;
+	Check(EventQueue::KernelCreateEqueue(&queue, "fd-events") == OK, "create fd event queue");
+	int udata = 0;
+	Check(EventQueue::KernelAddReadEvent(queue, 7, 64, &udata) == OK &&
+	          EventQueue::KernelAddWriteEvent(queue, 7, 32, nullptr) == OK,
+	      "add read and write events");
+	EventQueue::KernelEvent         events[4] {};
+	Libs::LibKernel::KernelUseconds timeout = 0;
+	int                             out     = 0;
+	Check(EventQueue::KernelWaitEqueue(queue, events, 4, &out, &timeout) == OK && out == 2,
+	      "both descriptors are ready at registration");
+	for (int i = 0; i < out; ++i) {
+		const bool read = events[i].filter == EventQueue::KERNEL_EVFILT_READ;
+		Check(events[i].ident == 7 && events[i].flags == 0x01 /* EV_ADD */ &&
+		          events[i].data == (read ? 64 : 32) && events[i].udata == (read ? &udata : nullptr),
+		      "fd event keeps its size and user data");
+	}
+	timeout = 1000;
+	EventQueue::KernelWaitEqueue(queue, events, 4, &out, &timeout);
+	Check(out == 0, "fd events are reported once");
+	Check(EventQueue::KernelDeleteReadEvent(queue, 7) == OK &&
+	          EventQueue::KernelDeleteWriteEvent(queue, 7) == OK,
+	      "delete read and write events");
+	Check(EventQueue::KernelDeleteReadEvent(queue, 7) == KERNEL_ERROR_ENOENT,
+	      "deleting a missing fd event fails");
+	Check(EventQueue::KernelDeleteEqueue(queue) == OK, "delete fd event queue");
+}
+
 } // namespace
 
 int main() {
@@ -591,6 +620,7 @@ int main() {
 	TestStaleHandleNeverAliasesNewQueue();
 	TestConcurrentCloseCallback();
 	TestConcurrentDelete();
+	TestFdEventsAreReadyOnceFromRegistration();
 	std::printf("EventQueueLifetimeTests: all cases passed\n");
 	return 0;
 }

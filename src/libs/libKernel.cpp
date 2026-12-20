@@ -2440,6 +2440,7 @@ LIB_DEFINE(InitLibKernel_1_Posix) {
 	LIB_FUNC_POSIX_KERNEL("dQHWEsJtoE4", Posix::pthread_mutexattr_init);
 	LIB_FUNC_POSIX_KERNEL("mDmgMOGVUqg", Posix::pthread_mutexattr_settype);
 	LIB_FUNC("5txKfcMUAok", Posix::pthread_mutexattr_setprotocol);
+	LIB_FUNC("yDaWxUE50s0", Posix::pthread_mutexattr_getprotocol);
 	LIB_FUNC_POSIX_KERNEL("HF7lK46xzjY", Posix::pthread_mutexattr_destroy);
 	LIB_FUNC_POSIX_KERNEL("ltCfaGr2JGE", Posix::pthread_mutex_destroy);
 	LIB_FUNC("mkx2fVhNMsg", Posix::pthread_cond_broadcast);
@@ -3555,6 +3556,10 @@ LIB_DEFINE(InitLibKernel_1_Equeue) {
 	LIB_FUNC("Q0qr9AyqJSk", EventQueue::KernelGetEventFflags);
 	LIB_FUNC("Uu-iDFC9aUc", EventQueue::KernelGetEventError);
 	LIB_FUNC("4R6-OvI2cEA", EventQueue::KernelAddUserEvent);
+	LIB_FUNC("VHCS3rCd0PM", EventQueue::KernelAddReadEvent);
+	LIB_FUNC("JxJ4tfgKlXA", EventQueue::KernelDeleteReadEvent);
+	LIB_FUNC("R-tyYMpYaxY", EventQueue::KernelAddWriteEvent);
+	LIB_FUNC("cBGTk8S92XM", EventQueue::KernelDeleteWriteEvent);
 	LIB_FUNC("WDszmSbWuDk", EventQueue::KernelAddUserEventEdge);
 	LIB_FUNC("F6e0kwo4cnk", EventQueue::KernelTriggerUserEvent);
 	LIB_FUNC("LJDwdSNTnDg", EventQueue::KernelDeleteUserEvent);
@@ -3572,6 +3577,8 @@ LIB_DEFINE(InitLibKernel_1_EventFlag) {
 	LIB_FUNC("PZku4ZrXJqg", EventFlag::KernelCancelEventFlag);
 	LIB_FUNC("7uhBFWRAS60", EventFlag::KernelClearEventFlag);
 	LIB_FUNC("BpFoboUJoZU", EventFlag::KernelCreateEventFlag);
+	LIB_FUNC("1vDaenmJtyA", EventFlag::KernelOpenEventFlag);
+	LIB_FUNC("s9-RaxukuzQ", EventFlag::KernelCloseEventFlag);
 	LIB_FUNC("8mql9OcQnd4", EventFlag::KernelDeleteEventFlag);
 	LIB_FUNC("9lvj5DjHZiA", EventFlag::KernelPollEventFlag);
 	LIB_FUNC("JTvBflhYazQ", EventFlag::KernelWaitEventFlag);
@@ -3604,6 +3611,7 @@ LIB_DEFINE(InitLibKernel_1_Pthread) {
 	LIB_FUNC("F8bUHwAG284", LibKernel::PthreadMutexattrInit);
 	LIB_FUNC("iMp8QpE+XO4", LibKernel::PthreadMutexattrSettype);
 	LIB_FUNC("1FGvU0i9saQ", LibKernel::PthreadMutexattrSetprotocol);
+	LIB_FUNC("GoTmFeui+hQ", LibKernel::PthreadMutexattrGetprotocol);
 
 	LIB_FUNC("aI+OeCz8xrQ", LibKernel::PthreadSelf);
 	LIB_FUNC("EotR8a3ASf4", LibKernel::PthreadSelf);
