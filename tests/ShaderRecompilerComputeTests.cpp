@@ -17249,8 +17249,11 @@ public:
 
   // BUFFER_STORE_DWORD through a V# the shader builds: its base from a user pointer and a header
   // DWORD read at +108 (through a V_MOV/V_READFIRSTLANE round trip), stride 4, and NUM_RECORDS
-  // from lane data (readfirstlane(lane + s2) >> 2). The binding takes the host-readable words;
-  // stores past the shader's count are dropped, and the written bytes reach a later CPU read.
+  // from lane data (readfirstlane(lane + s2) >> 2). The binding starts at the user pointer and the
+  // shader adds the header's offset: the host does not read the header, here a GPU write that guest
+  // memory lacks. Stores past the shader's count are dropped, and the written bytes reach a later
+  // CPU read. The store runs if the DWORD at +200 is 1: the host reads that table, between the
+  // user pointer and the stores, and it may not end their binding.
   void CheckRuntimeRecordsStore() {
     constexpr const char *name = "RuntimeRecordsStore";
     constexpr uintptr_t base = 0x0000000204e00000ull;
@@ -17264,6 +17267,7 @@ public:
     auto &code = codes[wide];
     code = {
         EncodeSmem0(0x00, 10, 0), EncodeSmem1(108, 125), // s_load_dword s10, s[0:1], 108
+        EncodeSmem0(0x00, 14, 0), EncodeSmem1(200, 125), // s_load_dword s14, s[0:1], 200
         EncodeVop2(0x25, 1, 2, 0),                        // v1 = s2 + lane
         EncodeVop1(0x02, 6, Vgpr(1)),                     // s6 = readfirstlane(v1)
         EncodeSop2(0x20, 6, 6, InlineU32(2)),             // s6 >>= 2 (NUM_RECORDS)
@@ -17281,6 +17285,8 @@ public:
         EncodeVop2(0x25, 4, InlineU32(2), 0),             // v4..v6 = lane + 2..4
         EncodeVop2(0x25, 5, InlineU32(3), 0),
         EncodeVop2(0x25, 6, InlineU32(4), 0),
+        EncodeSopc(0x06, 14, InlineU32(1)),               // s_cmp_eq_u32 s14, 1
+        EncodeSopp(0x04, 2),                              // s_cbranch_scc0 past the store
         EncodeMubuf0(wide ? 0x1eu : 0x1cu, 0, true, false), EncodeMubuf1(3, 1, 0)}; // at index lane
     AppendEnd(&code);
     ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
@@ -17297,7 +17303,8 @@ public:
         &mapped, size, 0x3, 0x10, physical, size) == 0 &&
             mapped == reinterpret_cast<void *>(base), "mapping failed");
     std::vector<u32> fill(size / sizeof(u32), sentinel);
-    fill[108 / sizeof(u32)] = header;
+    fill[108 / sizeof(u32)] = header + 1u;
+    fill[200 / sizeof(u32)] = 1u;
     Require(name, "backing", LibKernel::Memory::TryWriteBacking(base, fill.data(), size),
             "guest memory could not be written");
     RenderContext context(m_runtime_context);
@@ -17313,6 +17320,9 @@ public:
       for (const u32 records : {40u, 0u, 64u}) {
         const u32 width = wide ? 4u : 1u;
         cache.FillBuffer(output, 64u * width * sizeof(u32), sentinel, false);
+        // FillBuffer writes a clean range on the CPU.
+        const auto [buffer, offset] = cache.ObtainBuffer(base + 108u, sizeof(u32), true, true);
+        buffer->Fill(offset, sizeof(u32), header);
         shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(codes[wide].data()),
                              .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
                              .wave_size = 64, .user_sgpr = 4});
@@ -17321,6 +17331,8 @@ public:
         shaders.SetCsUserSgpr(2, records * 4u);
         shaders.SetCsUserSgpr(3, 0u);
         processor.DispatchDirect(1, 1, 1, 0x41u);
+        Require(name, "header left on the GPU", cache.HasGpuDirtyBytes(base + 108u, sizeof(u32)),
+                "the host read back the header of the store address");
         Require(name, "GPU-written ownership",
                 records == 0u || cache.HasGpuDirtyBytes(output, records * width * sizeof(u32)),
                 "the stores did not mark their bytes GPU-written");
@@ -17479,6 +17491,15 @@ public:
       check("unflagged header", 0x100u, 40u);
       dispatch(0u, 32u); // no record: nothing loads or stores
       check("no record", 0x100u, 0u);
+      // A header the GPU wrote: the shader reads it, the host does not.
+      const auto [buffer, offset] = cache.ObtainBuffer(base + 24u, sizeof(u32), true, true);
+      buffer->Fill(offset, sizeof(u32), 0x10u);
+      memory[24 / 4] = 0x10u;
+      dispatch(64u, 32u);
+      Require(name, "header left on the GPU", cache.HasGpuDirtyBytes(base + 24u, sizeof(u32)),
+              "the host read back the header of the store address");
+      model(flagged, 64u, 32u);
+      check("GPU-written header", flagged, 64u);
       context.UnmapMemory(base, size);
       context.GetCommandScheduler().Finish();
     });

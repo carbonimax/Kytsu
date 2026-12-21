@@ -519,6 +519,7 @@ public:
 				Collect(inst);
 			}
 		}
+		ApplyUserBases();
 		for (const auto& patch: m_handle_patches) {
 			patch.handle->SetFlags<uint32_t>(patch.resource);
 		}
@@ -1201,7 +1202,10 @@ private:
 					    : (sampler ? memory.sampler : memory.resource) * 4u;
 					DescriptorSource source;
 					MakeSource(*handle, width, base, source, flags.pc, memory.image_sample_flags);
-					for (uint32_t word = 0; word < width; ++word)
+					// The host binds such a store at its user-data base: it needs no address word.
+					const bool user_base = kind == ValueOpcode::GetBufferResource &&
+					                       PlanUserBase(*handle, base, flags.pc);
+					for (uint32_t word = user_base ? 2u : 0u; word < width; ++word)
 						CollectScalarRead(source.dwords[word], flags.pc);
 				}
 			}
@@ -1209,7 +1213,8 @@ private:
 		for (auto* block: m_program.blocks) {
 			for (auto& inst: *block) {
 				uint32_t index = 0;
-				if (inst.GetOpcode() == ValueOpcode::LoadAddressU32 &&
+				// A read behind such an address stays on the GPU, unless a descriptor also needs it.
+				if (inst.GetOpcode() == ValueOpcode::LoadAddressU32 && !m_gpu_reads.contains(&inst) &&
 				    ScalarReadMemory(inst, index) != nullptr && inst.Arg(1).Resolve().IsImmediate() &&
 				    ValidateRuntimeValue(m_program, Value(&inst)))
 					CollectScalarRead(Value(&inst), inst.Flags<MemoryFlags>().pc);
@@ -4934,27 +4939,24 @@ private:
 		return bound->source;
 	}
 
-	// A compute V# that only raw DWORD x1-x4 stores use, whose words are valid runtime values except
-	// NUM_RECORDS (a v_readfirstlane result), with an immediate word 3 without ADD_TID. It binds with
-	// NUM_RECORDS 0xffffffff: like any such descriptor, a written range to the end of the guest
-	// mapping that the buffer cache tracks as GPU-written. Each store also checks the shader's own
-	// count (MemoryInfo::runtime_records). Any other V# that is not a valid runtime value still fails.
-	uint32_t RuntimeRecordsStoreSource(const Inst& handle, uint32_t base_reg, uint32_t pc) {
-		if (m_program.stage != ShaderType::Compute || handle.Uses().empty()) return UINT32_MAX;
+	// A compute V# that only raw DWORD x1-x4 stores use, whose NUM_RECORDS is a v_readfirstlane
+	// result, with an immediate word 3 without ADD_TID. Takes its words.
+	bool RuntimeRecordsStoreShape(const Inst& handle, uint32_t base_reg, uint32_t pc,
+	                              DescriptorSource& descriptor) {
+		if (m_program.stage != ShaderType::Compute || handle.Uses().empty()) return false;
 		for (const auto& use: handle.Uses()) {
 			const auto& user = *use.user;
 			const auto store = user.GetOpcode();
 			if ((store != ValueOpcode::StoreBufferU32 && store != ValueOpcode::StoreBufferU32x2 &&
 			     store != ValueOpcode::StoreBufferU32x3 && store != ValueOpcode::StoreBufferU32x4) ||
 			    use.operand != 0u)
-				return UINT32_MAX;
+				return false;
 			const auto& memory = m_program.memory_info[user.Flags<MemoryFlags>().index];
 			if (memory.kind != ResourceKind::Buffer || memory.planning_only || memory.formatted ||
-			    memory.typed || memory.data_bits != 32u) return UINT32_MAX;
+			    memory.typed || memory.data_bits != 32u) return false;
 		}
-		DescriptorSource descriptor;
 		MakeSource(handle, 4u, base_reg, descriptor, pc);
-		if (descriptor.dword_count != 4u || descriptor.indirect_descriptor) return UINT32_MAX;
+		if (descriptor.dword_count != 4u || descriptor.indirect_descriptor) return false;
 		// A word can reach a store in a loop through a Phi of one value.
 		for (const uint32_t word: {0u, 1u, 3u}) {
 			if (const auto invariant = ResolveInvariantPhi(m_program, descriptor.dwords[word]);
@@ -4963,7 +4965,7 @@ private:
 		}
 		const auto word3 = descriptor.dwords[3].Resolve();
 		if (!word3.IsImmediate() || word3.GetType() != Type::U32 ||
-		    (word3.U32() & (1u << 23u)) != 0u) return UINT32_MAX; // ADD_TID
+		    (word3.U32() & (1u << 23u)) != 0u) return false; // ADD_TID
 		descriptor.dwords[3] = word3;
 		// The shader checks each store against NUM_RECORDS as it computes it: only a v_readfirstlane
 		// result (shifted or masked by immediates) is one value for the whole wave, as an SGPR is.
@@ -4971,17 +4973,33 @@ private:
 		for (uint32_t step = 0;; ++step) {
 			records          = ResolveInvariantPhi(m_program, records);
 			const auto* inst = records.IsEmpty() ? nullptr : records.TryInstruction();
-			if (inst == nullptr || step == 8u) return UINT32_MAX;
+			if (inst == nullptr || step == 8u) return false;
 			const auto op = inst->GetOpcode();
 			if (op == ValueOpcode::ReadFirstLane) break;
 			if ((op != ValueOpcode::ShiftRightLogical32 && op != ValueOpcode::ShiftLeftLogical32 &&
 			     op != ValueOpcode::BitwiseAnd32) ||
 			    !inst->Arg(1).Resolve().IsImmediate())
-				return UINT32_MAX;
+				return false;
 			records = inst->Arg(0);
 		}
 		for (const uint32_t word: {0u, 1u, 3u}) {
-			if (descriptor.dwords[word].Resolve().GetType() != Type::U32) return UINT32_MAX;
+			if (descriptor.dwords[word].Resolve().GetType() != Type::U32) return false;
+		}
+		return true;
+	}
+
+	// Such a V# whose words 0, 1 and 3 are valid runtime values, or whose address PlanUserBase planned,
+	// binds with NUM_RECORDS 0xffffffff: like any such descriptor, a written range to the end of the
+	// guest mapping that the buffer cache tracks as GPU-written. Each store also checks the shader's
+	// own count (MemoryInfo::runtime_records). Any other V# that is not a valid runtime value fails.
+	uint32_t RuntimeRecordsStoreSource(const Inst& handle, uint32_t base_reg, uint32_t pc) {
+		DescriptorSource descriptor;
+		if (!RuntimeRecordsStoreShape(handle, base_reg, pc, descriptor)) return UINT32_MAX;
+		const auto user_base = m_user_bases.find(&handle);
+		const bool has_base  = user_base != m_user_bases.end();
+		if (has_base) {
+			descriptor.dwords[0] = user_base->second.low;
+			descriptor.dwords[1] = user_base->second.word1;
 		}
 		const bool host_words = !std::ranges::all_of(std::array {0u, 1u}, [&](uint32_t word) {
 			return ValidateRuntimeValue(m_program, descriptor.dwords[word]);
@@ -5011,6 +5029,15 @@ private:
 		for (const auto& use: handle.Uses())
 			m_program.memory_info[use.user->Flags<MemoryFlags>().index].runtime_records = true;
 		const auto source = InternSource(descriptor);
+		if (has_base) {
+			m_user_base_sources.insert(source);
+			// One console line at each power of two, as below.
+			static std::atomic<uint32_t> s_based {0};
+			if (const auto n = s_based.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n))
+				std::printf("Note: buffer store binds the user-data base of its V# address and the shader adds "
+				            "the offset it loads (pc 0x%x, %u so far)\n",
+				            pc, n);
+		}
 		if (host_words) {
 			m_host_load_sources.insert(source);
 			// One console line at each power of two: stores this path translates that stopped before.
@@ -5021,6 +5048,216 @@ private:
 				            pc, n);
 		}
 		return source;
+	}
+
+	// The two user SGPRs that the address of a V# is built on by unsigned additions. `word1` is the
+	// V# word 1 of a buffer at that base; `low` and `high` are the SGPRs.
+	struct UserBase {
+		Value low;
+		Value high;
+		Value word1;
+	};
+
+	// Matches V# words 0 and 1 as {low, high} + offsets, with the carry of every low-word addition
+	// added to the high word: the address is then never below the user base. At least one offset
+	// must come from guest memory; else the host evaluates the address without a load. Every
+	// v_readfirstlane on the way must be implied by `active`, the mask of the store.
+	bool MatchUserBase(Value word0, Value word1, Value active, UserBase& out) {
+		struct Term {
+			Value value;
+			Value guard;
+		};
+		struct Sum {
+			const Inst* add = nullptr;
+			Value       guard;
+		};
+		const auto strip = [&](Term term) {
+			for (;;) {
+				const auto invariant = ResolveInvariantPhi(m_program, term.value);
+				term.value = ActiveValue(invariant.IsEmpty() ? term.value : invariant, term.guard);
+				const auto* inst = term.value.TryInstruction();
+				if (inst == nullptr || inst->GetOpcode() != ValueOpcode::ReadFirstLane ||
+				    !Implies(active, inst->Arg(1))) return term;
+				term = {inst->Arg(0), inst->Arg(1)};
+			}
+		};
+		uint32_t   layout = 0; // V# word 1 above the address: stride and swizzle
+		const auto merged = strip({word1, active});
+		std::vector<Term> pending {merged};
+		if (const auto* inst = merged.value.TryInstruction();
+		    inst != nullptr && inst->GetOpcode() == ValueOpcode::BitwiseOr32) {
+			const uint32_t address = ImmediateU32(inst->Arg(1), layout) ? 0u : 1u;
+			if ((address == 1u && !ImmediateU32(inst->Arg(0), layout)) || (layout & 0xffffu) != 0u) return false;
+			pending = {{inst->Arg(address), merged.guard}};
+		}
+		std::vector<Term> carries;
+		while (!pending.empty()) {
+			const auto term = strip(pending.back());
+			pending.pop_back();
+			if (term.value == Value(0u)) continue;
+			const auto* inst = term.value.TryInstruction();
+			if (inst == nullptr) return false;
+			if (inst->GetOpcode() == ValueOpcode::IAdd32) {
+				if (pending.size() > 16u) return false;
+				pending.push_back({inst->Arg(0), term.guard});
+				pending.push_back({inst->Arg(1), term.guard});
+			} else if (inst->GetOpcode() == ValueOpcode::GetUserData && out.high.IsEmpty()) {
+				out.high = term.value;
+			} else if (inst->GetOpcode() == ValueOpcode::SelectU32 && inst->Arg(1).Resolve() == Value(1u) &&
+			           inst->Arg(2).Resolve() == Value(0u)) {
+				carries.push_back({inst->Arg(0), term.guard});
+			} else {
+				return false;
+			}
+		}
+		if (out.high.IsEmpty()) return false;
+		const auto high_register = RegIndex(out.high.Instruction()->Arg(0).ScalarRegister());
+		std::vector<Sum> sums;
+		bool             loaded = false;
+		const auto descend = [&](auto&& self, Term term, uint32_t depth) -> bool {
+			term             = strip(term);
+			const auto* inst = term.value.TryInstruction();
+			if (inst == nullptr || depth > 8u) return false;
+			if (inst->GetOpcode() == ValueOpcode::GetUserData) {
+				if (RegIndex(inst->Arg(0).ScalarRegister()) + 1u != high_register) return false;
+				out.low = term.value;
+				return true;
+			}
+			if (inst->GetOpcode() != ValueOpcode::IAdd32) return false;
+			const auto size  = sums.size();
+			const bool left  = self(self, {inst->Arg(0), term.guard}, depth + 1u);
+			if (!left) sums.resize(size);
+			const bool right = !left && self(self, {inst->Arg(1), term.guard}, depth + 1u);
+			if (!left && !right) return false;
+			sums.push_back({inst, term.guard});
+			loaded |= ReadsMemory(inst->Arg(left ? 1u : 0u));
+			return true;
+		};
+		if (!descend(descend, {word0, active}, 0u) || !loaded || sums.size() != carries.size()) return false;
+		const auto carry_of = [&](const Sum& sum, const Term& carry) {
+			// V_ADD_CO_U32 masks its carry with EXEC.
+			Value condition = carry.value.Resolve();
+			for (const auto* mask = condition.TryInstruction();
+			     mask != nullptr && mask->GetOpcode() == ValueOpcode::LogicalAnd;
+			     mask = condition.TryInstruction()) {
+				const bool first = Implies(carry.guard, mask->Arg(0));
+				if (!first && !Implies(carry.guard, mask->Arg(1))) return false;
+				condition = mask->Arg(first ? 1u : 0u).Resolve();
+			}
+			const auto* compare = condition.TryInstruction();
+			if (compare == nullptr || compare->GetOpcode() != ValueOpcode::ULessThan32) return false;
+			return EquivalentValue(m_program, compare->Arg(0), Value(const_cast<Inst*>(sum.add))) &&
+			       (EquivalentValue(m_program, compare->Arg(1), sum.add->Arg(0)) ||
+			        EquivalentValue(m_program, compare->Arg(1), sum.add->Arg(1))) &&
+			       (EquivalentValue(m_program, carry.guard, sum.guard) ||
+			        ValidateWaveUniformValue(m_program, Value(const_cast<Inst*>(sum.add))));
+		};
+		for (const auto& sum: sums) {
+			const auto carry = std::ranges::find_if(carries, [&](const Term& term) { return carry_of(sum, term); });
+			if (carry == carries.end()) return false;
+			carries.erase(carry);
+		}
+		out.word1 = out.high;
+		if (layout != 0u) {
+			auto& word = m_program.value_storage.emplace_back(ValueOpcode::BitwiseOr32);
+			word.SetArg(0, out.high);
+			word.SetArg(1, Value(layout));
+			out.word1 = Value(&word);
+		}
+		return true;
+	}
+
+	// Plans a RuntimeRecordsStoreSource V# whose address adds an offset read from guest memory to a
+	// user-data base. The host binds the base with NUM_RECORDS 0xffffffff and the shader adds the
+	// offset (ApplyUserBases): the host never reads that memory, which earlier dispatches often
+	// write, so it does not wait for them.
+	bool PlanUserBase(const Inst& handle, uint32_t base_reg, uint32_t pc) {
+		if (m_user_bases.contains(&handle)) return true;
+		DescriptorSource descriptor;
+		if (!RuntimeRecordsStoreShape(handle, base_reg, pc, descriptor) ||
+		    (descriptor.dwords[3].U32() >> 28u) == 3u) return false; // its range check takes SOFFSET
+		uint32_t bad_dword = 0;
+		if (ValidateSource(descriptor, bad_dword)) return false; // bound by its own words
+		UserBase base;
+		for (const auto& use: handle.Uses()) {
+			base = {};
+			if (!MatchUserBase(descriptor.dwords[0], descriptor.dwords[1], StoreMask(*use.user), base)) return false;
+		}
+		m_user_bases.emplace(&handle, base);
+		ReadsMemory(descriptor.dwords[0], &m_gpu_reads);
+		ReadsMemory(descriptor.dwords[1], &m_gpu_reads);
+		return true;
+	}
+
+	// Offsets each store of PlanUserBase from its binding to the address the shader computed. The
+	// address is not below the base (MatchUserBase).
+	// shortcut: stores 256 MiB or more past the base, or past the end of its mapping, are dropped like
+	// any store past a sentinel range; bind the address itself if a title needs them.
+	void ApplyUserBases() {
+		for (auto* block: m_program.blocks) {
+			auto& list = block->Instructions();
+			for (auto where = list.begin(); where != list.end(); ++where) {
+				if (BufferAccessOf(where->GetOpcode()) != BufferAccess::Write) continue;
+				const auto& handle = *where->Arg(0).ResolveInstruction();
+				const auto  found  = m_user_bases.find(&handle);
+				if (found == m_user_bases.end()) continue;
+				const auto emit = [&](ValueOpcode op, std::initializer_list<Value> args) {
+					return Value(&*block->PrependNewInst(where, op, args));
+				};
+				const auto& base  = found->second;
+				const auto  delta = emit(ValueOpcode::ISub32, {handle.Arg(0), base.low});
+				const auto  carry = emit(ValueOpcode::SelectU32,
+				    {emit(ValueOpcode::ULessThan32, {handle.Arg(0), base.low}), Value(1u), Value(0u)});
+				const auto  high  = emit(ValueOpcode::BitwiseAnd32,
+				    {emit(ValueOpcode::ISub32, {handle.Arg(1), emit(ValueOpcode::IAdd32, {base.high, carry})}),
+				     Value(0xffffu)});
+				const auto  inside = emit(ValueOpcode::LogicalAnd,
+				    {emit(ValueOpcode::IEqual32, {high, Value(0u)}),
+				     emit(ValueOpcode::ULessThan32, {delta, Value(1u << 28u)})});
+				const auto  mask = where->NumArgs() - 1u;
+				where->SetArg(3, emit(ValueOpcode::IAdd32, {where->Arg(3), delta}));
+				where->SetArg(mask, emit(ValueOpcode::LogicalAnd, {where->Arg(mask), inside}));
+			}
+		}
+	}
+
+	// True when the expression of `value` loads guest memory; `loads` takes those loads.
+	static bool ReadsMemory(Value value, std::unordered_set<const Inst*>* loads = nullptr) {
+		std::vector<Value>              pending {value};
+		std::unordered_set<const Inst*> visited;
+		bool                            found = false;
+		while (!pending.empty()) {
+			const auto* inst = pending.back().Resolve().TryInstruction();
+			pending.pop_back();
+			if (inst == nullptr || !visited.insert(inst).second) continue;
+			const auto op = inst->GetOpcode();
+			if (BufferAccessOf(op) == BufferAccess::Read || AddressOpcodeInfoOf(op).access == AddressAccess::Read) {
+				found = true;
+				if (loads == nullptr) return true;
+				loads->insert(inst);
+			}
+			for (size_t arg = 0; arg < inst->NumArgs(); ++arg) pending.push_back(inst->Arg(arg));
+		}
+		return found;
+	}
+
+	// True when the record count of a V# is loaded from a table that the shader also writes: the host
+	// would wait for the last dispatch that wrote it, and the shader's own check needs no host value.
+	bool CountFromWrittenTable(const Inst& handle) const {
+		std::vector<HostLoad> loads;
+		if (!ValidateRuntimeValue(m_program, handle.Arg(2), RuntimeValueType::Any, &loads)) return false;
+		return std::ranges::any_of(loads, [&](const HostLoad& host) {
+			const auto& table = *host.load->Arg(0).ResolveInstruction();
+			return std::ranges::any_of(m_program.blocks, [&](const Block* block) {
+				return std::ranges::any_of(*block, [&](const Inst& inst) {
+					const auto access = BufferAccessOf(inst.GetOpcode());
+					if (access != BufferAccess::Write && access != BufferAccess::Atomic) return false;
+					const auto* target = inst.Arg(0).ResolveInstruction();
+					return target != nullptr && EquivalentValue(m_program, target->Arg(0), table.Arg(0)) &&
+					       EquivalentValue(m_program, target->Arg(1), table.Arg(1));
+				});
+			});
+		});
 	}
 
 	// Every first-lane read in the expression of `value`.
@@ -5382,6 +5619,8 @@ private:
 					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 					return;
 				}
+				if (source == UINT32_MAX && (m_user_bases.contains(handle) || CountFromWrittenTable(*handle)))
+					source = RuntimeRecordsStoreSource(*handle, memory.resource * 4u, flags.pc);
 				// A store whose V# words are host loads at a constant offset (record count from a
 				// uniform buffer) takes them when the shader cannot overwrite them.
 				if (source == UINT32_MAX)
@@ -5400,6 +5639,7 @@ private:
 				Fail(flags.pc, "buffer resource limit exceeded");
 			}
 			if (m_host_load_sources.contains(source)) m_info.buffers[resource].host_load_words = true;
+			if (m_user_base_sources.contains(source)) m_info.buffers[resource].user_base = true;
 			AddHandlePatch(handle, resource, flags.pc);
 			AddMemoryPatch(flags.index, resource, 0, false, flags.pc);
 			return;
@@ -5513,6 +5753,9 @@ private:
 	ShaderInfo                                 m_info;
 	std::vector<DescriptorSource>              m_sources;
 	std::unordered_set<uint32_t>               m_host_load_sources; // RuntimeRecordsStoreSource: address from host loads
+	std::unordered_set<uint32_t>               m_user_base_sources; // RuntimeRecordsStoreSource: bound at a user-data base
+	std::unordered_map<const Inst*, UserBase>  m_user_bases;        // PlanUserBase: by V# handle
+	std::unordered_set<const Inst*>            m_gpu_reads;         // PlanUserBase: loads behind their addresses
 	std::vector<HandlePatch>                   m_handle_patches;
 	std::vector<MemoryPatch>                   m_memory_patches;
 	std::vector<IndirectDescriptorPlan>             m_indirect_descriptors;
