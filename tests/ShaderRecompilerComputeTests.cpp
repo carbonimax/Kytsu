@@ -17147,7 +17147,8 @@ public:
   // from lane data (readfirstlane(lane + s2) >> 2). The binding starts at the user pointer and the
   // shader adds the header's offset: the host does not read the header, here a GPU write that guest
   // memory lacks. Stores past the shader's count are dropped, and the written bytes reach a later
-  // CPU read.
+  // CPU read. The store runs if the DWORD at +200 is 1: the host reads that table, between the
+  // user pointer and the stores, and it may not end their binding.
   void CheckRuntimeRecordsStore() {
     constexpr const char *name = "RuntimeRecordsStore";
     constexpr uintptr_t base = 0x0000000204e00000ull;
@@ -17161,6 +17162,7 @@ public:
     auto &code = codes[wide];
     code = {
         EncodeSmem0(0x00, 10, 0), EncodeSmem1(108, 125), // s_load_dword s10, s[0:1], 108
+        EncodeSmem0(0x00, 14, 0), EncodeSmem1(200, 125), // s_load_dword s14, s[0:1], 200
         EncodeVop2(0x25, 1, 2, 0),                        // v1 = s2 + lane
         EncodeVop1(0x02, 6, Vgpr(1)),                     // s6 = readfirstlane(v1)
         EncodeSop2(0x20, 6, 6, InlineU32(2)),             // s6 >>= 2 (NUM_RECORDS)
@@ -17178,6 +17180,8 @@ public:
         EncodeVop2(0x25, 4, InlineU32(2), 0),             // v4..v6 = lane + 2..4
         EncodeVop2(0x25, 5, InlineU32(3), 0),
         EncodeVop2(0x25, 6, InlineU32(4), 0),
+        EncodeSopc(0x06, 14, InlineU32(1)),               // s_cmp_eq_u32 s14, 1
+        EncodeSopp(0x04, 2),                              // s_cbranch_scc0 past the store
         EncodeMubuf0(wide ? 0x1eu : 0x1cu, 0, true, false), EncodeMubuf1(3, 1, 0)}; // at index lane
     AppendEnd(&code);
     ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
@@ -17195,6 +17199,7 @@ public:
             mapped == reinterpret_cast<void *>(base), "mapping failed");
     std::vector<u32> fill(size / sizeof(u32), sentinel);
     fill[108 / sizeof(u32)] = header + 1u;
+    fill[200 / sizeof(u32)] = 1u;
     Require(name, "backing", LibKernel::Memory::TryWriteBacking(base, fill.data(), size),
             "guest memory could not be written");
     RenderContext context(m_runtime_context);
