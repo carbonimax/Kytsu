@@ -19,10 +19,12 @@
 #include "libs/errno.h"
 #include "libs/libs.h"
 #include "libs/network.h"
+#include "libs/saveDataMountSlots.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <climits>
 #include <cstdio>
@@ -35,6 +37,25 @@
 #include <system_error>
 #include <string>
 #include <vector>
+#include <array>
+#include <memory>
+#include <mutex>
+#include <new>
+
+#if defined(__APPLE__) && defined(KYTY_FEX_GUEST)
+#include "common/platform/sysTimer.h"
+#include <cerrno>
+#include <cstdlib>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(O_NOFOLLOW_ANY) && defined(O_RESOLVE_BENEATH) && defined(AT_SYMLINK_NOFOLLOW_ANY) && defined(AT_RESOLVE_BENEATH)
+#define KYTY_FEX_HOST_FS 1
+#endif
+#endif
+
+namespace Libs::AprShared { void RetireGuestFiles(); }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
@@ -62,6 +83,37 @@ enum class SpecialFile {
 	Random,
 };
 
+#if defined(KYTY_FEX_HOST_FS)
+struct GuestRoot {
+	int fd = -1;
+	int open_error = 0;
+	std::atomic<bool> live {true};
+	bool private_save = false;
+	~GuestRoot() { if (fd >= 0) ::close(fd); }
+};
+struct GuestDescriptor {
+	int host = -1;
+	uint64_t offset = 0;
+	bool reading = false;
+	bool random = false;
+	bool readable = true;
+	bool writable = false;
+	bool append = false;
+	std::shared_ptr<GuestRoot> root;
+	std::optional<std::vector<uint8_t>> directory;
+	std::mutex directory_mutex;
+	~GuestDescriptor() { if (host >= 0) ::close(host); }
+};
+struct ReadOnlyFile {
+	std::shared_ptr<GuestDescriptor> descriptor;
+	uint64_t size = 0;
+};
+static std::recursive_mutex g_guest_fs_lifecycle;
+// Mount writers must not wait on descriptor reads that call back into guest memory.
+// When both lifecycle locks are needed, take the descriptor lock first.
+static std::mutex g_guest_fs_mount_lifecycle;
+#endif
+
 class MountPoints {
 public:
 	struct MountPair {
@@ -69,19 +121,31 @@ public:
 		std::string           point;
 		std::shared_ptr<Common::ArchiveReader> archive;
 		bool                                   read_only;
+#if defined(KYTY_FEX_HOST_FS)
+		std::shared_ptr<GuestRoot> root;
+#endif
 	};
 
 	MountPoints() { EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread()); }
-	virtual ~MountPoints() = default;
+	virtual ~MountPoints() {
+#if defined(KYTY_FEX_HOST_FS)
+		RetireRoots();
+#endif
+	}
 
 	KYTY_CLASS_NO_COPY(MountPoints);
 
-	void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only);
+	bool Mount(const std::filesystem::path& folder, const std::string& point, bool read_only, bool private_save = false, int verified_fd = -1);
 	void Umount(const std::string& folder_or_point);
 
 	[[nodiscard]] std::filesystem::path ResolvePath(std::string_view mounted_name,
 	                                                bool*            read_only = nullptr);
 	[[nodiscard]] bool                  IsMountPoint(const std::string& point);
+#if defined(KYTY_FEX_HOST_FS)
+	void RetireRoots() { Common::LockGuard lock(m_mutex); for (const auto& p: m_mount_pairs) if (p.root) p.root->live.store(false,std::memory_order_release); }
+	std::shared_ptr<GuestRoot> PinRoot(const std::string& point) { Common::LockGuard lock(m_mutex); for (const auto& p: m_mount_pairs) if (p.point == point) return p.root; return {}; }
+	bool MountedGuest(const std::string& path) { Common::LockGuard lock(m_mutex); const auto fixed = Common::FixDirectorySlash(path); for (const auto& p: m_mount_pairs) if (fixed.starts_with(p.point)) return true; return false; }
+#endif
 
 private:
 	std::vector<MountPair> m_mount_pairs;
@@ -90,6 +154,9 @@ private:
 
 struct File {
 	Common::File                        f;
+#if defined(KYTY_FEX_HOST_FS)
+	std::shared_ptr<GuestDescriptor> guest_descriptor;
+#endif
 	std::string                         name;
 	std::filesystem::path               real_name;
 	std::atomic_bool                    opened;
@@ -117,6 +184,17 @@ public:
 	File* GetFile(int d);
 	File* GetFile(const std::filesystem::path& real_name);
 	void  CloseAll();
+#if defined(KYTY_FEX_HOST_FS)
+	int AdoptGuest(std::shared_ptr<GuestDescriptor> descriptor);
+	int64_t SeekGuest(int descriptor,int64_t offset,int whence);
+	KernelResult FindDirectory(int descriptor, std::shared_ptr<GuestDescriptor>* out,bool allow_regular=false);
+#if defined(KYTY_FEX_GUEST)
+	ReadResult ReadFex(int descriptor, uint64_t count, GuestValidate validate, GuestCopy copy, void* context,const uint64_t* position,PrepareGuest prepare,bool fiber_active);
+#endif
+#if defined(KYTY_FEX_GUEST)
+	CloseResult CloseGuest(int descriptor,bool fiber_active,bool legacy_regular);
+#endif
+#endif
 
 private:
 	std::vector<File*> m_files;
@@ -193,6 +271,15 @@ static uint64_t AlignDown(uint64_t value, uint64_t alignment) {
 static uint64_t AlignUp(uint64_t value, uint64_t alignment) {
 	return (alignment != 0 ? (value + alignment - 1) & ~(alignment - 1) : value);
 }
+
+#if defined(KYTY_FEX_HOST_FS)
+static void FillDirectoryStat(FileStat& stat, size_t bytes) {
+	stat.st_mode = 0040777u;
+	stat.st_size = static_cast<int64_t>(bytes);
+	stat.st_blksize = DIR_BLOCK_SIZE;
+	stat.st_blocks = stat.st_size / DIR_BLOCK_SIZE;
+}
+#endif
 
 static std::vector<uint8_t> PackDirents(const std::vector<Common::File::DirEntry>& entries) {
 	std::vector<uint8_t> dirents;
@@ -305,6 +392,11 @@ File* FileDescriptors::GetFile(int d) {
 		return nullptr;
 	}
 
+#if defined(KYTY_FEX_HOST_FS)
+	// Private descriptors cannot enter native file operations without their authority.
+	if (m_files[index] != nullptr && m_files[index]->guest_descriptor) return nullptr;
+#endif
+
 	return m_files[index];
 }
 
@@ -312,6 +404,9 @@ File* FileDescriptors::GetFile(const std::filesystem::path& real_name) {
 	Common::LockGuard lock(m_mutex);
 
 	for (auto* f: m_files) {
+#if defined(KYTY_FEX_HOST_FS)
+		if (f != nullptr && f->guest_descriptor) continue;
+#endif
 		if (f != nullptr && f->real_name == real_name) {
 			return f;
 		}
@@ -323,32 +418,80 @@ File* FileDescriptors::GetFile(const std::filesystem::path& real_name) {
 void FileDescriptors::CloseAll() {
 	Common::LockGuard lock(m_mutex);
 
-	for (auto& f: m_files) {
-		if (f != nullptr) {
-			if (f->opened) {
-				f->f.Close();
-			}
-			delete f;
-			f = nullptr;
-		}
+	for (size_t index=0; index<m_files.size(); ++index) {
+		auto*& file=m_files[index];
+		if (!file) continue;
+		if (file->opened) file->f.Close();
+		delete file;
+		file=nullptr;
+		Descriptors::Release(int(index)+DESCRIPTOR_MIN);
 	}
 }
 
-void MountPoints::Mount(const std::filesystem::path& folder, const std::string& point,
-                        bool read_only) {
+#if defined(KYTY_FEX_HOST_FS)
+static bool SaveMountName(std::string_view name) {
+	if (!name.starts_with("/savedata")) return false;
+	name.remove_prefix(sizeof("/savedata") - 1);
+	if (name.empty() || (name.size() > 1 && name.front() == '0')) return false;
+	size_t slot = 0;
+	const auto [end, error] = std::from_chars(name.data(), name.data() + name.size(), slot);
+	return error == std::errc{} && end == name.data() + name.size() && slot < SaveData::SaveDataMountSlots::COUNT;
+}
+
+static constexpr int SAVE_OPEN_CONFINEMENT = O_CLOEXEC | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH;
+static constexpr int SAVE_LOOKUP_CONFINEMENT = AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH;
+static constexpr char SAVE_ROOT_RETIRED[] = "KERNEL_SAVE_ROOT_RETIRED";
+#endif
+
+bool MountPoints::Mount(const std::filesystem::path& folder, const std::string& point, bool read_only, bool private_save, int verified_fd) {
 	Common::LockGuard lock(m_mutex);
-
-	auto point_str  = Common::FixDirectorySlash(point);
-
-	Umount(point_str);
-
+	const auto point_str = Common::FixDirectorySlash(point);
 	MountPair p;
-	p.dir   = folder;
+	p.dir = folder;
 	p.point = point_str;
-	p.archive = Common::OpenArchive(folder);
-	p.read_only = read_only || Common::IsArchivePath(folder);
-
+#if defined(KYTY_FEX_HOST_FS)
+	if (private_save) {
+		std::error_code error;
+		const auto cwd = std::filesystem::current_path(error);
+		if (error || !SaveMountName(point)) return false;
+		const auto relative = folder.lexically_relative(cwd);
+		if (relative.empty() || *relative.begin() != "_SaveData" || relative == "_SaveData" ||
+		    std::ranges::any_of(relative, [](const auto& part) { return part.empty() || part == "." || part == ".."; })) return false;
+		GuestRoot working_directory;
+		working_directory.fd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+		if (working_directory.fd < 0) return false;
+		p.root = std::make_shared<GuestRoot>();
+		p.root->fd = ::openat(working_directory.fd, relative.c_str(), O_RDONLY | O_DIRECTORY | SAVE_OPEN_CONFINEMENT);
+		if (p.root->fd < 0) return false;
+		if (verified_fd >= 0) {
+			struct stat opened {}, verified {};
+			if (::fstat(p.root->fd, &opened) != 0 || ::fstat(verified_fd, &verified) != 0 ||
+			    opened.st_dev != verified.st_dev || opened.st_ino != verified.st_ino) return false;
+		}
+		p.root->private_save = true;
+	}
+#else
+	(void)verified_fd;
+	if (private_save) return false;
+#endif
+	Umount(point_str);
+	if (!private_save) p.archive = Common::OpenArchive(folder);
+	p.read_only = read_only || (!private_save && Common::IsArchivePath(folder));
+#if defined(KYTY_FEX_HOST_FS)
+	// The private ARM64 frontend mounts this directory relative to its run directory.
+	const bool private_temp = p.point == "/temp0/" && folder == "_TempData" && !p.read_only;
+	if (p.point == "/app0/" || p.point == "/download0/" || private_temp) {
+		p.root = std::make_shared<GuestRoot>();
+		if (!p.archive) {
+			p.root->fd = ::open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY);
+			if (p.root->fd < 0) p.root->open_error = errno;
+		}
+		// /temp0 is writable like a save mount: its file operations take the confined save paths.
+		p.root->private_save = private_temp && p.root->fd >= 0;
+	}
+#endif
 	m_mount_pairs.push_back(std::move(p));
+	return true;
 }
 
 void MountPoints::Umount(const std::string& folder_or_point) {
@@ -362,6 +505,9 @@ void MountPoints::Umount(const std::string& folder_or_point) {
 		           p.point == folder_or_point_str;
 	    });
 	if (it != m_mount_pairs.end()) {
+#if defined(KYTY_FEX_HOST_FS)
+		if (it->root) it->root->live.store(false,std::memory_order_release);
+#endif
 		m_mount_pairs.erase(it);
 	}
 }
@@ -591,32 +737,95 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 }
 
 void Initialize() {
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard lifecycle(g_guest_fs_lifecycle);
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+#endif
 	g_mount_points = new MountPoints;
 	g_files        = new FileDescriptors;
 }
 
 void EmergencyShutdown() {
-	if (g_files != nullptr) {
-		g_files->CloseAll();
+	{
+#if defined(KYTY_FEX_HOST_FS)
+		std::lock_guard lifecycle(g_guest_fs_lifecycle);
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		if (g_mount_points != nullptr) g_mount_points->RetireRoots();
+#endif
+		if (g_files != nullptr) g_files->CloseAll();
 	}
+	AprShared::RetireGuestFiles();
 }
 
 void Shutdown() {
-	EmergencyShutdown();
-	delete g_files;
-	delete g_mount_points;
-	g_files        = nullptr;
-	g_mount_points = nullptr;
+	{
+#if defined(KYTY_FEX_HOST_FS)
+		std::lock_guard lifecycle(g_guest_fs_lifecycle);
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+#endif
+		if (g_files != nullptr) g_files->CloseAll();
+		delete g_files;
+		delete g_mount_points;
+		g_files = nullptr;
+		g_mount_points = nullptr;
+	}
+	AprShared::RetireGuestFiles();
 }
 
 void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only) {
-
-	g_mount_points->Mount(folder, point, read_only);
+	{
+#if defined(KYTY_FEX_HOST_FS)
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+#endif
+		g_mount_points->Mount(folder, point, read_only);
+	}
+	AprShared::RetireGuestFiles();
 }
 
-void Umount(const std::string& folder_or_point) {
+#if defined(KYTY_FEX_GUEST)
+bool MountPrivateSave(const std::filesystem::path& folder, const std::string& point, int verified_fd) {
+#if defined(KYTY_FEX_HOST_FS)
+	{
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		if (!g_mount_points || !g_mount_points->Mount(folder, point, false, true, verified_fd)) return false;
+	}
+	AprShared::RetireGuestFiles();
+	return true;
+#else
+	return false;
+#endif
+}
 
-	g_mount_points->Umount(folder_or_point);
+bool WithPrivateSaveRoot(const std::string& point, const std::function<bool(int)>& operation) {
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	const auto root = g_mount_points ? g_mount_points->PinRoot(Common::FixDirectorySlash(point)) : nullptr;
+	return root && root->private_save && root->live.load(std::memory_order_acquire) && operation(root->fd);
+#else
+	return false;
+#endif
+}
+
+// Private writable roots: save mounts and /temp0.
+bool IsSaveDataPath(std::string_view path) { return path.starts_with("/savedata") || path == "/temp0" || path.starts_with("/temp0/"); }
+
+bool KernelResult::SaveRootCurrent() const {
+#if defined(KYTY_FEX_HOST_FS)
+	return !save_root || save_root->live.load(std::memory_order_acquire);
+#else
+	return !save_root;
+#endif
+}
+#endif
+
+void Umount(const std::string& folder_or_point) {
+	{
+#if defined(KYTY_FEX_HOST_FS)
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+#endif
+		g_mount_points->Umount(folder_or_point);
+	}
+	AprShared::RetireGuestFiles();
 }
 
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name) {
@@ -674,6 +883,1086 @@ static std::optional<std::string> UnrealCommandLine(const std::string&          
 	}
 	return AppendUnrealScreenPercentage(std::move(content), percentage);
 }
+#if defined(KYTY_FEX_HOST_FS)
+int FileDescriptors::AdoptGuest(std::shared_ptr<GuestDescriptor> descriptor) {
+	Common::LockGuard lock(m_mutex);
+	size_t count = 0;
+	for (const auto* f: m_files) if (f != nullptr && f->guest_descriptor) ++count;
+	if (count >= 64) return -1;
+	int fd=-1;
+	try {
+		auto file = std::make_unique<File>();
+		fd=Descriptors::Allocate();
+		const auto index=size_t(fd-DESCRIPTOR_MIN);
+		if (index>=m_files.size()) m_files.resize(index+1);
+		EXIT_IF(m_files[index]!=nullptr);
+		file->guest_descriptor = std::move(descriptor);
+		m_files[index] = file.release();
+	} catch (const std::bad_alloc&) {
+		if (fd>=DESCRIPTOR_MIN) Descriptors::Release(fd);
+		return -2;
+	}
+	return fd;
+}
+
+int64_t FileDescriptors::SeekGuest(int descriptor,int64_t offset,int whence) {
+ Common::LockGuard lock(m_mutex);
+ const auto index=size_t(descriptor-DESCRIPTOR_MIN);
+ if(index>=m_files.size() || !m_files[index]) return KERNEL_ERROR_EBADF;
+ const auto& file=m_files[index]->guest_descriptor;
+ if(file && file->random) return KERNEL_ERROR_ESPIPE;
+ if(!file || !file->root || (!file->directory && file->host<0)) return KERNEL_ERROR_EBADF;
+ if(file->root->private_save && !file->root->live.load(std::memory_order_acquire)) return KERNEL_ERROR_EBADF;
+ if(file->reading) return KERNEL_ERROR_EBUSY;
+ if(whence<0 || whence>2) return KERNEL_ERROR_EINVAL;
+ std::lock_guard cursor(file->directory_mutex);
+ uint64_t base=whence==1 ? file->offset : 0;
+ if(whence==2) {
+  if(file->directory) base=file->directory->size();
+  else {
+   struct stat info{};
+   if(::fstat(file->host,&info)!=0 || !S_ISREG(info.st_mode) || info.st_size<0) return KERNEL_ERROR_EIO;
+   base=uint64_t(info.st_size);
+  }
+ }
+ if(offset<0 && base<uint64_t{0}-uint64_t(offset)) return KERNEL_ERROR_EINVAL;
+ if(offset>=0 && base>uint64_t(INT64_MAX-offset)) return KERNEL_ERROR_EOVERFLOW;
+ const uint64_t position=base+uint64_t(offset);
+ file->offset=position;
+ return int64_t(position);
+}
+
+KernelResult FileDescriptors::FindDirectory(int descriptor, std::shared_ptr<GuestDescriptor>* out,bool allow_regular) {
+	Common::LockGuard lock(m_mutex);
+	const auto index = size_t(descriptor - DESCRIPTOR_MIN);
+	if (index >= m_files.size() || m_files[index] == nullptr) return {KERNEL_ERROR_EBADF};
+	const auto& file = m_files[index]->guest_descriptor;
+	if (!file || (!file->directory && (!allow_regular || (file->host<0 && !file->random)))) return {0, "KERNEL_DIRECTORY_DESCRIPTOR_KIND"};
+	*out = file;
+	return {OK};
+}
+
+static KernelResult FindDirectory(int descriptor, std::shared_ptr<GuestDescriptor>* out) {
+	std::lock_guard lifecycle(g_guest_fs_lifecycle);
+	if (g_files == nullptr) return {0, "KERNEL_DIRECTORY_LIFECYCLE"};
+	return g_files->FindDirectory(descriptor, out);
+}
+
+static OpenResult HostError(int error) {
+	switch (error) {
+		case ENOENT: return {-1, Posix::POSIX_ENOENT};
+		case EACCES: return {-1, Posix::POSIX_EACCES};
+		case EPERM: return {-1, Posix::POSIX_EPERM};
+		case ENOTDIR: return {-1, Posix::POSIX_ENOTDIR};
+		case EMFILE: return {-1, Posix::POSIX_EMFILE};
+		case ENFILE: return {-1, Posix::POSIX_ENFILE};
+		case ENOMEM: return {-1, Posix::POSIX_ENOMEM};
+		case EIO: return {-1, Posix::POSIX_EIO};
+		case EINTR: return {-1, Posix::POSIX_EINTR};
+		case EAGAIN: return {-1, Posix::POSIX_EAGAIN};
+		case ENAMETOOLONG: return {-1, Posix::POSIX_ENAMETOOLONG};
+		case ELOOP: return {-1, 0, "OPEN_SYMLINK"};
+		case EXDEV: case ENOTCAPABLE: return {-1, 0, "OPEN_ESCAPE"};
+		default: return {-1, 0, "OPEN_HOST_ERROR_UNQUALIFIED"};
+	}
+}
+
+static bool ValidateRelative(const std::string& relative, bool allow_root = false) {
+	if (relative.empty()) return allow_root;
+	if (relative.front() == '/' || relative.back() == '/' || relative.find('\\') != std::string::npos || relative.find('\0') != std::string::npos) return false;
+	for (size_t begin = 0; begin < relative.size();) {
+		const auto end = relative.find('/', begin);
+		const auto part = relative.substr(begin, end == std::string::npos ? end : end - begin);
+		if (part.empty() || part == "." || part == "..") return false;
+		if (end == std::string::npos) break;
+		begin = end + 1;
+	}
+	return true;
+}
+
+static int Confine(const std::string& path, std::string* point, std::string* relative) {
+	*point = path.starts_with("/app0/") ? "/app0/" : path.starts_with("/download0/") ? "/download0/" : "";
+	if (point->empty()) return 1;
+	*relative = path.substr(point->size());
+	return ValidateRelative(*relative) ? 0 : 2;
+}
+
+#if defined(KYTY_FEX_GUEST)
+static int ConfineSave(const std::string& path, std::string* point, std::string* relative) {
+	if (path == "/temp0" || path.starts_with("/temp0/")) {
+		// Native resolution collapses the extra slashes guests join names with.
+		const auto normalized = NormalizeGuestPath(path);
+		*point = "/temp0/";
+		*relative = normalized.size() > point->size() ? normalized.substr(point->size()) : "";
+		return ValidateRelative(*relative, true) ? 0 : 2;
+	}
+	const auto slash = path.find('/', 1);
+	const auto name = std::string_view(path).substr(0, slash);
+	if (!SaveMountName(name)) return 1;
+	*point = std::string(name) + '/';
+	*relative = slash == std::string::npos ? "" : path.substr(slash + 1);
+	return ValidateRelative(*relative, true) ? 0 : 2;
+}
+
+static KernelResult SaveHostError(int error, const std::shared_ptr<GuestRoot>& root) {
+	if (error == ELOOP) return {0, "KERNEL_SAVE_SYMLINK", root};
+	if (error == EBADMSG) return {0, "KERNEL_SAVE_CASE_AMBIGUOUS", root}; // FoldSavePath
+	if (error == EXDEV || error == ENOTCAPABLE) return {0, "KERNEL_SAVE_ESCAPE", root};
+	if (error == EEXIST) return {KERNEL_ERROR_EEXIST, nullptr, root};
+	if (error == EISDIR) return {KERNEL_ERROR_EISDIR, nullptr, root};
+	if (error == EROFS) return {KERNEL_ERROR_EROFS, nullptr, root};
+	if (error == ENOSPC) return {KERNEL_ERROR_ENOSPC, nullptr, root};
+	if (error == EDQUOT) return {KERNEL_ERROR_EDQUOT, nullptr, root};
+	if (error == EFBIG) return {KERNEL_ERROR_EFBIG, nullptr, root};
+	const auto mapped = HostError(error);
+	return mapped.refusal ? KernelResult{0, "KERNEL_SAVE_HOST_ERROR", root} :
+	                        KernelResult{PosixToKernel(mapped.error), nullptr, root};
+}
+
+// Match native's case-insensitive lookup on case-sensitive volumes, without following a link.
+static int FoldSavePath(int root, std::string& relative) {
+	if (relative.empty() || ::fpathconf(root, _PC_CASE_SENSITIVE) == 0) return 0;
+	struct stat info {};
+	if (::fstatat(root, relative.c_str(), &info, SAVE_LOOKUP_CONFINEMENT) == 0) return 0;
+	if (errno != ENOENT) return errno;
+	std::filesystem::path parent = ".";
+	const auto path = Common::PathFromUtf8(relative);
+	for (auto part = path.begin(); part != path.end(); ++part) {
+		auto candidate = parent / *part;
+		if (::fstatat(root, candidate.c_str(), &info, SAVE_LOOKUP_CONFINEMENT) != 0) {
+			if (errno != ENOENT) return errno;
+			GuestRoot directory;
+			directory.fd = ::openat(root, parent.c_str(), O_RDONLY | O_DIRECTORY | SAVE_OPEN_CONFINEMENT);
+			if (directory.fd < 0) return errno;
+			std::unique_ptr<DIR, decltype(&::closedir)> listing(::fdopendir(directory.fd), ::closedir);
+			if (!listing) return errno;
+			directory.fd = -1;
+			const dirent* entry;
+			do {
+				errno = 0;
+				entry = ::readdir(listing.get());
+			} while (entry && !Common::EqualNoCase(entry->d_name, part->native()));
+			if (!entry) {
+				if (errno) return errno;
+				for (; part != path.end(); ++part) parent /= *part;
+				break;
+			}
+			candidate = parent / entry->d_name;
+			// Two names that differ only by case are ambiguous: refused (a named host error), never resolved by listing order.
+			do {
+				errno = 0;
+				entry = ::readdir(listing.get());
+			} while (entry && !Common::EqualNoCase(entry->d_name, part->native()));
+			if (entry) return EBADMSG;
+			if (errno) return errno;
+		}
+		parent = std::move(candidate);
+	}
+	relative = parent.lexically_relative(".").native();
+	return 0;
+}
+
+// mkdirat has no resolution flags. Only pass it one component below a confined directory fd.
+static int MkdirSaveAt(int root, const std::filesystem::path& path) {
+	const auto parent = path.parent_path();
+	GuestRoot directory;
+	directory.fd = ::openat(root, parent.empty() ? "." : parent.c_str(), O_RDONLY | O_DIRECTORY | SAVE_OPEN_CONFINEMENT);
+	if (directory.fd < 0) return errno;
+	const auto name = path.filename();
+	return ::mkdirat(directory.fd, name.c_str(), 0777) == 0 ? 0 : errno;
+}
+
+static int CreateSaveParents(int root, const std::string& relative) {
+	std::filesystem::path directory;
+	for (const auto& part: Common::PathFromUtf8(relative).parent_path()) {
+		directory /= part;
+		struct stat info {};
+		if (::fstatat(root, directory.c_str(), &info, SAVE_LOOKUP_CONFINEMENT) == 0) {
+			if (!S_ISDIR(info.st_mode)) return ENOTDIR;
+		} else {
+			if (errno != ENOENT) return errno;
+			const int error = MkdirSaveAt(root, directory);
+			if (error) return error;
+		}
+	}
+	return 0;
+}
+#endif
+
+// Caller holds g_guest_fs_mount_lifecycle. A remount publishes a different root before its lock is released.
+static bool MountIdentityCurrent(const std::string& point, const std::shared_ptr<GuestRoot>& root) {
+	return g_mount_points != nullptr && root && root->live.load(std::memory_order_acquire) && g_mount_points->PinRoot(point) == root;
+}
+#endif
+
+RetainedFile RetainReadOnly(const std::string& path) try {
+#if defined(KYTY_FEX_HOST_FS)
+	std::string point, relative;
+	const int confined = Confine(path, &point, &relative);
+	if (confined != 0) return {{}, 0, 0, confined == 1 ? "OPEN_MOUNT" : "OPEN_PATH"};
+	std::shared_ptr<GuestRoot> root;
+	{
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		if (g_mount_points == nullptr || g_files == nullptr) return {{}, 0, 0, "OPEN_LIFECYCLE"};
+		root = g_mount_points->PinRoot(point);
+	}
+	const bool live = root && root->live.load(std::memory_order_acquire);
+	if (!live || root->fd < 0) return {{}, 0, 0, "OPEN_ROOT"};
+	// Host errors and the not-regular classification are published only while this root is still the mount.
+	const auto commit = [&](RetainedFile result) {
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		if (!MountIdentityCurrent(point, root)) return RetainedFile{{}, 0, 0, "OPEN_ROOT_RETIRED"};
+		return result;
+	};
+	const auto host_error = [&](int error) { const auto e=HostError(error); return commit({{},0,e.error,e.refusal}); };
+	// Allocate the descriptor owner before opening; I/O and last-owner close hold no filesystem lock.
+	auto descriptor = std::make_shared<GuestDescriptor>();
+	descriptor->root = root;
+	descriptor->host = ::openat(root->fd, relative.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH);
+	if (descriptor->host < 0) return host_error(errno);
+	struct stat info {};
+	if (::fstat(descriptor->host, &info) != 0) return host_error(errno);
+	if (!S_ISREG(info.st_mode)) {
+		::close(descriptor->host);
+		descriptor->host = -1;
+		auto held = std::make_shared<ReadOnlyFile>();
+		held->descriptor = std::move(descriptor);
+		return commit({std::move(held), 0, 0, "OPEN_NOT_REGULAR"});
+	}
+	if (info.st_size < 0) return commit({{}, 0, 0, "OPEN_SIZE"});
+	auto file = std::make_shared<ReadOnlyFile>();
+	file->descriptor = std::move(descriptor);
+	file->size = uint64_t(info.st_size);
+	return commit({std::move(file), uint64_t(info.st_size), 0});
+#else
+	return {{}, 0, 0, "OPEN_PLATFORM_CONFINEMENT"};
+#endif
+} catch (const std::bad_alloc&) { return {{},0,0,"OPEN_ALLOC_REFUSED"}; } // shortcut: the pinned mount is out of scope here, so refuse instead of an errno that a remount could make wrong
+
+bool IsRetainedReadOnly(const std::shared_ptr<const ReadOnlyFile>& file) {
+#if defined(KYTY_FEX_HOST_FS)
+	return file && file->descriptor && file->descriptor->root && file->descriptor->root->live.load(std::memory_order_acquire);
+#else
+	return false;
+#endif
+}
+
+ReadResult ReadAtGuest(std::shared_ptr<const ReadOnlyFile> file, uint64_t offset, uint64_t count, GuestValidate validate, GuestCopy copy, void* context) {
+#if defined(KYTY_FEX_HOST_FS)
+	if (!file || !file->descriptor || file->descriptor->host < 0 || !file->descriptor->root) return {-1, Posix::POSIX_EBADF};
+	if (count > 0x10000) return {-1, 0, "READ_AT_COUNT_LIMIT"};
+	if (offset > uint64_t(INT64_MAX) - count) return {-1, 0, "READ_AT_OFFSET_LIMIT"};
+	if (!validate || !copy) return {-1, 0, "READ_AT_CALLBACK_MISSING"};
+	if (const char* error = validate(context)) return {-1, 0, error};
+	if (count == 0 || offset >= file->size) return {0, 0};
+	count = std::min(count,file->size-offset);
+	std::array<uint8_t,0x10000> bounce;
+	const auto got = ::pread(file->descriptor->host,bounce.data(),size_t(count),off_t(offset));
+	if (got < 0) {
+		switch (errno) {
+			case EBADF: return {-1, Posix::POSIX_EBADF};
+			case EINTR: return {-1, Posix::POSIX_EINTR};
+			case EIO: return {-1, Posix::POSIX_EIO};
+			case EAGAIN: return {-1, Posix::POSIX_EAGAIN};
+			case EINVAL: return {-1, Posix::POSIX_EINVAL};
+			case ENOMEM: return {-1, Posix::POSIX_ENOMEM};
+			case EOVERFLOW: return {-1, Posix::POSIX_EOVERFLOW};
+			default: return {-1, 0, "READ_AT_HOST_ERROR_UNQUALIFIED"};
+		}
+	}
+	if (uint64_t(got) > count) return {-1, 0, "READ_AT_HOST_COUNT"};
+	if (got != 0) if (const char* error = copy(bounce.data(),uint64_t(got),context)) return {-1, 0, error};
+	return {int64_t(got), 0};
+#else
+	return {-1, 0, "READ_AT_PLATFORM_CONFINEMENT"};
+#endif
+}
+
+#if defined(KYTY_FEX_GUEST)
+#if defined(KYTY_FEX_HOST_FS)
+static KernelResult OpenDirectoryWithRoot(const std::string& point, const std::string& relative, const std::shared_ptr<GuestRoot>& root) {
+	if (!root || root->fd < 0 || !root->live.load(std::memory_order_acquire)) return {0, "KERNEL_OPEN_ROOT"};
+	const auto commit = [&](KernelResult result) {
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		if (!MountIdentityCurrent(point, root)) return KernelResult{0, "KERNEL_OPEN_ROOT_RETIRED"};
+		return result;
+	};
+	auto descriptor = std::make_shared<GuestDescriptor>();
+	descriptor->root = root;
+	std::vector<Common::File::DirEntry> entries;
+	{
+		const int host = ::openat(root->fd, relative.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH);
+		if (host < 0) {
+			const int error = errno;
+			if (error == ENOENT && ::fpathconf(root->fd, _PC_CASE_SENSITIVE) != 0) return commit({0, "KERNEL_OPEN_CASE"});
+			// Native open reports ENOENT when an intermediate component is not a directory.
+			if (error == ENOTDIR) {
+				struct stat info {};
+				if (::fstatat(root->fd, relative.c_str(), &info, AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH) != 0 && errno == ENOTDIR) return commit({KERNEL_ERROR_ENOENT});
+			}
+			const auto mapped = HostError(error);
+			return commit({mapped.refusal ? 0 : PosixToKernel(mapped.error), mapped.refusal});
+		}
+		DIR* listing = ::fdopendir(host);
+		if (listing == nullptr) { ::close(host); return commit({0, "KERNEL_OPEN_LISTING"}); }
+		std::unique_ptr<DIR, decltype(&::closedir)> owner(listing, ::closedir);
+		for (;;) {
+			errno = 0;
+			const auto* entry = ::readdir(listing);
+			if (entry == nullptr) {
+				if (errno != 0) return commit({0, "KERNEL_OPEN_LISTING"});
+				break;
+			}
+			if (entry->d_namlen > 255 || entries.size() == 4096) return commit({0, "KERNEL_OPEN_LISTING_LIMIT"});
+			bool is_file = entry->d_type != DT_DIR;
+			if (entry->d_type == DT_UNKNOWN) {
+				struct stat info {};
+				is_file = ::fstatat(host, entry->d_name, &info, AT_SYMLINK_NOFOLLOW | AT_RESOLVE_BENEATH) == 0 && S_ISREG(info.st_mode);
+			}
+			entries.push_back({entry->d_name, is_file});
+		}
+	}
+	descriptor->directory = PackDirents(entries);
+	std::lock_guard lifecycle(g_guest_fs_lifecycle);
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	if (g_files == nullptr || !MountIdentityCurrent(point, root)) return {0, "KERNEL_OPEN_ROOT_RETIRED"};
+	const int fd = g_files->AdoptGuest(std::move(descriptor));
+	if (fd < 0) return {fd == -2 ? KERNEL_ERROR_ENOMEM : KERNEL_ERROR_EMFILE};
+	return {fd};
+}
+#endif
+OpenResult OpenReadOnly(const std::string& path,int flags,bool fiber_active,bool legacy_regular) try {
+#if defined(KYTY_FEX_HOST_FS)
+	const bool directory = flags == 0x20000;
+	const bool random = !directory && IsRandomDevice(path);
+	const auto open_directory = [&](const std::shared_ptr<GuestRoot>& pinned) -> OpenResult {
+		if (fiber_active) return {-1,0,"OPEN_FIBER"};
+		KernelResult opened;
+		if (pinned) {
+			std::string point, relative;
+			if (Confine(path, &point, &relative) != 0) return {-1, 0, "OPEN_ROOT_RETIRED"};
+			opened = OpenDirectoryWithRoot(point, relative, pinned);
+		} else opened = OpenDirectory(path);
+		return OpenResult{opened.result < 0 ? -1 : opened.result, opened.result < 0 ? KernelToPosix(opened.result) : 0, opened.refusal};
+	};
+	if (directory) return open_directory({});
+	if (fiber_active && (random || !legacy_regular)) return {-1,0,"OPEN_FIBER"};
+	{
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		if (!g_mount_points || !g_files) return {-1, 0, "OPEN_LIFECYCLE"};
+		if (!random && !g_mount_points->MountedGuest(path)) return {-1, Posix::POSIX_ENOENT};
+	}
+	if (flags != 0) return {-1, 0, "OPEN_FLAGS"};
+	const bool mount_root = path=="/app0" || path=="/app0/" || path=="/download0" || path=="/download0/";
+	if (mount_root) return open_directory({});
+	const auto retained = random ? RetainedFile{} : RetainReadOnly(path);
+	if (!random && retained.refusal && std::string_view(retained.refusal)=="OPEN_NOT_REGULAR") {
+		const std::shared_ptr<GuestRoot> classified = retained.file && retained.file->descriptor ? retained.file->descriptor->root : nullptr;
+		if (!classified) return {-1, 0, "OPEN_ROOT_RETIRED"};
+		return open_directory(classified);
+	}
+	if (!random && !retained.file) return {-1, retained.error, retained.refusal};
+	auto file = random ? std::make_shared<GuestDescriptor>() : retained.file->descriptor;
+	if (random) file->random = true;
+	int descriptor;
+	std::string point, relative;
+	const bool confined = !random && Confine(path, &point, &relative)==0 && !relative.empty();
+	{
+		std::lock_guard lifecycle(g_guest_fs_lifecycle);
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		const std::shared_ptr<GuestRoot> classified = confined && retained.file && retained.file->descriptor ? retained.file->descriptor->root : nullptr;
+		if (g_files == nullptr || (!random && !MountIdentityCurrent(point, classified))) return {-1, 0, "OPEN_ROOT_RETIRED"};
+		descriptor = g_files->AdoptGuest(std::move(file));
+	}
+	if (descriptor < 0) return {-1, descriptor == -2 ? Posix::POSIX_ENOMEM : Posix::POSIX_EMFILE};
+	return {descriptor, 0};
+#else
+	return {-1, 0, "OPEN_PLATFORM_CONFINEMENT"};
+#endif
+} catch (const std::bad_alloc&) {
+	return {-1, 0, "OPEN_ALLOC_REFUSED"};
+}
+
+KernelResult OpenDirectory(const std::string& path) try {
+#if defined(KYTY_FEX_HOST_FS)
+	std::string point, relative;
+	const bool mount_root = path=="/app0" || path=="/app0/" || path=="/download0" || path=="/download0/";
+	const int confined = mount_root ? 0 : Confine(path, &point, &relative);
+	if (mount_root) {
+		point = path.starts_with("/app0") ? "/app0/" : "/download0/";
+		relative = ".";
+	}
+	if (confined != 0) {
+		if (confined != 1) return {0,"KERNEL_OPEN_PATH"};
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		if (!g_mount_points) return {0,"KERNEL_OPEN_LIFECYCLE"};
+		if (!g_mount_points->MountedGuest(path)) return {KERNEL_ERROR_ENOENT};
+		return {0,"KERNEL_OPEN_MOUNT"};
+	}
+	std::shared_ptr<GuestRoot> root;
+	{
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		if (g_mount_points == nullptr || g_files == nullptr) return {0, "KERNEL_OPEN_LIFECYCLE"};
+		root = g_mount_points->PinRoot(point);
+	}
+	return OpenDirectoryWithRoot(point, relative, root);
+#else
+	return {0, "KERNEL_OPEN_PLATFORM_CONFINEMENT"};
+#endif
+} catch (const std::bad_alloc&) { return {0, "KERNEL_OPEN_ALLOC_REFUSED"}; }
+
+KernelResult OpenSaveData(const std::string& path, int flags) try {
+#if defined(KYTY_FEX_HOST_FS)
+	std::string point, relative;
+	if (ConfineSave(path, &point, &relative) != 0) return {0, "KERNEL_SAVE_OPEN_PATH"};
+	constexpr int access_mask = 3, append = 0x8, sync = 0x80, create = 0x200, truncate = 0x400, exclusive = 0x800;
+	constexpr int dsync = 0x1000, direct = 0x10000, directory = 0x20000, close_on_exec = 0x100000;
+	const int access = flags & access_mask;
+	if (access == 3 || (flags & ~(access_mask | append | sync | create | truncate | exclusive | dsync | direct | directory | close_on_exec))) return {0, "KERNEL_SAVE_OPEN_FLAGS"};
+	std::shared_ptr<GuestRoot> root;
+	{
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		if (!g_mount_points) return {0, "KERNEL_SAVE_LIFECYCLE"};
+		root = g_mount_points->PinRoot(point);
+	}
+	std::unique_lock lifecycle(g_guest_fs_lifecycle);
+	std::unique_lock mounts(g_guest_fs_mount_lifecycle);
+	if (!g_files || !root || !root->private_save || !MountIdentityCurrent(point, root)) return {0, SAVE_ROOT_RETIRED};
+	if (const int error = FoldSavePath(root->fd, relative)) return SaveHostError(error, root);
+	struct stat info {};
+	const bool exists = relative.empty() || ::fstatat(root->fd, relative.c_str(), &info, SAVE_LOOKUP_CONFINEMENT) == 0;
+	if (!exists && errno != ENOENT) return SaveHostError(errno, root);
+	if (exists && S_ISLNK(info.st_mode)) return {0, "KERNEL_SAVE_SYMLINK", root};
+	if (!exists && !(flags & create)) return {KERNEL_ERROR_ENOENT, nullptr, root};
+	if (exists && (flags & create) && (flags & exclusive)) return {KERNEL_ERROR_EEXIST, nullptr, root};
+	if ((flags & truncate) && access == 0) return {KERNEL_ERROR_EACCES, nullptr, root};
+	if (relative.empty() || (exists && S_ISDIR(info.st_mode))) {
+		if (access != 0 || (flags & (create | truncate))) return {KERNEL_ERROR_EISDIR, nullptr, root};
+		mounts.unlock();
+		lifecycle.unlock();
+		auto opened = OpenDirectoryWithRoot(point, relative.empty() ? "." : relative, root);
+		opened.save_root = root;
+		return opened;
+	}
+	if (flags & directory) return {KERNEL_ERROR_ENOTDIR, nullptr, root};
+	if (exists && (!S_ISREG(info.st_mode) || info.st_nlink != 1)) return {0, "KERNEL_SAVE_FILE_KIND", root};
+
+	auto file = std::make_shared<GuestDescriptor>();
+	file->root = root;
+	file->readable = access != 1;
+	file->writable = access != 0;
+	file->append = (flags & append) != 0;
+	const int fd = g_files->AdoptGuest(file);
+	if (fd < 0) return {fd == -2 ? KERNEL_ERROR_ENOMEM : KERNEL_ERROR_EMFILE, nullptr, root};
+	const auto failed = [&](KernelResult result) {
+		g_files->DeleteDescriptor(fd);
+		return result;
+	};
+	if (!exists) {
+		try {
+			if (const int error = CreateSaveParents(root->fd, relative)) return failed(SaveHostError(error, root));
+		} catch (const std::bad_alloc&) {
+			return failed({0, "KERNEL_SAVE_OPEN_ALLOC", root});
+		}
+	}
+	int host_flags = (access == 0 ? O_RDONLY : access == 1 ? O_WRONLY : O_RDWR) | O_NONBLOCK | SAVE_OPEN_CONFINEMENT;
+	if (flags & create) host_flags |= O_CREAT | ((flags & exclusive) ? O_EXCL : 0);
+	if (file->append) host_flags |= O_APPEND;
+	if (flags & (sync | dsync)) host_flags |= O_SYNC;
+	// Delay truncation until fstat has checked the actual opened inode.
+	file->host = ::openat(root->fd, relative.c_str(), host_flags, 0666);
+	if (file->host < 0) return failed(SaveHostError(errno, root));
+	if (::fstat(file->host, &info) != 0) return failed(SaveHostError(errno, root));
+	if (!S_ISREG(info.st_mode) || info.st_nlink != 1 || info.st_size < 0) return failed({0, "KERNEL_SAVE_FILE_KIND", root});
+	if ((flags & truncate) && ::ftruncate(file->host, 0) != 0) return failed(SaveHostError(errno, root));
+	if (file->append && !(flags & truncate)) file->offset = uint64_t(info.st_size);
+	return {fd, nullptr, root};
+#else
+	return {0, "KERNEL_SAVE_PLATFORM_CONFINEMENT"};
+#endif
+} catch (const std::bad_alloc&) {
+	return {0, "KERNEL_SAVE_OPEN_ALLOC"};
+}
+
+KernelResult WriteSaveData(int descriptor, const void* bytes, size_t count, const int64_t* position) {
+	if (descriptor < DESCRIPTOR_MIN) return {position ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EBADF};
+	if (!bytes) return {KERNEL_ERROR_EFAULT};
+	if (position && *position < 0) return {KERNEL_ERROR_EINVAL};
+	if (count > 0x10000) return {0, "KERNEL_WRITE_SIZE"};
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard lifecycle(g_guest_fs_lifecycle);
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	if (!g_files) return {0, "KERNEL_SAVE_LIFECYCLE"};
+	std::shared_ptr<GuestDescriptor> file;
+	(void)g_files->FindDirectory(descriptor, &file, true);
+	if (!file || !file->root || !file->root->private_save) return {0, "KERNEL_WRITE_DESCRIPTOR"};
+	const auto& root = file->root;
+	if (!root->live.load(std::memory_order_acquire)) return {0, SAVE_ROOT_RETIRED};
+	if (!file->writable || file->host < 0) return {KERNEL_ERROR_EBADF, nullptr, root};
+	struct stat info {};
+	if (::fstat(file->host, &info) != 0) return SaveHostError(errno, root);
+	if (!S_ISREG(info.st_mode) || info.st_nlink > 1 || info.st_size < 0) return {0, "KERNEL_SAVE_FILE_KIND", root};
+	const uint64_t offset = position ? uint64_t(*position) : file->offset;
+	if (!file->append && offset > uint64_t(INT64_MAX) - count) return {KERNEL_ERROR_EFBIG, nullptr, root};
+	const auto written = file->append ? ::write(file->host, bytes, count) : ::pwrite(file->host, bytes, count, off_t(offset));
+	if (written < 0) return SaveHostError(errno, root);
+	if (!position && written != 0) {
+		const auto end = file->append ? ::lseek(file->host, 0, SEEK_CUR) : off_t(offset + uint64_t(written));
+		if (end < 0) return {0, "KERNEL_SAVE_WRITE_CURSOR", root};
+		file->offset = uint64_t(end);
+	}
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileWriteBytes, uint64_t(written));
+	return {int(written), nullptr, root};
+#else
+	return {0, "KERNEL_SAVE_PLATFORM_CONFINEMENT"};
+#endif
+}
+
+KernelResult FsyncGuest(int descriptor, bool save_allowed) {
+	if (descriptor < DESCRIPTOR_MIN) return {KERNEL_ERROR_EBADF};
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard lifecycle(g_guest_fs_lifecycle);
+	if (g_files == nullptr) return {0,"KERNEL_FSYNC_LIFECYCLE"};
+	std::shared_ptr<GuestDescriptor> file;
+	const auto found = g_files->FindDirectory(descriptor, &file, true);
+	if (!file || !file->root || !file->root->private_save) return found;
+	if (!save_allowed) return {0, "KERNEL_FSYNC_SAVE_EPOCH"};
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	const auto& root = file->root;
+	if (!root->live.load(std::memory_order_acquire)) return {0, SAVE_ROOT_RETIRED};
+	return {file->writable && ::fsync(file->host) != 0 ? KERNEL_ERROR_EIO : OK, nullptr, root};
+#else
+	return {0,"KERNEL_FSYNC_PLATFORM_CONFINEMENT"};
+#endif
+}
+
+KernelResult Fstat(int descriptor, FileStat* sb) {
+	if (descriptor < DESCRIPTOR_MIN) return {KERNEL_ERROR_EPERM};
+	if (sb == nullptr) return {KERNEL_ERROR_EFAULT};
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard lifecycle(g_guest_fs_lifecycle);
+	if (g_files == nullptr) return {0, "KERNEL_DIRECTORY_LIFECYCLE"};
+	std::shared_ptr<GuestDescriptor> file;
+	const auto found = g_files->FindDirectory(descriptor, &file,true);
+	if (!file) return found;
+	const auto root = file->root && file->root->private_save ? file->root : nullptr;
+	if (root && !root->live.load(std::memory_order_acquire)) return {0, SAVE_ROOT_RETIRED};
+	FileStat stat {};
+	if (file->random) {
+		stat.st_mode=0020644u;
+		SetStatSize(&stat,0,false);
+		SetStatTimes(&stat,std::nullopt);
+	} else if (file->directory) {
+		FillDirectoryStat(stat, file->directory->size());
+		SetStatTimes(&stat, std::nullopt);
+	} else {
+		struct stat host {};
+		if (::fstat(file->host,&host)!=0) return {KERNEL_ERROR_EIO};
+		if (!S_ISREG(host.st_mode) || host.st_size<0 || host.st_size>INT64_MAX-511) return {0,"KERNEL_FSTAT_REGULAR_FILE"};
+		stat.st_mode=0100777u;
+		stat.st_size=host.st_size;
+		stat.st_blksize=512;
+		stat.st_blocks=(stat.st_size+511)/512;
+		stat.st_atim = {host.st_atimespec.tv_sec, host.st_atimespec.tv_nsec};
+		stat.st_mtim = {host.st_mtimespec.tv_sec, host.st_mtimespec.tv_nsec};
+		stat.st_ctim = {host.st_ctimespec.tv_sec, host.st_ctimespec.tv_nsec};
+		stat.st_birthtim = {host.st_birthtimespec.tv_sec, host.st_birthtimespec.tv_nsec};
+	}
+	if (root && !root->live.load(std::memory_order_acquire)) return {0, SAVE_ROOT_RETIRED};
+	*sb = stat;
+	return {OK, nullptr, root};
+#else
+	return {0, "KERNEL_FSTAT_PLATFORM_CONFINEMENT"};
+#endif
+}
+
+KernelResult ReadDirectoryGuest(int descriptor, int nbytes, GuestCopy copy, void* context, bool* save_snapshot) {
+	if (descriptor < DESCRIPTOR_MIN) return {KERNEL_ERROR_EBADF};
+#if defined(KYTY_FEX_HOST_FS)
+	std::shared_ptr<GuestDescriptor> file;
+	const auto found = FindDirectory(descriptor, &file);
+	if (!file) return found;
+	const auto root = file->root && file->root->private_save ? file->root : nullptr;
+	std::unique_lock mounts(g_guest_fs_mount_lifecycle, std::defer_lock);
+	if (save_snapshot) {
+		*save_snapshot = bool(root);
+		if (!root) return {};
+		mounts.lock(); // The save callback copies to a host snapshot with the epoch released.
+	} else if (root) return {0, "KERNEL_GETDENTS_SAVE_EPOCH"};
+	if (root && !root->live.load(std::memory_order_acquire)) return {0, SAVE_ROOT_RETIRED};
+	if (nbytes < int(DIR_BLOCK_SIZE)) return {KERNEL_ERROR_EINVAL, nullptr, root};
+	// Close can retire the slot independently. This reference keeps an in-flight read on its original directory.
+	std::lock_guard cursor(file->directory_mutex);
+	const auto& bytes = *file->directory;
+	if (file->offset > bytes.size() || file->offset % DIR_BLOCK_SIZE) return {KERNEL_ERROR_EINVAL, nullptr, root};
+	const auto count = std::min(AlignDown(uint64_t(nbytes), DIR_BLOCK_SIZE), bytes.size() - file->offset);
+	if (count == 0) return {0, nullptr, root};
+	if (const char* error = copy(bytes.data() + file->offset, count, context)) return {0, error};
+	file->offset += count;
+	return {int(count), nullptr, root};
+#else
+	return {0, "KERNEL_GETDENTS_PLATFORM_CONFINEMENT"};
+#endif
+}
+
+int64_t SeekGuest(int descriptor,int64_t offset,int whence) {
+ if(descriptor<DESCRIPTOR_MIN) return KERNEL_ERROR_EBADF;
+#if defined(KYTY_FEX_HOST_FS)
+ std::lock_guard lifecycle(g_guest_fs_lifecycle);
+ if(!g_files) return KERNEL_ERROR_EBADF;
+ return g_files->SeekGuest(descriptor,offset,whence);
+#else
+ (void)offset; (void)whence;
+ return KERNEL_ERROR_EBADF;
+#endif
+}
+
+#if defined(KYTY_FEX_HOST_FS)
+static KernelResult StatAt(const std::shared_ptr<GuestRoot>& root, const std::string& relative, bool root_only, FileStat* sb) {
+	const auto named = [](int error) { return error == ELOOP ? "KERNEL_STAT_SYMLINK" : error == EXDEV || error == ENOTCAPABLE ? "KERNEL_STAT_ESCAPE" : "KERNEL_STAT_HOST_ERROR_UNQUALIFIED"; };
+	// Inspect regular-file metadata without requiring read access or opening devices/FIFOs.
+	struct stat info {};
+	if ((root_only ? ::fstat(root->fd, &info) : ::fstatat(root->fd, relative.c_str(), &info, AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH)) != 0) {
+		const int error = errno;
+		if (!root->private_save && error == ENOENT && ::fpathconf(root->fd, _PC_CASE_SENSITIVE) != 0) return {0, "KERNEL_STAT_CASE"};
+		if (error == ENOENT || error == ENOTDIR || error == ENAMETOOLONG || error == EACCES) return {KERNEL_ERROR_ENOENT};
+		return {0, named(error)};
+	}
+	FileStat out {};
+	if (S_ISREG(info.st_mode)) {
+		if (root->private_save && info.st_nlink != 1) return {0, "KERNEL_SAVE_FILE_KIND"};
+		if (info.st_size < 0 || info.st_size > INT64_MAX - 511) return {0, "KERNEL_STAT_SIZE"};
+		out.st_mode = 0100777u; out.st_size = info.st_size; out.st_blksize = 512; out.st_blocks = (out.st_size + 511) / 512;
+		out.st_atim = {info.st_atimespec.tv_sec, info.st_atimespec.tv_nsec};
+		out.st_mtim = {info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec};
+		out.st_ctim = out.st_atim;
+		out.st_birthtim = out.st_mtim;
+	} else if (S_ISDIR(info.st_mode)) {
+		// Resolve once more with O_DIRECTORY: a renamed replacement cannot become a device open.
+		const int host = ::openat(root->fd, root_only ? "." : relative.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH);
+		if (host < 0) return {0, named(errno)};
+		DIR* listing = ::fdopendir(host);
+		if (listing == nullptr) { ::close(host); return {0, "KERNEL_STAT_LISTING"}; }
+		std::unique_ptr<DIR, decltype(&::closedir)> owner(listing, ::closedir);
+		std::vector<Common::File::DirEntry> entries;
+		for (;;) {
+			errno = 0;
+			const auto* entry = ::readdir(listing);
+			if (entry == nullptr) { if (errno != 0) return {0, "KERNEL_STAT_LISTING"}; break; }
+			if (entry->d_namlen > 255) return {0, "KERNEL_STAT_LISTING"};
+			entries.push_back({entry->d_name, false});
+		}
+		FillDirectoryStat(out, PackDirents(entries).size());
+		SetStatTimes(&out, std::nullopt);
+	} else { return {0, S_ISLNK(info.st_mode) ? "KERNEL_STAT_SYMLINK" : "KERNEL_STAT_NOT_REGULAR"}; }
+	*sb = out;
+	return {OK};
+}
+#endif
+
+KernelResult StatGuest(const std::string& path, FileStat* sb) try {
+	if (sb == nullptr) return {KERNEL_ERROR_EINVAL};
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	if (g_mount_points == nullptr) return {0, "KERNEL_STAT_LIFECYCLE"};
+	if (IsSaveDataPath(path)) {
+		std::string point, relative;
+		if (ConfineSave(path, &point, &relative) != 0) return {0, "KERNEL_STAT_PATH"};
+		const auto root = g_mount_points->PinRoot(point);
+		if (!root || !root->private_save || !MountIdentityCurrent(point, root)) return {0, SAVE_ROOT_RETIRED};
+		if (const int error = FoldSavePath(root->fd, relative)) return SaveHostError(error, root);
+		auto result = StatAt(root, relative, relative.empty(), sb);
+		result.save_root = root;
+		return result;
+	}
+	if (!g_mount_points->MountedGuest(path)) return {KERNEL_ERROR_ENOENT};
+	const bool root_only = path == "/app0" || path == "/app0/" || path == "/download0" || path == "/download0/";
+	std::string point = path.starts_with("/app0") ? "/app0/" : "/download0/", relative;
+	if (!root_only) {
+		const int confined = Confine(path, &point, &relative);
+		if (confined != 0) return {0, confined == 1 ? "KERNEL_STAT_MOUNT" : "KERNEL_STAT_PATH"};
+	}
+	const auto root = g_mount_points->PinRoot(point);
+	if (!root || root->fd < 0) return {0, "KERNEL_STAT_ROOT"};
+	return StatAt(root, relative, root_only, sb);
+#else
+	return {0, "KERNEL_STAT_PLATFORM_CONFINEMENT"};
+#endif
+} catch (const std::bad_alloc&) {
+	return {0, "KERNEL_STAT_ALLOC"};
+}
+
+KernelResult MkdirGuest(const std::string& path) try {
+#if defined(KYTY_FEX_HOST_FS)
+	if (IsSaveDataPath(path)) {
+		std::string point, relative;
+		if (ConfineSave(path, &point, &relative) != 0) return {0, "KERNEL_MKDIR_PATH"};
+		std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+		if (!g_mount_points) return {0, "KERNEL_SAVE_LIFECYCLE"};
+		const auto root = g_mount_points->PinRoot(point);
+		if (!root || !root->private_save || !MountIdentityCurrent(point, root)) return {0, SAVE_ROOT_RETIRED};
+		if (relative.empty()) return {KERNEL_ERROR_EEXIST, nullptr, root};
+		if (const int error = FoldSavePath(root->fd, relative)) return SaveHostError(error, root);
+		struct stat info {};
+		if (::fstatat(root->fd, relative.c_str(), &info, SAVE_LOOKUP_CONFINEMENT) == 0) {
+			if (S_ISLNK(info.st_mode)) return {0, "KERNEL_SAVE_SYMLINK", root};
+			return {KERNEL_ERROR_EEXIST, nullptr, root};
+		}
+		if (errno != ENOENT) return SaveHostError(errno, root);
+		const int error = MkdirSaveAt(root->fd, Common::PathFromUtf8(relative));
+		return error ? SaveHostError(error, root) : KernelResult{OK, nullptr, root};
+	}
+#endif
+	FileStat stat{};
+	const auto existing = StatGuest(path,&stat);
+	if (existing.refusal) return existing;
+	if (existing.result == OK) return {KERNEL_ERROR_EEXIST};
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	if (!g_mount_points) return {0,"KERNEL_MKDIR_LIFECYCLE"};
+	if (g_mount_points->MountedGuest(path)) return {KERNEL_ERROR_EROFS};
+#endif
+	return existing;
+} catch (const std::bad_alloc&) {
+	return {0, "KERNEL_SAVE_PATH_ALLOC"};
+}
+
+KernelResult UnlinkSaveData(const std::string& path) try {
+#if defined(KYTY_FEX_HOST_FS)
+	std::string point, relative;
+	if (ConfineSave(path, &point, &relative) != 0) return {0, "KERNEL_UNLINK_PATH"};
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	if (!g_mount_points) return {0, "KERNEL_SAVE_LIFECYCLE"};
+	const auto root = g_mount_points->PinRoot(point);
+	if (!root || !root->private_save || !MountIdentityCurrent(point, root)) return {0, SAVE_ROOT_RETIRED};
+	if (relative.empty()) return {KERNEL_ERROR_EPERM, nullptr, root};
+	if (const int error = FoldSavePath(root->fd, relative)) return SaveHostError(error, root);
+	struct stat info {};
+	if (::fstatat(root->fd, relative.c_str(), &info, SAVE_LOOKUP_CONFINEMENT) != 0) return SaveHostError(errno, root);
+	if (S_ISLNK(info.st_mode)) return {0, "KERNEL_SAVE_SYMLINK", root};
+	if (S_ISDIR(info.st_mode)) return {KERNEL_ERROR_EPERM, nullptr, root};
+	if (!S_ISREG(info.st_mode) || info.st_nlink != 1) return {0, "KERNEL_SAVE_FILE_KIND", root};
+	if (::unlinkat(root->fd, relative.c_str(), SAVE_LOOKUP_CONFINEMENT) != 0) return SaveHostError(errno, root);
+	return {OK, nullptr, root};
+#else
+	return {0, "KERNEL_SAVE_PLATFORM_CONFINEMENT"};
+#endif
+} catch (const std::bad_alloc&) {
+	return {0, "KERNEL_SAVE_PATH_ALLOC"};
+}
+
+// Same results as KernelRmdir, on private writable roots only.
+KernelResult RmdirSaveData(const std::string& path) try {
+	if (path.size() > 255) return {KERNEL_ERROR_ENAMETOOLONG};
+#if defined(KYTY_FEX_HOST_FS)
+	std::string point, relative;
+	if (ConfineSave(path, &point, &relative) != 0) return {0, "KERNEL_RMDIR_PATH"};
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	if (!g_mount_points) return {0, "KERNEL_SAVE_LIFECYCLE"};
+	const auto root = g_mount_points->PinRoot(point);
+	if (!root || !root->private_save || !MountIdentityCurrent(point, root)) return {0, SAVE_ROOT_RETIRED};
+	if (relative.empty()) return {KERNEL_ERROR_EBUSY, nullptr, root};
+	if (const int error = FoldSavePath(root->fd, relative)) return SaveHostError(error, root);
+	struct stat info {};
+	if (::fstatat(root->fd, relative.c_str(), &info, SAVE_LOOKUP_CONFINEMENT) != 0) return SaveHostError(errno, root);
+	if (S_ISLNK(info.st_mode)) return {0, "KERNEL_SAVE_SYMLINK", root};
+	if (!S_ISDIR(info.st_mode)) return {KERNEL_ERROR_ENOTDIR, nullptr, root};
+	if (::unlinkat(root->fd, relative.c_str(), AT_REMOVEDIR | SAVE_LOOKUP_CONFINEMENT) == 0) return {OK, nullptr, root};
+	if (errno == ENOTEMPTY) return {KERNEL_ERROR_ENOTEMPTY, nullptr, root};
+	const auto failed = SaveHostError(errno, root);
+	return failed.refusal ? failed : KernelResult{KERNEL_ERROR_EIO, nullptr, root};
+#else
+	return {0, "KERNEL_SAVE_PLATFORM_CONFINEMENT"};
+#endif
+} catch (const std::bad_alloc&) {
+	return {0, "KERNEL_SAVE_PATH_ALLOC"};
+}
+
+// Same results as KernelTruncate, on private writable roots only.
+KernelResult TruncateSaveData(const std::string& path, int64_t length) try {
+	if (path.empty() || path.front() != '/' || length < 0) return {KERNEL_ERROR_EINVAL};
+	for (size_t i = 0, component = 0; i < path.size(); ++i) {
+		component = path[i] == '/' ? 0 : component + 1;
+		if (i >= 1023 || component > 255) return {KERNEL_ERROR_ENAMETOOLONG};
+	}
+#if defined(KYTY_FEX_HOST_FS)
+	std::string point, relative;
+	if (ConfineSave(path, &point, &relative) != 0) return {0, "KERNEL_TRUNCATE_PATH"};
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	if (!g_mount_points) return {0, "KERNEL_SAVE_LIFECYCLE"};
+	const auto root = g_mount_points->PinRoot(point);
+	if (!root || !root->private_save || !MountIdentityCurrent(point, root)) return {0, SAVE_ROOT_RETIRED};
+	if (relative.empty()) return {KERNEL_ERROR_EISDIR, nullptr, root};
+	if (const int error = FoldSavePath(root->fd, relative)) return SaveHostError(error, root);
+	struct stat info {};
+	if (::fstatat(root->fd, relative.c_str(), &info, SAVE_LOOKUP_CONFINEMENT) != 0) return SaveHostError(errno, root);
+	if (S_ISLNK(info.st_mode)) return {0, "KERNEL_SAVE_SYMLINK", root};
+	if (S_ISDIR(info.st_mode)) return {KERNEL_ERROR_EISDIR, nullptr, root};
+	if (!S_ISREG(info.st_mode) || info.st_nlink != 1) return {0, "KERNEL_SAVE_FILE_KIND", root};
+	// As open does, resize only the inode fstat has checked.
+	GuestRoot file;
+	file.fd = ::openat(root->fd, relative.c_str(), O_WRONLY | O_NONBLOCK | SAVE_OPEN_CONFINEMENT);
+	if (file.fd < 0) return SaveHostError(errno, root);
+	if (::fstat(file.fd, &info) != 0) return SaveHostError(errno, root);
+	if (!S_ISREG(info.st_mode) || info.st_nlink != 1) return {0, "KERNEL_SAVE_FILE_KIND", root};
+	if (::ftruncate(file.fd, off_t(length)) != 0) return SaveHostError(errno, root);
+	return {OK, nullptr, root};
+#else
+	return {0, "KERNEL_SAVE_PLATFORM_CONFINEMENT"};
+#endif
+} catch (const std::bad_alloc&) {
+	return {0, "KERNEL_SAVE_PATH_ALLOC"};
+}
+
+// Same results as KernelFtruncate, on private writable root descriptors only.
+KernelResult FtruncateSaveData(int descriptor, int64_t length) {
+	if (descriptor < DESCRIPTOR_MIN) return {KERNEL_ERROR_EBADF};
+	if (length < 0 || ::Libs::Network::Net::IsSocket(descriptor)) return {KERNEL_ERROR_EINVAL};
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard lifecycle(g_guest_fs_lifecycle);
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	if (!g_files) return {0, "KERNEL_SAVE_LIFECYCLE"};
+	std::shared_ptr<GuestDescriptor> file;
+	const auto found = g_files->FindDirectory(descriptor, &file, true);
+	if (!file && !found.refusal) return found;
+	if (!file || !file->root || !file->root->private_save) return {0, "KERNEL_FTRUNCATE_DESCRIPTOR"};
+	const auto& root = file->root;
+	if (!root->live.load(std::memory_order_acquire)) return {0, SAVE_ROOT_RETIRED};
+	if (!file->writable) return {KERNEL_ERROR_EBADF, nullptr, root};
+	if (file->directory || file->host < 0) return {KERNEL_ERROR_EINVAL, nullptr, root};
+	struct stat info {};
+	if (::fstat(file->host, &info) != 0) return SaveHostError(errno, root);
+	if (!S_ISREG(info.st_mode) || info.st_nlink > 1) return {0, "KERNEL_SAVE_FILE_KIND", root};
+	return {::ftruncate(file->host, off_t(length)) == 0 ? OK : KERNEL_ERROR_EIO, nullptr, root};
+#else
+	return {0, "KERNEL_SAVE_PLATFORM_CONFINEMENT"};
+#endif
+}
+
+KernelResult RenameSaveData(const std::string& from, const std::string& to) try {
+#if defined(KYTY_FEX_HOST_FS) && defined(RENAME_NOFOLLOW_ANY) && defined(RENAME_RESOLVE_BENEATH)
+	std::string point, to_point, source, destination;
+	if (ConfineSave(from, &point, &source) != 0 || ConfineSave(to, &to_point, &destination) != 0 || point != to_point) return {0, "KERNEL_SAVE_RENAME_PATH"};
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	if (!g_mount_points) return {0, "KERNEL_SAVE_LIFECYCLE"};
+	const auto root = g_mount_points->PinRoot(point);
+	if (!root || !root->private_save || !MountIdentityCurrent(point, root)) return {0, SAVE_ROOT_RETIRED};
+	if (source.empty()) return {KERNEL_ERROR_ENOENT, nullptr, root};
+	if (destination.empty()) return {KERNEL_ERROR_EIO, nullptr, root};
+	if (const int error = FoldSavePath(root->fd, source)) return SaveHostError(error, root);
+	if (const int error = FoldSavePath(root->fd, destination)) return SaveHostError(error, root);
+	struct stat info {};
+	if (::fstatat(root->fd, source.c_str(), &info, SAVE_LOOKUP_CONFINEMENT) != 0) return SaveHostError(errno, root);
+	if (S_ISLNK(info.st_mode)) return {0, "KERNEL_SAVE_SYMLINK", root};
+	if (S_ISDIR(info.st_mode)) return {KERNEL_ERROR_ENOENT, nullptr, root};
+	if (!S_ISREG(info.st_mode) || info.st_nlink != 1) return {0, "KERNEL_SAVE_FILE_KIND", root};
+	if (::fstatat(root->fd, destination.c_str(), &info, SAVE_LOOKUP_CONFINEMENT) == 0) {
+		if (S_ISLNK(info.st_mode)) return {0, "KERNEL_SAVE_SYMLINK", root};
+		if (S_ISDIR(info.st_mode)) return {KERNEL_ERROR_EIO, nullptr, root};
+		if (!S_ISREG(info.st_mode) || info.st_nlink != 1) return {0, "KERNEL_SAVE_FILE_KIND", root};
+	} else if (errno != ENOENT) return SaveHostError(errno, root);
+	if (const int error = CreateSaveParents(root->fd, destination)) return SaveHostError(error, root);
+	if (::renameatx_np(root->fd, source.c_str(), root->fd, destination.c_str(), RENAME_NOFOLLOW_ANY | RENAME_RESOLVE_BENEATH) != 0) return SaveHostError(errno, root);
+	return {OK, nullptr, root};
+#else
+	return {0, "KERNEL_SAVE_RENAME_PLATFORM_CONFINEMENT"};
+#endif
+} catch (const std::bad_alloc&) {
+	return {0, "KERNEL_SAVE_PATH_ALLOC"};
+}
+
+KernelResult UnlinkTemp(const std::string& path) {
+#if defined(KYTY_FEX_HOST_FS)
+	const auto normalized = NormalizeGuestPath(path);
+	if (!normalized.starts_with("/temp0/")) return {0, "KERNEL_UNLINK_MOUNT"};
+	auto relative = Common::PathFromUtf8(normalized.substr(sizeof("/temp0/") - 1));
+	if (relative.empty() || !relative.has_filename() ||
+	    std::ranges::any_of(relative, [](const auto& part) { return part == "." || part == ".."; })) {
+		return {0, "KERNEL_UNLINK_PATH"};
+	}
+
+	if (Common::IsArchivePath(relative)) return {0, "KERNEL_UNLINK_ARCHIVE_PATH"};
+
+	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
+	if (!g_mount_points) return {0, "KERNEL_UNLINK_LIFECYCLE"};
+	const auto root = g_mount_points->PinRoot("/temp0/");
+	if (!MountIdentityCurrent("/temp0/", root) || root->fd < 0) return {0, "KERNEL_UNLINK_PRIVATE_ROOT"};
+
+	constexpr int lookup_flags = AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH;
+	const auto refusal = [](int error) -> const char* {
+		if (error == ELOOP) return "KERNEL_UNLINK_SYMLINK";
+		if (error == EXDEV || error == ENOTCAPABLE) return "KERNEL_UNLINK_ESCAPE";
+		return nullptr;
+	};
+	const auto lookup_error = [&](int error) -> KernelResult {
+		const auto* reason = refusal(error);
+		return {reason ? 0 : KERNEL_ERROR_ENOENT, reason};
+	};
+	struct stat info {};
+	int status = ::fstatat(root->fd, relative.c_str(), &info, lookup_flags);
+	if (status != 0 && errno == ENOENT && ::fpathconf(root->fd, _PC_CASE_SENSITIVE) != 0) {
+		// Native also folds case on a miss. Browse from the pinned root so a differently spelled symlink cannot escape.
+		std::filesystem::path parent = ".";
+		for (const auto& part: relative) {
+			auto candidate = parent / part;
+			if (::fstatat(root->fd, candidate.c_str(), &info, lookup_flags) != 0) {
+				if (errno != ENOENT) return lookup_error(errno);
+				const int fd = ::openat(root->fd, parent.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH);
+				if (fd < 0) return lookup_error(errno);
+				std::unique_ptr<DIR, decltype(&::closedir)> listing(::fdopendir(fd), ::closedir);
+				if (!listing) {
+					const int error = errno;
+					::close(fd);
+					return lookup_error(error);
+				}
+				const dirent* entry = nullptr;
+				do {
+					entry = ::readdir(listing.get());
+				} while (entry && !Common::EqualNoCase(entry->d_name, part.native()));
+				if (!entry) return {KERNEL_ERROR_ENOENT};
+				candidate = parent / entry->d_name;
+			}
+			parent = std::move(candidate);
+		}
+		relative = std::move(parent);
+		if (Common::IsArchivePath(relative)) return {0, "KERNEL_UNLINK_ARCHIVE_PATH"};
+		status = ::fstatat(root->fd, relative.c_str(), &info, lookup_flags);
+	}
+	if (status != 0) return lookup_error(errno);
+	if (S_ISLNK(info.st_mode)) return {0, "KERNEL_UNLINK_SYMLINK"};
+	if (S_ISDIR(info.st_mode)) return {KERNEL_ERROR_EPERM};
+
+	// On Darwin both native unlink paths remove the directory entry, even for an open file.
+	if (::unlinkat(root->fd, relative.c_str(), lookup_flags) != 0) {
+		if (const auto* reason = refusal(errno)) return {0, reason};
+		return {KERNEL_ERROR_EIO};
+	}
+	return {OK};
+#else
+	(void)path;
+	return {0, "KERNEL_UNLINK_PLATFORM_CONFINEMENT"};
+#endif
+}
+
+#endif
+
+#if defined(KYTY_FEX_GUEST)
+ReadResult ReadFex(int descriptor, uint64_t count, GuestValidate validate, GuestCopy copy, void* context,const uint64_t* position,PrepareGuest prepare,bool fiber_active) {
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard lifecycle(g_guest_fs_lifecycle);
+	if (g_files == nullptr) return {-1, 0, "READ_LIFECYCLE"};
+	if (Network::Net::IsSocket(descriptor)) return {-1, Posix::POSIX_EBADF};
+	return g_files->ReadFex(descriptor, count, validate, copy, context,position,prepare,fiber_active);
+#else
+	return {-1, 0, "READ_PLATFORM_CONFINEMENT"};
+#endif
+}
+#if defined(KYTY_FEX_HOST_FS)
+ReadResult FileDescriptors::ReadFex(int descriptor, uint64_t count, GuestValidate validate, GuestCopy copy, void* context,const uint64_t* position,PrepareGuest prepare,bool fiber_active) {
+	Common::LockGuard lock(m_mutex);
+	if (descriptor < DESCRIPTOR_MIN || size_t(descriptor - DESCRIPTOR_MIN) >= m_files.size()) return {-1, Posix::POSIX_EBADF};
+	const auto* slot = m_files[size_t(descriptor - DESCRIPTOR_MIN)];
+	const auto file = slot != nullptr ? slot->guest_descriptor : nullptr;
+	if (!file || (!file->random && (!file->root || (!file->directory && file->host < 0)))) return {-1, Posix::POSIX_EBADF};
+	const bool save = file->root && file->root->private_save;
+	if (save && !file->root->live.load(std::memory_order_acquire)) return {-1, 0, SAVE_ROOT_RETIRED};
+	if (!file->readable || (file->directory && position)) return {-1, Posix::POSIX_EBADF};
+	if (file->random && position) return {-1, 0, "READ_DEVICE_POSITION"};
+	if (file->reading) return {-1, 0, "READ_REENTRANT"};
+	if ((position || !prepare) && count > 0x10000) return {-1, 0, "READ_COUNT_LIMIT"};
+	if (count > INT_MAX) return {-1, Posix::POSIX_EINVAL};
+	if (count == 0) return {0, 0};
+	if (file->directory && fiber_active) return {-1, 0, "KERNEL_DIRECTORY_FIBER"};
+	std::unique_lock cursor(file->directory_mutex,std::defer_lock);
+	if (file->directory) cursor.lock();
+	const uint64_t offset=position ? *position : file->offset;
+	if (offset > uint64_t(INT64_MAX) - count) return {-1, 0, "READ_OFFSET_LIMIT"};
+	if (validate == nullptr) return {-1, 0, "READ_VALIDATION_MISSING"};
+	if (copy == nullptr) return {-1, 0, "READ_COPY_MISSING"};
+	file->reading = true;
+	struct Reading { GuestDescriptor& file; ~Reading() { file.reading = false; } } reading {*file};
+	std::array<uint8_t, 0x10000> bounce;
+	uint64_t total = 0;
+	while (total < count) {
+		const auto chunk = std::min<uint64_t>(count-total,bounce.size());
+		int64_t got = int64_t(chunk);
+		if (file->random) {
+			::arc4random_buf(bounce.data(), size_t(chunk));
+		} else if (file->directory) {
+			const auto& packed=*file->directory;
+			if (offset+total>=packed.size()) break;
+			got=int64_t(std::min<uint64_t>(chunk,packed.size()-(offset+total)));
+			std::memcpy(bounce.data(),packed.data()+offset+total,size_t(got));
+		} else {
+			if (file->host < 0) return {-1, 0, "READ_DESCRIPTOR_RETIRED"};
+			got = ::pread(file->host,bounce.data(),size_t(chunk),off_t(offset+total));
+			if (got < 0) {
+				int error=0;
+				switch (errno) {
+					case EBADF: error=Posix::POSIX_EBADF; break;
+					case EINTR: error=Posix::POSIX_EINTR; break;
+					case EIO: error=Posix::POSIX_EIO; break;
+					case EAGAIN: error=Posix::POSIX_EAGAIN; break;
+					case EINVAL: error=Posix::POSIX_EINVAL; break;
+					case ENOMEM: error=Posix::POSIX_ENOMEM; break;
+					case EOVERFLOW: error=Posix::POSIX_EOVERFLOW; break;
+					default: return {-1,0,"READ_HOST_ERROR_UNQUALIFIED"};
+				}
+				if (total != 0) break;
+				return {-1,error};
+			}
+		}
+		if (uint64_t(got) > chunk) return {-1, 0, "READ_HOST_COUNT"};
+		if (got == 0) break;
+		if (prepare) prepare(total,uint64_t(got),context);
+		if (const char* error = validate(context)) return {-1, 0, error};
+		if (save && !file->root->live.load(std::memory_order_acquire)) return {-1, 0, SAVE_ROOT_RETIRED};
+		if (const char* error = copy(bounce.data(),uint64_t(got),context)) return {-1, 0, error};
+		if (!file->random && !file->directory && file->host < 0) return {-1, 0, "READ_DESCRIPTOR_RETIRED"};
+		total += uint64_t(got);
+		if (!position && !file->random) file->offset=offset+total;
+		if (uint64_t(got) < chunk) break;
+	}
+	if (save && !file->root->live.load(std::memory_order_acquire)) return {-1, 0, SAVE_ROOT_RETIRED};
+	return {int64_t(total), 0};
+}
+#endif
+#endif
+
+#if defined(KYTY_FEX_GUEST)
+CloseResult CloseGuest(int descriptor,bool fiber_active,bool legacy_regular) {
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard lifecycle(g_guest_fs_lifecycle);
+	if (g_files == nullptr) return {-1, 0, "CLOSE_LIFECYCLE"};
+	if (Network::Net::IsSocket(descriptor)) return {-1, Posix::POSIX_EBADF};
+	return g_files->CloseGuest(descriptor,fiber_active,legacy_regular);
+#else
+	return {-1, 0, "CLOSE_PLATFORM_CONFINEMENT"};
+#endif
+}
+#if defined(KYTY_FEX_HOST_FS)
+CloseResult FileDescriptors::CloseGuest(int descriptor,bool fiber_active,bool legacy_regular) {
+	Common::LockGuard lock(m_mutex);
+	if (descriptor < DESCRIPTOR_MIN || size_t(descriptor - DESCRIPTOR_MIN) >= m_files.size()) return {-1, Posix::POSIX_EBADF};
+	const auto index = size_t(descriptor - DESCRIPTOR_MIN);
+	auto* file = m_files[index];
+	if (file == nullptr) return {-1, Posix::POSIX_EBADF};
+	const auto& descriptor_owner = file->guest_descriptor;
+	if (!descriptor_owner || (!descriptor_owner->random && (!descriptor_owner->root || (!descriptor_owner->directory && descriptor_owner->host < 0)))) return {-1, Posix::POSIX_EBADF};
+	if (fiber_active && (descriptor_owner->random || (!descriptor_owner->directory && !legacy_regular))) return {-1,0,"CLOSE_FIBER"};
+	std::unique_ptr<File> owner(file);
+	m_files[index] = nullptr;
+	Descriptors::Release(descriptor);
+	if (descriptor_owner->directory || descriptor_owner->random) return {0, 0};
+	const int host = file->guest_descriptor->host;
+	file->guest_descriptor->host = -1;
+	if (::close(host) == 0) return {0, 0};
+	if (errno == EINTR) return {-1, 0, "CLOSE_EINTR_UNQUALIFIED"};
+	if (errno == EIO) return {-1, 0, "CLOSE_EIO_UNQUALIFIED"};
+	return {-1, 0, "CLOSE_HOST_ERROR_UNQUALIFIED"};
+}
+#endif
+#endif
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {

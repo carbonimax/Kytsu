@@ -252,17 +252,12 @@ static size_t _ftoa(out_fct_type out, std::vector<char>* buffer, size_t idx, siz
 	auto   frac  = static_cast<uint32_t>(tmp);
 	diff         = tmp - frac;
 
-	if (diff > 0.5) {
+	if (diff > 0.5 || (diff == 0.5 && prec != 0 && (frac == 0U || (frac & 1U) != 0u))) {
 		++frac;
-		// handle rollover, e.g. case 0.99 with prec 1 is 1.0
 		if (frac >= pow10[prec]) {
 			frac = 0;
 			++whole;
 		}
-	} else if (diff < 0.5) {
-	} else if ((frac == 0U) || ((frac & 1U) != 0u)) {
-		// if halfway, round up if odd OR if last digit is 0
-		++frac;
 	}
 
 	if (prec == 0U) {
@@ -632,7 +627,7 @@ static int kyty_printf_internal(bool sn, char* sn_s, size_t sn_n, const char* fo
 						// const long long value = va_arg(va, long long);
 						auto value = VaArg_long_long(va_list);
 						idx = _ntoa_long_long(out, &buffer, idx, maxlen,
-						                      static_cast<uint64_t>(value > 0 ? value : 0 - value),
+						                      (value < 0 ? uint64_t{0}-static_cast<uint64_t>(value) : static_cast<uint64_t>(value)),
 						                      value < 0, base, precision, width, flags);
 					} else if ((flags & FLAGS_LONG) != 0u) {
 						// const long value = va_arg(va, long);
@@ -649,7 +644,7 @@ static int kyty_printf_internal(bool sn, char* sn_s, size_t sn_n, const char* fo
 						    : (flags & FLAGS_SHORT) != 0u ? static_cast<int16_t>(VaArg_int(va_list))
 						                                  : VaArg_int(va_list);
 						idx = _ntoa_long(out, &buffer, idx, maxlen,
-						                 static_cast<unsigned int>(value > 0 ? value : 0 - value),
+						                 (value < 0 ? 0U-static_cast<unsigned int>(value) : static_cast<unsigned int>(value)),
 						                 value < 0, base, precision, width, flags);
 					}
 				} else {

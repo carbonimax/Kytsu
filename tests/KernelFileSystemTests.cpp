@@ -18,6 +18,12 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/network.h"
+#if defined(__APPLE__) && defined(KYTY_FEX_GUEST)
+#include "libs/saveDataMemoryTypes.h"
+namespace Libs::SaveData {
+int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount_point);
+}
+#endif
 #include "loader/additionalContent.h"
 #include "loader/runtimeLinker.h"
 #include "loader/symbolDatabase.h"
@@ -354,6 +360,155 @@ public:
 private:
   std::filesystem::path m_path;
 };
+
+#if defined(__APPLE__) && defined(KYTY_FEX_GUEST)
+void TestPrivateSaveFiles() {
+  using namespace Libs::SaveData;
+  namespace fs = std::filesystem;
+  TempDirectory temporary;
+  const auto previous = fs::current_path();
+  fs::current_path(temporary.Path());
+  FileSystem::Initialize();
+  SceSaveDataDirName name {"slot"};
+  struct SaveDataMount3 mount {1, 0, &name, 48, 0, 33, 0, -1, {}};
+  SaveDataMountResult mounted {};
+  const char* refusal = nullptr;
+  uint64_t generation = 0;
+  Check(SaveDataMount3Private(&mount, &mounted, &refusal, &generation) == OK && !refusal &&
+        std::string_view(mounted.mount_point.data) == "/savedata0", "mount a private save through SaveDataMount3");
+  const auto slot = fs::path("_SaveData/UNKNOWN/slot");
+  fs::create_directory("outside");
+  Check(!FileSystem::MountPrivateSave(fs::absolute("outside"), "/savedata1"), "reject a mount outside the private save tree");
+  std::FILE* outside = std::fopen("outside/keep", "w");
+  Check(outside && std::fputs("keep", outside) >= 0 && std::fclose(outside) == 0, "create outside marker");
+  fs::create_directory_symlink(fs::absolute("outside"), slot / "redirect");
+
+  const auto expect = [](const FileSystem::KernelResult& result, int status, const char* message) {
+    if (result.refusal) std::fprintf(stderr, "%s: %s\n", message, result.refusal);
+    Check(!result.refusal && result.SaveRootCurrent() && result.result == status, message);
+  };
+  const auto refuses = [](const FileSystem::KernelResult& result, std::string_view reason) {
+    if (result.refusal != reason) std::fprintf(stderr, "expected %.*s, got %s (%d)\n", int(reason.size()), reason.data(), result.refusal ? result.refusal : "no refusal", result.result);
+    Check(result.refusal && result.refusal == reason, "named save-file refusal");
+  };
+  constexpr auto path = "/savedata0/payload/slot.bin";
+  const auto opened = FileSystem::OpenSaveData(path, 0x602);
+  if (opened.refusal) std::fprintf(stderr, "save open: %s\n", opened.refusal);
+  Check(!opened.refusal && opened.result >= 3, "create a read-write save file and missing parent");
+  expect(FileSystem::WriteSaveData(opened.result, "ABC", 3), 3, "sequential write");
+  const int64_t second_byte = 1;
+  expect(FileSystem::WriteSaveData(opened.result, "x", 1, &second_byte), 1, "positional write");
+  expect(FileSystem::WriteSaveData(opened.result, "D", 1), 1, "positional write preserves sequential cursor");
+  expect(FileSystem::FsyncGuest(opened.result), OK, "flush save file");
+  Check(FileSystem::CloseGuest(opened.result).value == 0, "close save writer");
+  FileSystem::FileStat stat {};
+  expect(FileSystem::StatGuest(path, &stat), OK, "stat save file");
+  Check(stat.st_size == 4 && stat.st_mode == 0100777u, "regular stat reports the written size");
+  const auto reader = FileSystem::OpenSaveData(path, 0);
+  Check(!reader.refusal && reader.result >= 3, "reopen save read-only");
+  std::string bytes;
+  const auto copy = +[](const void* first, uint64_t count, void* context) -> const char* {
+    static_cast<std::string*>(context)->append(static_cast<const char*>(first), size_t(count));
+    return nullptr;
+  };
+  const auto read = FileSystem::ReadFex(reader.result, 4, +[](void*) -> const char* { return nullptr; }, copy, &bytes);
+  Check(!read.refusal && read.bytes == 4 && bytes == "AxCD", "read saved bytes through the retained descriptor");
+  const auto directory = FileSystem::OpenSaveData("/savedata0/payload", 0x20000);
+  Check(!directory.refusal && directory.result >= 3, "open a save directory");
+  bytes.clear();
+  bool save = false;
+  expect(FileSystem::ReadDirectoryGuest(directory.result, 512, copy, &bytes, &save), 512, "read one directory block");
+  Check(save && bytes.find("slot.bin") != std::string::npos, "save directory contains the file");
+  expect(FileSystem::MkdirGuest("/savedata0/staging"), OK, "create a save directory");
+  expect(FileSystem::RenameSaveData(path, "/savedata0/staging/new.bin"), OK, "rename within the save");
+  const auto truncated = FileSystem::OpenSaveData("/savedata0/staging/new.bin", 0x401);
+  Check(!truncated.refusal && truncated.result >= 3, "truncate an existing save");
+  expect(FileSystem::StatGuest("/savedata0/staging/new.bin", &stat), OK, "stat truncated save");
+  Check(stat.st_size == 0, "truncation took effect");
+  expect(FileSystem::UnlinkSaveData("/savedata0/staging/new.bin"), OK, "unlink inside an active save");
+
+  refuses(FileSystem::OpenSaveData("/savedata0/../outside/keep", 0x401), "KERNEL_SAVE_OPEN_PATH");
+  refuses(FileSystem::OpenSaveData("/savedata0/redirect/keep", 0x401), "KERNEL_SAVE_SYMLINK");
+  expect(FileSystem::StatGuest(fs::absolute("outside/keep").string(), &stat), Libs::LibKernel::KERNEL_ERROR_ENOENT, "an unmounted path is absent");
+  refuses(FileSystem::RenameSaveData("/savedata0/staging/new.bin", "/app0/keep"), "KERNEL_SAVE_RENAME_PATH");
+  Check(fs::file_size("outside/keep") == 4, "outside file survived refusal");
+  Check(SaveDataUmount2(0, &mounted.mount_point) == OK, "unmount the save");
+  Check(!reader.SaveRootCurrent(), "unmount retires the captured root");
+  mount.mount_mode = 1;
+  Check(SaveDataMount3Private(&mount, &mounted, &refusal, &generation) == OK && !refusal, "remount the same save");
+  refuses(FileSystem::WriteSaveData(truncated.result, "z", 1), "KERNEL_SAVE_ROOT_RETIRED");
+  refuses(FileSystem::ReadDirectoryGuest(directory.result, 512, copy, &bytes, &save), "KERNEL_SAVE_ROOT_RETIRED");
+  for (int fd: {reader.result, directory.result, truncated.result}) {
+    Check(FileSystem::CloseGuest(fd).value == 0, "close a retired save descriptor");
+  }
+  Check(SaveDataUmount2(0, &mounted.mount_point) == OK, "unmount the replacement");
+  FileSystem::Shutdown();
+  fs::current_path(previous);
+}
+
+void TestTempUnlink() {
+  namespace fs = std::filesystem;
+  TempDirectory temporary;
+  const auto previous = fs::current_path();
+  fs::current_path(temporary.Path());
+  fs::create_directories("_TempData/nested");
+  fs::create_directory("outside");
+  for (const auto* path : {"_TempData/nested/CASETEST", "outside/keep"}) {
+    Common::File file;
+    Check(file.Create(path), "create unlink fixture file");
+  }
+  fs::create_symlink("../outside/keep", "_TempData/leaf-link");
+  fs::create_directory_symlink("../outside", "_TempData/parent-link");
+  FileSystem::Initialize();
+  FileSystem::Mount("_TempData", "/temp0");
+  FileSystem::Mount("outside", "/app0", true);
+  FileSystem::FileStat stat {};
+  const auto absent = FileSystem::StatGuest("/temp0/CASESENSITIVETEST", &stat);
+  Check(!absent.refusal && absent.result == Libs::LibKernel::KERNEL_ERROR_ENOENT, "an absent temp entry is native ENOENT");
+  const auto created = FileSystem::OpenSaveData("/temp0/CASESENSITIVETEST", 0x602);
+  Check(!created.refusal && created.result >= 3 && fs::exists("_TempData/CASESENSITIVETEST"), "temp create keeps the requested name");
+  const auto written = FileSystem::WriteSaveData(created.result, "ab", 2);
+  Check(!written.refusal && written.result == 2 && FileSystem::CloseGuest(created.result).value == 0, "write and close a temp file");
+  const auto folded = FileSystem::StatGuest("/temp0/casesensitivetest", &stat);
+  Check(!folded.refusal && folded.result == OK && stat.st_size == 2, "temp lookup folds case like native");
+  const auto linked = FileSystem::OpenSaveData("/temp0/parent-link/keep", 0x401);
+  Check(linked.refusal && std::string_view(linked.refusal) == "KERNEL_SAVE_SYMLINK", "temp open refuses a link escape");
+  using Libs::LibKernel::KERNEL_ERROR_EBADF, Libs::LibKernel::KERNEL_ERROR_EBUSY, Libs::LibKernel::KERNEL_ERROR_EISDIR, Libs::LibKernel::KERNEL_ERROR_ENOTEMPTY;
+  const auto reader = FileSystem::OpenSaveData("/temp0/CASESENSITIVETEST", 0x0);
+  const auto updater = FileSystem::OpenSaveData("/temp0/CASESENSITIVETEST", 0x2);
+  Check(!reader.refusal && !updater.refusal && FileSystem::FtruncateSaveData(reader.result, 0).result == KERNEL_ERROR_EBADF && FileSystem::FtruncateSaveData(updater.result, 1).result == OK && fs::file_size("_TempData/CASESENSITIVETEST") == 1 && FileSystem::CloseGuest(reader.result).value == 0 && FileSystem::CloseGuest(updater.result).value == 0, "ftruncate resizes only a writable temp descriptor");
+  const auto truncated = FileSystem::TruncateSaveData("/temp0/casesensitivetest", 0);
+  Check(!truncated.refusal && truncated.result == OK && fs::file_size("_TempData/CASESENSITIVETEST") == 0 && FileSystem::TruncateSaveData("/temp0/nested", 0).result == KERNEL_ERROR_EISDIR, "truncate resizes the case-folded temp file and refuses a directory like native");
+  fs::create_directory("_TempData/Empty");
+  const auto removed = FileSystem::RmdirSaveData("/temp0/empty");
+  Check(!removed.refusal && removed.result == OK && !fs::exists("_TempData/Empty") && FileSystem::RmdirSaveData("/temp0/nested").result == KERNEL_ERROR_ENOTEMPTY && FileSystem::RmdirSaveData("/temp0").result == KERNEL_ERROR_EBUSY, "rmdir removes only an empty directory and keeps the mount root");
+  const auto outside = FileSystem::RmdirSaveData("/app0/dir");
+  Check(outside.refusal && outside.refusal == std::string_view("KERNEL_RMDIR_PATH"), "rmdir outside private roots stops by name");
+  const auto deleted = FileSystem::UnlinkTemp("/temp0/nested/casetest");
+  Check(!deleted.refusal && deleted.result == OK && !fs::exists("_TempData/nested/CASETEST"),
+        "confined unlink removes the native case-folded file");
+  const auto missing = FileSystem::UnlinkTemp("/temp0/nested/casetest");
+  Check(!missing.refusal && missing.result == Libs::LibKernel::KERNEL_ERROR_ENOENT,
+        "an absent entry preserves native ENOENT");
+  const auto refused = [](const char* path, std::string_view reason) {
+    const auto result = FileSystem::UnlinkTemp(path);
+    Check(result.refusal && result.refusal == reason, "unsafe unlink gives its named refusal");
+  };
+  refused("/temp0/../outside/keep", "KERNEL_UNLINK_PATH");
+  refused("/app0/keep", "KERNEL_UNLINK_MOUNT");
+  refused("/temp0/leaf-link", "KERNEL_UNLINK_SYMLINK");
+  refused("/temp0/PARENT-LINK/keep", "KERNEL_UNLINK_SYMLINK");
+  Check(fs::exists("outside/keep") && fs::is_symlink("_TempData/leaf-link") &&
+            fs::is_symlink("_TempData/parent-link"),
+        "refused entries and their targets survive");
+  std::filesystem::copy_file("outside/keep", "_TempData/late");
+  FileSystem::EmergencyShutdown();
+  refused("/temp0/late", "KERNEL_UNLINK_PRIVATE_ROOT");
+  Check(fs::exists("_TempData/late"), "a retired root deletes nothing");
+  FileSystem::Shutdown();
+  fs::current_path(previous);
+}
+#endif
 
 void CheckOpenFileCoherence(const std::filesystem::path& root) {
   const auto path = root / "open-file-coherence.dat";
@@ -3836,6 +3991,21 @@ int main(int argc, char** argv) {
   options.printf_direction = Config::LogDirection::Silent;
   Config::Load(options);
   subsystems.Initialize<Log::Lifecycle>();
+#if defined(__APPLE__) && defined(KYTY_FEX_GUEST)
+  if (argc == 2 && std::string_view(argv[1]) == "--private-save-files-only") {
+    TestPrivateSaveFiles();
+    subsystems.Destroy();
+    std::printf("KernelFileSystemTests: private save files passed\n");
+    return 0;
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--temp-unlink-only") {
+    TestTempUnlink();
+    subsystems.Destroy();
+    std::printf("KernelFileSystemTests: confined unlink passed\n");
+    return 0;
+  }
+#endif
+
   // Guest threads allocate their TLS in guest memory.
   subsystems.Initialize<Libs::LibKernel::Memory::Lifecycle>();
 

@@ -125,6 +125,7 @@ public:
 	int  SslGetMemoryPoolStats(Id ssl_ctx_id, Net::NetMemoryPoolStats* stats);
 
 	Id   HttpInit(int memid, Id ssl_ctx_id, uint64_t pool_size);
+	const char* WithHttpEpollContext(Id id, const std::function<const char*()>& effect);
 	bool HttpTerm(Id http_ctx_id);
 	Id   HttpCreateTemplate(Id http_ctx_id, const char* user_agent, int http_ver,
 	                        bool is_auto_proxy_conf);
@@ -249,14 +250,17 @@ private:
 };
 
 static Network* g_net = nullptr;
+static std::mutex g_net_lifetime_mutex;
 
 void Initialize() {
+	std::lock_guard lifetime(g_net_lifetime_mutex);
 	EXIT_IF(g_net != nullptr);
 
 	g_net = new Network;
 }
 
 void Shutdown() {
+	std::lock_guard lifetime(g_net_lifetime_mutex);
 	delete g_net;
 	g_net = nullptr;
 }
@@ -413,6 +417,12 @@ Network::Id Network::HttpInit(int memid, Id ssl_ctx_id, uint64_t pool_size) {
 	}
 
 	return Id::Invalid();
+}
+
+const char* Network::WithHttpEpollContext(Id id, const std::function<const char*()>& effect) {
+ Common::LockGuard lock(m_mutex);
+ if(!HttpValid(id)) return "HTTP_EPOLL_CONTEXT_REFUSED";
+ return effect();
 }
 
 bool Network::HttpValid(Id http_ctx_id) {
@@ -2826,6 +2836,10 @@ struct SslCaCerts {
 	void*    pool          = nullptr;
 };
 
+#if defined(KYTY_FEX_GUEST)
+static_assert(alignof(Net::NetMemoryPoolStats)==8);
+#endif
+
 int KYTY_SYSV_ABI SslInit(uint64_t pool_size) {
 	PRINT_NAME();
 
@@ -2918,6 +2932,23 @@ struct HttpEpoll {
 	Network::Id request_id  = Network::Id(0);
 	void*       user_arg    = nullptr;
 };
+
+#if defined(KYTY_FEX_TEST_HOOKS)
+static std::atomic<uint64_t> http_epoll_deletes{0};
+uint64_t HttpEpollDeletesForTest() { return http_epoll_deletes.load(); }
+#endif
+void HttpEpollDeleter::operator()(HttpEpoll* handle) const noexcept {
+ if(!handle) return;
+ delete handle;
+#if defined(KYTY_FEX_TEST_HOOKS)
+ ++http_epoll_deletes;
+#endif
+}
+const char* WithHttpEpollContext(int id, const std::function<const char*()>& effect) {
+ std::lock_guard lifetime(g_net_lifetime_mutex);
+ if(!g_net) return "HTTP_EPOLL_NETWORK_UNINITIALIZED";
+ return g_net->WithHttpEpollContext(Network::Id(id),effect);
+}
 
 struct HttpNBEvent {
 	uint32_t events       = 0;

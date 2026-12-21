@@ -2,6 +2,7 @@
 #define EMULATOR_INCLUDE_EMULATOR_LIBS_SAVEDATAMOUNTSLOTS_H_
 
 #include <array>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -35,11 +36,14 @@ public:
 
 	void Mount(size_t slot, const std::filesystem::path& directory) {
 		m_directories[slot] = directory;
+		++m_generations[slot];
 	}
 
 	[[nodiscard]] const std::filesystem::path& Directory(size_t slot) const {
 		return *m_directories[slot];
 	}
+
+	[[nodiscard]] uint64_t Generation(size_t slot) const { return m_generations[slot]; }
 
 	void Release(size_t slot) {
 		if (slot < m_directories.size()) {
@@ -71,6 +75,7 @@ public:
 
 private:
 	std::array<std::optional<std::filesystem::path>, COUNT> m_directories;
+	std::array<uint64_t, COUNT> m_generations{};
 };
 
 } // namespace Libs::SaveData

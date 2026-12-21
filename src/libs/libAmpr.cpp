@@ -2,6 +2,10 @@
 #include "graphics/host_gpu/renderer/mipStats.h"
 #include "common/assert.h"
 #include "common/file.h"
+#include "common/guestMemory.h"
+#if defined(KYTY_FEX_GUEST)
+#include "fex/fexGuest.h"
+#endif
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "kernel/eventQueue.h"
@@ -25,6 +29,8 @@
 #include <filesystem>
 #include <limits>
 #include <mutex>
+#include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -59,10 +65,77 @@ struct ResolvedPathInfo {
 static std::mutex                                        g_mutex;
 static uint32_t                                          g_next_submission_id = 1;
 static std::unordered_map<uint32_t, bool>                g_submissions;
+static std::unordered_map<uint32_t, int>                 g_submission_errors;
 static std::condition_variable                           g_submission_cv;
 // Resolved files by ID - 1; IDs are never released.
 static std::vector<HostFile>                             g_files;
 static std::unordered_map<std::string, ResolvedPathInfo> g_resolved_paths;
+using GuestFile = std::shared_ptr<const LibKernel::FileSystem::ReadOnlyFile>;
+struct GuestResolvedFile { uint32_t id; LibKernel::FileSystem::RetainedFile retained; };
+static uint32_t g_next_guest_file_id = 0x80000000u;
+static std::unordered_map<uint32_t, GuestFile> g_guest_files;
+static std::unordered_map<std::string, GuestResolvedFile> g_guest_paths;
+
+// Remove stale IDs under the registry lock; destroy the retained file/root outside it.
+void RetireGuestFiles() {
+	for (;;) {
+		decltype(g_guest_paths)::node_type retired;
+		{
+			std::lock_guard lock(g_mutex);
+			const auto it=std::find_if(g_guest_paths.begin(),g_guest_paths.end(),[](const auto& row) { return !LibKernel::FileSystem::IsRetainedReadOnly(row.second.retained.file); });
+			if (it==g_guest_paths.end()) return;
+			g_guest_files.erase(it->second.id);
+			retired=g_guest_paths.extract(it);
+		}
+	}
+}
+
+static GuestFile FindGuestFile(uint32_t id,std::array<uint64_t,8>* refusal_snapshot=nullptr) {
+	std::lock_guard lock(g_mutex);
+	const auto it=g_guest_files.find(id);
+	const bool present=it!=g_guest_files.end(),live=present && LibKernel::FileSystem::IsRetainedReadOnly(it->second);
+	if (!live && refusal_snapshot) {
+		// Snapshot the rejected lookup under its lock; never infer retirement from a missing entry.
+		const auto path_matches=std::count_if(g_guest_paths.begin(),g_guest_paths.end(),[id](const auto& row) { return row.second.id==id; });
+		*refusal_snapshot={1,g_next_guest_file_id,g_guest_files.size(),g_guest_paths.size(),uint64_t(present),uint64_t(live),uint64_t(path_matches),uint64_t(id != 0 && id <= g_files.size())};
+	}
+	return live ? it->second : nullptr;
+}
+#if defined(KYTY_FEX_TEST_HOOKS)
+std::weak_ptr<const LibKernel::FileSystem::ReadOnlyFile> AprFileForTest(uint32_t id) { return FindGuestFile(id); }
+#endif
+
+#if defined(KYTY_FEX_GUEST)
+static const char* ResolveGuestFile(const std::string& path,uint32_t* id,uint64_t* size,int* result) try {
+	RetireGuestFiles();
+	{
+		std::lock_guard lock(g_mutex);
+		const auto it=g_guest_paths.find(path);
+		if (it!=g_guest_paths.end() && LibKernel::FileSystem::IsRetainedReadOnly(it->second.retained.file)) {
+			*id=it->second.id; *size=it->second.retained.size; *result=OK; return nullptr;
+		}
+	}
+	auto retained=LibKernel::FileSystem::RetainReadOnly(path);
+	if (retained.refusal) return retained.refusal;
+	if (retained.error) { *result=LibKernel::KERNEL_ERROR_UNKNOWN+retained.error; return nullptr; }
+	if (!retained.file) return "APR_RESOLVE_FILE_AUTHORITY";
+	{
+		std::lock_guard lock(g_mutex);
+		if (!LibKernel::FileSystem::IsRetainedReadOnly(retained.file)) return "APR_RESOLVE_ROOT_RETIRED";
+		if (g_next_guest_file_id==0xffffffffu) { *result=LibKernel::KERNEL_ERROR_ENFILE; return nullptr; }
+		auto [it,inserted]=g_guest_paths.emplace(path,GuestResolvedFile {g_next_guest_file_id,retained});
+		if (inserted) {
+			++g_next_guest_file_id;
+			try { g_guest_files.emplace(it->second.id,it->second.retained.file); }
+			catch (...) { g_guest_paths.erase(it); throw; }
+		}
+		if (!LibKernel::FileSystem::IsRetainedReadOnly(it->second.retained.file)) return "APR_RESOLVE_ROOT_RETIRED";
+		*id=it->second.id; *size=it->second.retained.size;
+	}
+	*result=OK;
+	return nullptr;
+} catch (const std::bad_alloc&) { *result=LibKernel::KERNEL_ERROR_ENOMEM; return nullptr; }
+#endif
 
 static bool IsValidGuestRange(uint64_t addr, uint64_t size, bool write = false) {
 	(void)write;
@@ -217,8 +290,12 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 			if (!inserted) {
 				info = it->second;
 			} else if (info.result == OK) {
-				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size});
-				info.file_id = it->second.file_id = static_cast<uint32_t>(g_files.size());
+				if (g_files.size() >= 0x7fffffffu) {
+					info.result = it->second.result = LibKernel::KERNEL_ERROR_ENFILE;
+				} else {
+					g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size});
+					info.file_id = it->second.file_id = static_cast<uint32_t>(g_files.size());
+				}
 			} else if (info.result == LibKernel::KERNEL_ERROR_ENOENT) {
 				log_missing = true;
 			}
@@ -330,6 +407,69 @@ static int ResolvePathsCommon(const char* const* path_list, uint32_t count, uint
 	return results != nullptr ? static_cast<int>(success_count) : OK;
 }
 
+#if defined(KYTY_FEX_GUEST)
+const char* ResolvePathsToIdsAndSizesGuest(uint64_t path_list,uint32_t count,uint64_t ids,uint64_t sizes,uint64_t error_index,bool (*map)(uint64_t,uint64_t,bool,uint64_t*),int* result) {
+	if (!path_list || !count || count>1024 || (!ids && !sizes)) { *result=LibKernel::KERNEL_ERROR_EINVAL; return nullptr; }
+	uint64_t list_host=0,ids_host=0,sizes_host=0,error_host=0;
+	if (error_index && !map(error_index,4,true,&error_host)) return "APR_RESOLVE_ERROR_INDEX";
+	if (ids && !map(ids,uint64_t(count)*4,true,&ids_host)) return "APR_RESOLVE_IDS";
+	if (sizes && !map(sizes,uint64_t(count)*8,true,&sizes_host)) return "APR_RESOLVE_SIZES";
+	if (!map(path_list,uint64_t(count)*8,false,&list_host)) return "APR_RESOLVE_PATH_LIST";
+	const auto hits=[](uint64_t a,uint64_t bytes,uint64_t b,uint64_t length) { return b && a<b+length && b<a+bytes; };
+	const auto written=[&](uint64_t a,uint64_t bytes) { return hits(a,bytes,ids,uint64_t(count)*4) || hits(a,bytes,sizes,uint64_t(count)*8) || hits(a,bytes,error_index,4); };
+	if (written(path_list,uint64_t(count)*8)) return "APR_RESOLVE_ALIAS";
+	std::vector<uint64_t> paths(count);
+	std::memcpy(paths.data(),reinterpret_cast<const void*>(list_host),uint64_t(count)*8);
+	std::vector<std::string> copies(count);
+	for (uint32_t i=0;i<count;++i) {
+		if (!paths[i]) continue;
+		bool terminated=false;
+		for (uint64_t offset=0;offset<1024 && !terminated;) {
+			if (paths[i]>UINT64_MAX-offset) return "APR_RESOLVE_PATH_MEMORY";
+			const auto address=paths[i]+offset,bytes=std::min<uint64_t>(1024-offset,0x1000-(address&0xfff));
+			uint64_t host=0;
+			if (!map(address,bytes,false,&host)) return "APR_RESOLVE_PATH_MEMORY";
+			const auto* begin=reinterpret_cast<const char*>(host);
+			const auto* end=static_cast<const char*>(std::memchr(begin,0,bytes));
+			copies[i].append(begin,end ? size_t(end-begin) : size_t(bytes));
+			terminated=end!=nullptr;
+			offset+=bytes;
+		}
+		if (!terminated) return "APR_RESOLVE_PATH_UNTERMINATED";
+		if (written(paths[i],copies[i].size()+(terminated ? 1 : 0))) return "APR_RESOLVE_ALIAS";
+		if (terminated && !copies[i].empty()) {
+			const auto& path=copies[i];
+			const size_t prefix=path.starts_with("/app0/") ? 6 : path.starts_with("/download0/") ? 11 : 0;
+			if (!prefix || path.size()==prefix || path.back()=='/' || path.find('\\')!=std::string::npos) return "APR_RESOLVE_PATH_CONFINEMENT";
+			for (size_t begin=prefix;begin<path.size();) {
+				const auto end=path.find('/',begin);
+				const auto part=path.substr(begin,end==std::string::npos ? end : end-begin);
+				if (part.empty() || part=="." || part=="..") return "APR_RESOLVE_PATH_CONFINEMENT";
+				if (end==std::string::npos) break;
+				begin=end+1;
+			}
+		}
+	}
+	if (hits(ids,uint64_t(count)*4,sizes,uint64_t(count)*8) || hits(ids,uint64_t(count)*4,error_index,4) || hits(sizes,uint64_t(count)*8,error_index,4)) return "APR_RESOLVE_OUTPUT_ALIAS";
+	std::vector<uint32_t> resolved_ids(count,0xffffffffu);
+	std::vector<uint64_t> resolved_sizes(count,0);
+	uint32_t processed=0,error=0;
+	*result=OK;
+	for (uint32_t i=0;i<count;++i) {
+		int status=paths[i] ? LibKernel::KERNEL_ERROR_EINVAL : LibKernel::KERNEL_ERROR_EFAULT;
+		if (!copies[i].empty()) if (const char* reason=ResolveGuestFile(copies[i],&resolved_ids[i],&resolved_sizes[i],&status)) return reason;
+		processed=i+1;
+		if (status!=OK) { *result=status; error=i; break; }
+	}
+	if (ids && !map(ids,uint64_t(count)*4,true,&ids_host)) return "APR_RESOLVE_IDS_CHANGED";
+	if (sizes && !map(sizes,uint64_t(count)*8,true,&sizes_host)) return "APR_RESOLVE_SIZES_CHANGED";
+	if (error_index && !map(error_index,4,true,&error_host)) return "APR_RESOLVE_ERROR_INDEX_CHANGED";
+	if (ids) std::memcpy(reinterpret_cast<void*>(ids_host),resolved_ids.data(),uint64_t(processed)*4);
+	if (sizes) std::memcpy(reinterpret_cast<void*>(sizes_host),resolved_sizes.data(),uint64_t(processed)*8);
+	if (*result!=OK && error_index) std::memcpy(reinterpret_cast<void*>(error_host),&error,4);
+	return nullptr;
+}
+#endif
 static uint32_t AllocateSubmissionId() {
 	std::scoped_lock lock(g_mutex);
 	auto id = g_next_submission_id++;
@@ -340,25 +480,36 @@ static uint32_t AllocateSubmissionId() {
 	return id;
 }
 
-static void SetSubmissionComplete(uint32_t submission_id) {
+static void SetSubmissionComplete(uint32_t submission_id,bool published = true) {
 	if (submission_id == 0) {
 		return;
 	}
 	std::scoped_lock lock(g_mutex);
+	if (!published) g_submission_errors[submission_id]=LibKernel::KERNEL_ERROR_EFAULT;
 	g_submissions.at(submission_id) = true;
 	g_submission_cv.notify_all();
 }
 
-static bool CompleteSubmission(uint32_t submission_id) {
+// OK, ESRCH for an unknown id, or the error of a result that could not be published (consumed here).
+static int CompleteSubmission(uint32_t submission_id) {
 	std::unique_lock lock(g_mutex);
 	if (!g_submissions.contains(submission_id)) {
-		return false;
+		return LibKernel::KERNEL_ERROR_ESRCH;
 	}
 	g_submission_cv.wait(lock, [submission_id] {
 		const auto it = g_submissions.find(submission_id);
 		return it == g_submissions.end() || it->second;
 	});
-	return g_submissions.erase(submission_id) != 0;
+	if (g_submissions.erase(submission_id) == 0) {
+		return LibKernel::KERNEL_ERROR_ESRCH;
+	}
+	const auto error = g_submission_errors.find(submission_id);
+	if (error == g_submission_errors.end()) {
+		return OK;
+	}
+	const int status = error->second;
+	g_submission_errors.erase(error);
+	return status;
 }
 
 static int WriteResult(void* result, int32_t execution_result = 0, uint32_t error_offset = 0) {
@@ -379,7 +530,9 @@ static int WriteResult(void* result, int32_t execution_result = 0, uint32_t erro
 namespace LibAmpr::Ampr {
 enum class Engine { Apr, Amm };
 static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t bytes,
-                              uint32_t priority, void* result, uint32_t* out_submission_id);
+                              uint32_t priority, void* result, uint32_t* out_submission_id,
+                              bool (*write)(uint64_t,const void*,uint64_t) = nullptr,
+                              bool (*map)(uint64_t,uint64_t,bool,uint64_t*) = nullptr, const char** refusal = nullptr);
 }
 
 namespace LibKernelApr {
@@ -539,8 +692,7 @@ static int KYTY_SYSV_ABI SubmitCommandBufferAndGetId(void* command_buffer, uint3
 
 static int KYTY_SYSV_ABI WaitCommandBuffer(uint32_t submission_id) {
 	PRINT_NAME();
-	return KernelSyscallResult(
-	    AprShared::CompleteSubmission(submission_id) ? OK : LibKernel::KERNEL_ERROR_ESRCH);
+	return KernelSyscallResult(AprShared::CompleteSubmission(submission_id));
 }
 
 } // namespace Apr
@@ -616,7 +768,9 @@ enum class AmmCommandKind : uint32_t {
 	Unmap,
 };
 
+static std::atomic<uint64_t> g_command_generation {1};
 struct CommandBufferState {
+	uint64_t generation_guest = g_command_generation.fetch_add(1,std::memory_order_relaxed);
 	uint64_t buffer           = 0;
 	uint64_t size             = 0;
 	uint64_t write_offset     = 0;
@@ -625,6 +779,7 @@ struct CommandBufferState {
 		uint64_t destination = 0;
 		uint64_t size        = 0;
 		uint64_t file_offset = 0;
+		AprShared::GuestFile guest_file_guest;
 	};
 	struct KernelEventCommand {
 		uint64_t eq   = 0;
@@ -662,6 +817,7 @@ struct CommandBufferState {
 		CommandData data;
 	};
 	std::vector<Command> commands;
+	bool guest_reads_guest = false;
 	bool                 gather_scatter_valid       = false;
 	uint32_t             gather_scatter_file_id     = 0;
 	uint64_t             gather_scatter_destination = 0;
@@ -866,6 +1022,8 @@ static bool WriteCommandBufferPointers(uint64_t command_buffer, uint64_t buffer,
 	state.size             = size;
 	state.write_offset     = write_offset;
 	state.commands.clear();
+	state.generation_guest = g_command_generation.fetch_add(1,std::memory_order_relaxed);
+	state.guest_reads_guest = false;
 	state.gather_scatter_valid       = false;
 	state.gather_scatter_file_id     = 0;
 	state.gather_scatter_destination = 0;
@@ -955,23 +1113,33 @@ static bool InitializeAprReservedState(uint64_t command_buffer, uint64_t reserve
 }
 
 static int AppendReadFileRecord(uint64_t command_buffer, uint8_t opcode, uint32_t file_id,
-                                uint64_t destination, uint64_t size, uint64_t file_offset,
-                                uint64_t record_size) {
-	std::scoped_lock      lock(g_command_buffer_mutex);
+                                 uint64_t destination, uint64_t size, uint64_t file_offset,
+                                 uint64_t record_size, bool (*map)(uint64_t,uint64_t,bool,uint64_t*) = nullptr, const char** refusal = nullptr, std::array<uint64_t,8>* refusal_snapshot = nullptr) {
+	const auto guest_file=map ? AprShared::FindGuestFile(file_id,refusal_snapshot) : nullptr;
+	if (map && !guest_file) { *refusal="APR_READ_FILE_ID"; return LibKernel::KERNEL_ERROR_EFAULT; }
+	std::unique_lock lock(g_command_buffer_mutex);
 	CommandBufferIterator it;
-	if (!GetOrCreateCommandBufferStateLocked(command_buffer, &it)) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
+	if (!GetOrCreateCommandBufferStateLocked(command_buffer,&it)) return LibKernel::KERNEL_ERROR_EFAULT;
+	if (!it->second.commands.empty() && it->second.guest_reads_guest!=bool(map)) { if (refusal) *refusal="APR_READ_FILE_AUTHORITY_MIX"; return LibKernel::KERNEL_ERROR_EFAULT; }
+	if (const int result = CheckCommandBufferRecordSpace(it->second,record_size); result != OK) return result;
+	const auto record_offset=it->second.write_offset,buffer=it->second.buffer,capacity=it->second.size,generation=it->second.generation_guest;
+	const auto command_count=it->second.commands.size();
+	uint64_t record=buffer+record_offset;
+	if (map) {
+		const auto guest_header=command_buffer-Common::GuestMemory::base;
+		if (record_size>UINT64_MAX-record || (guest_header<record+record_size && record<guest_header+COMMAND_BUFFER_SIZE)) { *refusal="APR_READ_FILE_OUTPUT_ALIAS"; return LibKernel::KERNEL_ERROR_EFAULT; }
+		lock.unlock();
+		const bool mapped=map(record,record_size,true,&record);
+		lock.lock();
+		if (!mapped) { *refusal="APR_READ_FILE_BACKING"; return LibKernel::KERNEL_ERROR_EFAULT; }
+		it=g_command_buffers.find(command_buffer);
+		if (it==g_command_buffers.end() || it->second.generation_guest!=generation || it->second.buffer!=buffer || it->second.size!=capacity || it->second.write_offset!=record_offset || it->second.commands.size()!=command_count) { *refusal="APR_READ_FILE_STATE_CHANGED"; return LibKernel::KERNEL_ERROR_EFAULT; }
+		if (!LibKernel::FileSystem::IsRetainedReadOnly(guest_file)) { *refusal="APR_READ_FILE_ID_RETIRED"; return LibKernel::KERNEL_ERROR_EFAULT; }
 	}
-
-	auto& state = it->second;
-	if (const int result = CheckCommandBufferRecordSpace(state, record_size); result != OK) {
-		return result;
-	}
-
-	const auto record_offset = state.write_offset;
-	std::memset(reinterpret_cast<void*>(state.buffer + record_offset), 0,
-	            static_cast<size_t>(record_size));
-	std::memcpy(reinterpret_cast<void*>(state.buffer + record_offset), &opcode, sizeof(opcode));
+	auto& state=it->second;
+	state.guest_reads_guest=bool(map);
+	std::memset(reinterpret_cast<void*>(record), 0, static_cast<size_t>(record_size));
+	std::memcpy(reinterpret_cast<void*>(record), &opcode, sizeof(opcode));
 	state.commands.push_back({record_offset, CommandBufferState::ReadFileCommand {
 	                                             file_id, destination, size, file_offset}});
 	CommitCommandBufferRecord(command_buffer, state, record_size);
@@ -1061,9 +1229,33 @@ static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command
 static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t file_offset,
                                uint64_t destination, uint64_t size, uint64_t* bytes_read);
 
-static int ExecuteCommand(const CommandBufferState::Command& entry) {
+static int ReadRetainedFileToGuest(const CommandBufferState::ReadFileCommand& command,bool (*write)(uint64_t,const void*,uint64_t),bool (*map)(uint64_t,uint64_t,bool,uint64_t*),uint64_t* bytes_read) {
+	if (!command.guest_file_guest || !write || !map) return LibKernel::KERNEL_ERROR_EBADF;
+	*bytes_read=0;
+	while (*bytes_read<command.size) {
+		struct CopyContext { uint64_t destination,count; bool (*write)(uint64_t,const void*,uint64_t); bool (*map)(uint64_t,uint64_t,bool,uint64_t*); bool fault=false; };
+		CopyContext context {command.destination+*bytes_read,std::min<uint64_t>(0x10000,command.size-*bytes_read),write,map};
+		const auto validate=[](void* opaque)->const char* { auto& c=*static_cast<CopyContext*>(opaque); uint64_t host=0; c.fault=!c.map(c.destination,c.count,true,&host); return c.fault ? "APR_READ_DESTINATION_CHANGED" : nullptr; };
+		const auto copy=[](const void* data,uint64_t bytes,void* opaque)->const char* { auto& c=*static_cast<CopyContext*>(opaque); c.fault=bytes>c.count || !c.write(c.destination,data,bytes); return c.fault ? "APR_READ_COPY" : nullptr; };
+		const auto read=LibKernel::FileSystem::ReadAtGuest(command.guest_file_guest,command.file_offset+*bytes_read,context.count,validate,copy,&context);
+		if (read.refusal) { LOGF("\tAPR retained read refused: %s\n",read.refusal); return context.fault ? LibKernel::KERNEL_ERROR_EFAULT : LibKernel::KERNEL_ERROR_EIO; }
+		if (read.error) return LibKernel::KERNEL_ERROR_UNKNOWN+read.error;
+		if (read.bytes<0 || uint64_t(read.bytes)>context.count) return LibKernel::KERNEL_ERROR_EIO;
+		if (read.bytes==0) break;
+		*bytes_read+=uint64_t(read.bytes);
+	}
+	return OK;
+}
+
+static int ExecuteCommand(const CommandBufferState::Command& entry, bool (*write)(uint64_t,const void*,uint64_t) = nullptr, bool (*map)(uint64_t,uint64_t,bool,uint64_t*) = nullptr) {
 	if (const auto* payload = std::get_if<CommandBufferState::ReadFileCommand>(&entry.data)) {
 		const auto& command = *payload;
+		if (write) {
+			uint64_t bytes_read=0;
+			const int result=ReadRetainedFileToGuest(command,write,map,&bytes_read);
+			if (result==OK) Graphics::MipStats::NoteRepeatedFileRead(command.file_id,command.file_offset,bytes_read);
+			return result;
+		}
 		std::filesystem::path host_path;
 		if (!AprShared::TryGetHostPath(command.file_id, &host_path)) {
 			LOGF("\tAPR submit failed for unknown file id: 0x%08" PRIx32 "\n", command.file_id);
@@ -1128,12 +1320,47 @@ static int ExecuteCommand(const CommandBufferState::Command& entry) {
 	return OK;
 }
 
+// The owner covers queueing, every asynchronous chunk, and final result publication.
+using GuestWriteRanges = std::vector<std::pair<uint64_t,uint64_t>>;
+static std::mutex g_guest_write_operations_mutex;
+static std::vector<std::weak_ptr<const GuestWriteRanges>> g_guest_write_operations;
+static std::shared_ptr<const GuestWriteRanges> RetainGuestWrites(GuestWriteRanges ranges) {
+	auto operation=std::make_shared<const GuestWriteRanges>(std::move(ranges));
+	std::lock_guard lock(g_guest_write_operations_mutex);
+	std::erase_if(g_guest_write_operations,[](const auto& owner) { return owner.expired(); });
+	g_guest_write_operations.push_back(operation);
+	return operation;
+}
+#if defined(KYTY_FEX_GUEST)
+bool AprGuestWritesForCapture(GuestWriteRanges& out,std::vector<std::shared_ptr<const void>>& owners,bool annotate_authority=false) {
+	const auto refuse=[&](const char* site) { if(annotate_authority) LibKernel::Memory::GpuCodeRefuse(site,"callee_result,mapped_status,none,none,none,none,none,none,none,none",{0,uint64_t(LibKernel::Memory::DirectCpuStatus::RetryAuthority)},nullptr,nullptr,LibKernel::Memory::DirectCpuStatus::RetryAuthority);return false; };
+	std::unique_lock lock(g_guest_write_operations_mutex,std::try_to_lock);
+	if (!lock.owns_lock()) return refuse("authority.retry.apr_mutex");
+	if (g_guest_write_operations.size()>4096) return refuse("authority.retry.apr_table_cap");
+	for (const auto& weak:g_guest_write_operations) {
+		if (weak.expired()) continue;
+		if (owners.size()==owners.capacity()) return refuse("authority.retry.apr_owner_capacity");
+		auto operation=weak.lock();
+		if (!operation) continue;
+		owners.push_back(operation);
+		if (operation->size()>out.capacity()-out.size()) return refuse("authority.retry.apr_range_capacity");
+		out.insert(out.end(),operation->begin(),operation->end());
+	}
+	return true;
+}
+#endif
+#if defined(KYTY_FEX_TEST_HOOKS)
+std::shared_ptr<const void> AprRetainWritesForTest(GuestWriteRanges ranges) { return RetainGuestWrites(std::move(ranges)); }
+#endif
 struct Submission {
 	std::vector<CommandBufferState::Command> commands;
 	size_t                                   cursor = 0;
 	void*                                    result = nullptr;
 	uint32_t                                 id     = 0;
 	std::chrono::steady_clock::time_point    submitted {}; // KYTY_PERF_STATS: APR queue wait
+	bool (*write)(uint64_t,const void*,uint64_t) = nullptr;
+	bool (*map)(uint64_t,uint64_t,bool,uint64_t*) = nullptr;
+	std::shared_ptr<const GuestWriteRanges> guest_writes_guest;
 };
 
 static bool IsWaitSatisfied(const CommandBufferState::WaitCommand& wait) {
@@ -1160,18 +1387,25 @@ public:
 
 	~CommandEngine() {
 		std::scoped_lock lock(m_mutex);
+		m_stopping = true;
 		m_worker.request_stop();
 		m_cv.notify_all();
 	}
 
-	void Submit(uint32_t priority, Submission submission) {
+	bool Submit(uint32_t priority, Submission submission) {
 		std::scoped_lock lock(m_mutex);
+		if (m_stopping) return false;
 		m_queues[priority].push_back(std::move(submission));
 		m_cv.notify_one();
+		return true;
 	}
 
 private:
 	void Run(std::stop_token stop) {
+#if defined(KYTY_FEX_GUEST)
+		// guest_identity: this host thread writes guest memory and then the completion the guest polls.
+		if (Common::GuestMemory::guest_identity) Loader::FexGuest::EnableHardwareTsoHostThread("apr");
+#endif
 		std::unique_lock lock(m_mutex);
 		while (!stop.stop_requested()) {
 			std::deque<Submission>* ready   = nullptr;
@@ -1216,31 +1450,53 @@ private:
 			}
 			if (submission.cursor < submission.commands.size()) {
 				const auto& command = submission.commands[submission.cursor++];
-				result              = ExecuteCommand(command);
+				result              = ExecuteCommand(command, submission.write, submission.map);
 				if (result != OK) {
 					error_offset = static_cast<uint32_t>(command.record_offset);
 				}
 			}
 			const bool complete = result != OK || submission.cursor == submission.commands.size();
 			if (complete) {
-				AprShared::WriteResult(submission.result, result, error_offset);
-				AprShared::SetSubmissionComplete(submission.id);
+				bool published=true;
+				if (submission.write && submission.result) {
+					const AprShared::ResultBuffer output {result,error_offset};
+					published=submission.write(reinterpret_cast<uint64_t>(submission.result),&output,sizeof(output));
+				} else if (!submission.write) published=AprShared::WriteResult(submission.result, result, error_offset)==OK;
+				submission.commands.clear();
+				submission.guest_writes_guest.reset();
+				AprShared::SetSubmissionComplete(submission.id,published);
 			}
 			lock.lock();
 			if (complete) {
 				ready->pop_front();
 			}
 		}
+		for (auto& queue:m_queues) while (!queue.empty()) {
+			auto submission=std::move(queue.front());
+			queue.pop_front();
+			lock.unlock();
+			bool published=true;
+			const uint32_t offset=submission.cursor<submission.commands.size() ? uint32_t(submission.commands[submission.cursor].record_offset) : 0;
+			const AprShared::ResultBuffer output {LibKernel::KERNEL_ERROR_ECANCELED,offset};
+			if (submission.write && submission.result) published=submission.write(reinterpret_cast<uint64_t>(submission.result),&output,sizeof(output));
+			else if (!submission.write) published=AprShared::WriteResult(submission.result,output.result,offset)==OK;
+			submission.commands.clear();
+			submission.guest_writes_guest.reset();
+			AprShared::SetSubmissionComplete(submission.id,published);
+			lock.lock();
+		}
 	}
 
 	std::mutex                          m_mutex;
 	std::condition_variable             m_cv;
 	std::vector<std::deque<Submission>> m_queues;
+	bool m_stopping = false;
 	std::jthread                        m_worker;
 };
 
 static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t bytes,
-                              uint32_t priority, void* result, uint32_t* out_submission_id) {
+                              uint32_t priority, void* result, uint32_t* out_submission_id,
+                              bool (*write)(uint64_t,const void*,uint64_t), bool (*map)(uint64_t,uint64_t,bool,uint64_t*), const char** refusal) {
 	const bool amm = engine == Engine::Amm;
 	if (command_buffer == 0 || priority > (amm ? 2u : 6u)) {
 		return LibKernel::KERNEL_ERROR_EINVAL;
@@ -1266,9 +1522,44 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 		                                      return command.record_offset < offset;
 	                                      }),
 	                     state.commands.end());
+	if (state.guest_reads_guest!=bool(map) || bool(write)!=bool(map)) { if (refusal) *refusal="APR_SUBMIT_AUTHORITY_MIX"; return LibKernel::KERNEL_ERROR_EINVAL; }
+	if (map) {
+		for (auto& command:state.commands) {
+			auto* read=std::get_if<CommandBufferState::ReadFileCommand>(&command.data);
+			if (!read) { *refusal="APR_SUBMIT_COMMAND_UNSUPPORTED"; return OK; }
+			read->guest_file_guest=AprShared::FindGuestFile(read->file_id);
+			if (!read->guest_file_guest) { *refusal="APR_SUBMIT_FILE_ID"; return OK; }
+		}
+	}
+	std::shared_ptr<const GuestWriteRanges> guest_writes;
+	if (map) {
+		GuestWriteRanges ranges;
+		if (state.commands.size()>4096) { *refusal="APR_SUBMIT_COMMAND_LIMIT"; return OK; }
+		for (const auto& command:state.commands) {
+			const auto* read=std::get_if<CommandBufferState::ReadFileCommand>(&command.data);
+			uint64_t host=0;
+			if (!read) { *refusal="APR_SUBMIT_COMMAND_UNSUPPORTED"; return OK; }
+			if (!map(read->destination,read->size,true,&host)) { *refusal="APR_SUBMIT_DESTINATION"; return OK; }
+			ranges.emplace_back(read->destination,read->size);
+		}
+		if (result) ranges.emplace_back(reinterpret_cast<uint64_t>(result),sizeof(AprShared::ResultBuffer));
+		guest_writes=RetainGuestWrites(std::move(ranges));
+	}
 	const uint32_t id = out_submission_id != nullptr ? AprShared::AllocateSubmissionId() : 0;
 	if (out_submission_id != nullptr) {
-		AprShared::WriteGuest(reinterpret_cast<uint64_t>(out_submission_id), id);
+		if (write) {
+			const auto guest_id=reinterpret_cast<uint64_t>(out_submission_id)-Common::GuestMemory::base;
+			if (!write(guest_id,&id,sizeof(id))) {
+				std::lock_guard lock(AprShared::g_mutex);
+				AprShared::g_submissions.erase(id);
+				*refusal="APR_SUBMIT_ID_COPY";
+				return OK;
+			}
+		} else if (!AprShared::WriteGuest(reinterpret_cast<uint64_t>(out_submission_id),id)) {
+			std::lock_guard lock(AprShared::g_mutex); // the id is released on this failure too
+			AprShared::g_submissions.erase(id);
+			return LibKernel::KERNEL_ERROR_EFAULT;
+		}
 	}
 	if (auto* preopener = AprShared::Preopener(); preopener != nullptr && !amm) {
 		for (const auto& command: state.commands) {
@@ -1279,13 +1570,43 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	}
 	static CommandEngine apr_engine(7);
 	static CommandEngine amm_engine(3);
-	(amm ? amm_engine : apr_engine)
-	    .Submit(priority, {std::move(state.commands), 0, result, id,
-	                       LibKernel::IoStats::Enabled() ? std::chrono::steady_clock::now()
-	                                                     : std::chrono::steady_clock::time_point {}});
+	if (!(amm ? amm_engine : apr_engine).Submit(priority,{std::move(state.commands),0,result,id,
+	    LibKernel::IoStats::Enabled() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{},
+	    write,map,std::move(guest_writes)})) {
+		if (id) { std::lock_guard lock(AprShared::g_mutex); AprShared::g_submissions.erase(id); }
+		return LibKernel::KERNEL_ERROR_ECANCELED;
+	}
 	return OK;
 }
 
+#if defined(KYTY_FEX_GUEST)
+const char* AprSubmitCommandBufferAndGetResultGuest(uint64_t command_buffer,uint32_t priority,uint64_t result,uint64_t out_submission_id,bool (*map)(uint64_t,uint64_t,bool,uint64_t*),bool (*write)(uint64_t,const void*,uint64_t),int* out) {
+	if (!command_buffer || priority>6) { *out=LibKernel::KERNEL_ERROR_EINVAL; return nullptr; }
+	uint64_t result_host=0,id_host=0,header=0;
+	if (result && !map(result,sizeof(AprShared::ResultBuffer),true,&result_host)) return "APR_SUBMIT_RESULT";
+	if (out_submission_id && !map(out_submission_id,sizeof(uint32_t),true,&id_host)) return "APR_SUBMIT_ID";
+	if (!map(command_buffer,COMMAND_BUFFER_SIZE,false,&header)) return "APR_SUBMIT_HEADER";
+	const auto overlap=[](uint64_t a,uint64_t n,uint64_t b,uint64_t m) { return a && b && a<b+m && b<a+n; };
+	if (overlap(command_buffer,COMMAND_BUFFER_SIZE,result,sizeof(AprShared::ResultBuffer)) || overlap(command_buffer,COMMAND_BUFFER_SIZE,out_submission_id,4) || overlap(result,sizeof(AprShared::ResultBuffer),out_submission_id,4)) return "APR_SUBMIT_OUTPUT_ALIAS";
+	const char* refusal=nullptr;
+	*out=QueueCommandBuffer(Engine::Apr,header,0,priority,reinterpret_cast<void*>(result),reinterpret_cast<uint32_t*>(id_host),write,map,&refusal);
+	return refusal;
+}
+int AprWaitCommandBufferSlice(uint32_t submission_id) {
+	std::unique_lock lock(AprShared::g_mutex);
+	auto& submissions=AprShared::g_submissions;
+	if (!submissions.contains(submission_id)) return LibKernel::KERNEL_ERROR_ESRCH;
+	AprShared::g_submission_cv.wait_for(lock,std::chrono::milliseconds(10),[&] { const auto it=submissions.find(submission_id); return it==submissions.end() || it->second; });
+	const auto it=submissions.find(submission_id);
+	if (it==submissions.end()) return LibKernel::KERNEL_ERROR_ESRCH;
+	if (!it->second) return 1;
+	const auto error=AprShared::g_submission_errors.find(submission_id);
+	const int status=error==AprShared::g_submission_errors.end() ? OK : error->second;
+	if (error!=AprShared::g_submission_errors.end()) AprShared::g_submission_errors.erase(error);
+	submissions.erase(it);
+	return status;
+}
+#endif
 static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) {
 	std::scoped_lock      lock(g_command_buffer_mutex);
 	CommandBufferIterator it;
@@ -1524,6 +1845,22 @@ static int KYTY_SYSV_ABI AprCommandBufferReadFile(void*    command_buffer, uint6
 	                            destination_addr, size, file_offset, AprReadFileRecordSize(file_offset));
 }
 
+#if defined(KYTY_FEX_GUEST)
+const char* AprCommandBufferReadFileGuest(uint64_t command_buffer,uint32_t file_id,uint64_t destination,uint64_t size,uint64_t stack_args,bool (*map)(uint64_t,uint64_t,bool,uint64_t*),int* result,std::array<uint64_t,8>* refusal_snapshot) {
+	if (refusal_snapshot) *refusal_snapshot={};
+	uint64_t stack=0,offset=0,header=0;
+	if (!map(stack_args,sizeof(offset),false,&stack)) return "APR_READ_FILE_STACK";
+	std::memcpy(&offset,reinterpret_cast<const void*>(stack),sizeof(offset));
+	if (!command_buffer || !IsValidAprReadRange(destination,size) || !IsValidAprFileOffset(offset)) { *result=LibKernel::KERNEL_ERROR_EINVAL; return nullptr; }
+	if (!map(command_buffer,COMMAND_BUFFER_SIZE,true,&header)) return "APR_READ_FILE_HEADER";
+	if (!Common::GuestMemory::Valid(destination,size)) return "APR_READ_FILE_DESTINATION_DOMAIN";
+	const char* refusal=nullptr;
+	const int status=AppendReadFileRecord(header,0x17,file_id,destination,size,offset,AprReadFileRecordSize(offset),map,&refusal,refusal_snapshot);
+	if (refusal) return refusal;
+	*result=status;
+	return nullptr;
+}
+#endif
 static uint64_t AlignUp4(uint64_t value) {
 	return (value + 3u) & ~uint64_t {3};
 }
@@ -2456,7 +2793,7 @@ static int KYTY_SYSV_ABI AmmSubmitCommandBufferAndGetResult(void*    command_buf
 
 static int KYTY_SYSV_ABI AmmWaitCommandBufferCompletion(uint32_t submission_id) {
 	PRINT_NAME();
-	return AprShared::CompleteSubmission(submission_id) ? OK : LibKernel::KERNEL_ERROR_ESRCH;
+	return AprShared::CompleteSubmission(submission_id);
 }
 
 } // namespace Ampr

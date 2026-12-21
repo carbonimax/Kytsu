@@ -564,6 +564,10 @@ endfunction()
 add_library(kyty_emulator_core OBJECT ${kyty_emulator_src})
 target_link_libraries(kyty_emulator_core PUBLIC ${kyty_emulator_link_libraries})
 target_include_directories(kyty_emulator_core PUBLIC ${inc_headers})
+# The emulator sources throw and catch (refusals named as exceptions), as kyty_emulator_fex compiles them.
+if((CLANG OR GCC) AND NOT KYTY_CLANG_CL)
+	target_compile_options(kyty_emulator_core PRIVATE -fexceptions)
+endif()
 configure_macos_guest_address_space(kyty_emulator_core)
 
 add_kyty_full_emulator_test(shader_cfg_tests "${KYTY_TESTS_DIR}/shaderCfgTests.cpp")

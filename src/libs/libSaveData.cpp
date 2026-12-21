@@ -9,6 +9,7 @@
 #include "kernel/fileSystem.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#include "libs/saveDataMemoryTypes.h"
 #include "libs/saveDataMountSlots.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
@@ -21,6 +22,16 @@
 #include <map>
 #include <vector>
 
+#if defined(__APPLE__) && (defined(KYTY_FEX_GUEST) || defined(KYTY_SAVE_DATA_PRIVATE_TEST))
+#define KYTY_PRIVATE_SAVE_IO 1
+#include <cerrno>
+#include <cstdlib>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <utility>
+#endif
+
 namespace Libs {
 
 LIB_NAME("SaveData", "SaveData");
@@ -32,21 +43,10 @@ static constexpr char     SAVE_DATA_DIR[]      = "_SaveData";
 static constexpr uint64_t SAVE_DATA_BLOCKS_MIN = 48;
 static constexpr uint64_t SAVE_DATA_BLOCKS_MAX = 16384;
 
-struct SceSaveDataDirName {
-	char data[32];
-};
-
-struct SceSaveDataTitleId {
-	char data[10];
-	char padding[6];
-};
-
 struct SceSaveDataFingerprint {
 	char data[65];
 	char padding[15];
 };
-
-struct SaveDataParam;
 
 enum class SaveDataSortKey : uint32_t {
 	DirName    = 0,
@@ -89,41 +89,6 @@ struct SaveDataDirNameSearchResult {
 	int32_t             pad2;
 };
 
-struct SaveDataMountPoint {
-	char data[16];
-};
-
-struct SaveDataMount3 {
-	int                       user_id;
-	int                       pad;
-	const SceSaveDataDirName* dir_name;
-	uint64_t                  blocks;
-	uint64_t                  system_blocks;
-	uint32_t                  mount_mode;
-	int                       pad2;
-	int32_t                   resource;
-	uint8_t                   reserved[32];
-};
-
-struct SaveDataMountResult {
-	SaveDataMountPoint mount_point;
-	uint64_t           required_blocks;
-	uint32_t           unused;
-	uint32_t           mount_status;
-	uint8_t            reserved[28];
-	int                pad;
-};
-
-struct SaveDataParam {
-	char     title[128];
-	char     sub_title[128];
-	char     detail[1024];
-	uint32_t user_param;
-	int      pad;
-	int64_t  mtime;
-	uint8_t  reserved[32];
-};
-
 struct SaveParamTextField {
 	char*  data;
 	size_t size;
@@ -141,84 +106,6 @@ static SaveParamTextField param_text_field(SaveDataParam& param, uint32_t type) 
 struct SaveDataMountInfo {
 	uint64_t blocks;
 	uint64_t free_blocks;
-	uint8_t  reserved[32];
-};
-
-struct SaveDataIcon {
-	void*   buf;
-	size_t  buf_size;
-	size_t  data_size;
-	uint8_t reserved[32];
-};
-
-struct SaveDataMemoryData {
-	void*   buf;
-	size_t  buf_size;
-	int64_t offset;
-	uint8_t reserved[40];
-};
-
-struct SaveDataMemoryGet2 {
-	int32_t             user_id;
-	uint8_t             padding[4];
-	SaveDataMemoryData* data;
-	SaveDataParam*      param;
-	SaveDataIcon*       icon;
-	uint32_t            slot_id;
-	uint8_t             reserved[28];
-};
-
-struct SaveDataMemorySetup2 {
-	uint32_t             option;
-	int32_t              user_id;
-	size_t               memory_size;
-	size_t               icon_memory_size;
-	const SaveDataParam* init_param;
-	const SaveDataIcon*  init_icon;
-	uint32_t             slot_id;
-	uint8_t              reserved[20];
-};
-
-struct SaveDataMemorySetupResult {
-	size_t  existed_memory_size;
-	uint8_t reserved[16];
-};
-
-struct SaveDataMemorySet2 {
-	int32_t                   user_id;
-	uint8_t                   padding[4];
-	const SaveDataMemoryData* data;
-	const SaveDataParam*      param;
-	const SaveDataIcon*       icon;
-	uint32_t                  data_num;
-	uint32_t                  slot_id;
-	uint8_t                   reserved[24];
-};
-
-struct SaveDataMemorySync {
-	int32_t  user_id;
-	uint32_t slot_id;
-	uint32_t option;
-	uint8_t  reserved[28];
-};
-
-struct SaveDataTransferringMount {
-	int32_t                   user_id;
-	const SceSaveDataTitleId* title_id;
-	const SceSaveDataDirName* dir_name;
-	const void*               fingerprint;
-	uint8_t                   reserved[32];
-};
-
-struct SaveDataPrepareParam {
-	int32_t  resource;
-	uint32_t prepare_mode;
-	uint8_t  reserved[32];
-};
-
-struct SaveDataCommitParam {
-	int32_t  resource;
-	uint32_t commit_mode;
 	uint8_t  reserved[32];
 };
 
@@ -269,7 +156,6 @@ static constexpr uint32_t SAVE_DATA_EVENT_TYPE_MEMORY_SYNC_END   = 3u;
 static constexpr uint32_t SAVE_DATA_EVENT_TYPE_COMMIT_BACKUP_END = 4u;
 static constexpr uint32_t SAVE_DATA_EVENT_TYPE_CONVERT_END       = 5u;
 
-static constexpr size_t   SAVE_DATA_MEMORY_MAX_SIZE      = 32 * 1024 * 1024;
 static constexpr uint32_t SAVE_DATA_MEMORY_SET_PARAM     = 1u;
 static constexpr uint32_t SAVE_DATA_MEMORY_DOUBLE_BUFFER = 2u;
 
@@ -280,7 +166,7 @@ struct SaveDataMemory {
 };
 
 static std::map<std::filesystem::path, SaveDataMemory> g_save_data_memory;
-static int32_t                   g_next_transaction_resource = 1;
+static std::atomic<int32_t>      g_next_transaction_resource {1};
 static std::deque<SaveDataEvent> g_save_data_events;
 static SaveDataMountSlots        g_mount_slots;
 static Common::Mutex             g_mount_mutex;
@@ -336,6 +222,93 @@ static std::filesystem::path save_directory(std::string_view title_id, std::stri
 	}
 	return save_user_directory(title_id, user_id) / dir_name;
 }
+
+#if defined(KYTY_PRIVATE_SAVE_IO)
+struct PrivateSaveFd {
+	explicit PrivateSaveFd(int fd): fd(fd) {}
+	PrivateSaveFd(const PrivateSaveFd&) = delete;
+	PrivateSaveFd& operator=(const PrivateSaveFd&) = delete;
+	~PrivateSaveFd() { Close(); }
+	bool Close() { return fd < 0 || ::close(std::exchange(fd, -1)) == 0; }
+	int fd;
+};
+
+static constexpr int PRIVATE_SAVE_OPEN = O_CLOEXEC | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH;
+
+static int open_private_save_dir(int parent, const char* name, bool create = false) {
+	constexpr int flags = O_RDONLY | O_DIRECTORY | PRIVATE_SAVE_OPEN;
+	const int fd = ::openat(parent, name, flags);
+	if (fd >= 0 || errno != ENOENT || !create) return fd;
+	if (::mkdirat(parent, name, 0700) != 0 && errno != EEXIST) return -1;
+	return ::openat(parent, name, flags);
+}
+
+static const char* private_save_dir_error(int parent, const char* name, int error) {
+	struct stat entry {};
+	if (error == ELOOP || (::fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(entry.st_mode))) {
+		return "SAVE_DATA_PRIVATE_SYMLINK";
+	}
+	return "SAVE_DATA_PRIVATE_PATH";
+}
+
+static bool private_save_entry_matches(int parent, const char* name, int fd) {
+	struct stat opened {}, entry {};
+	return ::fstat(fd, &opened) == 0 &&
+	       ::fstatat(parent, name, &entry, AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH) == 0 &&
+	       opened.st_dev == entry.st_dev && opened.st_ino == entry.st_ino &&
+	       (!S_ISREG(opened.st_mode) || opened.st_nlink == 1);
+}
+
+static bool sync_private_save(int fd) {
+	int result;
+	do { result = ::fsync(fd); } while (result < 0 && errno == EINTR);
+	return result == 0;
+}
+
+static int create_private_save_file(int parent, const char* name) {
+	return ::openat(parent, name, O_WRONLY | O_CREAT | O_EXCL | PRIVATE_SAVE_OPEN, 0600);
+}
+
+static bool write_private_save_file(int fd, const void* data, size_t size) {
+	const auto* bytes = static_cast<const char*>(data);
+	for (size_t written = 0; written < size;) {
+		const ssize_t count = ::write(fd, bytes + written, size - written);
+		if (count < 0 && errno == EINTR) continue;
+		if (count <= 0) return false;
+		written += static_cast<size_t>(count);
+	}
+	return sync_private_save(fd);
+}
+
+static int open_private_save_file(int parent, const char* name) {
+	return ::openat(parent, name, O_RDONLY | O_NONBLOCK | PRIVATE_SAVE_OPEN);
+}
+
+static bool read_private_save_file(int fd, void* data, size_t size) {
+	struct stat opened {};
+	if (::fstat(fd, &opened) != 0 || !S_ISREG(opened.st_mode) || opened.st_nlink != 1 ||
+	    opened.st_size != static_cast<off_t>(size)) return false;
+	auto* bytes = static_cast<char*>(data);
+	for (size_t read = 0; read < size;) {
+		const ssize_t count = ::read(fd, bytes + read, size - read);
+		if (count < 0 && errno == EINTR) continue;
+		if (count <= 0) return false;
+		read += static_cast<size_t>(count);
+	}
+	return true;
+}
+
+static std::string private_save_temporary_name() {
+	uint64_t random;
+	::arc4random_buf(&random, sizeof(random));
+	return "[pending-" + std::to_string(random) + "]";
+}
+
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+enum class PrivateSaveTestStep { BlocksWritten, MetadataOpened, ParamRename, MountedRename };
+static void (*g_private_save_test_hook)(PrivateSaveTestStep, int, const char*) = nullptr;
+#endif
+#endif
 
 static std::filesystem::path memory_directory(int32_t user_id, uint32_t slot_id) {
 	return save_directory(get_title_id(), memory_dir_name(slot_id), user_id);
@@ -525,8 +498,19 @@ static bool dir_name_match(const char* str, const char* pattern) {
 }
 
 static int mount_save_data(int slot, const std::filesystem::path& directory,
-                           uint32_t status, SaveDataMountResult* result) {
+                           uint32_t status, SaveDataMountResult* result, const char** refusal = nullptr, int verified_fd = -1) {
 	const std::string mount_point = SaveDataMountSlots::MountPoint(static_cast<size_t>(slot));
+#if defined(KYTY_FEX_GUEST)
+	if (refusal) {
+		if (!LibKernel::FileSystem::MountPrivateSave(directory, mount_point, verified_fd)) {
+			*refusal = "SAVE_DATA_PRIVATE_ROOT";
+			return SAVE_DATA_ERROR_INTERNAL;
+		}
+	} else
+#else
+	(void)refusal;
+	(void)verified_fd;
+#endif
 	LibKernel::FileSystem::Mount(directory, mount_point);
 	g_mount_slots.Mount(static_cast<size_t>(slot), directory);
 	std::snprintf(result->mount_point.data, sizeof(result->mount_point.data), "%s",
@@ -535,6 +519,100 @@ static int mount_save_data(int slot, const std::filesystem::path& directory,
 	result->mount_status    = status;
 	return OK;
 }
+
+#if defined(KYTY_PRIVATE_SAVE_IO)
+static int mount_private_save(int slot, const std::filesystem::path& directory, const std::filesystem::path& relative, const SaveDataMount3& mount,
+                              SaveDataMountResult* result, const char** refusal) {
+	const bool create = mount.mount_mode == 33;
+	const bool valid_blocks = mount.blocks >= SAVE_DATA_BLOCKS_MIN && mount.blocks <= SAVE_DATA_BLOCKS_MAX;
+	PrivateSaveFd parent(::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+	if (parent.fd < 0) {
+		*refusal = "SAVE_DATA_PRIVATE_ROOT";
+		return SAVE_DATA_ERROR_INTERNAL;
+	}
+	for (const auto& part: relative.parent_path()) {
+		const int next = open_private_save_dir(parent.fd, part.c_str(), create && valid_blocks);
+		if (next < 0) {
+			if (errno == ENOENT) return create ? SAVE_DATA_ERROR_PARAMETER : SAVE_DATA_ERROR_NOT_FOUND;
+			*refusal = private_save_dir_error(parent.fd, part.c_str(), errno);
+			return SAVE_DATA_ERROR_PARAMETER;
+		}
+		parent.Close();
+		parent.fd = next;
+	}
+
+	const auto name = relative.filename();
+	const PrivateSaveFd existing(open_private_save_dir(parent.fd, name.c_str()));
+	if (existing.fd >= 0) {
+		const PrivateSaveFd metadata(open_private_save_dir(existing.fd, "sce_sys"));
+		const PrivateSaveFd blocks(open_private_save_file(metadata.fd, "blocks.bin"));
+		const PrivateSaveFd param(open_private_save_file(metadata.fd, "param.bin"));
+		uint64_t allocation {};
+		SaveDataParam saved {};
+		if (!read_private_save_file(blocks.fd, &allocation, sizeof(allocation)) ||
+		    allocation < SAVE_DATA_BLOCKS_MIN || allocation > SAVE_DATA_BLOCKS_MAX ||
+		    !read_private_save_file(param.fd, &saved, sizeof(saved)) ||
+		    !private_save_entry_matches(metadata.fd, "blocks.bin", blocks.fd) ||
+		    !private_save_entry_matches(metadata.fd, "param.bin", param.fd) ||
+		    !private_save_entry_matches(existing.fd, "sce_sys", metadata.fd)) {
+			*refusal = "SAVE_DATA_PRIVATE_METADATA";
+			return SAVE_DATA_ERROR_BROKEN;
+		}
+		*result = {};
+		return mount_save_data(slot, directory, 0, result, refusal, existing.fd);
+	}
+	if (errno != ENOENT) {
+		*refusal = private_save_dir_error(parent.fd, name.c_str(), errno);
+		return SAVE_DATA_ERROR_PARAMETER;
+	}
+	if (!create) return SAVE_DATA_ERROR_NOT_FOUND;
+	if (!valid_blocks) return SAVE_DATA_ERROR_PARAMETER;
+
+	// A bracketed name cannot be requested by a guest or returned by SaveDataDirNameSearch.
+	const auto temporary = private_save_temporary_name();
+	*refusal = "SAVE_DATA_PRIVATE_WRITE";
+	if (::mkdirat(parent.fd, temporary.c_str(), 0700) != 0) return SAVE_DATA_ERROR_INTERNAL;
+	const PrivateSaveFd staged(open_private_save_dir(parent.fd, temporary.c_str()));
+	if (staged.fd < 0 || ::mkdirat(staged.fd, "sce_sys", 0700) != 0) return SAVE_DATA_ERROR_INTERNAL;
+	const PrivateSaveFd metadata(open_private_save_dir(staged.fd, "sce_sys"));
+	if (metadata.fd < 0) return SAVE_DATA_ERROR_INTERNAL;
+	PrivateSaveFd blocks(create_private_save_file(metadata.fd, "blocks.bin"));
+	if (blocks.fd < 0 || !write_private_save_file(blocks.fd, &mount.blocks, sizeof(mount.blocks))) return SAVE_DATA_ERROR_INTERNAL;
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+	if (g_private_save_test_hook) g_private_save_test_hook(PrivateSaveTestStep::BlocksWritten, metadata.fd, "param.bin");
+#endif
+	const SaveDataParam initial {};
+	PrivateSaveFd param(create_private_save_file(metadata.fd, "param.bin"));
+	if (param.fd < 0 || !write_private_save_file(param.fd, &initial, sizeof(initial)) ||
+	    !sync_private_save(metadata.fd) || !sync_private_save(staged.fd)) return SAVE_DATA_ERROR_INTERNAL;
+
+	const auto metadata_matches = [&] {
+		return private_save_entry_matches(staged.fd, "sce_sys", metadata.fd) &&
+		       private_save_entry_matches(metadata.fd, "blocks.bin", blocks.fd) &&
+		       private_save_entry_matches(metadata.fd, "param.bin", param.fd);
+	};
+	*refusal = "SAVE_DATA_PRIVATE_PUBLISH";
+	if (!metadata_matches() || !private_save_entry_matches(parent.fd, temporary.c_str(), staged.fd) ||
+	    ::renameatx_np(parent.fd, temporary.c_str(), parent.fd, name.c_str(), RENAME_EXCL | RENAME_NOFOLLOW_ANY) != 0) {
+		return SAVE_DATA_ERROR_INTERNAL;
+	}
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+	if (g_private_save_test_hook) g_private_save_test_hook(PrivateSaveTestStep::MountedRename, parent.fd, name.c_str());
+#endif
+	if (private_save_entry_matches(parent.fd, name.c_str(), staged.fd) && metadata_matches() && blocks.Close() && param.Close()) {
+		*result = {};
+		*refusal = nullptr;
+		const int status = mount_save_data(slot, directory, 1, result, refusal, staged.fd);
+		if (status == OK) return status;
+	}
+	// Move back only the directory published here; an entry that replaced it under the public name stays where it is.
+	if (private_save_entry_matches(parent.fd, name.c_str(), staged.fd) &&
+	    ::renameatx_np(parent.fd, name.c_str(), parent.fd, temporary.c_str(), RENAME_EXCL) != 0) {
+		*refusal = "SAVE_DATA_PRIVATE_QUARANTINE";
+	}
+	return SAVE_DATA_ERROR_INTERNAL;
+}
+#endif
 
 int KYTY_SYSV_ABI SaveDataInitialize3(const void* /*init*/) {
 	PRINT_NAME();
@@ -562,7 +640,7 @@ int KYTY_SYSV_ABI SaveDataCreateTransactionResource(uint32_t size) {
 
 	LOGF("\t size = %" PRIu32 "\n", size);
 
-	return g_next_transaction_resource++;
+	return g_next_transaction_resource.fetch_add(1, std::memory_order_relaxed);
 }
 
 int KYTY_SYSV_ABI SaveDataDeleteTransactionResource(int32_t resource) {
@@ -685,11 +763,17 @@ int KYTY_SYSV_ABI SaveDataDirNameSearch(const SaveDataDirNameSearchCond* cond,
 	return OK;
 }
 
-int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result) {
-	PRINT_NAME();
-
-	if (mount == nullptr || mount_result == nullptr || mount->dir_name == nullptr ||
-	    !valid_path_component(mount->dir_name->data)) {
+static int save_data_mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result, const char** refusal, uint64_t* generation) {
+	if (mount == nullptr || mount_result == nullptr || mount->dir_name == nullptr) {
+		return SAVE_DATA_ERROR_PARAMETER;
+	}
+	const auto& name = mount->dir_name->data;
+	const auto terminator = std::find(std::begin(name), std::end(name), '\0');
+	if (terminator == std::end(name) || !valid_path_component(std::string_view(name, terminator - name)) ||
+	    (refusal && !std::all_of(terminator, std::end(name), [](char c) { return c == 0; }))) {
+		if (refusal) {
+			*refusal = "SAVE_DATA_MOUNT3_DIR_NAME";
+		}
 		return SAVE_DATA_ERROR_PARAMETER;
 	}
 	if (mount->user_id < 0) {
@@ -706,8 +790,29 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 	     mount->mount_mode, mount->resource);
 
 	Common::LockGuard lock(g_mount_mutex);
-	const std::string dir_name  = mount->dir_name->data;
-	const auto        mount_dir = save_directory(get_title_id(), dir_name, mount->user_id);
+	auto title = std::string("UNKNOWN");
+	std::filesystem::path cwd;
+	if (refusal) {
+		if (mount->mount_mode != 1 && mount->mount_mode != 33) {
+			*refusal = "SAVE_DATA_MOUNT3_MODE";
+			return SAVE_DATA_ERROR_PARAMETER;
+		}
+		if (Loader::SystemContentParamSfoGetString("TITLE_ID", &title) &&
+		    (title.size() >= sizeof(SceSaveDataTitleId::data) || !valid_path_component(std::string_view(title)))) {
+			*refusal = "SAVE_DATA_MOUNT3_TITLE_ID";
+			return SAVE_DATA_ERROR_PARAMETER;
+		}
+		std::error_code error;
+		cwd = std::filesystem::current_path(error);
+		if (error) {
+			*refusal = "SAVE_DATA_PRIVATE_ROOT";
+			return SAVE_DATA_ERROR_INTERNAL;
+		}
+	} else {
+		title = get_title_id();
+	}
+	const auto relative = save_directory(title, name, mount->user_id);
+	const auto mount_dir = cwd / relative;
 	const bool create  = ((mount->mount_mode & 4u) != 0);
 	const bool create2 = ((mount->mount_mode & 32u) != 0);
 	const bool open    = (!create && !create2 && ((mount->mount_mode & 3u) != 0));
@@ -718,6 +823,16 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 	}
 	if (slot == SaveDataMountSlots::FULL) {
 		return SAVE_DATA_ERROR_MOUNT_FULL;
+	}
+	if (refusal) {
+#if defined(KYTY_PRIVATE_SAVE_IO)
+		const int status = mount_private_save(slot, mount_dir, relative, *mount, mount_result, refusal);
+		if (status == OK && generation) *generation = g_mount_slots.Generation(static_cast<size_t>(slot));
+		return status;
+#else
+		*refusal = "SAVE_DATA_PRIVATE_ROOT";
+		return SAVE_DATA_ERROR_INTERNAL;
+#endif
 	}
 
 	if (!create && !create2 && !open) {
@@ -763,6 +878,28 @@ int KYTY_SYSV_ABI SaveDataMount3(const SaveDataMount3* mount, SaveDataMountResul
 	*mount_result = {};
 	return mount_save_data(slot, mount_dir, created ? 1u : 0u, mount_result);
 }
+
+int KYTY_SYSV_ABI SaveDataMount3(const struct SaveDataMount3* mount, SaveDataMountResult* mount_result) {
+	PRINT_NAME();
+	return save_data_mount3(mount, mount_result, nullptr, nullptr);
+}
+
+#if defined(KYTY_FEX_GUEST) || defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+int SaveDataMount3Private(const struct SaveDataMount3* mount, SaveDataMountResult* result, const char** refusal, uint64_t* generation) {
+	*refusal = nullptr;
+	return save_data_mount3(mount, result, refusal, generation);
+}
+
+void SaveDataCancelMountPrivate(const SaveDataMountPoint& point, uint64_t generation) {
+	Common::LockGuard lock(g_mount_mutex);
+	const int slot = g_mount_slots.Find(point.data);
+	if (slot == SaveDataMountSlots::FULL || g_mount_slots.Generation(static_cast<size_t>(slot)) != generation) {
+		return;
+	}
+	LibKernel::FileSystem::Umount(point.data);
+	g_mount_slots.Release(static_cast<size_t>(slot));
+}
+#endif
 
 int KYTY_SYSV_ABI SaveDataSetupSaveDataMemory2(const SaveDataMemorySetup2* setup_param,
                                                SaveDataMemorySetupResult*  result) {
@@ -949,7 +1086,14 @@ int KYTY_SYSV_ABI SaveDataTransferringMount(const SaveDataTransferringMount* mou
 
 	Common::LockGuard lock(g_mount_mutex);
 	const std::string dir_name = mount->dir_name->data;
-	const auto mount_dir = save_directory(mount->title_id->data, dir_name, mount->user_id);
+	auto mount_dir = save_directory(mount->title_id->data, dir_name, mount->user_id);
+#if defined(KYTY_PRIVATE_SAVE_IO)
+	// The FEX file system serves a save mount only through a private root, made from the absolute path as in SaveDataMount3.
+	const auto relative = mount_dir;
+	std::error_code cwd_error;
+	mount_dir = std::filesystem::current_path(cwd_error) / relative;
+	if (cwd_error) return SAVE_DATA_ERROR_INTERNAL;
+#endif
 	const int slot = g_mount_slots.FindAvailable(mount_dir);
 	if (slot == SaveDataMountSlots::BUSY) {
 		return SAVE_DATA_ERROR_BUSY;
@@ -962,7 +1106,22 @@ int KYTY_SYSV_ABI SaveDataTransferringMount(const SaveDataTransferringMount* mou
 		return SAVE_DATA_ERROR_NOT_FOUND;
 	}
 
+#if defined(KYTY_PRIVATE_SAVE_IO)
+	// The existing directory is opened without following links, then mounted as that verified root, writable as in
+	// SaveDataMount3. Any failure is refused before the slot is reserved and before any OK.
+	PrivateSaveFd existing(::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+	for (const auto& part: relative) {
+		if (existing.fd < 0) break;
+		const int next = open_private_save_dir(existing.fd, part.c_str());
+		existing.Close();
+		existing.fd = next;
+	}
+	if (existing.fd < 0) return SAVE_DATA_ERROR_INTERNAL;
+	const char* refusal = nullptr;
+	return mount_save_data(slot, mount_dir, 0, mount_result, &refusal, existing.fd);
+#else
 	return mount_save_data(slot, mount_dir, 0, mount_result);
+#endif
 }
 
 int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount_point) {
@@ -1322,10 +1481,76 @@ int KYTY_SYSV_ABI SaveDataBackup(const SaveDataBackup* backup) {
 	return OK;
 }
 
-int KYTY_SYSV_ABI SaveDataSetParam(const SaveDataMountPoint* mount_point, uint32_t param_type,
-                                   const void* param_buf, size_t param_buf_size) {
-	PRINT_NAME();
+static void update_save_param_field(SaveDataParam& param, uint32_t param_type, const void* param_buf, size_t param_buf_size) {
+	if (param_type == 4) {
+		std::memcpy(&param.user_param, param_buf, sizeof(param.user_param));
+	} else {
+		const auto field = param_text_field(param, param_type);
+		const auto* text = static_cast<const char*>(param_buf);
+		const size_t length = std::min(param_buf_size, field.size - 1);
+		const auto* end = static_cast<const char*>(std::memchr(text, '\0', length));
+		const size_t count = end != nullptr ? static_cast<size_t>(end - text) : length;
+		std::memset(field.data, 0, field.size);
+		std::memcpy(field.data, text, count);
+	}
+}
 
+#if defined(KYTY_PRIVATE_SAVE_IO)
+static bool set_private_save_param(int root, const std::filesystem::path& directory, uint32_t type, const void* data, size_t size) {
+	std::error_code error;
+	const auto cwd = std::filesystem::current_path(error);
+	const auto relative = directory.lexically_relative(cwd);
+	if (error || relative.empty() || *relative.begin() != SAVE_DATA_DIR) return false;
+	const PrivateSaveFd working(::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+	const auto root_matches = [&] { return private_save_entry_matches(working.fd, relative.c_str(), root); };
+	if (!root_matches()) return false;
+
+	const PrivateSaveFd metadata(open_private_save_dir(root, "sce_sys"));
+	if (metadata.fd < 0) return false;
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+	if (g_private_save_test_hook) g_private_save_test_hook(PrivateSaveTestStep::MetadataOpened, root, "sce_sys");
+#endif
+	if (!root_matches() || !private_save_entry_matches(root, "sce_sys", metadata.fd)) return false;
+
+	SaveDataParam param {};
+	const PrivateSaveFd previous(open_private_save_file(metadata.fd, "param.bin"));
+	if (previous.fd < 0) return false;
+	if (type == 0) {
+		std::memcpy(&param, data, sizeof(param));
+	} else {
+		if (!read_private_save_file(previous.fd, &param, sizeof(param))) return false;
+		update_save_param_field(param, type, data, size);
+	}
+	const auto temporary = private_save_temporary_name();
+	PrivateSaveFd file(create_private_save_file(metadata.fd, temporary.c_str()));
+	if (file.fd < 0 || !write_private_save_file(file.fd, &param, sizeof(param)) ||
+	    !root_matches() || !private_save_entry_matches(root, "sce_sys", metadata.fd) ||
+	    !private_save_entry_matches(metadata.fd, temporary.c_str(), file.fd) ||
+	    !private_save_entry_matches(metadata.fd, "param.bin", previous.fd)) return false;
+
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+	if (g_private_save_test_hook) g_private_save_test_hook(PrivateSaveTestStep::ParamRename, metadata.fd, temporary.c_str());
+#endif
+	// The swap keeps the previous file under the temporary name, so a failed check puts it back. The new bytes are already synced.
+	if (::renameatx_np(metadata.fd, temporary.c_str(), metadata.fd, "param.bin", RENAME_SWAP) != 0) return false;
+	const auto parents_match = [&] { return root_matches() && private_save_entry_matches(root, "sce_sys", metadata.fd); };
+	const bool moved_previous = private_save_entry_matches(metadata.fd, temporary.c_str(), previous.fd);
+	const bool placed_ours    = private_save_entry_matches(metadata.fd, "param.bin", file.fd);
+	if (moved_previous && placed_ours && parents_match()) {
+		::unlinkat(metadata.fd, temporary.c_str(), 0);
+		return true;
+	}
+	// Refused: undo the swap when it moved one of our entries, then delete only our own file. Any other entry is kept.
+	if (parents_match() && (moved_previous || placed_ours) &&
+	    ::renameatx_np(metadata.fd, "param.bin", metadata.fd, temporary.c_str(), RENAME_SWAP) == 0 &&
+	    private_save_entry_matches(metadata.fd, temporary.c_str(), file.fd)) {
+		::unlinkat(metadata.fd, temporary.c_str(), 0);
+	}
+	return false;
+}
+#endif
+
+static int save_data_set_param(const SaveDataMountPoint* mount_point, uint32_t param_type, const void* param_buf, size_t param_buf_size, const char** refusal) {
 	if (mount_point == nullptr || param_buf == nullptr || param_type > 4 ||
 	    std::memchr(mount_point->data, 0, sizeof(mount_point->data)) == nullptr ||
 	    (param_type == 0 && param_buf_size < sizeof(SaveDataParam)) ||
@@ -1344,6 +1569,18 @@ int KYTY_SYSV_ABI SaveDataSetParam(const SaveDataMountPoint* mount_point, uint32
 		return SAVE_DATA_ERROR_NOT_MOUNTED;
 	}
 
+	const auto& directory = g_mount_slots.Directory(static_cast<size_t>(slot));
+	if (refusal) {
+#if defined(KYTY_PRIVATE_SAVE_IO)
+		if (LibKernel::FileSystem::WithPrivateSaveRoot(mount_point->data, [&](int root) {
+			return set_private_save_param(root, directory, param_type, param_buf, param_buf_size);
+		})) return OK;
+#endif
+		*refusal = "SAVE_DATA_PRIVATE_SET_PARAM";
+		return SAVE_DATA_ERROR_INTERNAL;
+	}
+	const auto path = save_param_path(directory);
+
 	if (param_type == 0) {
 		const auto* p = static_cast<const SaveDataParam*>(param_buf);
 
@@ -1352,28 +1589,28 @@ int KYTY_SYSV_ABI SaveDataSetParam(const SaveDataMountPoint* mount_point, uint32
 		     "\t detail     = %.1024s\n"
 		     "\t user_param = %u\n",
 		     p->title, p->sub_title, p->detail, p->user_param);
-		return write_save_file(save_param_path(g_mount_slots.Directory(static_cast<size_t>(slot))),
-		                       p, sizeof(*p));
+		return write_save_file(path, p, sizeof(*p));
 	}
 	SaveDataParam param {};
-	const auto path = save_param_path(g_mount_slots.Directory(static_cast<size_t>(slot)));
 	const int status = read_save_param(path, &param);
 	if (status != OK) {
 		return status;
 	}
-	if (param_type == 4) {
-		std::memcpy(&param.user_param, param_buf, sizeof(param.user_param));
-	} else {
-		const auto field = param_text_field(param, param_type);
-		const auto* text = static_cast<const char*>(param_buf);
-		const size_t length = std::min(param_buf_size, field.size - 1);
-		const auto* end = static_cast<const char*>(std::memchr(text, '\0', length));
-		const size_t count = end != nullptr ? static_cast<size_t>(end - text) : length;
-		std::memset(field.data, 0, field.size);
-		std::memcpy(field.data, text, count);
-	}
+	update_save_param_field(param, param_type, param_buf, param_buf_size);
 	return write_save_file(path, &param, sizeof(param));
 }
+
+int KYTY_SYSV_ABI SaveDataSetParam(const SaveDataMountPoint* mount_point, uint32_t param_type, const void* param_buf, size_t param_buf_size) {
+	PRINT_NAME();
+	return save_data_set_param(mount_point, param_type, param_buf, param_buf_size, nullptr);
+}
+
+#if defined(KYTY_FEX_GUEST) || defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+int SaveDataSetParamPrivate(const SaveDataMountPoint* point, uint32_t type, const void* data, size_t size, const char** refusal) {
+	*refusal = nullptr;
+	return save_data_set_param(point, type, data, size, refusal);
+}
+#endif
 
 int KYTY_SYSV_ABI SaveDataGetMountInfo(const SaveDataMountPoint* mount_point,
                                        SaveDataMountInfo*        info) {
