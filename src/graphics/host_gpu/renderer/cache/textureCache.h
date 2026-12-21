@@ -121,7 +121,9 @@ public:
 		TouchImage(image);
 		return image;
 	}
-	void MarkGpuWritten(ImageId id);
+	// `written`: the GPU writes only these levels and layers of a color image; the rest is brought up
+	// to date from guest memory first. Null: the whole image.
+	void MarkGpuWritten(ImageId id, const ImageSubresourceRange* written = nullptr);
 	// Caller has updated both images and validated the copy geometry/format.
 	void CopyImageThroughBuffer(ImageId destination, ImageId source);
 

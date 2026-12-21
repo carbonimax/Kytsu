@@ -3245,12 +3245,14 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	}
 
 	auto& cache = m_context.GetTextureCache();
-	cache.MarkGpuWritten(dst.image_id);
+	const ImageSubresourceRange written {dst.desc.view_info.base_level, 1,
+	                                     dst.desc.view_info.base_layer, 1};
+	cache.MarkGpuWritten(dst.image_id, &written);
 	auto& source      = cache.GetImage(src.image_id);
 	auto& destination = cache.GetImage(dst.image_id);
 	destination.Resolve(source,
 	                    {src.desc.view_info.base_level, 1, src.desc.view_info.base_layer, 1},
-	                    {dst.desc.view_info.base_level, 1, dst.desc.view_info.base_layer, 1});
+	                    written);
 	return true;
 }
 
