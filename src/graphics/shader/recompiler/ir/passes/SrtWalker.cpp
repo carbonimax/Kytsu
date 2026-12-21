@@ -268,10 +268,37 @@ uint64_t KYTY_SYSV_ABI ProtectedLoad(uint64_t address) {
 	return (uint64_t {1} << 32u) | value;
 }
 
+// Calls ProtectedLoad(r10): the carry flag is set and eax the value when the reader completed it.
+// Keeps rdi, rsi, rdx, r8 and r10.
+void CallProtectedLoad(Xbyak::CodeGenerator& code) {
+	code.push(code.rbp);
+	code.mov(code.rbp, code.rsp);
+	code.and_(code.rsp, -16);
+	code.push(code.rdi);
+	code.push(code.rsi);
+	code.push(code.rdx);
+	code.push(code.r8);
+	code.push(code.r10);
+	code.sub(code.rsp, 8);
+	code.mov(code.rdi, code.r10);
+	code.mov(code.rax, reinterpret_cast<uint64_t>(&ProtectedLoad));
+	code.call(code.rax);
+	code.add(code.rsp, 8);
+	code.pop(code.r10);
+	code.pop(code.r8);
+	code.pop(code.rdx);
+	code.pop(code.rsi);
+	code.pop(code.rdi);
+	code.mov(code.rsp, code.rbp);
+	code.pop(code.rbp);
+	code.bt(code.rax, 32);
+}
+
 // Every direct guest load is mov eax, [r10] (41 8b 02), so a fault completes it as a zero read.
 // With KYTY_SRT_PROTECTED_LOADS (default 1), loads from pages that faulted on a tracker protection
 // before call ProtectedLoad instead of faulting again (a Windows exception costs microseconds).
-// Free here: rax, rcx, r9, r11; live: rdi, rsi, rdx, r8 and the address in r10.
+// Free here: rax, rcx, r9, r11; live: rdi, rsi, rdx, r8 and the address in r10. The walkers emit the
+// same load with the call out of line (WalkerCompiler::LoadChecked).
 void LoadGuest(Xbyak::CodeGenerator& code, const Xbyak::RegExp& address) {
 	code.lea(code.r10, code.ptr[address]);
 	if (ProtectedLoadsEnabled()) {
@@ -284,27 +311,7 @@ void LoadGuest(Xbyak::CodeGenerator& code, const Xbyak::RegExp& address) {
 		code.mov(code.r11, reinterpret_cast<uint64_t>(g_protected_pages.data()));
 		code.cmp(code.qword[code.r11 + code.r9 * 8], code.rcx);
 		code.jne(direct, Xbyak::CodeGenerator::T_NEAR);
-		code.push(code.rbp);
-		code.mov(code.rbp, code.rsp);
-		code.and_(code.rsp, -16);
-		code.push(code.rdi);
-		code.push(code.rsi);
-		code.push(code.rdx);
-		code.push(code.r8);
-		code.push(code.r10);
-		code.sub(code.rsp, 8);
-		code.mov(code.rdi, code.r10);
-		code.mov(code.rax, reinterpret_cast<uint64_t>(&ProtectedLoad));
-		code.call(code.rax);
-		code.add(code.rsp, 8);
-		code.pop(code.r10);
-		code.pop(code.r8);
-		code.pop(code.rdx);
-		code.pop(code.rsi);
-		code.pop(code.rdi);
-		code.mov(code.rsp, code.rbp);
-		code.pop(code.rbp);
-		code.bt(code.rax, 32);
+		CallProtectedLoad(code);
 		code.jc(done, Xbyak::CodeGenerator::T_NEAR);
 		code.L(direct);
 		code.mov(code.eax, code.dword[code.r10]);
@@ -537,20 +544,26 @@ private:
 };
 
 #if KYTY_SRT_X86_WALKER
-// Emits one x86 function per plan. Each value, per EXEC-mask context, is a memoized thunk with a
-// state byte (0 unevaluated, 1 unknown or in progress, 2 known, 3 a control Phi holding its first
-// value) and a qword slot; a reference is `call thunk; cmp state, 2`. A value the walk body already
-// referenced is tested first and its call runs out of line. Operands that are unknown, constant or
-// plain user data are folded at emission. Registers: rdi user data, rsi flat buffer, rdx scratch
-// plus m_bias, r8 capture cursor. With inlining, a thunk with a single call site and no cycle is
-// emitted at that site instead (same state tests, stores and order, without call and ret), and
-// other sites test the state before the call, so a thunk that already ran is not called again.
+// Emits one x86 function per plan. Each value, per EXEC-mask context, has a state byte (0 unevaluated,
+// 1 unknown or in progress, 2 known, 3 a control Phi holding its first value) and a qword slot.
+// Operands that are unknown, constant or plain user data are folded at emission. Registers: rdi user
+// data, rsi flat buffer, rdx scratch plus m_bias, r8 capture cursor, rbx the protected page list.
+//
+// In place (the default), the first reference to a value evaluates it there, so a walk runs its code in
+// address order. A later reference needs nothing where the value is known on every path to it, else it
+// tests the state; rare paths (first evaluation there, zero reads, protected pages) run out of line,
+// where values are functions at their label. Otherwise (the reference walker of the verify mode)
+// every reference tests the state and calls that function.
 class WalkerCompiler {
 public:
-	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code, bool inline_thunks):
-	    m_plan(plan), m_code(code), m_memo(1), m_inline(inline_thunks) {}
+	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code, bool in_place):
+	    m_plan(plan), m_code(code), m_memo(1), m_cold(!in_place) {}
 
 	void Compile(std::span<const Value> values);
+	// Values counted as single-use keep no state: false when one was referenced twice after all.
+	bool Consistent() const {
+		return std::ranges::all_of(m_nodes, [](const Node& node) { return node.uses != 1u || node.sites <= 1u; });
+	}
 
 private:
 	enum class Kind : uint8_t { Unknown, Constant, UserData, ShaderBase, Node };
@@ -571,20 +584,26 @@ private:
 		Operand              result;
 		std::vector<Operand> args;
 		uint32_t             slot = 0, state = 0;
-		// Call sites: counted before emission (uses) and emitted (sites).
+		// References: counted before emission (uses) and emitted in place (sites).
 		uint32_t             uses = 0, sites = 0;
 		Xbyak::Label         label;
-		bool                 pending = true, referenced = false, masked = false, called = false;
-		// emitted: its body exists (inline or not); outline: a call needs the body at label.
-		bool                 emitted = false, outline = false, outlined = false;
+		bool                 pending = true, referenced = false, masked = false;
+		// outline: a call needs the function at label; outlined: it exists.
+		bool                 outline = false, outlined = false;
+		// placed: evaluated in place somewhere; touched: code emitted so far may evaluate it; closed: so
+		// is all it depends on; known: its state is 2 at the current emission point.
+		bool                 placed = false, touched = false, closed = false, known = false;
+		// Its only reference is in place: no state is kept, and no slot when that reference takes rax.
+		bool                 no_state = false, no_slot = false;
 	};
-	// An out-of-line thunk call for a walk body reference to a value the body referenced before.
-	struct Stub {
-		Operand             operand;
+	// Code moved out of the way of a walk, emitted after it.
+	struct Cold {
+		enum class Kind : uint8_t { Call, Guard, Zero, Protected } kind;
+		uint32_t            node    = 0;
 		const Xbyak::Label* unknown = nullptr;
-		Xbyak::Label        entry, back;
+		const Xbyak::Label* done    = nullptr;
+		Xbyak::Label        entry, back, direct;
 	};
-
 	static constexpr auto Near = Xbyak::CodeGenerator::T_NEAR;
 
 	// The scratch address at offset; offsets m_reach to m_reach + 255 take 8-bit displacements.
@@ -594,8 +613,6 @@ private:
 		const auto& node = m_nodes[index];
 		return node.referenced || node.result == Operand {Kind::Node, index};
 	}
-	// One call site and no cycle: emitted at its site.
-	bool Inlinable(const Node& node) const { return m_inline && node.uses == 1u && !node.referenced; }
 	static bool MayBeUnknown(const Operand& operand) {
 		return operand.kind == Kind::Unknown || operand.kind == Kind::Node;
 	}
@@ -617,19 +634,27 @@ private:
 	void Layout();
 	void Gate(std::vector<uint32_t>& gates, const Xbyak::Label& skip);
 	void Zero(uint32_t offset, uint32_t size);
-	void Branch(const Operand& operand, const Xbyak::Label& unknown);
+	// Evaluates the operand, jumping to unknown when it has no value at run time. Returns whether rax
+	// holds the value; with take_rax the caller then reads it nowhere else.
+	bool Branch(const Operand& operand, const Xbyak::Label& unknown, bool take_rax = false);
 	void Load(const Xbyak::Reg64& reg, const Operand& operand);
 	void Base(const Operand& low, const Operand& high);
 	void Fetch(const Operand& operand, const Xbyak::Label& unknown);
 	void Set(void (Xbyak::CodeGenerator::*condition)(const Xbyak::Operand&));
-	void Store(const Node& node);
+	void Store(const Node& node, bool last = false);
 	void Return();
 	void Use(const Operand& operand);
 	void CountUses(uint32_t index);
-	void EmitNode(uint32_t index, const Xbyak::Label* exit = nullptr);
 	void EmitBody(uint32_t index);
 	void EmitRead(const Node& node);
 	void EmitStrict(const Node& node);
+
+	void MarkKnown(uint32_t index);
+	void Undo(size_t mark);
+	void TouchAll(uint32_t index);
+	void LoadChecked();
+	void EmitCold();
+	Xbyak::Label& NewLabel() { return m_labels.emplace_back(); }
 
 	ResourcePlan&                                     m_plan;
 	Xbyak::CodeGenerator&                             m_code;
@@ -642,13 +667,19 @@ private:
 	std::vector<std::vector<uint32_t>>                m_output_gates;
 	// Per user-data base pair of a read, the scratch slot holding the base for the walk.
 	std::map<std::pair<uint64_t, uint64_t>, uint32_t> m_bases;
-	std::deque<Stub>                                  m_stubs;
 	Xbyak::Label                                      m_ret;
-	// Where a thunk body exits unknown: m_ret (a ret) out of line, else the end of its inline copy.
+	// Where the value being emitted goes when unknown (out of line m_ret, a ret), and, in place, when stored.
 	const Xbyak::Label*                               m_exit = &m_ret;
+	const Xbyak::Label*                               m_done = nullptr;
 	uint32_t m_shader_base = 0, m_reach = 0, m_restart = 0, m_states = 0, m_states_end = 0, m_bias = 0;
 	uint32_t m_user_data = 0, m_captures = 0;
-	bool     m_body = true, m_inline = false;
+	// m_cold: values are emitted out of line. m_body: the walk itself is being emitted, not a value;
+	// m_loop: that code can run again after later code of the walk.
+	bool m_cold = false, m_body = true, m_loop = false, m_uses_protected = false;
+	std::vector<uint32_t>    m_trail; // Nodes marked known, in order.
+	std::deque<Cold>         m_colds;
+	std::deque<Xbyak::Label> m_labels;
+	Xbyak::Label             m_protected;
 };
 
 void WalkerCompiler::AddOutput(Value value, uint32_t gate) {
@@ -758,7 +789,7 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 	if (!inserted) {
 		auto& node = m_nodes[index];
 		if (!node.pending) return {node.result, node.masked};
-		// A cycle: the thunk reads as unknown while it runs.
+		// A cycle: the value reads as unknown while it is evaluated.
 		node.referenced = true;
 		return {{Kind::Node, index}, context != 0};
 	}
@@ -967,45 +998,6 @@ void WalkerCompiler::Zero(uint32_t offset, uint32_t size) {
 	c.mov(c.rdi, c.r11);
 }
 
-// Jumps to unknown unless the operand has a value at run time.
-void WalkerCompiler::Branch(const Operand& operand, const Xbyak::Label& unknown) {
-	auto& c = m_code;
-	if (operand.kind == Kind::Unknown) {
-		c.jmp(unknown, Near);
-	} else if (operand.kind == Kind::Node) {
-		auto& node = m_nodes[operand.value];
-		if (m_body && node.called) {
-			auto& stub   = m_stubs.emplace_back();
-			stub.operand = operand;
-			stub.unknown = &unknown;
-			c.cmp(c.byte[At(node.state)], 2);
-			c.jne(stub.entry, Near);
-			c.L(stub.back);
-			return;
-		}
-		node.called |= m_body;
-		++node.sites;
-		if (Inlinable(node) && !node.emitted) {
-			Xbyak::Label done;
-			EmitNode(static_cast<uint32_t>(operand.value), &done);
-			c.L(done);
-		} else if (m_inline) {
-			// The thunk returns at once unless its state is 0: test it here instead of calling.
-			Xbyak::Label evaluated;
-			node.outline = true;
-			c.cmp(c.byte[At(node.state)], 0);
-			c.jne(evaluated);
-			c.call(node.label);
-			c.L(evaluated);
-		} else {
-			node.outline = true;
-			c.call(node.label);
-		}
-		c.cmp(c.byte[At(node.state)], 2);
-		c.jne(unknown, Near);
-	}
-}
-
 void WalkerCompiler::Load(const Xbyak::Reg64& reg, const Operand& operand) {
 	auto& c = m_code;
 	switch (operand.kind) {
@@ -1033,8 +1025,207 @@ void WalkerCompiler::Base(const Operand& low, const Operand& high) {
 
 // Loads the operand into rax, or jumps to unknown when it has no value at run time.
 void WalkerCompiler::Fetch(const Operand& operand, const Xbyak::Label& unknown) {
-	Branch(operand, unknown);
-	Load(m_code.rax, operand);
+	if (!Branch(operand, unknown, true)) Load(m_code.rax, operand);
+}
+
+// Everything a known value needed is known too.
+void WalkerCompiler::MarkKnown(uint32_t index) {
+	auto& node = m_nodes[index];
+	if (node.known) return;
+	node.known = true;
+	m_trail.push_back(index);
+	const auto mark = [&](const Operand& operand) {
+		if (operand.kind == Kind::Node) MarkKnown(static_cast<uint32_t>(operand.value));
+	};
+	if (node.result != Operand {Kind::Node, index}) {
+		mark(node.result);
+		return;
+	}
+	switch (node.inst->GetOpcode()) {
+		case ValueOpcode::Phi:
+		case ValueOpcode::LogicalOr:
+		case ValueOpcode::LogicalAnd: return;
+		case ValueOpcode::LoadBufferU32:
+		case ValueOpcode::SelectU1:
+		case ValueOpcode::SelectU32:
+		case ValueOpcode::SelectF32:
+		case ValueOpcode::ULessThan32:
+		case ValueOpcode::ULessThanEqual32: mark(node.args[0]); return;
+		default:
+			for (const auto& arg: node.args) mark(arg);
+	}
+}
+
+void WalkerCompiler::Undo(size_t mark) {
+	while (m_trail.size() > mark) {
+		m_nodes[m_trail.back()].known = false;
+		m_trail.pop_back();
+	}
+}
+
+// An out-of-line copy of this value may run: so may those of all it depends on.
+void WalkerCompiler::TouchAll(uint32_t index) {
+	std::vector<uint32_t> work {index};
+	while (!work.empty()) {
+		auto& node = m_nodes[work.back()];
+		const auto self = work.back();
+		work.pop_back();
+		if (node.closed) continue;
+		node.closed = node.touched = true;
+		if (node.result != Operand {Kind::Node, self} && node.result.kind == Kind::Node)
+			work.push_back(static_cast<uint32_t>(node.result.value));
+		for (const auto& arg: node.args) {
+			if (arg.kind == Kind::Node) work.push_back(static_cast<uint32_t>(arg.value));
+		}
+	}
+}
+
+bool WalkerCompiler::Branch(const Operand& operand, const Xbyak::Label& unknown, bool take_rax) {
+	auto& c = m_code;
+	if (operand.kind == Kind::Unknown) c.jmp(unknown, Near);
+	if (operand.kind != Kind::Node) return false;
+	const auto index = static_cast<uint32_t>(operand.value);
+	auto&      node  = m_nodes[index];
+	const auto state = c.byte[At(node.state)];
+	if (m_cold) {
+		Xbyak::Label evaluated;
+		node.outline = true;
+		c.cmp(state, 0);
+		c.jne(evaluated);
+		c.call(node.label);
+		c.L(evaluated);
+		c.cmp(state, 2);
+		c.jne(unknown, Near);
+		return false;
+	}
+	++node.sites;
+	if (node.known) return false;
+	if (!node.placed && !node.referenced) {
+		// The only reference to a value, inside another one, runs at most once.
+		const bool single = node.uses == 1u && node.inst->GetOpcode() != ValueOpcode::Phi;
+		const bool once   = single && (!m_body || !m_loop);
+		const bool guard  = !once && (node.touched || m_loop);
+		node.placed = node.touched = true;
+		node.no_state           = once;
+		node.no_slot            = once && take_rax;
+		auto& done              = NewLabel();
+		if (guard) {
+			auto& cold   = m_colds.emplace_back();
+			cold.kind    = Cold::Kind::Guard;
+			cold.node    = index;
+			cold.unknown = &unknown;
+			c.cmp(state, 0);
+			c.jne(cold.entry, Near);
+			cold.done = &done;
+		}
+		const auto* outer_exit = m_exit;
+		const auto* outer_done = m_done;
+		const bool  outer_body = m_body;
+		const auto  mark       = m_trail.size();
+		m_exit = &unknown;
+		m_done = &done;
+		m_body = false;
+		if (!once) c.mov(state, 1);
+		EmitBody(index);
+		c.L(done);
+		m_exit = outer_exit;
+		m_done = outer_done;
+		m_body = outer_body;
+		Undo(mark);
+		MarkKnown(index);
+		// A control Phi leaves its value in its slot only.
+		return node.result != Operand {Kind::Node, index} || node.inst->GetOpcode() != ValueOpcode::Phi;
+	}
+	TouchAll(index);
+	node.outline = true;
+	auto& cold   = m_colds.emplace_back();
+	cold.kind    = Cold::Kind::Call;
+	cold.node    = index;
+	cold.unknown = &unknown;
+	c.cmp(state, 2);
+	c.jne(cold.entry, Near);
+	c.L(cold.back);
+	MarkKnown(index);
+	return false;
+}
+
+// LoadGuest(r10) with its slow path out of line; rbx = g_protected_pages.
+void WalkerCompiler::LoadChecked() {
+	auto& c = m_code;
+	if (!ProtectedLoadsEnabled()) {
+		c.mov(c.eax, c.dword[c.r10]);
+		return;
+	}
+	auto& cold = m_colds.emplace_back();
+	cold.kind  = Cold::Kind::Protected;
+	m_uses_protected = true;
+	c.mov(c.rcx, c.r10);
+	c.shr(c.rcx, ProtectedPageShift);
+	c.inc(c.rcx);
+	c.mov(c.r9d, c.ecx);
+	c.and_(c.r9d, ProtectedPageSlots - 1u);
+	c.cmp(c.qword[c.rbx + c.r9 * 8], c.rcx);
+	c.je(cold.entry, Near);
+	c.L(cold.direct);
+	c.mov(c.eax, c.dword[c.r10]);
+	c.L(cold.back);
+}
+
+// The code moved out of the way, and the functions it calls.
+void WalkerCompiler::EmitCold() {
+	auto& c = m_code;
+	m_cold = true;
+	m_exit = &m_ret;
+	size_t next = 0;
+	for (bool more = true; more;) {
+		more = false;
+		for (; next < m_colds.size(); ++next) {
+			auto&       cold  = m_colds[next];
+			const auto& node  = m_nodes[cold.node];
+			const auto  state = c.byte[At(node.state)];
+			more              = true;
+			c.L(cold.entry);
+			switch (cold.kind) {
+				case Cold::Kind::Call:
+					c.cmp(state, 0);
+					c.jne(*cold.unknown, Near);
+					c.call(node.label);
+					c.cmp(state, 2);
+					c.jne(*cold.unknown, Near);
+					c.jmp(cold.back, Near);
+					break;
+				case Cold::Kind::Guard:
+					c.cmp(state, 2);
+					c.jne(*cold.unknown, Near);
+					c.mov(c.rax, c.qword[At(node.slot)]);
+					c.jmp(*cold.done, Near);
+					break;
+				case Cold::Kind::Zero:
+					c.xor_(c.eax, c.eax);
+					c.jmp(cold.back, Near);
+					break;
+				case Cold::Kind::Protected:
+					c.call(m_protected);
+					c.jnc(cold.direct, Near);
+					c.mov(c.eax, c.eax);
+					c.jmp(cold.back, Near);
+					break;
+			}
+		}
+		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+			auto& node = m_nodes[index];
+			if (!node.outline || node.outlined) continue;
+			node.outlined = true;
+			c.L(node.label);
+			EmitBody(index);
+			more = true;
+		}
+	}
+	if (m_uses_protected) {
+		c.L(m_protected);
+		CallProtectedLoad(c);
+		c.ret();
+	}
 }
 
 // Sets eax to 1 when the condition holds, else 0.
@@ -1043,18 +1234,19 @@ void WalkerCompiler::Set(void (Xbyak::CodeGenerator::*condition)(const Xbyak::Op
 	m_code.movzx(m_code.eax, m_code.al);
 }
 
-void WalkerCompiler::Store(const Node& node) {
+// last: no code of the value follows, so in place it falls through.
+void WalkerCompiler::Store(const Node& node, bool last) {
 	auto& c = m_code;
-	c.mov(c.qword[At(node.slot)], c.rax);
-	c.mov(c.byte[At(node.state)], 2);
-	Return();
+	if (m_cold || !node.no_slot) c.mov(c.qword[At(node.slot)], c.rax);
+	if (m_cold || !node.no_state) c.mov(c.byte[At(node.state)], 2);
+	if (m_cold || !last) Return();
 }
 
 void WalkerCompiler::Return() {
-	if (m_exit == &m_ret) {
+	if (m_cold) {
 		m_code.ret();
 	} else {
-		m_code.jmp(*m_exit, Near);
+		m_code.jmp(*m_done, Near);
 	}
 }
 
@@ -1062,7 +1254,7 @@ void WalkerCompiler::Use(const Operand& operand) {
 	if (operand.kind == Kind::Node) ++m_nodes[operand.value].uses;
 }
 
-// The call sites EmitNode emits for this thunk's operands (Branch and Fetch calls).
+// The references EmitBody emits to this value's operands (Branch and Fetch calls).
 void WalkerCompiler::CountUses(uint32_t index) {
 	const auto& node = m_nodes[index];
 	const auto& args = node.args;
@@ -1081,36 +1273,18 @@ void WalkerCompiler::CountUses(uint32_t index) {
 	}
 }
 
-// Out of line (exit null) at the thunk's label, or inline where exits and stores jump to exit.
-void WalkerCompiler::EmitNode(uint32_t index, const Xbyak::Label* exit) {
-	auto&       node       = m_nodes[index];
-	const auto* outer_exit = m_exit;
-	const bool  outer_body = m_body;
-	m_exit       = exit != nullptr ? exit : &m_ret;
-	m_body       = false;
-	node.emitted = true;
-	if (exit == nullptr) {
-		node.outlined = true;
-		m_code.L(node.label);
-	}
-	EmitBody(index);
-	m_exit = outer_exit;
-	m_body = outer_body;
-}
-
 void WalkerCompiler::EmitBody(uint32_t index) {
 	auto&       c     = m_code;
 	auto&       node  = m_nodes[index];
 	const auto& args  = node.args;
 	const auto  state = c.byte[At(node.state)];
 	const auto& exit  = *m_exit; // every unknown exit of the body
-	c.cmp(state, 0);
-	c.jne(exit, Near);
-	c.mov(state, 1);
+	if (m_cold) c.mov(state, 1); // Callers test it first.
+	const auto mark = m_trail.size();
 	if (node.result != Operand {Kind::Node, index}) {
 		// A cycle referenced this value before it folded to another operand.
 		Fetch(node.result, exit);
-		Store(node);
+		Store(node, true);
 		return;
 	}
 	switch (node.inst->GetOpcode()) {
@@ -1120,6 +1294,7 @@ void WalkerCompiler::EmitBody(uint32_t index) {
 			const auto& blocks = m_plan.control_phi_predecessors.at(node.inst);
 			for (size_t i = 0; i < args.size(); ++i) {
 				Xbyak::Label next, first;
+				Undo(mark);
 				c.cmp(c.byte[At(m_reach + blocks[i])], 0);
 				c.je(next, Near);
 				Fetch(args[i], exit);
@@ -1136,7 +1311,7 @@ void WalkerCompiler::EmitBody(uint32_t index) {
 			c.cmp(state, 3);
 			c.jne(exit, Near);
 			c.mov(state, 2);
-			Return();
+			if (m_cold) Return();
 			return;
 		}
 		case ValueOpcode::LoadAddressU32:
@@ -1149,18 +1324,21 @@ void WalkerCompiler::EmitBody(uint32_t index) {
 			Fetch(args[0], exit);
 			c.test(c.rax, c.rax);
 			c.jz(other, Near);
+			const auto arm = m_trail.size();
 			Fetch(args[1], exit);
 			Store(node);
 			c.L(other);
+			Undo(arm);
 			Fetch(args[2], exit);
-			Store(node);
+			Store(node, true);
 			return;
 		}
 		case ValueOpcode::ULessThan32:
 		case ValueOpcode::ULessThanEqual32: {
 			const bool less = node.inst->GetOpcode() == ValueOpcode::ULessThan32;
 			Xbyak::Label bound_zero;
-			Fetch(args[0], exit);
+			Branch(args[0], exit); // Loaded again below, so its slot is needed.
+			Load(c.rax, args[0]);
 			c.test(c.eax, c.eax);
 			c.jz(bound_zero, Near);
 			Branch(args[1], exit);
@@ -1172,13 +1350,16 @@ void WalkerCompiler::EmitBody(uint32_t index) {
 			Store(node);
 			c.L(bound_zero);
 			c.mov(c.eax, uint32_t {!less});
-			Store(node);
+			Store(node, true);
 			return;
 		}
 		case ValueOpcode::LogicalOr:
 		case ValueOpcode::LogicalAnd: {
 			const bool conjunction = node.inst->GetOpcode() == ValueOpcode::LogicalAnd;
-			Xbyak::Label unknown_left, refine, decided;
+			// Out-of-line code may jump to these later.
+			auto& unknown_left = NewLabel();
+			auto& refine       = NewLabel();
+			Xbyak::Label decided;
 			const auto decide = [&] {
 				if (conjunction) {
 					c.jz(decided, Near);
@@ -1197,6 +1378,7 @@ void WalkerCompiler::EmitBody(uint32_t index) {
 				Store(node);
 			}
 			c.L(unknown_left);
+			Undo(mark);
 			if (MayBeUnknown(args[0])) {
 				// Without the left side only a deciding right side, or a conjunction's zero
 				// refined right side, is known.
@@ -1206,13 +1388,14 @@ void WalkerCompiler::EmitBody(uint32_t index) {
 					decide();
 				}
 				c.L(refine);
+				Undo(mark);
 				Fetch(args[2], exit);
 				c.test(c.rax, c.rax);
 				c.jnz(exit, Near);
 			}
 			c.L(decided);
 			c.mov(c.eax, uint32_t {!conjunction});
-			Store(node);
+			Store(node, true);
 			return;
 		}
 		default: EmitStrict(node); return;
@@ -1227,7 +1410,11 @@ void WalkerCompiler::EmitRead(const Node& node) {
 	const auto op = inst.GetOpcode();
 	const bool vector = op == ValueOpcode::LoadBufferU32;
 	auto args = std::span(node.args);
-	Xbyak::Label zero;
+	// Only buffer reads have a zero path, out of line.
+	Cold* const         cold = op != ValueOpcode::LoadAddressU32 ? &m_colds.emplace_back() : nullptr;
+	const Xbyak::Label  none;
+	const Xbyak::Label& zero = cold != nullptr ? cold->entry : none;
+	if (cold != nullptr) cold->kind = Cold::Kind::Zero;
 	if (vector) {
 		Fetch(args[0], exit);
 		c.test(c.rax, c.rax);
@@ -1293,9 +1480,7 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.cmp(c.r11, c.rcx);
 			c.ja(zero, Near);
 		}
-		// LoadGuest keeps the direct load mov eax, [r10] and routes known protected pages to
-		// ProtectedLoad (KYTY_SRT_PROTECTED_LOADS).
-		LoadGuest(c, c.r10);
+		LoadChecked();
 		++m_captures;
 		c.mov(c.qword[c.r8], c.r10);
 		if (WalkReuseMode() != 0) {
@@ -1305,22 +1490,24 @@ void WalkerCompiler::EmitRead(const Node& node) {
 		} else {
 			c.add(c.r8, 8);
 		}
-		Store(node);
 	}
-	// Only buffer reads have a zero path.
-	if (op == ValueOpcode::LoadAddressU32) return;
-	c.L(zero);
-	c.xor_(c.eax, c.eax);
-	Store(node);
+	if (cold != nullptr) c.L(cold->back);
+	Store(node, true);
 }
 
 void WalkerCompiler::EmitStrict(const Node& node) {
 	auto&       c    = m_code;
 	const auto& exit = *m_exit;
 	const auto& inst = *node.inst;
-	for (const auto& arg: node.args) Branch(arg, exit);
 	const std::array regs {c.rax, c.rcx, c.r9, c.r11};
-	for (size_t i = 0; i < node.args.size() && i < regs.size(); ++i) Load(regs[i], node.args[i]);
+	// The last operand, when evaluated here, is still in rax.
+	const auto last = node.args.size() - 1u;
+	for (size_t i = 0; i < last; ++i) Branch(node.args[i], exit);
+	const bool held = Branch(node.args[last], exit, last < regs.size());
+	if (held && last != 0u && last < regs.size()) c.mov(regs[last], c.rax);
+	for (size_t i = 0; i < node.args.size() && i < regs.size(); ++i) {
+		if (!held || i != last) Load(regs[i], node.args[i]);
+	}
 	// Field ops require offset + width <= 32. Leaves (1 << width) - 1 in r11, the offset in
 	// cl and the former rcx (the offset or the inserted value) in r10.
 	const auto field = [&](const Xbyak::Reg32& offset, const Xbyak::Reg32& width) {
@@ -1540,7 +1727,33 @@ void WalkerCompiler::EmitStrict(const Node& node) {
 			break;
 		default: EXIT("unexpected SRT walker opcode\n");
 	}
-	Store(node);
+	Store(node, true);
+}
+
+// Bit d of row b: block d dominates block b.
+std::vector<uint64_t> Dominators(const std::vector<ResourceBlock>& blocks, size_t words) {
+	std::vector<uint64_t> rows(blocks.size() * words, ~uint64_t {0});
+	if (blocks.empty()) return rows;
+	std::fill_n(rows.begin(), words, uint64_t {0});
+	rows[0] = 1u;
+	std::vector<std::vector<uint32_t>> predecessors(blocks.size());
+	for (uint32_t block = 0; block < blocks.size(); ++block) {
+		for (const auto target: blocks[block].successors) predecessors[target].push_back(block);
+	}
+	for (bool changed = true; changed;) {
+		changed = false;
+		for (uint32_t block = 1; block < blocks.size(); ++block) {
+			for (size_t word = 0; word < words; ++word) {
+				uint64_t meet = ~uint64_t {0};
+				for (const auto predecessor: predecessors[block]) meet &= rows[predecessor * words + word];
+				if (block / 64u == word) meet |= uint64_t {1} << (block % 64u);
+				auto& row = rows[block * words + word];
+				changed |= row != meet;
+				row = meet;
+			}
+		}
+	}
+	return rows;
 }
 
 void WalkerCompiler::Compile(std::span<const Value> values) {
@@ -1551,7 +1764,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	std::vector<std::vector<uint32_t>> gates(sources.size());
 	if (resources) Consume(gates);
 	for (const auto value: values) AddOutput(value, UINT32_MAX);
-	// Analyze every root first, so thunk bodies only reuse finished operands.
+	// Analyze every root first, so the code of a value only reuses finished operands.
 	std::vector<Operand>              conditions, reads, outputs;
 	std::vector<std::vector<Operand>> descriptors(sources.size());
 	if (resources) {
@@ -1565,30 +1778,33 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	}
 	for (const auto value: m_outputs) outputs.push_back(Evaluate(value, 0).operand);
 	Layout();
-	if (m_inline) {
-		// Call sites as emitted below; a miscount only keeps a call or adds an out-of-line copy.
-		for (const auto& condition: conditions) Use(condition);
-		const auto flat_use = [&](uint32_t slot) {
-			if (slot < reads.size() && m_plan.srt_reads[slot].flat_offset < reads.size()) Use(reads[slot]);
-		};
-		if (blocks.empty()) {
-			for (uint32_t slot = 0; slot < reads.size(); ++slot) flat_use(slot);
-		}
-		for (const auto& block: blocks) {
-			for (const auto slot: block.srt_reads) flat_use(slot);
-		}
-		for (const auto& words: descriptors) {
-			for (const auto& word: words) Use(word);
-		}
-		for (const auto& output: outputs) Use(output);
-		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
-			if (Thunk(index)) CountUses(index);
-		}
+	// References as emitted below; Consistent catches a miscount.
+	for (const auto& condition: conditions) Use(condition);
+	const auto flat_use = [&](uint32_t slot) {
+		if (slot < reads.size() && m_plan.srt_reads[slot].flat_offset < reads.size()) Use(reads[slot]);
+	};
+	if (blocks.empty()) {
+		for (uint32_t slot = 0; slot < reads.size(); ++slot) flat_use(slot);
+	}
+	for (const auto& block: blocks) {
+		for (const auto slot: block.srt_reads) flat_use(slot);
+	}
+	for (const auto& words: descriptors) {
+		for (const auto& word: words) Use(word);
+	}
+	for (const auto& output: outputs) Use(output);
+	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
+		if (Thunk(index)) CountUses(index);
 	}
 
 	Xbyak::Label pass, fail, reset;
 	// Unknown targets of walk body references; stubs jump to them after the body.
 	std::deque<Xbyak::Label> exits;
+	const bool pages = ProtectedLoadsEnabled();
+	if (pages) {
+		c.push(c.rbx);
+		c.mov(c.rbx, reinterpret_cast<uint64_t>(g_protected_pages.data()));
+	}
 	c.add(c.rdx, m_bias);
 	c.mov(c.qword[At(m_shader_base)], c.rcx);
 	for (const auto& [pair, slot]: m_bases) {
@@ -1608,6 +1824,9 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			const auto& node = m_nodes[index];
 			if (node.inst->GetOpcode() != ValueOpcode::Phi || node.result != Operand {Kind::Node, index}) continue;
 			for (const auto block: m_plan.control_phi_predecessors.at(node.inst)) rechecks[block].push_back(node.state);
+		}
+		for (uint32_t block = 0; block < blocks.size(); ++block) {
+			for (const auto target: blocks[block].successors) m_loop |= target <= block || !rechecks[target].empty();
 		}
 		std::vector<Xbyak::Label> starts(blocks.size());
 		c.mov(c.byte[At(m_reach)], 1);
@@ -1634,6 +1853,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			};
 			const auto& successors = blocks[block].successors;
 			const auto  condition  = conditions[block];
+			const auto trail = m_trail.size();
 			c.L(starts[block]);
 			c.cmp(c.byte[At(m_reach + block)], 0);
 			c.je(next, Near);
@@ -1656,7 +1876,9 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 				for (const auto successor: successors) mark(successor);
 			}
 			c.L(next);
+			Undo(trail);
 		}
+		m_loop = false;
 	}
 	if (resources) {
 		const auto flat = [&](uint32_t slot) {
@@ -1671,14 +1893,47 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		if (blocks.empty()) {
 			for (uint32_t slot = 0; slot < reads.size(); ++slot) flat(slot);
 		}
+		// A reached block's dominators are reached too, and an unknown read of theirs
+		// ended the walk: what they evaluated is known. Bit d of row b: block d dominates block b.
+		const size_t                       words      = (blocks.size() + 63u) / 64u;
+		const auto                         dominators = Dominators(blocks, words);
+		std::vector<std::vector<uint32_t>> facts(blocks.size());
+		const auto assume = [&](const uint64_t* row, size_t end) {
+			for (size_t block = 0; block < end; ++block) {
+				if ((row[block / 64u] >> (block % 64u) & 1u) == 0u) continue;
+				for (const auto node: facts[block]) MarkKnown(node);
+			}
+		};
 		for (uint32_t block = 0; block < blocks.size(); ++block) {
 			if (blocks[block].srt_reads.empty()) continue;
 			Xbyak::Label skip;
 			c.cmp(c.byte[At(m_reach + block)], 0);
 			c.je(skip, Near);
+			assume(&dominators[block * words], block);
+			const auto trail = m_trail.size();
 			for (const auto slot: blocks[block].srt_reads) flat(slot);
 			c.L(skip);
+			facts[block].assign(m_trail.begin() + static_cast<ptrdiff_t>(trail), m_trail.end());
+			Undo(0);
 		}
+		// What is known when one of the gating sources is active: at least one block listing it is reached.
+		const auto assume_gates = [&](const std::vector<uint32_t>& list) {
+			if (blocks.empty()) return;
+			std::vector<uint64_t> common(words, ~uint64_t {0});
+			const auto meet = [&](uint32_t block) {
+				for (size_t word = 0; word < words; ++word) common[word] &= dominators[block * words + word];
+			};
+			for (const auto gate: list) {
+				bool listed = false;
+				for (uint32_t block = 0; gate != UINT32_MAX && block < blocks.size(); ++block) {
+					if (std::ranges::find(blocks[block].sources, gate) == blocks[block].sources.end()) continue;
+					listed = true;
+					meet(block);
+				}
+				if (!listed) meet(0);
+			}
+			assume(common.data(), blocks.size());
+		};
 		// A source or image no block lists is always active.
 		for (uint32_t index = 0; index < sources.size() + m_plan.info.images.size(); ++index) {
 			const bool     image = index >= sources.size();
@@ -1705,8 +1960,10 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			if (gates[source].empty()) continue;
 			auto&      skip  = exits.emplace_back();
 			const auto known = c.dword[At(source * DescriptorStride + 8u * sizeof(uint32_t))];
+			const auto trail = m_trail.size();
 			c.mov(known, 0);
 			Gate(gates[source], skip);
+			assume_gates(gates[source]);
 			for (uint32_t word = 0; word < descriptors[source].size(); ++word) {
 				Fetch(descriptors[source][word], skip);
 				c.mov(c.dword[At(source * DescriptorStride + word * sizeof(uint32_t))], c.eax);
@@ -1714,23 +1971,28 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			// 1 + the DWORD count, so WalkedDescriptor reads only the scratch.
 			c.mov(known, 1u + sources[source].dword_count);
 			c.L(skip);
+			Undo(trail);
 		}
 	}
 	for (uint32_t index = 0; index < outputs.size(); ++index) {
 		auto&      skip   = exits.emplace_back();
 		const auto output = c.qword[At(OutputOffset(m_plan) + index * 8u)];
+		const auto trail = m_trail.size();
 		c.mov(output, -1);
 		Gate(m_output_gates[index], skip);
 		Fetch(outputs[index], skip);
 		c.mov(c.eax, c.eax);
 		c.mov(output, c.rax);
 		c.L(skip);
+		Undo(trail);
 	}
 	c.mov(c.rax, c.r8);
+	if (pages) c.pop(c.rbx);
 	c.L(m_ret);
 	c.ret();
 	c.L(fail);
 	c.xor_(c.eax, c.eax);
+	if (pages) c.pop(c.rbx);
 	c.ret();
 	if (resources && !blocks.empty()) {
 		c.L(reset);
@@ -1739,46 +2001,16 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		c.lea(c.r8, c.ptr[At(m_plan.srt_captures)]);
 		c.jmp(pass, Near);
 	}
-	m_body = false;
+	EmitCold();
 	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
-		if (Thunk(index) && !m_nodes[index].emitted && !Inlinable(m_nodes[index])) EmitNode(index);
-	}
-	for (auto& stub: m_stubs) {
-		c.L(stub.entry);
-		Branch(stub.operand, *stub.unknown);
-		c.jmp(stub.back, Near);
-	}
-	// Calls to thunks inlined elsewhere (a miscounted site) need an out-of-line copy too; the
-	// state byte makes the copies interchangeable.
-	for (bool more = m_inline; more;) {
-		more = false;
-		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
-			if (!m_nodes[index].outline || m_nodes[index].outlined) continue;
-			EmitNode(index);
-			more = true;
-		}
+		if (!Thunk(index)) continue;
+		g_thunks.fetch_add(1, std::memory_order_relaxed);
+		g_inlined.fetch_add(m_nodes[index].placed ? 1u : 0u, std::memory_order_relaxed);
 	}
 	m_plan.srt_scratch.assign(m_plan.srt_captures / 8u + m_captures * (WalkReuseMode() != 0 ? 2u : 1u), 0u);
 	m_plan.srt_user_data = m_user_data;
 	m_plan.srt_restart   = m_restart;
-	if (m_inline) {
-		uint64_t thunks = 0, inlined = 0, miscounted = 0;
-		for (uint32_t index = 0; index < m_nodes.size(); ++index) {
-			const auto& node = m_nodes[index];
-			if (!Thunk(index)) continue;
-			++thunks;
-			inlined += node.emitted && !node.outlined ? 1u : 0u;
-			miscounted += node.uses != node.sites ? 1u : 0u;
-		}
-		g_thunks.fetch_add(thunks, std::memory_order_relaxed);
-		g_inlined.fetch_add(inlined, std::memory_order_relaxed);
-		static std::atomic<uint32_t> logged {0};
-		if (miscounted != 0 && InlineThunksMode() == 2u && logged.fetch_add(1, std::memory_order_relaxed) < 32u) {
-			std::printf("SRT walker inline: shader=%016llx stage=%u %llu of %llu thunks miscounted\n",
-			            static_cast<unsigned long long>(m_plan.shader_hash), static_cast<unsigned>(m_plan.stage),
-			            static_cast<unsigned long long>(miscounted), static_cast<unsigned long long>(thunks));
-		}
-	}
+	m_plan.srt_outputs   = m_shader_base;
 	c.readyRE();
 	EXIT_IF(Xbyak::GetError() != 0);
 }
@@ -1789,16 +2021,18 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 #if KYTY_SRT_X86_WALKER
 	plan.srt_memo_loads = UINT32_MAX;
+	const auto compile = [&](std::unique_ptr<Xbyak::CodeGenerator>& code, bool in_place) {
+		code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
+		WalkerCompiler compiler(plan, *code, in_place);
+		compiler.Compile(values);
+		return compiler.Consistent();
+	};
 	const auto mode = InlineThunksMode();
 	plan.srt_code_check.reset();
-	if (mode == 2u) {
-		plan.srt_code_check = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
-		WalkerCompiler(plan, *plan.srt_code_check, false).Compile(values);
-	}
-	// Both walkers share the scratch: keep the larger size (copies of a thunk add capture slots).
+	if (mode == 2u) compile(plan.srt_code_check, false);
+	// Both walkers share the scratch: keep the larger size (each copy of a load has a capture slot).
 	const auto check_size = plan.srt_code_check != nullptr ? plan.srt_scratch.size() : 0u;
-	plan.srt_code = std::make_unique<Xbyak::CodeGenerator>(4096, Xbyak::AutoGrow);
-	WalkerCompiler(plan, *plan.srt_code, mode != 0u).Compile(values);
+	if (!compile(plan.srt_code, mode != 0u)) compile(plan.srt_code, false);
 	if (plan.srt_scratch.size() < check_size) plan.srt_scratch.resize(check_size, 0u);
 #else
 	plan.srt_memo_loads = UINT32_MAX;
@@ -1953,27 +2187,35 @@ bool WalkSrtOnce(const ResourcePlan& plan, const SrtRuntime& runtime, std::vecto
 		return result;
 	};
 	std::vector<uint64_t> before;
-	if (plan.srt_code_check != nullptr) before = plan.srt_scratch;
+	const bool            check = plan.srt_code_check != nullptr;
+	if (check) before = plan.srt_scratch;
 	const auto* end = run(*plan.srt_code);
-	if (plan.srt_code_check != nullptr) {
-		// Verify mode: the walker without inlining, from the same scratch, must leave the same state.
-		const auto inlined      = plan.srt_scratch;
-		const auto inlined_flat = flat;
+	if (check) {
+		// Slots and states may differ; results, reachability, restart, loads (order and value) and end may not.
+		const auto got      = plan.srt_scratch;
+		const auto got_flat = flat;
 		std::copy(before.begin(), before.end(), plan.srt_scratch.begin());
 		std::fill(flat.begin(), flat.end(), 0u);
 		const auto* check_end = run(*plan.srt_code_check);
 		g_inline_checks.fetch_add(1, std::memory_order_relaxed);
-		if (check_end != end || inlined != plan.srt_scratch || inlined_flat != flat) {
+		const auto* words = plan.srt_scratch.data();
+		const auto  same  = [&](size_t from, size_t to) {
+			return std::equal(got.begin() + static_cast<ptrdiff_t>(from), got.begin() + static_cast<ptrdiff_t>(to),
+			                  words + from);
+		};
+		const auto  first = plan.srt_captures / 8u;
+		const bool  ok    = check_end == end && got_flat == flat && same(0, plan.srt_outputs / 8u) &&
+		                (end == nullptr || same(first, static_cast<size_t>(end - words))) &&
+		                reinterpret_cast<const uint8_t*>(got.data())[plan.srt_restart] == Scratch(plan)[plan.srt_restart];
+		if (!ok) {
 			g_inline_diffs.fetch_add(1, std::memory_order_relaxed);
-			const auto at = static_cast<size_t>(
-			    std::mismatch(inlined.begin(), inlined.end(), plan.srt_scratch.begin()).first - inlined.begin());
 			static std::atomic<uint32_t> logged {0};
 			if (logged.fetch_add(1, std::memory_order_relaxed) < 32u) {
-				std::printf("SRT walker inline mismatch: shader=%016llx stage=%u end=%lld/%lld scratch[%zu] flat=%d\n",
+				std::printf("SRT walker mismatch: shader=%016llx stage=%u end=%lld/%lld flat=%d outputs=%d\n",
 				            static_cast<unsigned long long>(plan.shader_hash), static_cast<unsigned>(plan.stage),
-				            end != nullptr ? static_cast<long long>(end - plan.srt_scratch.data()) : -1ll,
-				            check_end != nullptr ? static_cast<long long>(check_end - plan.srt_scratch.data()) : -1ll,
-				            at, inlined_flat == flat ? 0 : 1);
+				            end != nullptr ? static_cast<long long>(end - words) : -1ll,
+				            check_end != nullptr ? static_cast<long long>(check_end - words) : -1ll,
+				            got_flat == flat ? 0 : 1, same(0, plan.srt_outputs / 8u) ? 0 : 1);
 			}
 		}
 		end = check_end;
