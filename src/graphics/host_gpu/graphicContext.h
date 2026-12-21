@@ -47,6 +47,8 @@ struct GraphicContext {
 	bool                               attachment_feedback_loop_dynamic      = false;
 	bool                               provoking_vertex_last_enabled         = false;
 	bool                               maintenance8_enabled                  = false;
+	// Pipeline creations may fail instead of compiling (KYTY_PIPELINE_PROBE_THREADS).
+	bool                               pipeline_cache_control_enabled        = false;
 	bool                               denorm_preserve_f32                   = false;
 	bool                               f16_rte_native                        = false;
 	bool                               dpp_row_xor                           = false;

@@ -1482,9 +1482,25 @@ struct PipelineCache::ParallelPool {
 	// KYTY_ASYNC_PIPELINE: keys whose draws are skipped, in first-skip order (AsyncPipelinePop). A
 	// job may sit in both queues; the second pop finds it taken.
 	std::deque<std::shared_ptr<PendingPipeline>> skipped;
+	// KYTY_PIPELINE_PROBE_THREADS: skipped keys the probe threads ask the driver cache for; a missing one
+	// moves to `skipped`.
+	std::deque<std::shared_ptr<PendingPipeline>> probes;
+	std::condition_variable                      probe_work;
 	uint32_t                                     running = 0;
+	uint32_t                                     probing = 0;
 	bool                                         stop    = false;
 	std::vector<std::thread>                     threads;
+	std::vector<std::thread>                     probe_threads;
+	// A key whose draw is skipped, under `mutex`.
+	void AddSkipped(std::shared_ptr<PendingPipeline> job) {
+		if (probe_threads.empty()) {
+			skipped.push_back(std::move(job));
+			work.notify_one();
+		} else {
+			probes.push_back(std::move(job));
+			probe_work.notify_one();
+		}
+	}
 	// The thread that creates pipelines: handed out, then found created / being created / still queued.
 	uint64_t prefetched = 0;
 	uint64_t ready      = 0;
@@ -1497,6 +1513,19 @@ static uint32_t ParallelWorkers() {
 	if (value != nullptr) return static_cast<uint32_t>(std::clamp(std::atoi(value), 0, 16));
 	// Default: half the hardware threads, 1..8, as the warm-up (8 from 16 threads up).
 	return std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 8u);
+}
+
+// Threads that only create pipelines the driver cache holds, so that a burst of them (a view switch)
+// does not wait behind the workers' compiles.
+static uint32_t ProbeThreads() {
+	const char* value = std::getenv("KYTY_PIPELINE_PROBE_THREADS");
+	if (value != nullptr) return static_cast<uint32_t>(std::clamp(std::atoi(value), 0, 8));
+#if defined(__APPLE__)
+	return 0; // MoltenVK's cache holds the MSL only: Metal would still compile it.
+#else
+	// A quarter of the hardware threads, 1..4 (4 from 16 threads up): a miss costs about 15 ms, a hit 0.2 ms.
+	return std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u);
+#endif
 }
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
@@ -1545,6 +1574,11 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		const char* async = std::getenv("KYTY_ASYNC_PIPELINE");
 		m_async           = async == nullptr || std::strcmp(async, "0") != 0;
 		if (m_async) PipelineCacheLog("Pipeline async: draws skipped while their pipeline is created (KYTY_ASYNC_PIPELINE)");
+		if (const auto probes = m_async && m_graphics.pipeline_cache_control_enabled ? ProbeThreads() : 0; probes != 0) {
+			for (uint32_t i = 0; i < probes; i++) m_pool->probe_threads.emplace_back([this] { ProbeSkipped(); });
+			PipelineCacheLog("Pipeline probe: {} threads create the skipped draws' pipelines the driver cache holds "
+			                 "(KYTY_PIPELINE_PROBE_THREADS)", probes);
+		}
 		const char* async_tess = std::getenv("KYTY_ASYNC_TESS");
 		m_async_tess           = m_async && (async_tess == nullptr || std::strcmp(async_tess, "0") != 0);
 		if (m_async_tess) PipelineCacheLog("Pipeline async: tessellation draws skipped until created, no cap, depth-only too (KYTY_ASYNC_TESS)");
@@ -1591,7 +1625,11 @@ PipelineCache::~PipelineCache() {
 			m_pool->stop = true;
 		}
 		m_pool->work.notify_all();
+		m_pool->probe_work.notify_all();
 		for (auto& thread: m_pool->threads) {
+			thread.join();
+		}
+		for (auto& thread: m_pool->probe_threads) {
 			thread.join();
 		}
 		for (const auto& [key, job]: m_pending) {
@@ -2062,6 +2100,8 @@ void PipelineCache::Save() {
 		// The window saves at close, outside the thread that creates pipelines (render mutex held):
 		// queued jobs stay pending (a lookup creates them inline) and running ones finish first.
 		std::unique_lock lock(m_pool->mutex);
+		m_pool->probes.clear();
+		m_pool->done.wait(lock, [this] { return m_pool->probing == 0; }); // a miss joins `skipped`
 		m_pool->queue.clear();
 		m_pool->skipped.clear();
 		m_pool->done.wait(lock, [this] { return m_pool->running == 0; });
@@ -3083,8 +3123,7 @@ bool PipelineCache::SkipMissing(const CommandBuffer& command, const DrawRenderSt
 			// A predicted key now skipped: its turn comes in first-skip order, not after the predictions.
 			std::scoped_lock lock(m_pool->mutex);
 			if (job->state.load(std::memory_order_relaxed) == 0) {
-				m_pool->skipped.push_back(pending->second);
-				m_pool->work.notify_one();
+				m_pool->AddSkipped(pending->second);
 			}
 		}
 	} else {
@@ -3130,13 +3169,13 @@ PipelineCache::PendingPipeline* PipelineCache::StartPending(const GraphicsPipeli
 	{
 		std::scoped_lock lock(m_pool->mutex);
 		if (first) {
-			m_pool->skipped.push_back(std::move(job));
+			m_pool->AddSkipped(std::move(job));
 		} else {
 			m_pool->queue.push_back(std::move(job));
 			m_pool->prefetched++;
+			m_pool->work.notify_one();
 		}
 	}
-	m_pool->work.notify_one();
 	return started;
 }
 
@@ -3179,15 +3218,48 @@ bool PipelineCache::AsyncUncapped(const PendingPipeline& job) const {
 	return m_async_tess && job.stage_count == 3;
 }
 
-void PipelineCache::CreatePending(PendingPipeline& job, bool worker) {
+void PipelineCache::ProbeSkipped() {
+	SetPipelineCreationQuiet(true);
+	auto&            pool = *m_pool;
+	std::unique_lock lock(pool.mutex);
+	for (;;) {
+		pool.probe_work.wait(lock, [&pool] { return pool.stop || !pool.probes.empty(); });
+		if (pool.stop) return;
+		auto job = std::move(pool.probes.front());
+		pool.probes.pop_front();
+		uint32_t queued = 0;
+		if (!job->state.compare_exchange_strong(queued, 1)) continue; // taken inline or by a worker
+		pool.probing++;
+		lock.unlock();
+		bool created = false;
+		{
+			PerfStats::ScopedTimer timer(PerfStats::Counter::AsyncProbeNs, PerfStats::Counter::AsyncProbes);
+			created = CreatePending(*job, true, true);
+		}
+		PerfStats::Add(PerfStats::Counter::AsyncProbeHits, created ? 1 : 0);
+		lock.lock();
+		pool.probing--;
+		job->state.store(created ? 2 : 0, std::memory_order_release);
+		if (!created) {
+			// A worker that popped a predicted key meanwhile dropped it: queued again here.
+			pool.skipped.push_back(std::move(job));
+			pool.work.notify_one();
+		}
+		pool.done.notify_all();
+	}
+}
+
+bool PipelineCache::CreatePending(PendingPipeline& job, bool worker, bool cached_only) {
 	for (uint32_t i = 0; i < job.stage_count; i++) {
 		LoadStoredModule(job.stages[i]);
 	}
 	LoadStoredModule(job.pixel);
 	const auto begin = PerfStats::CompileLogEnabled() ? PerfStats::SteadyUs() : 0;
-	CreatePipelineInternal(m_graphics, job.pipeline, job.key.rendering, job.key.vertex_input,
-	                       job.key.static_params, std::span(job.stages).first(job.stage_count),
-	                       job.pixel, m_driver_cache);
+	const bool created =
+	    CreatePipelineInternal(m_graphics, job.pipeline, job.key.rendering, job.key.vertex_input,
+	                           job.key.static_params, std::span(job.stages).first(job.stage_count),
+	                           job.pixel, m_driver_cache, cached_only);
+	if (!created) return false;
 	job.feedback = LastPipelineCacheFeedback();
 	EXIT_NOT_IMPLEMENTED(job.pipeline.pipeline == nullptr || job.pipeline.pipeline_layout == nullptr);
 	if (PerfStats::CompileLogEnabled()) {
@@ -3199,23 +3271,28 @@ void PipelineCache::CreatePending(PendingPipeline& job, bool worker) {
 		                          job.key.ps_shader_id, worker ? 1 : 0, job.skip_miss ? 1 : 0,
 		                          GraphicsPipelineKeyHash {}(job.key));
 	}
+	return true;
 }
 
 void PipelineCache::TakePending(PendingPipeline& job) {
 	uint32_t state = 0;
-	if (job.state.compare_exchange_strong(state, 1)) {
-		m_pool->taken++;
-		CreatePending(job, false);
-		job.state.store(2, std::memory_order_release);
-		return;
+	if (!job.state.compare_exchange_strong(state, 1)) {
+		if (state == 2) {
+			m_pool->ready++;
+			return;
+		}
+		std::unique_lock lock(m_pool->mutex);
+		m_pool->done.wait(lock, [&job] { return job.state.load(std::memory_order_acquire) != 1; });
+		state = 0;
+		if (!job.state.compare_exchange_strong(state, 1)) {
+			m_pool->waited++;
+			return;
+		}
+		// A probe that found nothing: created here, not behind the queue.
 	}
-	if (state == 2) {
-		m_pool->ready++;
-		return;
-	}
-	m_pool->waited++;
-	std::unique_lock lock(m_pool->mutex);
-	m_pool->done.wait(lock, [&job] { return job.state.load(std::memory_order_acquire) == 2; });
+	m_pool->taken++;
+	CreatePending(job, false);
+	job.state.store(2, std::memory_order_release);
 }
 
 std::shared_ptr<PipelineCache::PendingPipeline> PipelineCache::CreateWhileScanning(const GraphicsPipelineKey& key,

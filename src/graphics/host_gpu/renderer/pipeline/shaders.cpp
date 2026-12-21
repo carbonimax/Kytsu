@@ -345,12 +345,13 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const PipelineRenderingState&        rendering,
                             const PipelineVertexInputState&      vertex_input,
                             const PipelineStaticParameters&      static_params,
                             std::span<const ShaderModule* const> vertex_stages,
-                            const ShaderModule* pixel, vk::PipelineCache driver_cache) {
+                            const ShaderModule* pixel, vk::PipelineCache driver_cache, bool cached_only) {
+	EXIT_IF(cached_only && !graphics.pipeline_cache_control_enabled);
 	EXIT_IF(vertex_stages.size() != 1 && vertex_stages.size() != 3);
 	const auto& vertex         = *vertex_stages.front();
 	const auto& vertex_program = vertex.handle;
@@ -588,13 +589,22 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		pipeline_info.flags |= vk::PipelineCreateFlagBits::eDepthStencilAttachmentFeedbackLoopEXT;
 	}
 
-	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
-	                                                            nullptr, &pipeline.pipeline);
+	if (cached_only) {
+		pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+	}
+
+	const auto result   = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
+	                                                              nullptr, &pipeline.pipeline);
+	const bool uncached = cached_only && result == vk::Result::ePipelineCompileRequired;
 	NoteCreationFeedback(result, creation_feedback, true);
-	if (tessellation && !t_quiet_creation) {
+	if (tessellation && !t_quiet_creation && !uncached) {
 		PerfStats::NoteTessPipeline(t_last_feedback.valid && !t_last_feedback.hit, creation_feedback.duration);
 	}
-	if (result != vk::Result::eSuccess) {
+	if (uncached) {
+		graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+		graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+		pipeline = {};
+	} else if (result != vk::Result::eSuccess) {
 		EXIT("graphics pipeline creation failed: result=%s (%d) stages=0x%016" PRIx64 ",0x%016" PRIx64
 		     ",0x%016" PRIx64 " ps=0x%016" PRIx64 "\n",
 		     vk::to_string(result).c_str(), static_cast<int32_t>(result), vertex_stages[0]->program.shader_hash,
@@ -603,7 +613,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		     pixel != nullptr ? pixel->program.shader_hash : uint64_t {0});
 	}
 
-	EXIT_NOT_IMPLEMENTED(pipeline.pipeline == nullptr);
+	EXIT_NOT_IMPLEMENTED(!uncached && pipeline.pipeline == nullptr);
 
 	if (tess_control_shader_module != nullptr) {
 		graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
@@ -614,6 +624,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (task_module) {
 		graphics.device.destroyShaderModule(task_module, nullptr);
 	}
+	return !uncached;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
