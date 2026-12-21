@@ -34,7 +34,11 @@ std::vector<std::unique_ptr<Stream>> streams;
 bool                                 fail_open = false, fail_put = false, stalled = false;
 bool                                 pad_connected = false, pad_bluetooth = false;
 uint64_t                             pad_queue_us = 0;
+int                                  active_controller = 0;
+std::vector<const void*>             pad_attached; // Fake haptic streams holding a controller device.
+int                                  pad_detaches = 0;
 const float*                         queued_pad_gains = nullptr;
+bool                                 queued_pad_deferred = false;
 int                                  clears = 0;
 
 Stream& GetStream(SDL_AudioStream* stream) {
@@ -98,6 +102,14 @@ bool PutAudioStreamData(SDL_AudioStream* stream, const void* data, int bytes) {
 	return true;
 }
 
+#if defined(KYTY_FEX_GUEST)
+bool PutAudioStreamDataNoCopy(SDL_AudioStream* stream, const void* data, int bytes, SDL_AudioStreamDataCompleteCallback complete, void* userdata) {
+	if (!PutAudioStreamData(stream, data, bytes)) return false;
+	complete(userdata, data, bytes);
+	return true;
+}
+#endif
+
 bool ClearAudioStream(SDL_AudioStream* stream) {
 	auto& state   = GetStream(stream);
 	state.frames  = 0;
@@ -124,7 +136,11 @@ inline void SleepMicro(uint32_t micros) {
 #define SDL_GetAudioStreamQueued    Fake::GetAudioStreamQueued
 #define SDL_PutAudioStreamData      Fake::PutAudioStreamData
 #define SDL_ClearAudioStream        Fake::ClearAudioStream
+#define SDL_PutAudioStreamDataNoCopy Fake::PutAudioStreamDataNoCopy
 #include "libs/audio.cpp"
+#if defined(KYTY_FEX_GUEST)
+#include "libs/libAudio2.cpp"
+#endif
 #undef Thread
 #undef SDL_InitSubSystem
 #undef SDL_QuitSubSystem
@@ -134,10 +150,11 @@ inline void SleepMicro(uint32_t micros) {
 #undef SDL_GetAudioStreamQueued
 #undef SDL_PutAudioStreamData
 #undef SDL_ClearAudioStream
+#undef SDL_PutAudioStreamDataNoCopy
 
 namespace Libs::Controller {
 int GetActiveControllerId() {
-	return 0;
+	return active_controller;
 }
 float GetSettingScale(Setting) {
 	return 1.0f;
@@ -145,15 +162,23 @@ float GetSettingScale(Setting) {
 
 namespace DualSenseHaptics {
 Stream* Open(uint32_t, bool) {
-	static int pad_stream;
-	return pad_connected ? reinterpret_cast<Stream*>(&pad_stream) : nullptr;
+	static std::array<int, 8> pad_streams;
+	static size_t             next = 0;
+	return pad_connected ? reinterpret_cast<Stream*>(&pad_streams[next++ % pad_streams.size()]) : nullptr;
 }
-void     Close(Stream*) {}
+void     Close(Stream* stream) {
+	std::erase(pad_attached, stream);
+}
+void Detach(Stream* stream) {
+	pad_detaches += static_cast<int>(std::erase(pad_attached, stream));
+}
 bool UsesBluetooth(const Stream* stream) {
 	return stream != nullptr && pad_bluetooth;
 }
-uint64_t Queue(Stream* stream, int, const void*, uint32_t, uint32_t, bool, const int*, float, const float* gains) {
+uint64_t Queue(Stream* stream, int, const void*, uint32_t, uint32_t, bool, const int*, float, const float* gains, bool deferred_devices) {
 	queued_pad_gains = gains;
+	queued_pad_deferred = deferred_devices;
+	if (stream != nullptr && pad_queue_us != 0 && std::find(pad_attached.begin(), pad_attached.end(), stream) == pad_attached.end()) pad_attached.push_back(stream);
 	return stream != nullptr ? pad_queue_us : 0;
 }
 } // namespace DualSenseHaptics
@@ -163,6 +188,12 @@ namespace Libs::LibKernel {
 uint64_t KYTY_SYSV_ABI KernelGetProcessTime() {
 	return now;
 }
+#if defined(KYTY_FEX_GUEST)
+int KYTY_SYSV_ABI KernelGetProsperoCompiledSdkVersion(uint32_t* version) {
+	*version = 0x09000000;
+	return OK;
+}
+#endif
 } // namespace Libs::LibKernel
 
 namespace Loader::Timer {
@@ -186,7 +217,11 @@ struct Fixture {
 		fail_open = fail_put = stalled = false;
 		pad_connected = pad_bluetooth = false;
 		pad_queue_us = 0;
+		active_controller = 0;
+		pad_attached.clear();
+		pad_detaches = 0;
 		queued_pad_gains = nullptr;
+		queued_pad_deferred = false;
 		sleeps.clear();
 	}
 
@@ -258,6 +293,35 @@ void TestUnderrunAndStalledQueueRecovery() {
 }
 
 void TestFallbackClockAndLongGap() {
+	using namespace Libs::Audio::AudioInternal;
+	static uint32_t clock_calls = 0, stopping_calls = 0;
+	clock_calls = stopping_calls = 0;
+	OutputControl control {.stopping = +[] { ++stopping_calls; return false; }, .now = +[] { ++clock_calls; return now; }, .deadline = 1100};
+	OutputReport report;
+	const auto before = report;
+	const auto effects_unchanged = [&] { return report.accepted == before.accepted && report.queue_incremented == before.queue_incremented && report.planned == before.planned && report.submitted == before.submitted && report.no_device == before.no_device && report.clears == before.clears && report.bytes == before.bytes && report.fnv == before.fnv && report.refused_object_handle == before.refused_object_handle && report.refused_object_mode == before.refused_object_mode; };
+	const auto saved_now = now;
+	const auto saved_oversleep = oversleep;
+	std::vector<uint32_t> saved_sleeps;
+	saved_sleeps.swap(sleeps);
+	const auto restore = [&] { now = saved_now; oversleep = saved_oversleep; sleeps.swap(saved_sleeps); };
+	bool first_ok = false, final_ok = false, snapshot_ok = false;
+	{
+		struct RestoreSimulation { decltype(restore)& action; ~RestoreSimulation() { action(); } } restore_simulation{restore};
+		now = 1000; oversleep = 100;
+		const auto pause_line = __LINE__ + 1;
+		const bool paused = control.Pause(25, report);
+		first_ok = !paused && report.reason && std::strcmp(report.reason, "AUDIOOUT2_PUSH_DEADLINE") == 0 && std::strcmp(report.status, "aborted") == 0 && effects_unchanged() && report.first_reason == report.reason && report.first_file && std::strcmp(report.first_file, __FILE__) == 0 && report.first_line == pause_line && report.first_kind && std::strcmp(report.first_kind, "PauseAfterSleep") == 0 && report.first_clock_valid && report.first_now_us == 1125 && report.first_now_us >= control.deadline && report.first_deadline_valid && report.first_deadline_us == control.deadline && sleeps.size() == 1 && sleeps.front() == 25 && 1000 + sleeps.front() < control.deadline && clock_calls == 3 && stopping_calls == 2;
+		const auto first = report;
+		control.now = nullptr;
+		const auto check_line = __LINE__ + 1;
+		const bool checked = control.Check(report);
+		final_ok = !checked && check_line != pause_line && report.reason && std::strcmp(report.reason, "AUDIOOUT2_PUSH_CLOCK") == 0 && std::strcmp(report.status, "failed") == 0 && effects_unchanged() && clock_calls == 3 && stopping_calls == 2;
+		snapshot_ok = report.first_reason == first.first_reason && report.first_file == first.first_file && report.first_line == first.first_line && report.first_kind == first.first_kind && report.first_clock_valid == first.first_clock_valid && report.first_now_us == first.first_now_us && report.first_deadline_valid == first.first_deadline_valid && report.first_deadline_us == first.first_deadline_us;
+	}
+	Check(first_ok, "Pause oversleep must preserve the external first deadline refusal without audio effects");
+	Check(final_ok, "null clock must replace final reason/status without consulting stop or time");
+	Check(snapshot_ok, "later clock refusal must leave every first-refusal field intact");
 	Fixture f;
 	fail_open       = true;
 	const auto port = f.Open();
@@ -490,6 +554,97 @@ void TestPortState() {
 	check(3, 4, 0x40, 2, -1, "personal port is not on headphones");
 	Libs::Audio::Shutdown();
 }
+
+#if defined(KYTY_FEX_GUEST)
+void TestControlledAudioOut2Grain() {
+	using namespace Libs::Audio::AudioOut2;
+	using Libs::Audio::AudioInternal::OutputControl;
+	using Libs::Audio::AudioInternal::OutputReport;
+	Fixture fixture;
+	Libs::Audio::Initialize();
+	AudioOut2ContextParam context_params {};
+	AudioOut2ContextResetParam(&context_params);
+	context_params.max_object_ports = 1;
+	AudioOut2ContextHandle context = 0;
+	AudioOut2UserHandle user = 0;
+	Check(AudioOut2ContextCreate(&context_params, nullptr, 0, &context) == OK, "controlled context create failed");
+	Check(AudioOut2UserCreate(1000, &user) == OK, "controlled user create failed");
+	AudioOut2PortParam port_params {.data_format = 0x800, .sampling_freq = 48000, .user_handle = user};
+	AudioOut2PortHandle bed = 0, object = 0;
+	Check(AudioOut2PortCreate(context, &port_params, &bed) == OK, "controlled bed create failed");
+	port_params.port_type = port_params.data_format = 0x100;
+	Check(AudioOut2PortCreate(context, &port_params, &object) == OK, "controlled object create failed");
+	std::array<float, 256 * 8> bed_pcm {};
+	std::array<float, 256> object_pcm {};
+	const AudioOut2Pcm bed_data {bed_pcm.data()}, object_data {object_pcm.data()};
+	const AudioOut2Attribute bed_attr {0, 0, &bed_data, sizeof(bed_data)}, object_attr {0, 0, &object_data, sizeof(object_data)};
+	Check(AudioOut2PortSetAttributes(bed, &bed_attr, 1) == OK && AudioOut2PortSetAttributes(object, &object_attr, 1) == OK, "controlled PCM setup failed");
+	OutputControl control;
+	control.now = +[] { return now; };
+	control.deadline = now + 1000000;
+	Check(AudioOut2ContextAdvance(context) == OK, "initial advance failed");
+	OutputReport asynchronous;
+	const int result = AudioOut2ContextPushControlled(context, 0, control, asynchronous);
+	if (asynchronous.reason) std::fprintf(stderr, "controlled push refused: %s\n", asynchronous.reason);
+	Check(result == OK && asynchronous.submitted == 2 && streams[0]->pcm.size() == sizeof(object_pcm) * 2 && streams[1]->pcm.size() == sizeof(bed_pcm), "256-frame bed and object must reach SDL at their exact sizes");
+	Check(AudioOut2ContextAdvance(context) == AUDIO_OUT2_ERROR_NOT_READY, "asynchronous push must keep the queue full until drain");
+	OutputReport without_reservation;
+	Check(AudioOut2ContextPushControlled(context, 1, control, without_reservation) == OK && !without_reservation.submitted && !sleeps.empty(), "blocking push without a reservation must wait for room without replaying PCM");
+	Check(AudioOut2PortSetAttributes(bed, &bed_attr, 1) == OK, "controlled bed refill failed");
+	OutputReport pending;
+	Check(AudioOut2ContextPushControlled(context, 0, control, pending) == OK && !pending.submitted, "PCM must stay pending without a reservation");
+	Check(AudioOut2ContextAdvance(context) == OK, "drained queue did not admit another advance");
+	OutputReport device_paced;
+	Check(AudioOut2ContextPushControlled(context, 1, control, device_paced) == OK && device_paced.submitted == 1 && !device_paced.queue_incremented && AudioOut2ContextAdvance(context) == OK, "device-paced push must consume the reservation and leave the queue entry free");
+	AudioOut2ContextDestroy(context);
+	AudioOut2UserDestroy(user);
+	Libs::Audio::Shutdown();
+	std::puts("AudioOutTimingTests: 256-frame controlled AudioOut2 passed");
+}
+
+void TestControlledPadPortsUseController() {
+	using Libs::Audio::AudioInternal::OutputControl;
+	using Libs::Audio::AudioInternal::OutputParam;
+	using Libs::Audio::AudioInternal::OutputReport;
+	Fixture f;
+	pad_connected = true; // The fake active controller is physical (id 0).
+	const auto speaker = f.audio.AudioOutOpen(Libs::Audio::AUDIO_OUT_PORT_TYPE_PADSPK, 256, 48000, Audio::Format::FloatMono);
+	const auto vibration = f.audio.AudioOutOpen(Libs::Audio::AUDIO_OUT_PORT_TYPE_VIBRATION, 256, 48000, Audio::Format::FloatStereo);
+	Check(speaker.IsValid() && vibration.IsValid() && streams.size() == 1, "pad ports must open one main-output stream, for the speaker only");
+	const OutputParam params[2] {{speaker.ToInt(), f.pcm.data()}, {vibration.ToInt(), f.pcm.data()}};
+	OutputControl control;
+	control.now = +[] { return now; };
+	control.deadline = now + 1000000;
+	pad_queue_us = 1000;
+	OutputReport taken;
+	f.audio.AudioOutOutputsControlled(params, 2, false, control, taken, false);
+	Check(!taken.reason && taken.accepted && taken.controller == 2 && !taken.submitted && !taken.no_device && std::strcmp(taken.status, "submitted") == 0 && streams[0]->pcm.empty(), "a controller that takes both pad ports must leave the main output silent");
+	Check(queued_pad_deferred, "controlled pad ports must open and close the controller device off the push");
+	// Queue returns 0 while the device thread opens the controller device, or after a failed open.
+	pad_queue_us = 0;
+	OutputReport fallback;
+	f.audio.AudioOutOutputsControlled(params, 2, false, control, fallback, false);
+	Check(!fallback.reason && fallback.accepted && !fallback.controller && fallback.submitted == 1 && fallback.no_device == 1 && streams[0]->pcm.size() == 256 * sizeof(float), "samples no controller takes must keep the speaker main output and vibration no_device");
+	// The last physical pad disappears and player 1 falls back to the keyboard, then a pad returns.
+	pad_queue_us = 1000;
+	OutputReport attached;
+	f.audio.AudioOutOutputsControlled(params, 2, false, control, attached, false);
+	Check(attached.controller == 2 && pad_attached.size() == 2 && pad_detaches == 0, "both pad ports must hold the controller device");
+	active_controller = Libs::Controller::HOST_INPUT_CONTROLLER_ID;
+	for (int push = 0; push < 2; push++) {
+		OutputReport keyboard;
+		f.audio.AudioOutOutputsControlled(params, 2, false, control, keyboard, false);
+		Check(!keyboard.reason && keyboard.accepted && !keyboard.controller && keyboard.submitted == 1 && keyboard.no_device == 1 && streams[0]->frames / 1000000 == (2 + push) * 256u, "keyboard input must play the pad speaker on the main output and count vibration no_device");
+		Check(pad_attached.empty() && pad_detaches == 2, "each pad port must release its controller device exactly once");
+	}
+	active_controller = 0;
+	OutputReport resumed;
+	f.audio.AudioOutOutputsControlled(params, 2, false, control, resumed, false);
+	Check(!resumed.reason && resumed.controller == 2 && !resumed.submitted && !resumed.no_device && pad_attached.size() == 2 && pad_detaches == 2 && streams[0]->frames / 1000000 == 3 * 256u, "a returning physical pad must take both pad ports again");
+	f.audio.AudioOutClose(speaker);
+	f.audio.AudioOutClose(vibration);
+}
+#endif
 void TestAudio3dObjectPlayback() {
 	using namespace Libs::Audio::Audio3d;
 	Config::Load(Config::ConfigOptions {});
@@ -546,6 +701,10 @@ int main() {
 	TestChannelGains();
 	TestSystemState();
 	TestPortState();
+#if defined(KYTY_FEX_GUEST)
+	TestControlledAudioOut2Grain();
+	TestControlledPadPortsUseController();
+#endif
 	TestAudio3dObjectPlayback();
 	Check(streams.empty(), "output stream leaked");
 	std::puts("AudioOutTimingTests: all cases passed");

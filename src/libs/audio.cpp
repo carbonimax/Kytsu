@@ -16,7 +16,10 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <magic_enum.hpp>
 #include <vector>
 
@@ -100,6 +103,10 @@ public:
 	bool     AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume);
 	uint32_t AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking = true);
 	bool     AudioOutGetStatus(Id handle, int* type, int* channels_num);
+#if defined(KYTY_FEX_GUEST)
+	bool AudioOutHasDeviceControlled(int handle, const AudioInternal::OutputControl& control, AudioInternal::OutputReport& report);
+	void AudioOutOutputsControlled(const AudioInternal::OutputParam* params, uint32_t num, bool blocking, const AudioInternal::OutputControl& control, AudioInternal::OutputReport& report, bool legacy);
+#endif
 
 	Id       AudioInOpen(uint32_t samples_num, uint32_t freq, Format format, bool asynchronous);
 	int      AudioInClose(Id handle);
@@ -160,6 +167,26 @@ private:
 };
 
 static Audio* g_audio = nullptr;
+#if defined(KYTY_FEX_GUEST)
+static Common::Mutex g_audio_lifetime_mutex;
+
+namespace {
+struct OutputCompletion {
+	AudioInternal::OutputReport& report;
+	~OutputCompletion() {
+		if (report.reason != nullptr) {
+			report.accepted = false;
+			if (report.submitted != 0 || report.controller != 0 || report.clears != 0 || report.queue_incremented || report.committed_grains != 0) report.status = "partial";
+		}
+	}
+};
+
+static void SDLCALL ReleaseOutputPcm(void*, const void* buffer, int) {
+	SDL_free(const_cast<void*>(buffer));
+}
+
+} // namespace
+#endif
 
 namespace AudioInternal {
 
@@ -204,9 +231,35 @@ uint32_t AudioOutOutputs(const OutputParam* params, uint32_t num, bool blocking)
 	                                static_cast<uint32_t>(output_params.size()), blocking);
 }
 
+#if defined(KYTY_FEX_GUEST)
+bool AudioOutHasDeviceControlled(int handle, const OutputControl& control, OutputReport& report) {
+	OutputCompletion completion {report};
+	if (report.reason != nullptr || !control.Check(report)) return false;
+	OutputLock lifetime(g_audio_lifetime_mutex, control, report);
+	if (!lifetime.held) return false;
+	if (g_audio == nullptr) return report.Fail("AUDIOOUT2_PUSH_BACKEND_UNAVAILABLE");
+	return g_audio->AudioOutHasDeviceControlled(handle, control, report);
+}
+
+void AudioOutOutputsControlled(const OutputParam* params, uint32_t num, bool blocking, const OutputControl& control, OutputReport& report, bool legacy) {
+	OutputCompletion completion {report};
+	if (report.reason != nullptr || !control.Check(report)) return;
+	if (params == nullptr || num == 0 || num > OUT_PORTS_MAX) { report.Fail("AUDIOOUT2_PUSH_BATCH"); return; }
+	report.planned = num;
+	OutputLock lifetime(g_audio_lifetime_mutex, control, report);
+	if (!lifetime.held) return;
+	if (g_audio == nullptr) { report.Fail("AUDIOOUT2_PUSH_BACKEND_UNAVAILABLE"); return; }
+	try { g_audio->AudioOutOutputsControlled(params, num, blocking, control, report, legacy); }
+	catch (const std::bad_alloc&) { report.Fail("AUDIOOUT2_PUSH_ALLOC"); }
+}
+#endif
+
 } // namespace AudioInternal
 
 void Initialize() {
+#if defined(KYTY_FEX_GUEST)
+	Common::LockGuard lifetime(g_audio_lifetime_mutex);
+#endif
 	EXIT_IF(g_audio != nullptr);
 
 	g_audio = new Audio;
@@ -214,6 +267,9 @@ void Initialize() {
 
 void Shutdown() {
 	Audio3d::Shutdown();
+#if defined(KYTY_FEX_GUEST)
+	Common::LockGuard lifetime(g_audio_lifetime_mutex);
+#endif
 	delete g_audio;
 	g_audio = nullptr;
 }
@@ -503,6 +559,165 @@ bool Audio::AudioOutHasDevice(Id handle) {
 	        m_out_ports[handle.GetId()].used && m_out_ports[handle.GetId()].stream != nullptr);
 }
 
+#if defined(KYTY_FEX_GUEST)
+bool Audio::AudioOutHasDeviceControlled(int handle, const AudioInternal::OutputControl& control, AudioInternal::OutputReport& report) {
+	AudioInternal::OutputLock lock(m_mutex, control, report);
+	if (!lock.held) return false;
+	if (handle <= 0 || handle > OUT_PORTS_MAX || !m_out_ports[handle - 1].used) return report.Fail("AUDIOOUT2_PUSH_BACKEND_HANDLE");
+	return m_out_ports[handle - 1].stream != nullptr;
+}
+
+void Audio::AudioOutOutputsControlled(const AudioInternal::OutputParam* params, uint32_t num, bool blocking, const AudioInternal::OutputControl& control, AudioInternal::OutputReport& report, bool legacy) {
+	AudioInternal::OutputLock lock(m_mutex, control, report);
+	if (!lock.held) return;
+	// H retains the owned PCM/gains under its submit mutex; this lock retains all backend ports.
+	for (uint32_t i = 0; i < num; ++i) {
+		if (!control.Check(report)) return;
+		const auto handle = params[i].handle;
+		if (handle <= 0 || handle > OUT_PORTS_MAX || !m_out_ports[handle - 1].used) { report.Fail("AUDIOOUT2_PUSH_BACKEND_HANDLE"); return; }
+		const auto& port = m_out_ports[handle - 1];
+		const bool pad_speaker = port.type == AUDIO_OUT_PORT_TYPE_PADSPK && port.format == Format::FloatMono;
+		const bool pad_vibration = port.type == AUDIO_OUT_PORT_TYPE_VIBRATION && port.format == Format::FloatStereo && port.stream == nullptr;
+		const bool native_bus = port.type >= AUDIO_OUT_PORT_TYPE_MAIN && port.type <= AUDIO_OUT_PORT_TYPE_VOICE && port.haptics == nullptr;
+		const int channels = pad_speaker ? 1 : port.format == Format::FloatStereo ? 2 : port.format == Format::Float8Ch ? 8 : 0;
+		if (legacy) {
+			if (!native_bus || !port.stream || !port.samples_num || port.samples_num > 4096 || port.freq < 8000 || port.freq > 192000 || port.format == Format::Float12Ch) {
+				report.Fail("AUDIOOUT_BACKEND_SHAPE"); return;
+			}
+		} else if (!AudioInternal::IsControlledAudioOut2GrainSize(port.samples_num) || port.freq != 48000 || channels == 0 || port.channels_num != channels || (!native_bus && !pad_speaker && !pad_vibration)) {
+			report.Fail("AUDIOOUT2_PUSH_BACKEND_SHAPE"); return;
+		}
+		// With a physical pad, pad ports go to the controller first; whatever it does not take falls
+		// back below: the pad speaker to its main-output stream, vibration to no_device.
+		if ((!legacy && params[i].data == nullptr) || reinterpret_cast<uintptr_t>(params[i].data) % alignof(float) != 0 || (params[i].gains != nullptr && reinterpret_cast<uintptr_t>(params[i].gains) % alignof(float) != 0)) { report.Fail("AUDIOOUT2_PUSH_BACKEND_PCM"); return; }
+		const uint64_t size = uint64_t(port.samples_num) * uint64_t(port.channels_num) * BytesPerSample(port.format);
+		if (size == 0 || size > uint64_t(std::numeric_limits<int>::max()) / 16) { report.Fail("AUDIOOUT2_PUSH_BACKEND_SIZE"); return; }
+	}
+	std::array<bool, OUT_PORTS_MAX> paced {};
+	bool any_device = false;
+	uint64_t controller_deadline = 0;
+	for (uint32_t i = 0; i < num; ++i) {
+		if (!control.Check(report)) return;
+		auto& port = m_out_ports[params[i].handle - 1];
+		const bool pad_speaker = port.type == AUDIO_OUT_PORT_TYPE_PADSPK;
+		const float gain = pad_speaker ? Controller::GetSettingScale(Controller::Setting::SpeakerVolume)
+		                 : port.type == AUDIO_OUT_PORT_TYPE_VIBRATION ? Controller::GetSettingScale(Controller::Setting::VibrationIntensity) : 1.0f;
+		const int controller = port.haptics != nullptr && params[i].data != nullptr ? Controller::GetActiveControllerId() : -1;
+		if (controller != -1 && controller != Controller::HOST_INPUT_CONTROLLER_ID) {
+			if (!control.Check(report)) return;
+			// Deferred devices: the CoreAudio/HID open and close run on the DualSense device thread, and this
+			// port falls back below until the device is open. shortcut: Queue still reads the pad type and
+			// connection under SDL's joystick lock, which SDL holds while it sets up a newly connected pad.
+			const uint64_t queued_us = Controller::DualSenseHaptics::Queue(port.haptics, controller, params[i].data, port.samples_num, static_cast<uint32_t>(port.channels_num), FormatIsFloat(port.format), port.volume, gain, params[i].gains, true);
+			if (queued_us != 0) {
+				++report.controller;
+				port.queue_primed = false;
+				// As on the legacy path: Bluetooth and vibration follow the sample clock, and a stalled USB
+				// speaker endpoint costs at most one audio block of waiting.
+				if (pad_speaker && !Controller::DualSenseHaptics::UsesBluetooth(port.haptics)) {
+					any_device = true;
+					if (blocking && queued_us > AUDIO_OUT_TARGET_LATENCY_US) {
+						const uint64_t block_us = 1000000ULL * port.samples_num / port.freq;
+						controller_deadline = std::max(controller_deadline, LibKernel::KernelGetProcessTime() + std::min(queued_us - AUDIO_OUT_TARGET_LATENCY_US, block_us));
+					}
+				}
+			}
+			if (!control.Check(report)) return;
+			if (queued_us != 0) continue;
+		} else if (port.haptics != nullptr) {
+			// No physical pad is active any more: release the USB/Bluetooth device this port held (on the
+			// device thread once the port used deferred devices).
+			Controller::DualSenseHaptics::Detach(port.haptics);
+			if (!control.Check(report)) return;
+		}
+		if (port.stream == nullptr) { ++report.no_device; continue; }
+		if (params[i].data == nullptr) continue; // A legacy null buffer paces without submitting samples.
+		std::vector<uint8_t> prepared_buffer;
+		const void* prepared = PrepareOutputBuffer(port, params[i].data, &prepared_buffer, gain, params[i].gains);
+		const int size = static_cast<int>(uint64_t(port.samples_num) * OutputChannels(port) * BytesPerSample(port.format));
+		if (!control.Check(report)) return;
+		std::unique_ptr<void, decltype(&SDL_free)> pcm(SDL_malloc(static_cast<size_t>(size)), SDL_free);
+		if (!pcm) { report.Fail("AUDIOOUT2_PUSH_ALLOC"); return; }
+		std::memcpy(pcm.get(), prepared, static_cast<size_t>(size));
+		uint64_t fnv = report.fnv;
+		const auto* bytes = static_cast<const uint8_t*>(pcm.get());
+		for (int b = 0; b < size; ++b) fnv = (fnv ^ bytes[b]) * 0x100000001b3ull;
+		if (!control.Check(report)) return;
+		int min_queued_size = 0;
+		if (blocking) {
+			const uint64_t buffer_us = 1000000ULL * port.samples_num / port.freq;
+			const auto buffers = static_cast<uint32_t>((AUDIO_OUT_TARGET_LATENCY_US + buffer_us - 1) / buffer_us);
+			min_queued_size = size * static_cast<int>(std::clamp(buffers, 2u, 16u));
+			const auto wait_start = control.now();
+			if (!control.Check(report)) return;
+			// shortcut: SDL has untimed internal locks; strict deadlines need a bounded SDL API.
+			auto queued = SDL_GetAudioStreamQueued(port.stream);
+			if (!control.Check(report)) return;
+			if (queued < 0) { report.Fail("AUDIOOUT2_PUSH_SDL_GET"); return; }
+			while (queued > min_queued_size) {
+				if (!control.Check(report)) return;
+				if (control.now() - wait_start > 200000) {
+					if (!control.Check(report)) return;
+					const bool cleared = SDL_ClearAudioStream(port.stream);
+					if (cleared) { ++report.clears; port.queue_primed = false; queued = 0; }
+					if (!control.Check(report)) return;
+					if (!cleared) { report.Fail("AUDIOOUT2_PUSH_SDL_CLEAR"); return; }
+					break;
+				}
+				if (!control.Pause(1000, report)) return;
+				queued = SDL_GetAudioStreamQueued(port.stream);
+				if (!control.Check(report)) return;
+				if (queued < 0) { report.Fail("AUDIOOUT2_PUSH_SDL_GET"); return; }
+			}
+			if (queued < size) {
+				if (port.queue_primed) Common::DebugCounters::Add(Common::DebugCounters::Counter::AudioUnderruns);
+				port.queue_primed = false;
+			}
+		}
+		if (!control.Check(report)) return;
+		// SDL's copying put may fail after a partial write; an owned NoCopy track is all-or-nothing.
+		if (!SDL_PutAudioStreamDataNoCopy(port.stream, pcm.get(), size, ReleaseOutputPcm, nullptr)) {
+			port.queue_primed = false;
+			report.Fail("AUDIOOUT2_PUSH_SDL_PUT");
+			return;
+		}
+		(void)pcm.release();
+		++report.submitted;
+		report.bytes += static_cast<uint64_t>(size);
+		report.fnv = fnv;
+		any_device = true;
+		if (!port.queue_primed) port.clock = {};
+		if (!control.Check(report)) return;
+		if (blocking && !port.queue_primed) {
+			const auto queued = SDL_GetAudioStreamQueued(port.stream);
+			if (!control.Check(report)) return;
+			if (queued < 0) { report.Fail("AUDIOOUT2_PUSH_SDL_GET"); return; }
+			if (queued >= min_queued_size) port.queue_primed = true;
+		}
+		paced[i] = port.queue_primed;
+	}
+	if (!control.Check(report)) return;
+	const auto now = LibKernel::KernelGetProcessTime();
+	uint64_t deadline = controller_deadline;
+	for (uint32_t i = 0; i < num; ++i) {
+		if (!control.Check(report)) return;
+		auto& port = m_out_ports[params[i].handle - 1];
+		if (blocking && (paced[i] || !any_device)) deadline = std::max(deadline, port.clock.Advance(now, port.samples_num, port.freq));
+		else port.clock = {};
+		if (!blocking) port.queue_primed = false;
+	}
+	while (deadline > LibKernel::KernelGetProcessTime()) {
+		if (!control.Check(report)) return;
+		const auto current = LibKernel::KernelGetProcessTime();
+		if (current >= deadline) break;
+		if (!control.Pause(deadline - current, report)) return;
+	}
+	if (!control.Check(report)) return;
+	report.accepted = true;
+	report.status = report.submitted || report.controller ? "submitted" : report.no_device ? "no_device" : "accepted";
+}
+#endif
+
 bool Audio::AudioOutGetStatus(Id handle, int* type, int* channels_num) {
 	Common::LockGuard lock(m_mutex);
 
@@ -541,6 +756,9 @@ bool Audio::AudioOutSetVolume(Id handle, uint32_t bitflag, const int* volume) {
 }
 
 uint32_t Audio::AudioOutOutputs(OutputParam* params, uint32_t num, bool blocking) {
+#if defined(KYTY_FEX_GUEST)
+	Common::LockGuard lock(m_mutex);
+#endif
 	EXIT_NOT_IMPLEMENTED(num == 0 || num > OUT_PORTS_MAX);
 	EXIT_NOT_IMPLEMENTED(!AudioOutValid(params[0].handle));
 
@@ -826,6 +1044,9 @@ struct AudioOutOutputParam {
 	int         handle;
 	const void* ptr;
 };
+#if defined(KYTY_FEX_GUEST)
+static_assert(sizeof(AudioOutOutputParam)==16 && alignof(AudioOutOutputParam)==8 && offsetof(AudioOutOutputParam,ptr)==8);
+#endif
 
 struct AudioOutPortState {
 	uint16_t output;
@@ -887,7 +1108,12 @@ int KYTY_SYSV_ABI AudioOutOpen(int user_id, int type, int index, uint32_t len, u
 
 	EXIT_NOT_IMPLEMENTED(format == Audio::Format::Unknown);
 
+#if defined(KYTY_FEX_GUEST)
+	Common::LockGuard lifetime(g_audio_lifetime_mutex);
+	if (g_audio == nullptr) return AUDIO_OUT_ERROR_NOT_INIT;
+#else
 	EXIT_IF(g_audio == nullptr);
+#endif
 
 	// A personal port mixed to the main output plays as a main port.
 	const bool mixed =
@@ -904,6 +1130,11 @@ int KYTY_SYSV_ABI AudioOutOpen(int user_id, int type, int index, uint32_t len, u
 int KYTY_SYSV_ABI AudioOutClose(int handle) {
 	PRINT_NAME();
 
+#if defined(KYTY_FEX_GUEST)
+	Common::LockGuard lifetime(g_audio_lifetime_mutex);
+	if (g_audio == nullptr) return AUDIO_OUT_ERROR_NOT_INIT;
+	if (handle <= 0) return AUDIO_OUT_ERROR_INVALID_PORT;
+#endif
 	if (!g_audio->AudioOutClose(Audio::Id(handle))) {
 		return AUDIO_OUT_ERROR_INVALID_PORT;
 	}
@@ -1106,7 +1337,7 @@ int KYTY_SYSV_ABI AudioInGetSilentState(int handle) {
 
 namespace VoiceQoS {
 
-LIB_NAME("VoiceQoS", "VoiceQoS");
+LIB_VERSION("VoiceQoS", 1, "VoiceQoS", 0, 0);
 
 int KYTY_SYSV_ABI VoiceQoSInit(void* mem_block, uint32_t mem_size, int32_t app_type) {
 	PRINT_NAME();

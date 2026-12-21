@@ -55,14 +55,57 @@ enum class Axis {
 
 enum class Sensor { Accel, Gyro };
 
-struct PadControllerInformation;
 struct PadData;
-struct PadVibrationParam;
-struct PadLightBarParam;
-struct PadTriggerEffectParam;
+
+struct PadControllerInformation {
+	float    touch_pixel_density;
+	uint16_t touch_resolution_x;
+	uint16_t touch_resolution_y;
+	uint8_t  stick_dead_zone_left;
+	uint8_t  stick_dead_zone_right;
+	uint8_t  connection_type;
+	uint8_t  connected_count;
+	bool     connected;
+	int      device_class;
+	uint8_t  reserve[8];
+};
+
+struct PadLightBarParam {
+	uint8_t r;
+	uint8_t g;
+	uint8_t b;
+	uint8_t reserve;
+};
+
+struct PadVibrationParam {
+	uint8_t large_motor;
+	uint8_t small_motor;
+};
+
+struct PadTriggerEffectCommand {
+	uint32_t mode;
+	uint8_t  reserve[4];
+	uint8_t  data[48];
+};
+
+struct PadTriggerEffectParam {
+	uint8_t                 trigger_mask;
+	uint8_t                 reserve[7];
+	PadTriggerEffectCommand command[2];
+};
+
+static_assert(sizeof(PadTriggerEffectCommand) == 56);
+static_assert(sizeof(PadTriggerEffectParam) == 120);
+
 struct PadTriggerEffectStateInformation {
 	int32_t state[2];
 };
+
+static_assert(sizeof(PadTriggerEffectStateInformation) == 8);
+// Guest ABI extents copied by the FEX Pad bridges.
+static_assert(sizeof(PadControllerInformation) == 28);
+static_assert(sizeof(PadLightBarParam) == 4);
+static_assert(sizeof(PadVibrationParam) == 2);
 
 constexpr int controller_get_axis(int min, int max, int value) {
 	int v = (255 * (value - min)) / (max - min);

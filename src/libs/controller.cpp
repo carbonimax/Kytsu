@@ -38,47 +38,6 @@ static_assert(PAD_HANDLE_SPECIAL + Config::MAX_PLAYERS <= PAD_HANDLE_VR_LEFT);
 constexpr uint32_t RUMBLE_DURATION_MS = 0xffff;
 constexpr uint32_t RELEASE_FLUSH_MS   = 50;
 
-struct PadControllerInformation {
-	float    touch_pixel_density;
-	uint16_t touch_resolution_x;
-	uint16_t touch_resolution_y;
-	uint8_t  stick_dead_zone_left;
-	uint8_t  stick_dead_zone_right;
-	uint8_t  connection_type;
-	uint8_t  connected_count;
-	bool     connected;
-	int      device_class;
-	uint8_t  reserve[8];
-};
-
-struct PadLightBarParam {
-	uint8_t r;
-	uint8_t g;
-	uint8_t b;
-	uint8_t reserve;
-};
-
-struct PadVibrationParam {
-	uint8_t large_motor;
-	uint8_t small_motor;
-};
-
-struct PadTriggerEffectCommand {
-	uint32_t mode;
-	uint8_t  reserve[4];
-	uint8_t  data[48];
-};
-
-struct PadTriggerEffectParam {
-	uint8_t                 trigger_mask;
-	uint8_t                 reserve[7];
-	PadTriggerEffectCommand command[2];
-};
-
-static_assert(sizeof(PadTriggerEffectCommand) == 56);
-static_assert(sizeof(PadTriggerEffectParam) == 120);
-static_assert(sizeof(PadTriggerEffectStateInformation) == 8);
-
 struct DualSenseEffects {
 	uint8_t enable_bits;
 	uint8_t reserve[9];
@@ -164,7 +123,7 @@ private:
 
 	Common::Mutex    m_mutex;
 	PortState        m_port_state      = PortState::Uninitialized;
-	int              m_active_id       = -1;
+	std::atomic<int> m_active_id {-1};
 	bool             m_connected       = false;
 	int              m_connected_count = 0;
 	bool             m_motion_enabled  = true;
@@ -498,6 +457,7 @@ void Initialize() {
 	}
 	g_keyboard_player = Config::GetKeyboardPlayer();
 	RefreshPlayers();
+	DualSenseHaptics::Start();
 }
 
 void Shutdown() {
@@ -554,7 +514,6 @@ void GameController::SetDevices(int active_id) {
 	if (!m_connected && new_connected) {
 		m_connected_count++;
 	}
-	m_active_id     = active_id;
 	m_connected     = new_connected;
 	m_state         = {};
 	m_gyro_time     = 0;
@@ -570,6 +529,7 @@ void GameController::SetDevices(int active_id) {
 	m_vibration_until    = 0;
 	m_trigger_effect     = {};
 	m_trigger_state      = {};
+	m_active_id          = active_id;
 }
 
 // Input that changes no button or touch contact updates the newest unread sample, so a burst of
@@ -942,8 +902,7 @@ void GameController::ApplyVibration() {
 }
 
 int GameController::GetActiveControllerId() {
-	Common::LockGuard lock(m_mutex);
-	return m_active_id;
+	return m_active_id.load();
 }
 
 void GameController::SetLightBar(uint8_t r, uint8_t g, uint8_t b) {

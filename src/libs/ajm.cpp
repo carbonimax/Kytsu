@@ -28,14 +28,6 @@ namespace Libs::Audio::Ajm {
 
 LIB_NAME("Ajm", "Ajm");
 
-struct AjmBatchInfo {
-	void*       buffer;
-	size_t      offset;
-	size_t      size;
-	void*       last_good_job;
-	const void* last_good_job_ra;
-};
-
 struct AjmBatchError {
 	int         error_code;
 	const void* job_addr;
@@ -697,8 +689,17 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
                                     uint32_t* instance) {
 	PRINT_NAME();
 
+#if defined(KYTY_FEX_GUEST)
+	if (instance == nullptr) return AJM_ERROR_INVALID_PARAMETER;
+	if (context != 1) return AJM_ERROR_INVALID_CONTEXT;
+	if (!AjmCodecIsValid(codec)) return AJM_ERROR_INVALID_PARAMETER;
+	if (((flags >> AJM_INSTANCE_FLAG_FORMAT_OFFSET) & AJM_INSTANCE_FLAG_FORMAT_MASK) > uint32_t(AjmSampleEncoding::Float)) {
+		return AJM_ERROR_INVALID_PARAMETER;
+	}
+#else
 	EXIT_NOT_IMPLEMENTED(instance == nullptr);
-	const auto supported = AjmLogCodecSupport(codec);
+#endif
+	[[maybe_unused]] const auto supported = AjmLogCodecSupport(codec);
 
 	auto state    = AjmInstanceState {};
 	state.context = context;
@@ -706,6 +707,10 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
 	state.flags   = flags;
 	state.decoder = AjmCreateDecoder(codec, flags);
 
+#if defined(KYTY_FEX_GUEST)
+	if (!state.decoder) return AJM_ERROR_CODEC_NOT_SUPPORTED;
+	uint32_t created_id = 0;
+#endif
 	{
 		std::scoped_lock lock(g_ajm_instances_mutex);
 		// Audio middleware releases decoders by instance id, so a wrapped index must skip live instances.
@@ -721,18 +726,28 @@ int KYTY_SYSV_ABI AjmInstanceCreate(uint32_t context, uint32_t codec, uint64_t f
 				break;
 			}
 		}
+#if defined(KYTY_FEX_GUEST)
+		g_ajm_instances.emplace(id, std::move(state));
+		*instance = created_id = id;
+#else
 		*instance           = id;
 		g_ajm_instances[id] = std::move(state);
+#endif
 	}
 
 	LOGF("\t context  = %" PRIu32 "\n"
 	     "\t codec    = %" PRIu32 "\n"
 	     "\t flags    = 0x%016" PRIx64 "\n"
 	     "\t instance = 0x%08" PRIx32 "\n",
-	     context, codec, flags, *instance);
+	     context, codec, flags,
+#if defined(KYTY_FEX_GUEST)
+	     created_id);
+#else
+	     *instance);
 	if (!supported) {
 		LOGF("\t unsupported codec instance created without decoder\n");
 	}
+#endif
 
 	return OK;
 }
@@ -742,7 +757,14 @@ int KYTY_SYSV_ABI AjmInstanceDestroy(uint32_t context, uint32_t instance) {
 	LOGF("\t context = %" PRIu32 ", instance = 0x%08" PRIx32 "\n", context, instance);
 
 	std::scoped_lock lock(g_ajm_instances_mutex);
+#if defined(KYTY_FEX_GUEST)
+	if (context != 1) return AJM_ERROR_INVALID_CONTEXT;
+	const auto found = g_ajm_instances.find(instance);
+	if (found == g_ajm_instances.end() || found->second.context != context) return AJM_ERROR_INVALID_PARAMETER;
+	g_ajm_instances.erase(found);
+#else
 	g_ajm_instances.erase(instance);
+#endif
 
 	return OK;
 }

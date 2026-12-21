@@ -142,7 +142,13 @@ int KYTY_SYSV_ABI VoiceQoSInit(void* mem_block, uint32_t mem_size, int32_t app_t
 
 namespace Ajm {
 
-struct AjmBatchInfo;
+struct AjmBatchInfo {
+	void*       buffer;
+	size_t      offset;
+	size_t      size;
+	void*       last_good_job;
+	const void* last_good_job_ra;
+};
 struct AjmBatchError;
 struct AjmBuffer;
 
