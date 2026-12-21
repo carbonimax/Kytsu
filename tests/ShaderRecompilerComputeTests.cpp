@@ -105,6 +105,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -14966,6 +14967,17 @@ public:
       scheduler.Begin(registers, user_config, shaders);
       context.MapMemory(base, allocation_size);
       auto &textures = context.GetTextureCache();
+      {
+        // No image yet: a write elsewhere does not wait for a thread working in the cache.
+        auto lock = TextureCacheTestAccess::Lock(textures);
+        auto write = std::async(std::launch::async,
+                                [&] { textures.InvalidateMemory(base + 0x10, sizeof(u32)); });
+        const bool skipped = write.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        lock.unlock();
+        write.wait();
+        Require(name, "invalidation without images", skipped,
+                "it waited for the texture cache lock");
+      }
       // 1024 texels from 0x800 on two tracker pages, which also hold bytes beside it.
       auto desc = MakeLinearDesc(base + 0x800, 0x1000, vk::Format::eR32Uint,
                                  Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,

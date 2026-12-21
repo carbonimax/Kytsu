@@ -701,6 +701,11 @@ add_executable(stream_reuse_policy_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(stream_reuse_policy_tests PRIVATE ${inc_headers})
 
+add_executable(image_presence_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ImagePresenceTests.cpp"
+)
+target_include_directories(image_presence_tests PRIVATE ${inc_headers})
+
 add_executable(unmap_wait_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/UnmapWaitPolicyTests.cpp"
 )
@@ -1229,6 +1234,7 @@ if(BUILD_TESTING)
 	add_test(NAME buffer_cache_policy COMMAND $<TARGET_FILE:buffer_cache_policy_tests>)
 	add_test(NAME dispatch_chain_policy COMMAND $<TARGET_FILE:dispatch_chain_policy_tests>)
 	add_test(NAME stream_reuse_policy COMMAND $<TARGET_FILE:stream_reuse_policy_tests>)
+	add_test(NAME image_presence COMMAND $<TARGET_FILE:image_presence_tests>)
 	add_test(NAME unmap_wait_policy COMMAND $<TARGET_FILE:unmap_wait_policy_tests>)
 	add_test(NAME mesh_indirect_policy COMMAND $<TARGET_FILE:mesh_indirect_policy_tests>)
 	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
@@ -1547,6 +1553,7 @@ if(BUILD_TESTING)
 		buffer_cache_policy_tests
 		dispatch_chain_policy_tests
 		stream_reuse_policy_tests
+		image_presence_tests
 		unmap_wait_policy_tests
 		mesh_indirect_policy_tests
 		image_heap_policy_tests
