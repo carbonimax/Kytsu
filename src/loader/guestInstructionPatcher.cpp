@@ -2032,7 +2032,7 @@ GuestInstructionHostFeatures GetGuestInstructionHostFeatures() {
 	return {}; // EXIT terminates; never reached.
 }
 
-GuestInstructionPatchResult PatchGuestInstructions(uint64_t /*segment_addr*/, uint64_t /*segment_size*/, std::span<const uintptr_t> /*function_starts*/, bool /*protect_memory*/, bool /*emulate_amd*/, GuestInstructionHostFeatures /*host_features*/) {
+GuestInstructionPatchResult PatchGuestInstructions(uint64_t /*segment_addr*/, uint64_t /*segment_size*/, std::span<const uintptr_t> /*function_starts*/, bool /*protect_memory*/, bool /*emulate_amd*/, GuestInstructionHostFeatures /*host_features*/, uint64_t /*tsc_multiplier*/) {
 	EXIT("%s: native x86 guest instruction patching is unavailable on ARM64 hosts\n", __func__);
 	return {}; // EXIT terminates; never reached.
 }

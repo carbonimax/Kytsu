@@ -2,13 +2,22 @@
 #define EMULATOR_INCLUDE_EMULATOR_LIBS_VACONTEXT_H_
 
 #include <cstddef>
+#include <cstdint>
+#if defined(__aarch64__)
+#include "loader/hleAdapter.h"
+namespace Libs { using VaVec128=::Loader::SysvVec128; }
+#define KYTY_VA_OVERFLOW_AREA(a) reinterpret_cast<void*>(a)
+#else
 #include <xmmintrin.h>
+namespace Libs { using VaVec128=__m128; }
+#define KYTY_VA_OVERFLOW_AREA(a) (&(a))
+#endif
 
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define VA_ARGS                                                                                    \
 	uint64_t rdi, uint64_t rsi, uint64_t rdx, uint64_t rcx, uint64_t r8, uint64_t r9,              \
-	    uint64_t overflow_arg_area, __m128 xmm0, __m128 xmm1, __m128 xmm2, __m128 xmm3,            \
-	    __m128 xmm4, __m128 xmm5, __m128 xmm6, __m128 xmm7, ...
+	    uint64_t overflow_arg_area, ::Libs::VaVec128 xmm0, ::Libs::VaVec128 xmm1, ::Libs::VaVec128 xmm2, ::Libs::VaVec128 xmm3,            \
+	    ::Libs::VaVec128 xmm4, ::Libs::VaVec128 xmm5, ::Libs::VaVec128 xmm6, ::Libs::VaVec128 xmm7, ...
 
 // NOLINTNEXTLINE(cppcoreguidelines-macro-usage)
 #define VA_CONTEXT(ctx)                                                                            \
@@ -30,7 +39,7 @@
 	(ctx).va_list.reg_save_area     = &(ctx).reg_save_area;                                        \
 	(ctx).va_list.gp_offset         = offsetof(VaRegSave, gp);                                     \
 	(ctx).va_list.fp_offset         = offsetof(VaRegSave, fp);                                     \
-	(ctx).va_list.overflow_arg_area = &overflow_arg_area;
+	(ctx).va_list.overflow_arg_area = KYTY_VA_OVERFLOW_AREA(overflow_arg_area);
 
 namespace Libs {
 
@@ -47,7 +56,7 @@ struct VaList {
 
 struct VaRegSave {
 	uint64_t gp[6];
-	__m128   fp[8];
+	VaVec128 fp[8];
 };
 
 struct VaContext {

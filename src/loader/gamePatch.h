@@ -4,6 +4,7 @@
 #include "common/common.h"
 
 #include <filesystem>
+#include <functional>
 #include <vector>
 
 namespace Loader {
@@ -16,6 +17,7 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
            const std::vector<Program*>& programs);
 bool ApplyPending(Program* program);
 void Clear();
+const char* WithNoPatch(const std::function<const char*()>& body);
 
 } // namespace GamePatch
 

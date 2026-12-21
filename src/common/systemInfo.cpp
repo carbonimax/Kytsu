@@ -49,7 +49,16 @@ SystemInfo GetSystemInfo() {
 	const auto* package = cpuinfo_get_package(0);
 	EXIT_IF(package == nullptr);
 
-	return {package->name};
+#if defined(KYTY_FEX_GUEST)
+	const char* mode = "FEX";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+	const char* mode = "Native";
+#elif defined(__APPLE__)
+	const char* mode = HostTranslatesX86() ? "Rosetta" : "Native";
+#else
+	const char* mode = HostTranslatesX86() ? "x64 emulation" : "Native";
+#endif
+	return {package->name, mode};
 }
 
 } // namespace Common
