@@ -1088,6 +1088,11 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	if (RetireThroughGuestMemory(replacement_id, cached_id)) {
 		return replacement_id;
 	}
+	// The copy below covers only the cached layers and levels; the rest start from guest memory.
+	if (info.resources.levels > cached.info.resources.levels ||
+	    info.resources.layers > cached.info.resources.layers) {
+		InitializeImage(replacement_id);
+	}
 	if (cached.backing.samples == replacement.backing.samples) {
 		const bool copy_supported =
 		    cached.backing.samples == 1 || cached.backing.format == replacement.backing.format ||

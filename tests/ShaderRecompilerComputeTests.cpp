@@ -10040,10 +10040,13 @@ public:
       }
       {
         constexpr uint64_t offset = 0x4bb0000;
-        std::memcpy(memory + offset, depth_guest.data(), sizeof(depth_guest));
+        // Other values than the block above, whose freed image memory may be reused here.
+        constexpr std::array<float, 2 * depth_array_layers> guest_only{
+            0.03125f, 0.09375f, 0.15625f, 0.21875f, 0.28125f, 0.34375f, 0.40625f, 0.46875f};
+        std::memcpy(memory + offset, guest_only.data(), sizeof(guest_only));
         auto cached = linear_d32(base + offset, 2 * sizeof(float), 1, 1);
         auto requested =
-            linear_d32(base + offset, sizeof(depth_guest), 1, depth_array_layers);
+            linear_d32(base + offset, sizeof(guest_only), 1, depth_array_layers);
         const auto before = texture_cache.FindImage(cached);
         texture_cache.UpdateImage(before);
         Require(name, "guest-only depth source",
@@ -10057,7 +10060,7 @@ public:
         (void)texture_cache.FindDepthTarget(after, requested);
         Require(name, "guest-only depth layer contents",
                 ReadCachedTexel(name, context, after, {}, {2, 1, 1}, 3) ==
-                    depth_texels(depth_guest[6], depth_guest[7]),
+                    depth_texels(guest_only[6], guest_only[7]),
                 "the added depth layers were never initialized from guest memory");
       }
 
