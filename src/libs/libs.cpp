@@ -221,7 +221,7 @@ LIB_DEFINE(InitContentExport_1) {
 
 namespace LibContentSearch {
 
-LIB_NAME("ContentSearch", "ContentSearch");
+LIB_VERSION("ContentSearch", 1, "ContentSearch", 1, 0);
 
 namespace ContentSearch {
 

@@ -37,6 +37,8 @@ struct PadDeviceClassExtendedInformation {
 	uint8_t class_data[12];
 };
 
+static_assert(sizeof(PadDeviceClassExtendedInformation)==20 && alignof(PadDeviceClassExtendedInformation)==4);
+
 struct PadDeviceClassData {
 	int32_t device_class;
 	bool    data_valid;

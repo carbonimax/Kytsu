@@ -556,14 +556,18 @@ int KYTY_SYSV_ABI ImeKeyboardOpen(int32_t user_id, const KeyboardParam* param) {
 	if (g_keyboard_state.open) {
 		return ERROR_BUSY;
 	}
-	g_keyboard_state         = {};
-	g_keyboard_state.open    = true;
-	g_keyboard_state.arg     = param->arg;
-	g_keyboard_state.handler = param->handler;
+	KeyboardState next;
+	next.open    = true;
+	next.arg     = param->arg;
+	next.handler = param->handler;
 	QueuedEvent open;
 	open.event.id                              = 256;
 	open.event.param.resource_id_array.user_id = user_id;
-	g_keyboard_state.events.push_back(std::move(open));
+	next.events.push_back(std::move(open));
+	g_keyboard_state.events.swap(next.events);
+	g_keyboard_state.open    = next.open;
+	g_keyboard_state.arg     = next.arg;
+	g_keyboard_state.handler = next.handler;
 	return OK;
 }
 
@@ -575,7 +579,10 @@ int KYTY_SYSV_ABI ImeKeyboardClose(int32_t user_id) {
 	if (user_id == -1) {
 		return ERROR_INVALID_USER_ID;
 	}
-	g_keyboard_state = {};
+	g_keyboard_state.events.clear();
+	g_keyboard_state.open = false;
+	g_keyboard_state.arg = nullptr;
+	g_keyboard_state.handler = nullptr;
 	return OK;
 }
 

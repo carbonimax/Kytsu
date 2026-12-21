@@ -6,7 +6,7 @@
 
 namespace Libs {
 
-LIB_NAME("ConvertKeycode", "ConvertKeycode");
+LIB_VERSION("ConvertKeycode", 1, "ConvertKeycode", 1, 0);
 
 namespace ConvertKeycode {
 

@@ -76,6 +76,11 @@ struct JsonInitParameter2 {
 	uint32_t special_float_format_type;
 	uint32_t reserved[3];
 };
+#if defined(KYTY_FEX_GUEST)
+static_assert(sizeof(JsonInitParameter2)==40 && alignof(JsonInitParameter2)==8);
+static_assert(offsetof(JsonInitParameter2,allocator)==0 && offsetof(JsonInitParameter2,user_data)==8 && offsetof(JsonInitParameter2,file_buffer_size)==16);
+static_assert(offsetof(JsonInitParameter2,special_float_format_type)==24 && offsetof(JsonInitParameter2,reserved)==28);
+#endif
 
 static std::string* JsonStringImpl(JsonString* self) {
 	if (self == nullptr) {
@@ -128,6 +133,10 @@ static JsonValue* JsonStaticNullValue() {
 	return &value;
 }
 
+bool JsonValueIsStaticNull(const JsonValue* value) {
+	return value == JsonStaticNullValue();
+}
+
 static JsonString* JsonStaticString() {
 	static JsonString str {new std::string};
 	return &str;
@@ -153,7 +162,7 @@ static void JsonValueInit(JsonValue* self) {
 static void JsonValueClear(JsonValue* self);
 static void JsonValueCopy(JsonValue* dst, const JsonValue* src);
 
-static JsonValue* JsonValueNew() {
+JsonValue* JsonValueNew() {
 	auto* value = new JsonValue;
 	JsonValueInit(value);
 	return value;
@@ -212,7 +221,7 @@ static void JsonValueSetEmptyType(JsonValue* self, uint32_t type) {
 	}
 }
 
-static void JsonValueDelete(JsonValue* self) {
+void JsonValueDelete(JsonValue* self) {
 	if (self != nullptr) {
 		JsonValueClear(self);
 		delete self;

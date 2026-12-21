@@ -4,11 +4,19 @@
 
 #include <array>
 #include <chrono>
+#include <cstdlib>
 #include <new>
 #include <thread>
 
 namespace {
 std::filesystem::path content_root;
+}
+
+namespace Libs::Graphics::PerfStats {
+uint64_t SteadyUs() noexcept {
+	static const auto epoch = std::chrono::steady_clock::now();
+	return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - epoch).count();
+}
 }
 
 namespace Libs::LibKernel {
@@ -158,7 +166,7 @@ void CheckVideoReadAhead(const std::filesystem::path& root) {
 	VideoMemory memory;
 	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
 	Source source(allocator, {}, {}, 6, false, 0);
-	Check(source.Init("/app0/movie.m4v", AvPlayerSourceFileMp4) == 0, "open video fixture");
+	Check(source.Init("/app0/movie.m4v", AvPlayerSourceFileMp4, 0) == 0, "open video fixture");
 	source.SetSync(1);
 	Check(source.Start() == 0, "start video workers");
 	AvPlayerFrameInfoEx info {};
@@ -206,7 +214,7 @@ unsigned DeliveriesBeforeRewrite(const char* hold, int buffers) {
 	VideoMemory memory;
 	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
 	Source source(allocator, {}, {}, buffers, false, 0);
-	Check(source.Init("/app0/movie.m4v", AvPlayerSourceFileMp4) == 0, "open held-buffer fixture");
+	Check(source.Init("/app0/movie.m4v", AvPlayerSourceFileMp4, 0) == 0, "open held-buffer fixture");
 	source.SetSync(1);
 	Check(source.Start() == 0, "start held-buffer fixture");
 	AvPlayerFrameInfoEx info {};
@@ -248,7 +256,7 @@ uint64_t FirstFrameAfterLatePoll(const char* skip) {
 	VideoMemory memory;
 	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
 	Source source(allocator, {}, {}, 6, false, 0);
-	Check(source.Init("/app0/movie.m4v", AvPlayerSourceFileMp4) == 0, "open late-poll fixture");
+	Check(source.Init("/app0/movie.m4v", AvPlayerSourceFileMp4, 0) == 0, "open late-poll fixture");
 	Check(source.Start() == 0, "start late-poll fixture");
 	std::this_thread::sleep_for(std::chrono::milliseconds(300));
 	AvPlayerFrameInfoEx info {};
@@ -268,10 +276,10 @@ void CheckFileUriSource() {
 	VideoMemory memory;
 	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
 	Source source(allocator, {}, {}, 2, false, 0);
-	Check(source.Init("FILE:///app0/movie.m4v", AvPlayerSourceUnknown) == 0,
+	Check(source.Init("FILE:///app0/movie.m4v", AvPlayerSourceUnknown, 0) == 0,
 	      "open a file:// source and detect its type from the path");
 	Source missing(allocator, {}, {}, 2, false, 0);
-	Check(missing.Init("file://", AvPlayerSourceFileMp4) != 0, "reject an empty file:// source");
+	Check(missing.Init("file://", AvPlayerSourceFileMp4, 0) != 0, "reject an empty file:// source");
 }
 
 // Events arrive on the player's event thread: Is() waits for the expected count, then a little
@@ -312,9 +320,19 @@ void CheckStopAtEndOfStream() {
 	VideoMemory memory;
 	Events      events;
 	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
-	auto* player = create_player(allocator, {}, {&events, RecordStopEvent}, false, 6);
-	Check(player != nullptr, "create player");
-	Check(add_source(player, "/app0/movie.m4v", AvPlayerSourceFileMp4) == 0, "add video source");
+	AvPlayerInitDataEx init{.this_size = sizeof(init), .memory_replacement = allocator, .event_replacement = {&events, RecordStopEvent}, .num_output_video_framebuffers = 6};
+	AvPlayerInternal* player = nullptr;
+	Check(AvPlayerInitEx(&init, &player) == 0 && player != nullptr, "create extended player");
+	constexpr std::string_view path = "/app0/movie.m4v";
+	const AvPlayerSourceDetails details{.uri = {path.data(), uint32_t(path.size())}, .source_type = AvPlayerSourceFileMp4};
+	Check(AvPlayerAddSourceEx(player, AvPlayerUriTypeSource, &details) == 0, "add counted video source");
+	AvPlayerStreamInfoEx stream{};
+	Check(AvPlayerGetStreamInfoEx(player, 0, &stream) == 0 && stream.this_size == sizeof(stream) &&
+	          stream.type == AvPlayerStreamVideo && stream.details.video.width == 16 && stream.details.video.height == 16,
+	      "return extended video stream metadata");
+	Check(AvPlayerGetStreamInfoEx(player, UINT32_MAX, &stream) == AVPLAYER_ERROR_OPERATION_FAILED &&
+	          stream.this_size == sizeof(stream) && stream.type == AvPlayerStreamUnknown && stream.details.video.width == 0,
+	      "clear extended metadata and keep the size on invalid stream index");
 	Check(AvPlayerSetAvSyncMode(player, 1) == 0, "free-running video");
 	Check(AvPlayerIsActive(player) != 0 && events.Is(AVPLAYER_EVENT_STATE_STOP, 0),
 	      "a source that has not started does not stop");

@@ -23,6 +23,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <cmath>
+#include <limits>
 
 #if defined(_MSC_VER)
 #pragma warning(push)
@@ -264,6 +266,7 @@ struct FontVerticalLayout {
 	float line_width;
 	float effect_width;
 };
+static_assert(sizeof(FontVerticalLayout) == 12 && alignof(FontVerticalLayout) == 4);
 
 struct GlyphState {
 	FontState*                                                     font;
@@ -1188,6 +1191,111 @@ static void fill_render_result(FontState* font, FontRenderSurface* surf, float x
 	result->image_metrics.width        = font->trans_image.image_width;
 	result->image_metrics.height       = font->trans_image.image_height;
 }
+
+#if defined(KYTY_FEX_GUEST)
+// E holds its font mutation mutex and retains readable backing; only lazy face state may change.
+bool FontRenderImageCheck(void* handle, uint32_t code, float x, float y, bool coordinates) {
+	auto* font = static_cast<FontState*>(handle);
+	if (font == nullptr) return false;
+	constexpr double lo = std::numeric_limits<int>::min(), hi = std::numeric_limits<int>::max();
+	int width = 0, height = 0;
+	if (ensure_stb_font(font)) {
+		const auto glyph = resolve_stb_glyph(font, code);
+		code = glyph.code;
+		const float sx = stbtt_ScaleForMappingEmToPixels(glyph.info, font->scale_w);
+		const float sy = stbtt_ScaleForMappingEmToPixels(glyph.info, font->scale_h);
+		if (!std::isfinite(sx) || !std::isfinite(sy)) return false;
+		int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+		const bool box = stbtt_GetCodepointBox(glyph.info, static_cast<int>(code), &x0, &y0, &x1, &y1) != 0;
+		if (y0 == std::numeric_limits<int>::min() || y1 == std::numeric_limits<int>::min()) return false;
+		const int64_t dx = int64_t(x1) - x0, dy = int64_t(y1) - y0;
+		if (dx < lo || dx > hi || dy < lo || dy > hi) return false;
+		if (box) {
+			// Preserve STB's float products/additions before floor/ceil and widening.
+			const float edges[] = {x0 * sx + 0.0f, -y1 * sy + 0.0f, x1 * sx + 0.0f, -y0 * sy + 0.0f};
+			for (unsigned i = 0; i < 4; ++i) {
+				const double edge = i < 2 ? std::floor(double(edges[i])) : std::ceil(double(edges[i]));
+				if (!std::isfinite(edge) || edge < lo || edge > hi) return false;
+			}
+		}
+		stbtt_GetCodepointBitmapBox(glyph.info, static_cast<int>(code), sx, sy, &x0, &y0, &x1, &y1);
+		const int64_t bw = int64_t(x1) - x0, bh = int64_t(y1) - y0;
+		if (bw < lo || bw > hi || bh < lo || bh > hi) return false;
+		width = static_cast<int>(std::clamp<int64_t>(bw, 0, FONT_GLYPH_MAX_DIM));
+		height = static_cast<int>(std::clamp<int64_t>(bh, 0, FONT_GLYPH_MAX_DIM));
+		if (width != 0 && height != 0) {
+			if (sx <= 0 || sy <= 0 || int64_t(y0) + height >= hi) return false;
+#if STBTT_RASTERIZER_VERSION == 2
+			const float flatness = 0.35f / std::min(sx, sy);
+			if (!std::isfinite(flatness) || !std::isfinite(flatness * flatness) || flatness <= 0) return false;
+			stbtt_vertex* vertices = nullptr;
+			const int count = stbtt_GetCodepointShape(glyph.info, static_cast<int>(code), &vertices);
+			if (count <= 0 || vertices == nullptr) { stbtt_FreeShape(glyph.info, vertices); return false; }
+			int contours = 0;
+			int* lengths = nullptr;
+			auto* points = stbtt_FlattenCurves(vertices, count, flatness, &lengths, &contours, font->font_info.userdata);
+			stbtt_FreeShape(glyph.info, vertices);
+			bool safe = points != nullptr && lengths != nullptr && contours > 0;
+			// Headroom for four-factor clipping products and every clamped scanline step.
+			const float limit = std::sqrt(std::sqrt(std::numeric_limits<float>::max())) / (FONT_GLYPH_MAX_DIM + 2.0f);
+			const auto bounded = [limit](float value) { return std::isfinite(value) && std::fabs(value) <= limit; };
+			stbtt__hheap heap {};
+			int offset = 0;
+			for (int contour = 0; safe && contour < contours; ++contour) {
+				const int length = lengths[contour];
+				if (length <= 0 || offset > std::numeric_limits<int>::max() - length) { safe = false; break; }
+				const auto* p = points + offset;
+				offset += length;
+				for (int k = 0, j = length - 1; safe && k < length; j = k++) {
+					if (!std::isfinite(p[j].x) || !std::isfinite(p[j].y) || !std::isfinite(p[k].x) || !std::isfinite(p[k].y)) { safe = false; break; }
+					if (p[j].y == p[k].y) continue;
+					const int a = p[j].y > p[k].y ? j : k, b = a == j ? k : j;
+					stbtt__edge edge {};
+					edge.x0 = p[a].x * sx + 0.0f; edge.x1 = p[b].x * sx + 0.0f;
+					edge.y0 = p[a].y * -sy + 0.0f; edge.y1 = p[b].y * -sy + 0.0f;
+					safe = bounded(edge.x0) && bounded(edge.x1) && bounded(edge.y0) && bounded(edge.y1);
+					if (!safe || edge.y0 == edge.y1) continue;
+					const float slope = (edge.x1 - edge.x0) / (edge.y1 - edge.y0);
+					if (!bounded(slope) || (slope != 0 && !bounded(1.0f / slope))) { safe = false; break; }
+					auto* active = stbtt__new_active(&heap, &edge, x0, static_cast<float>(y0), font->font_info.userdata);
+					safe = active != nullptr && bounded(active->fdx) && bounded(active->fdy) && bounded(active->fx);
+					if (active != nullptr) {
+						safe = safe && (edge.x1 == edge.x0 || active->fdx != 0.0f);
+						stbtt__hheap_free(&heap, active);
+					}
+				}
+			}
+			stbtt__hheap_cleanup(&heap, font->font_info.userdata);
+			STBTT_free(lengths, font->font_info.userdata);
+			STBTT_free(points, font->font_info.userdata);
+			if (!safe) return false;
+			const float sentinel = static_cast<float>(y0 + height) + 1.0f;
+			for (int row = 0; row < height; ++row) {
+				const float top = static_cast<float>(y0 + row) + 0.0f, bottom = static_cast<float>(y0 + row) + 1.0f;
+				if (!(bottom > top) || !(sentinel > bottom)) return false;
+			}
+#else
+			return false;
+#endif
+		}
+	} else {
+		const float scale = font->scale_h > 1.0f ? font->scale_h : 16.0f;
+		const double rounded = std::trunc(double(scale + 0.5f));
+		if (!std::isfinite(rounded) || rounded < lo || rounded > hi) return false;
+		width = scaled_font_width(font); height = scaled_font_height(font);
+	}
+	FontGlyphMetrics metrics {};
+	fill_metrics_for_code(&metrics, font, code);
+	for (float value: {metrics.width, metrics.height, metrics.horizontal.bearing_x, metrics.horizontal.bearing_y, metrics.horizontal.advance, metrics.vertical.bearing_x, metrics.vertical.bearing_y, metrics.vertical.advance}) if (!std::isfinite(value)) return false;
+	if (coordinates) {
+		const float tx = x + metrics.horizontal.bearing_x, ty = y - metrics.horizontal.bearing_y;
+		if (!std::isfinite(tx) || !std::isfinite(ty)) return false;
+		const double ix = std::trunc(double(tx)), iy = std::trunc(double(ty));
+		if (ix < lo || iy < lo || ix > hi - width || iy > hi - height) return false;
+	}
+	return true;
+}
+#endif
 
 static void draw_to_surface(const FontTransImage& image, FontRenderSurface* surf, float x,
                             float y) {

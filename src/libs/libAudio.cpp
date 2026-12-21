@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstring>
 #include <memory>
 
@@ -16,7 +17,7 @@ namespace Libs {
 
 namespace LibAudioPropagation {
 
-LIB_NAME("AudioPropagation", "AudioPropagation");
+LIB_VERSION("AudioPropagation", 1, "AudioPropagation", 1, 0);
 
 using AudioPropagationHandle = uint64_t;
 
@@ -32,6 +33,9 @@ struct AudioPropagationSystemMemory {
 	void*                            p_gpu_mem;
 	size_t                           size_gpu_mem;
 };
+static_assert(sizeof(AudioPropagationSystemMemory) == 48 && alignof(AudioPropagationSystemMemory) == 8);
+static_assert(offsetof(AudioPropagationSystemMemory, p_cpu_mem) == 16 && offsetof(AudioPropagationSystemMemory, size_cpu_mem) == 24 &&
+              offsetof(AudioPropagationSystemMemory, p_gpu_mem) == 32 && offsetof(AudioPropagationSystemMemory, size_gpu_mem) == 40);
 
 static AudioPropagationHandle AudioPropagationNextHandle() {
 	static std::atomic_uint64_t next_handle {1};
@@ -253,7 +257,7 @@ LIB_DEFINE(InitAudio_1_AudioIn) {
 
 namespace LibVoiceQoS {
 
-LIB_NAME("VoiceQoS", "VoiceQoS");
+LIB_VERSION("VoiceQoS", 1, "VoiceQoS", 0, 0);
 
 namespace VoiceQoS = Audio::VoiceQoS;
 
@@ -348,7 +352,7 @@ LIB_DEFINE(InitAudio_1_Acm) {
 
 namespace LibAvPlayer {
 
-LIB_NAME("AvPlayer", "AvPlayer");
+LIB_VERSION("AvPlayer", 1, "AvPlayer", 1, 0);
 
 namespace AvPlayer = Audio::AvPlayer;
 

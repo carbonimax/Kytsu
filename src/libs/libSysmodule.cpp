@@ -6,6 +6,8 @@
 #include "kernel/module.h"
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
+#include "loader/runtimeLinker.h"
+#include <cstdlib>
 
 #include <mutex>
 #include <unordered_map>
@@ -29,17 +31,62 @@ static constexpr struct NativeModule {
 	const char* path;
 } g_native_modules[] = {{0x0115, "/app0/sce_module/libSceNpCppWebApi.prx"}};
 
+#if defined(KYTY_FEX_GUEST)
+const char* NativeModulePath(uint16_t id) noexcept {
+ for(const auto& module:g_native_modules) if(module.id==id) return module.path;
+ return nullptr;
+}
+#endif
+
 struct Module {
 	uint32_t                references = 0;
 	LibKernel::KernelModule handle     = -1;
+ bool initializing=false;
+ Loader::Program* program=nullptr;
 };
 
 static std::mutex                          g_module_mutex;
 static std::unordered_map<uint16_t, Module> g_modules;
 
+#if defined(KYTY_FEX_GUEST)
+static bool LoaderModuleReady(const Module& m) {
+ return !m.initializing && m.references && m.program && m.program->loader_managed && m.program->initialized && !m.program->initializing && m.handle==m.program->unique_id && m.program->load_count==1;
+}
+bool LoaderModuleInitialized() {
+ std::lock_guard lock(g_module_mutex);
+ const auto it=g_modules.find(0x115);
+ // Pre-dispatch lookup reads service state only; Retain rechecks Program under shared E.
+ return it!=g_modules.end() && !it->second.initializing && it->second.references && it->second.program && it->second.handle>=0;
+}
+bool RetainLoaderModule() {
+ std::lock_guard lock(g_module_mutex);
+ const auto it=g_modules.find(0x115);
+ if(it==g_modules.end() || !LoaderModuleReady(it->second) || it->second.references==UINT32_MAX) return false;
+ ++it->second.references;
+ return true;
+}
+int BeginLoaderModule() {
+ std::lock_guard lock(g_module_mutex);
+ const auto it=g_modules.find(0x115);
+ if(it!=g_modules.end()) {
+  auto& m=it->second;
+  if(!LoaderModuleReady(m) || m.references==UINT32_MAX) return -1;
+  ++m.references; return 1;
+ }
+ g_modules.emplace(0x115,Module{0,-1,true,nullptr}); return 0;
+}
+void CompleteLoaderModule(Loader::Program* program) {
+ std::lock_guard lock(g_module_mutex);
+ const auto it=g_modules.find(0x115);
+ if(it==g_modules.end() || !it->second.initializing || it->second.references || !program || !program->loader_managed || !program->initializing || program->initialized || program->load_count) std::_Exit(77);
+ program->initialized=true; program->initializing=false; program->load_count=1;
+ it->second={1,program->unique_id,false,program};
+}
+#endif
 static int LoadModule(uint16_t id) {
 	std::scoped_lock lock(g_module_mutex);
 	if (const auto module = g_modules.find(id); module != g_modules.end()) {
+		if(module->second.initializing || !module->second.references || module->second.references==UINT32_MAX) return SYSMODULE_ERROR_FATAL;
 		++module->second.references;
 		return 0;
 	}
@@ -114,7 +161,8 @@ static KYTY_SYSV_ABI int SysmoduleIsLoaded(uint16_t id) {
 	LOGF("\t id = %d\n", static_cast<int>(id));
 
 	std::scoped_lock lock(g_module_mutex);
-	return g_modules.contains(id) ? 0 : SYSMODULE_ERROR_UNLOADED;
+	const auto it=g_modules.find(id);
+ return it!=g_modules.end() && !it->second.initializing && it->second.references ? 0 : SYSMODULE_ERROR_UNLOADED;
 }
 
 } // namespace Sysmodule

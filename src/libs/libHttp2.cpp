@@ -5,6 +5,7 @@
 #include "libs/libs.h"
 #include "loader/symbolDatabase.h"
 
+#include <climits>
 #include <cstddef>
 #include <cstring>
 #include <map>
@@ -101,7 +102,9 @@ static_assert(sizeof(Http2TriggerUserEventArgs) == 32);
 
 static int g_http2_next_context_id  = 1;
 static int g_http2_next_template_id = 1;
+#if !defined(KYTY_FEX_GUEST)
 static int g_http2_next_request_id  = 1;
+#endif
 
 static std::map<int, Http2Context>  g_http2_contexts;
 static std::map<int, Http2Template> g_http2_templates;
@@ -131,6 +134,9 @@ static int KYTY_SYSV_ABI Http2Init(int libnet_mem_id, int libssl_ctx_id, size_t 
 	     "\t max_concurrent_request = %d\n",
 	     libnet_mem_id, libssl_ctx_id, pool_size, max_concurrent_request);
 
+#if defined(KYTY_FEX_GUEST)
+	if (g_http2_next_context_id == INT_MAX) return HTTP2_ERROR_INVALID_VALUE;
+#endif
 	const auto id        = g_http2_next_context_id++;
 	g_http2_contexts[id] = {libnet_mem_id, libssl_ctx_id, pool_size, max_concurrent_request};
 
@@ -150,6 +156,9 @@ static int KYTY_SYSV_ABI Http2CreateTemplate(int lib_http2_ctx_id, const char* u
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
+#if defined(KYTY_FEX_GUEST)
+	if (g_http2_next_template_id == INT_MAX) return HTTP2_ERROR_INVALID_VALUE;
+#endif
 	const auto tmpl_id         = g_http2_next_template_id++;
 	g_http2_templates[tmpl_id] = {lib_http2_ctx_id, user_agent != nullptr ? user_agent : "",
 	                              http_ver, is_auto_proxy_conf};
@@ -241,12 +250,22 @@ static int KYTY_SYSV_ABI Http2CreateRequestWithURL(int tmpl_id, const char* meth
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
-	if (g_http2_templates.find(tmpl_id) == g_http2_templates.end()) {
+	const auto tmpl = g_http2_templates.find(tmpl_id);
+	if (tmpl == g_http2_templates.end()) {
 		return HTTP2_ERROR_INVALID_ID;
 	}
 
+#if defined(KYTY_FEX_GUEST)
+	// Both kinds of ID are passed to the same option setters.
+	if (g_http2_next_template_id == INT_MAX) return HTTP2_ERROR_INVALID_VALUE;
+	const auto req_id = g_http2_next_template_id++;
+	Http2Request request{tmpl_id, method, url, content_length};
+	request.options = tmpl->second.options;
+	g_http2_requests.emplace(req_id, std::move(request));
+#else
 	const auto req_id        = g_http2_next_request_id++;
 	g_http2_requests[req_id] = {tmpl_id, method, url, content_length};
+#endif
 
 	return req_id;
 }

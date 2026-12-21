@@ -19,6 +19,11 @@ struct Lifecycle {
 	static constexpr auto        emergency_shutdown = Log::Flush;
 };
 
+#if defined(KYTY_FEX_GUEST)
+enum class GuestDelivery { Accepted, Unavailable, Unknown };
+GuestDelivery WriteGuestOutput(std::string_view bytes);
+#endif
+
 // Set by LoadExec for the program it starts, which continues the log file of the one it replaces
 // instead of starting it over.
 inline constexpr const char* RelaunchedVariable = "KYTY_RELAUNCHED";

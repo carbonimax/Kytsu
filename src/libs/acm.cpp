@@ -3,6 +3,11 @@
 #include "common/assert.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#include "loader/hleAdapter.h"
+
+#if defined(KYTY_FEX_GUEST) // the HLE contracts (loader/hleContracts.h) exist in the FEX builds only
+static_assert(Loader::HleSameType(Loader::HleTypeFor<uint32_t>(), Loader::HleTypeFor<Libs::Audio::Acm::AcmContextId>()));
+#endif
 
 #include <algorithm>
 #include <atomic>
