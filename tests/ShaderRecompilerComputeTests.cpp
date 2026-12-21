@@ -15791,6 +15791,111 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // A resolve writes one level and layer: the rest of the target keeps its guest bytes, and only the
+  // written level counts as newer than an overlapping image.
+  void CheckColorResolveKeepsGuestSubresources() {
+    constexpr const char *name = "ColorResolveKeepsGuest";
+    constexpr uintptr_t base = 0x0000000209800000ull;
+    constexpr uint64_t destination = base + 0x100000;
+    constexpr uint32_t extent = 256;
+    constexpr u32 guest_texel = 0x3c5ac369u;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t allocation_size = 0x200000;
+    EnsureRuntimeContext();
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "resolve direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "resolve fixed mapping failed");
+
+    for (const bool mip : {false, true}) {
+      std::fill_n(static_cast<u32 *>(mapped), allocation_size / sizeof(u32), guest_texel);
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      const auto set_target = [&](uint32_t slot, uint64_t address, uint32_t side,
+                                  uint32_t layer, uint32_t level) {
+        registers.SetColorBase(slot, {.addr = address});
+        registers.SetColorInfo(slot, {.format = Prospero::ChannelLayout::k8_8_8_8,
+                                      .channel_type = Prospero::ChannelType::kUNorm,
+                                      .channel_order = Prospero::ChannelOrder::kStandard});
+        registers.SetColorView(slot, {.base_array_slice_index = layer,
+                                      .last_array_slice_index = layer,
+                                      .current_mip_level = level});
+        registers.SetColorAttrib2(slot, {.height = side - 1, .width = side - 1,
+                                         .num_mip_levels = level});
+        registers.SetColorAttrib3(slot, {.tile_mode = Prospero::TileMode::kRenderTarget,
+                                         .dimension = 1,
+                                         .metadata_pipe_aligned = true});
+      };
+      const uint32_t layer = mip ? 0 : 1;
+      const uint32_t level = mip ? 1 : 0;
+      set_target(0, base, extent >> level, 0, 0);
+      set_target(1, destination, extent, layer, level);
+      registers.SetRenderTargetMask(0xff);
+      registers.SetColorControl({.mode = 3});
+      scheduler.Begin(registers, user_config, shaders);
+      auto &executor = context.GetRenderExecutor();
+      auto &texture_cache = context.GetTextureCache();
+      context.MapMemory(base, allocation_size);
+
+      RenderColorInfo source{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(),
+                                                         source, 0);
+      vk::ClearValue red{};
+      red.color.float32 = std::array{1.0f, 0.0f, 0.0f, 1.0f};
+      TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), source.image_id,
+                                         {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, red);
+      Require(name, "resolve",
+              RenderExecutorTestAccess::ResolveColorTargets(executor, scheduler.Current()),
+              "the resolve draw was not consumed");
+
+      RenderColorInfo target{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(),
+                                                         target, 1);
+      const auto &image = texture_cache.GetImage(target.image_id);
+      Require(name, "target shape",
+              image.info.resources == ImageSubresources{level + 1, layer + 1} &&
+                  image.IsGpuModified(),
+              "the resolve target is not one GPU-written image with two subresources");
+      Require(name, "resolved subresource",
+              ReadCachedTexel(name, context, target.image_id, {}, {1, 1, 1}, layer, level) ==
+                  std::vector<u32>{0xff0000ffu},
+              "the resolved level and layer do not hold the source");
+      Require(name, "other subresource",
+              ReadCachedTexel(name, context, target.image_id) == std::vector<u32>{guest_texel},
+              "a level or layer the resolve does not write lost its guest bytes");
+      Require(name, "write order",
+              image.level_write_seq[0] == 0 &&
+                  (!mip || image.level_write_seq[1] == image.gpu_write_seq),
+              "guest bytes the resolve did not write are ordered as a new GPU write");
+
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "resolve direct mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "resolve direct-memory allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // Upstream KytyPS5 PR #2716 (Nawid3333): a grown array uploads only its new layers.
   void CheckTextureArrayGrowth() {
     CheckArrayGrowth("TextureArrayGrowth", Prospero::TileMode::kStandard64KB,
@@ -72047,6 +72152,7 @@ int main(int argc, char **argv) {
       vulkan.CheckRasterization(false);
     vulkan.CheckRenderExecutorColorDiscovery();
     vulkan.CheckRenderExecutorColor1DArrayDiscovery();
+    vulkan.CheckColorResolveKeepsGuestSubresources();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckVolumeShapeReuse();
     vulkan.CheckRenderExecutorColorMetadataClear();
@@ -72538,6 +72644,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorDiscovery();
     vulkan.CheckRenderExecutorColor1DArrayDiscovery();
     vulkan.CheckColorResolvePlacedTarget();
+    vulkan.CheckColorResolveKeepsGuestSubresources();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();

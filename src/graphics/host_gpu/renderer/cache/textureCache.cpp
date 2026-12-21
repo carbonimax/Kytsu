@@ -2647,11 +2647,17 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	return image.FindView(desc.view_info);
 }
 
-void TextureCache::MarkGpuWritten(ImageId id) {
+void TextureCache::MarkGpuWritten(ImageId id, const ImageSubresourceRange* written) {
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	if (!image.registered || image.depth_id) {
 		EXIT("TextureCache: cannot mark an unavailable image GPU-written\n");
+	}
+	if (written != nullptr) {
+		RefreshImage(id);
+		CommitGpuWrite(image, written->base_level, written->level_count,
+		               AllLayers(image, written->base_layer, written->layer_count));
+		return;
 	}
 	TrackImage(id);
 	CommitGpuWrite(image);
