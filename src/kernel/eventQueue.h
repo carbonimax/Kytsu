@@ -7,6 +7,7 @@
 
 #include <deque>
 #include <memory>
+#include <optional>
 
 namespace Libs::LibKernel::EventQueue {
 
@@ -59,6 +60,19 @@ struct KernelEqueueEvent {
 };
 
 [[nodiscard]] KernelEqueueRef KernelPinEqueue(KernelEqueue eq);
+
+#if defined(KYTY_FEX_GUEST)
+std::optional<int> KernelWaitEqueuePinned(const KernelEqueueRef& owner, KernelEvent* ev, int num, int* out, const KernelUseconds* timo, bool (*stopping)());
+// Thread model bit 16: from then on, KernelWaitEqueuePinned sleeps on the queue's wake generation (host
+// os_sync wait, woken by AddEvent, TriggerEvent and Close) instead of polling every 1 ms. Off: unchanged polls.
+void SetExactWake(bool on);
+// Pinned waits since the last call (counters reset): returned waits, waits that slept, sleeps, sleeps ended by a wake
+// generation change (exact mode only), time asleep and missed queue TryLocks retried shortly (exact mode only).
+struct PinnedWaitStats {
+	uint64_t waits = 0, slept = 0, slices = 0, exact = 0, sleep_ns = 0, lock_miss = 0;
+};
+PinnedWaitStats TakePinnedWaitStats();
+#endif
 
 int KYTY_SYSV_ABI KernelAddEvent(KernelEqueue eq, const KernelEqueueEvent& event);
 int KYTY_SYSV_ABI KernelTriggerEvent(KernelEqueue eq, uintptr_t ident, int16_t filter,

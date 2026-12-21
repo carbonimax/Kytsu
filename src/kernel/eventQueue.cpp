@@ -12,6 +12,11 @@
 #include "kernel/descriptors.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#if defined(KYTY_FEX_GUEST)
+#include "kernel/syncOnAddress.h"
+
+#include <atomic>
+#endif
 
 #include <algorithm>
 #include <list>
@@ -47,9 +52,37 @@ public:
 
 	int  GetTriggeredEvents(KernelEvent* ev, int num);
 	int  WaitForEvents(KernelEvent* ev, int num, uint32_t micros);
+#if defined(KYTY_FEX_GUEST)
+	// gen (optional): the wake generation seen under the queue mutex, before the poll; a later producer changes it.
+	// timer_wait_ns (optional): on an empty poll, the time to the nearest queue timer (UINT64_MAX: none).
+	std::optional<int> PollEventsPinned(KernelEvent* ev, int num, uint32_t* gen = nullptr, uint64_t* timer_wait_ns = nullptr) {
+		if (!m_mutex.TryLock()) return std::nullopt;
+		struct Unlock { Common::Mutex& mutex; ~Unlock() { mutex.Unlock(); } } unlock {m_mutex};
+		if (gen != nullptr) *gen = wake_gen.load(std::memory_order_relaxed);
+		const int ret = GetTriggeredEvents(ev, num);
+		if (timer_wait_ns != nullptr) {
+			uint32_t micros = 0;
+			*timer_wait_ns = ret == 0 && GetNextTimerWaitMicros(Common::SteadyNs(), &micros) ? uint64_t(micros) * 1000u : UINT64_MAX;
+		}
+		return ret;
+	}
+	// Bumped under m_mutex at each condition variable signal; host sleepers of KernelWaitEqueuePinned (exact mode,
+	// counted in gen_waiters around their wait) compare it with the value seen in their last poll.
+	std::atomic<uint32_t> wake_gen {0};
+	std::atomic<uint32_t> gen_waiters {0};
+#endif
 	void Close();
 
 private:
+	// Caller holds m_mutex: a waiter that saw the old generation under it is woken, one that polls later sees the change.
+	void BumpWakeGen() {
+#if defined(KYTY_FEX_GUEST)
+		wake_gen.fetch_add(1, std::memory_order_release);
+		if (gen_waiters.load(std::memory_order_acquire) != 0) {
+			(void)SyncOnAddress::HostWakeWord(static_cast<void*>(&wake_gen), sizeof(uint32_t), true);
+		}
+#endif
+	}
 	void TriggerExpiredTimers(uint64_t now_ns);
 	bool GetNextTimerWaitMicros(uint64_t now_ns, uint32_t* wait_micros) const;
 
@@ -79,6 +112,7 @@ void KernelEqueuePrivate::Close() {
 		}
 	}
 	m_events.clear();
+	BumpWakeGen();
 	m_cond_var.SignalAll();
 }
 
@@ -239,6 +273,7 @@ int KernelEqueuePrivate::AddEvent(const KernelEqueueEvent& event) {
 		m_events.push_back(event);
 	}
 
+	BumpWakeGen();
 	m_cond_var.Signal();
 	return OK;
 }
@@ -267,6 +302,7 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
 			m_events.splice(m_events.end(), m_events, it);
 		}
 
+		BumpWakeGen();
 		m_cond_var.Signal();
 
 		return OK;
@@ -409,6 +445,85 @@ int KYTY_SYSV_ABI KernelDeleteEqueue(KernelEqueue eq) {
 
 	return OK;
 }
+
+#if defined(KYTY_FEX_GUEST)
+namespace {
+std::atomic<bool> exact_wake {false};
+struct PinnedWaitCounters {
+	std::atomic<uint64_t> waits {0}, slept {0}, slices {0}, exact {0}, sleep_ns {0}, lock_miss {0};
+} pinned_wait;
+} // namespace
+
+void SetExactWake(bool on) {
+	exact_wake.store(on, std::memory_order_release);
+}
+
+PinnedWaitStats TakePinnedWaitStats() {
+	auto& c = pinned_wait;
+	return {c.waits.exchange(0, std::memory_order_relaxed), c.slept.exchange(0, std::memory_order_relaxed), c.slices.exchange(0, std::memory_order_relaxed),
+	        c.exact.exchange(0, std::memory_order_relaxed), c.sleep_ns.exchange(0, std::memory_order_relaxed), c.lock_miss.exchange(0, std::memory_order_relaxed)};
+}
+
+std::optional<int> KernelWaitEqueuePinned(const KernelEqueueRef& borrowed, KernelEvent* ev, int num, int* out, const KernelUseconds* timo, bool (*stopping)()) {
+	const KernelEqueueRef owner = borrowed;
+	if (!owner) return KERNEL_ERROR_EBADF;
+	if (ev == nullptr || out == nullptr) return KERNEL_ERROR_EFAULT;
+	if (num < 1) return KERNEL_ERROR_EINVAL;
+	const bool finite = timo != nullptr;
+	const auto timeout = finite ? uint64_t(*timo) : 0;
+	// thread model bit 16: sleep on the wake generation, so a producer wakes this waiter at once.
+	const bool exact = exact_wake.load(std::memory_order_acquire);
+	struct Counted {
+		std::atomic<uint32_t>* waiters;
+		bool                   slept = false;
+		~Counted() {
+			if (waiters != nullptr) waiters->fetch_sub(1, std::memory_order_release);
+			pinned_wait.waits.fetch_add(1, std::memory_order_relaxed);
+			if (slept) pinned_wait.slept.fetch_add(1, std::memory_order_relaxed);
+		}
+	} counted {exact ? &owner->gen_waiters : nullptr};
+	// Before the first poll, so a producer that bumps after the poll's generation read sees this waiter (both under m_mutex).
+	if (exact) owner->gen_waiters.fetch_add(1, std::memory_order_acq_rel);
+	std::optional<uint64_t> start;
+	for (;;) {
+		if (stopping != nullptr && stopping()) return std::nullopt;
+		// Reuse native event consumption, timers, one-shot/reset and closed-owner semantics.
+		uint32_t gen = 0;
+		uint64_t timer_wait_ns = UINT64_MAX;
+		const auto polled = exact ? owner->PollEventsPinned(ev, num, &gen, &timer_wait_ns) : owner->PollEventsPinned(ev, num);
+		if (polled && *polled != 0) { *out = *polled; return *polled == KERNEL_ERROR_EBADF ? KERNEL_ERROR_EBADF : OK; }
+		const auto now = Common::SteadyNs();
+		// Native starts its timer after acquiring the queue; contention is not an observed empty queue.
+		if (polled && !start) start = now;
+		const auto elapsed = start ? (now - *start) / 1000 : 0;
+		if (polled && finite && elapsed >= timeout) { *out = 0; return KERNEL_ERROR_ETIMEDOUT; }
+		const auto slice = static_cast<uint32_t>(finite && start && elapsed < timeout ? std::min<uint64_t>(1000, timeout - elapsed) : 1000);
+		counted.slept = true;
+		// Exact mode: the producer wakes this waiter while it still holds the queue mutex, so a missed TryLock is retried
+		// after 20 us instead of 1 ms (a holder that bumps nothing, another poller, is as short).
+		if (exact && !polled) {
+			pinned_wait.lock_miss.fetch_add(1, std::memory_order_relaxed);
+			Common::Thread::SleepMicro(20);
+			continue;
+		}
+		pinned_wait.slices.fetch_add(1, std::memory_order_relaxed);
+		if (exact) {
+			// Bounded by the timeout, the nearest queue timer and a 10 ms stop slice; the kernel compares the generation.
+			uint64_t wait_ns = finite ? (timeout - elapsed) * 1000u : 10000000u;
+			wait_ns = std::max<uint64_t>(1000, std::min<uint64_t>({wait_ns, timer_wait_ns, 10000000u}));
+			const auto result = SyncOnAddress::HostWaitWord(static_cast<void*>(&owner->wake_gen), gen, sizeof(uint32_t), wait_ns);
+			if (result != KERNEL_ERROR_EINVAL) { // woken (or the generation already moved), timed out, EINTR: poll again
+				pinned_wait.sleep_ns.fetch_add(Common::SteadyNs() - now, std::memory_order_relaxed);
+				if (result == OK) pinned_wait.exact.fetch_add(1, std::memory_order_relaxed);
+				continue;
+			}
+		}
+		// No blocking mutex/condvar reacquisition can hide a process stop.
+		Common::Thread::SleepMicro(slice);
+		pinned_wait.sleep_ns.fetch_add(Common::SteadyNs() - now, std::memory_order_relaxed);
+	}
+}
+#endif
 
 int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, int* out,
                                    const KernelUseconds* timo) {
