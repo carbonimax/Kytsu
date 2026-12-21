@@ -88,6 +88,11 @@ constexpr uint32_t R_FLIP           = 0x17;
 constexpr uint32_t R_CONTEXT_STATE  = 0x1A;
 constexpr uint32_t R_PSSR           = 0x1B;
 
+// Historical private guest tags; ordinary native encoders keep their hardware opcodes.
+constexpr uint32_t R_ACQUIRE_MEM=0x14;
+constexpr uint32_t R_RELEASE_MEM=0x18;
+constexpr uint32_t IT_EVENT_WRITE_EOP=0x47;
+
 constexpr uint32_t R_NUM = 0x3F + 1;
 
 /* Context registers */
@@ -892,7 +897,13 @@ constexpr uint32_t GE_CNTL_PRIM_GRP_SIZE_MASK  = 0x1FF;
 constexpr uint32_t GE_CNTL_VERT_GRP_SIZE_SHIFT = 9;
 constexpr uint32_t GE_CNTL_VERT_GRP_SIZE_MASK  = 0x1FF;
 
+constexpr uint32_t GE_USER_VGPR1  = 0x25C;
+constexpr uint32_t GE_USER_VGPR2  = 0x25D;
+constexpr uint32_t GE_USER_VGPR3  = 0x25E;
 constexpr uint32_t GE_STEREO_CNTL                = 0x25F;
+constexpr uint32_t GE_STEREO_CNTL_RT_SLICE_MASK = 0x00000007u;
+constexpr uint32_t GE_STEREO_CNTL_VIEWPORT_MASK = 0x00000078u;
+constexpr uint32_t GE_STEREO_CNTL_EN_STEREO_MASK = 0x00000100u;
 constexpr uint32_t UC_PARAMETER_OVERSUBSCRIPTION = 0x260;
 
 constexpr uint32_t GE_USER_VGPR_EN                     = 0x262;

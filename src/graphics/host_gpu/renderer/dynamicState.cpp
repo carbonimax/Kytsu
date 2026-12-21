@@ -1,6 +1,9 @@
 #include "graphics/host_gpu/renderer/dynamicState.h"
 
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/perfStats.h"
+
+#include <cmath>
 
 namespace Libs::Graphics {
 
@@ -8,10 +11,24 @@ void DynamicState::Commit(const GraphicContext& graphics, vk::CommandBuffer cmdb
 	if (dirty_state.viewports) {
 		dirty_state.viewports = false;
 		cmdbuf.setViewportWithCount(num_viewports, viewports.data());
+		if (PerfStats::Enabled()) {
+			for (const auto& viewport: std::span(viewports).first(num_viewports)) {
+				const auto width = std::round(std::abs(viewport.width));
+				const auto height = std::round(std::abs(viewport.height));
+				if (width >= 0.0f && width < 0x1p32f && height >= 0.0f && height < 0x1p32f) {
+					PerfStats::NoteRenderExtent(PerfStats::RenderExtent::Viewport, static_cast<uint32_t>(width), static_cast<uint32_t>(height));
+				}
+			}
+		}
 	}
 	if (dirty_state.scissors) {
 		dirty_state.scissors = false;
 		cmdbuf.setScissorWithCount(num_scissors, scissors.data());
+		if (PerfStats::Enabled()) {
+			for (const auto& scissor: std::span(scissors).first(num_scissors)) {
+				PerfStats::NoteRenderExtent(PerfStats::RenderExtent::Scissor, scissor.extent.width, scissor.extent.height);
+			}
+		}
 	}
 	if (dirty_state.depth_test_enabled) {
 		dirty_state.depth_test_enabled = false;

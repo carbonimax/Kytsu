@@ -48,7 +48,7 @@ constexpr char ELFOSABI_FREEBSD = 9; // FreeBSD operating system
 constexpr Elf64_Half ET_DYNEXEC = 0xfe10; // Executable file
 constexpr Elf64_Half ET_DYNAMIC = 0xfe18; // Shared
 
-// #define SHT_PROGBITS 1
+constexpr Elf64_Word SHT_NOBITS = 8;
 
 constexpr Elf64_Word PT_LOAD          = 1;
 constexpr Elf64_Word PT_DYNAMIC       = 2;
@@ -254,6 +254,13 @@ public:
 	virtual ~Elf64();
 
 	void Open(const std::filesystem::path& file_name);
+ bool OpenFrozen(const std::filesystem::path& file_name, const char** error);
+ bool OpenFrozen(std::vector<uint8_t>&& image, const char** error);
+ const uint8_t* FrozenTable(uint64_t address, uint64_t size, bool os_offset) const;
+ [[nodiscard]] bool IsFrozen() const { return !m_image.empty(); }
+ [[nodiscard]] uint64_t DynamicCount() const { return m_dynamic_count; }
+ [[nodiscard]] uint64_t CapturedSize() const { return m_image.size(); }
+ [[nodiscard]] const uint8_t* CapturedBytes() const { return m_image.data(); }
 	void Save(const std::filesystem::path& file_name);
 
 	void DbgDump(const std::string& folder);
@@ -276,21 +283,24 @@ public:
 	KYTY_CLASS_NO_COPY(Elf64);
 
 	[[nodiscard]] const Elf64_Dyn* GetDynamic() const {
-		return reinterpret_cast<const Elf64_Dyn*>(m_dynamic.get());
+		return m_dynamic.get();
 	}
 	[[nodiscard]] const Elf64_Ehdr* GetEhdr() const { return m_ehdr.get(); }
 	[[nodiscard]] const Elf64_Phdr* GetPhdr() const { return m_phdr.get(); }
 	[[nodiscard]] const Elf64_Shdr* GetShdr() const { return m_shdr.get(); }
-	[[nodiscard]] char*             GetStrTable() const { return m_str_table.get(); }
+	[[nodiscard]] const char*       GetStrTable() const { return m_str_table.get(); }
 
-	template <class T>
-	[[nodiscard]] T GetDynamicData(uint64_t offset) const {
-		return (m_dynamic_data == nullptr ? nullptr
-		                                  : reinterpret_cast<T>(m_dynamic_data.get() + offset));
-	}
+ [[nodiscard]] const void* GetDynamicData(uint64_t offset,uint64_t size=0) const {
+  return m_dynamic_data && offset<=m_dynamic_data_size && size<=m_dynamic_data_size-offset ? m_dynamic_data.get()+offset : nullptr;
+ }
 
 private:
 	void Clear();
+ bool ParseImage(const char** error);
+ bool ReadExactAt(uint64_t offset, void* out, uint64_t size) const;
+ bool SegmentFileRange(uint64_t offset, uint64_t size, uint64_t* physical) const;
+ std::vector<uint8_t> m_image;
+ uint64_t m_file_size=0, m_dynamic_count=0, m_dynamic_data_size=0;
 
 	std::unique_ptr<Common::File>  m_f;
 	std::unique_ptr<SelfHeader>    m_self;
@@ -298,7 +308,7 @@ private:
 	std::unique_ptr<Elf64_Ehdr>    m_ehdr;
 	std::unique_ptr<Elf64_Phdr[]>  m_phdr;
 	std::unique_ptr<Elf64_Shdr[]>  m_shdr;
-	std::unique_ptr<uint8_t[]>     m_dynamic;
+	std::unique_ptr<Elf64_Dyn[]>   m_dynamic;
 	std::unique_ptr<uint8_t[]>     m_dynamic_data;
 	std::unique_ptr<char[]>        m_str_table;
 	uint32_t                       m_str_table_size = 0;

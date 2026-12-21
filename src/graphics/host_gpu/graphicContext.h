@@ -92,6 +92,7 @@ struct GraphicContext {
 	// KYTY_MEM_IMPORT=1 with KYTY_EOP_AT_GPU=1 and VK_EXT_external_memory_host: buffer-cache buffers
 	// over contiguous direct memory are bound to the imported backing alias (BufferCache).
 	bool                                      host_memory_import_enabled = false;
+	bool                                      guest_compute_read_import = false;
 	uint64_t                                  host_import_alignment      = 0;
 	uint32_t                           device_clock_period_ps                = 0;
 	bool                               subgroup_clock                        = false;
@@ -107,6 +108,9 @@ struct GraphicContext {
 	vk::DescriptorSetLayout            image_heap_layout                     = nullptr;
 	vk::ShaderStageFlags               required_subgroup_size_stages         = {};
 	Common::Mutex                      queue_mutex;
+	// Shared queue submissions and presents advance this serial under queue_mutex.
+	uint64_t                           queue_work_serial = 0;
+	bool                               queue_has_external_producer = false;
 	uint32_t                           queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          queue        = nullptr;
 	// KYTY_READBACK_QUEUE: second queue for guest-fault readback copies of GPU writes that have

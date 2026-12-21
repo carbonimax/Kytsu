@@ -11,6 +11,13 @@ namespace Libs::Graphics {
 
 enum class PageFaultAccess { Read, Write, Execute };
 
+inline constexpr uint64_t GuestGpuScopeRetireWaitSeconds = 10;
+
+struct GuestGpuScopeRetry {
+	uint64_t ticket = 0;
+	bool waiting = false;
+};
+
 class PageManager final {
 public:
 	PageManager();
@@ -20,6 +27,16 @@ public:
 	KYTY_CLASS_NO_COPY(PageManager);
 
 	[[nodiscard]] uint64_t GetPageSize() const;
+ [[nodiscard]] bool CanGuestComputeScope(uint64_t address,uint64_t size) const;
+ [[nodiscard]] bool UnwatchedPage(uint64_t address) const;
+ // Exactly one write watcher, no access watcher and no guest compute scope on this tracker page.
+ [[nodiscard]] bool SoleWriteWatcher(uint64_t address) const;
+#if defined(KYTY_FEX_TEST_HOOKS)
+ [[nodiscard]] static bool GuestComputeScopeContractsForTest() noexcept { return GuestComputeScopeContracts(); }
+#endif
+ void SetGuestComputeScope(uint64_t address,uint64_t size,bool enabled,Common::VirtualMemory::Mode cpu,bool gpu_may_write);
+	// Lock-free observation for the FEX signal handler, while this manager is alive.
+	[[nodiscard]] GuestGpuScopeRetry GpuScopeFault(uint64_t address, PageFaultAccess access) const noexcept;
 
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);
@@ -82,6 +99,7 @@ public:
 	};
 
 private:
+	static bool GuestComputeScopeContracts() noexcept;
 	struct Impl;
 	std::unique_ptr<Impl> m_impl;
 	static void FlushSpanList(bool written) noexcept;

@@ -48,6 +48,15 @@ struct SrtRuntime {
 	ImageHeapSource*          image_heap            = nullptr;
 	// False when the host has no null descriptors: null buffers and images get a fallback.
 	bool                      null_descriptor_supported = true;
+	// A biased graphics stage confines EUD-derived scalar reads to this interval.
+	uint64_t                  eud_address = 0;
+	uint32_t                  eud_bytes   = 0;
+	uint32_t                  eud_sgpr    = UINT32_MAX;
+	// A fused back shader loads the pointer pair from its user-data table.
+	uint64_t                  eud_pointer_address = 0;
+	// A projected dispatch must retain every backing read through its own reader.
+	bool                      require_reader_backing = false;
+	bool                      (*immutable_unmapped_word)(uint64_t) noexcept = nullptr;
 };
 
 class SrtReadCapture {
@@ -124,6 +133,14 @@ constexpr uint32_t ProtectedLoadValue = 1u;
 constexpr uint32_t ProtectedLoadKeep  = 2u;
 constexpr uint32_t ProtectedLoadSynced = 4u; // measurement: GPU-written bytes were synchronized first
 void SetProtectedLoadReader(ProtectedLoadReader reader) noexcept;
+// The guest memory owner registers whether a 4-byte walker load holds no mapped byte. The portable walker
+// then completes such a load as zero, like the native fault path (SkipLoad); without a probe it reads strictly.
+using UnmappedLoadProbe = bool (*)(uint64_t address) noexcept;
+void SetUnmappedLoadProbe(UnmappedLoadProbe probe) noexcept;
+// A copy already captured and sealed for this plan and lookup context (the draw's frozen SRT) is served before
+// that hole test: a later unmapping never replaces a captured value.
+using CapturedLoadReader = bool (*)(const void* plan, uint64_t shader_base, std::span<const uint32_t> user_data, uint64_t address, std::span<uint32_t> words);
+void SetCapturedLoadReader(CapturedLoadReader reader) noexcept;
 void NoteProtectedLoad(uint64_t address) noexcept;
 void      EnableWalkStats() noexcept;
 [[nodiscard]] bool WalkStatsEnabled() noexcept;

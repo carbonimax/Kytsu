@@ -1,3 +1,4 @@
+#include <chrono>
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 
 #include "common/assert.h"
@@ -6,13 +7,18 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <string_view>
 
 namespace Libs::Graphics {
 
@@ -22,6 +28,11 @@ constexpr size_t MaxPageFaults    = 1024;
 constexpr size_t PageFaultAreaSize = MaxPageFaults * sizeof(uint64_t);
 
 } // namespace
+
+const char* GuestDmaProbeFaultRefusal(uint32_t count) noexcept {
+	// fault_buffer_process.comp stores entries 1..MaxPageFaults-1 but keeps counting past them.
+	return count >= MaxPageFaults ? "fault_overflow" : nullptr;
+}
 
 FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler,
                            BufferCache& buffer_cache)
@@ -65,7 +76,7 @@ FaultManager::~FaultManager() {
 	m_graphics.device.destroyDescriptorSetLayout(m_fault_process_desc_layout, nullptr);
 }
 
-void FaultManager::ProcessFaultBuffer() {
+uint8_t* FaultManager::RecordCollection() {
 	if (const auto wait_tick = m_fault_areas[m_current_area]; wait_tick != 0) {
 		m_scheduler.Wait(wait_tick);
 		m_scheduler.PopPendingOperations();
@@ -115,7 +126,12 @@ void FaultManager::ProcessFaultBuffer() {
 	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
 	dependency.pBufferMemoryBarriers = &post_barrier;
 	command.pipelineBarrier2(dependency);
+	return mapped;
+}
 
+void FaultManager::ProcessFaultBuffer() {
+	const auto offset = m_current_area * PageFaultAreaSize;
+	auto*      mapped = RecordCollection();
 	const auto area = m_current_area;
 	m_scheduler.DeferOperation([this, mapped, offset, area] {
 		m_download_buffer.Invalidate(offset, PageFaultAreaSize);
@@ -137,6 +153,34 @@ void FaultManager::ProcessFaultBuffer() {
 
 	m_fault_areas[m_current_area++] = m_scheduler.CurrentTick();
 	m_current_area %= MaxPendingFaults;
+}
+
+void FaultManager::ProbeGuestFaults(uint64_t hash, const char* kind) {
+	const auto offset = m_current_area * PageFaultAreaSize;
+	const auto* mapped = RecordCollection();
+	// Bounded like the scope retire wait: a submission that never retires stops here, named.
+	const auto tick = m_scheduler.CurrentTick();
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	m_scheduler.Flush();
+	if (PerfStats::BindProfEnabled()) PerfStats::Add(PerfStats::Counter::GuestDmaProbeSubmits, 1);
+	if (!m_scheduler.GetMasterSemaphore().WaitUntil(tick, deadline)) {
+		EXIT("GUEST_DMA_PROBE_REFUSED phase=collect_timeout hash=%016" PRIx64 " kind=%s tick=%" PRIu64 "\n", hash, kind, tick);
+	}
+	m_download_buffer.Invalidate(offset, PageFaultAreaSize);
+	const auto* faults = std::bit_cast<const uint64_t*>(mapped);
+	const auto  count  = static_cast<uint32_t>(faults[0]);
+	if (const char* why = GuestDmaProbeFaultRefusal(count)) {
+		EXIT("GUEST_DMA_PROBE_REFUSED phase=%s hash=%016" PRIx64 " kind=%s count=%u\n", why, hash, kind, count);
+	}
+	static std::atomic<uint32_t> fault_lines {0}, total_lines {0};
+	for (uint32_t index = 1; index <= count; ++index) {
+		if (fault_lines.fetch_add(1, std::memory_order_relaxed) >= 64) break;
+		std::fprintf(stderr, "GUEST_DMA_PROBE_FAULT hash=%016" PRIx64 " page=0x%016" PRIx64 " kind=%s\n", hash,
+		             BufferCache::GuestAddress(faults[index]), kind);
+	}
+	if (total_lines.fetch_add(1, std::memory_order_relaxed) < 64) {
+		std::fprintf(stderr, "GUEST_DMA_PROBE_TOTAL hash=%016" PRIx64 " kind=%s faults=%u\n", hash, kind, count);
+	}
 }
 
 } // namespace Libs::Graphics

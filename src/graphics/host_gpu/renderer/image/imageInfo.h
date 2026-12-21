@@ -128,9 +128,10 @@ struct ImageInfo {
 	[[nodiscard]] uint32_t                         DataAlignment() const;
 	[[nodiscard]] ImageLinearLayout                LinearLayout() const;
 	[[nodiscard]] uint64_t                         LinearSize(uint32_t levels = 0) const;
+	[[nodiscard]] bool                             ReadbackOverwritesBacking() const noexcept;
 	[[nodiscard]] vk::Extent3D                     MipExtent(uint32_t level) const;
 	[[nodiscard]] std::vector<vk::BufferImageCopy> BufferCopies(uint64_t buffer_offset = 0,
-	                                                            uint32_t levels        = 0) const;
+	                                                            uint32_t levels = 0, uint32_t first_level = 0) const;
 
 	[[nodiscard]] ColorTransform GetColorTransform() const noexcept {
 		if (bgra16) return ColorTransform::SwapBgra16;

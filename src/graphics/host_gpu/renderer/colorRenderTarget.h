@@ -11,6 +11,8 @@
 #include <span>
 #include <string>
 
+namespace Libs::Graphics::HW { class Context; }
+
 namespace Libs::Graphics {
 
 struct PreparedBindings;
@@ -34,6 +36,11 @@ struct RenderColorInfo {
 		        std::max(desc.info.extent.height >> guest_mip_level, 1u)};
 	}
 };
+
+// Earlier slots in the same draw may already own the identical color image and its CMASK.
+[[nodiscard]] const GuestCmaskClear* FindSharedGuestCmaskClear(const GraphicContext& graphics,const HW::Context& context,uint32_t slot,
+                                                              std::span<const GuestCmaskClear> plans,
+                                                              const TextureCache::ImageDesc& image);
 
 // Per-target passes repeat every shader stage of a draw on one attachment. Returns why that would
 // change the result of the original single draw (V1-V4), or an empty string.

@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 
 #include "common/assert.h"
+#include "common/guestMemory.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -10,6 +11,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/aliasedColorPassPolicy.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -17,11 +19,13 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/shaderCompiler.h"
 #include "graphics/shader/shader.h"
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
+#include <string_view>
 #include <fmt/format.h>
 
 namespace Libs::Graphics {
@@ -44,10 +48,32 @@ static bool DccAlphaOnMsb(const HW::ColorInfo& info) {
 	       info.channel_order == Prospero::ChannelOrder::kAlt;
 }
 
+const GuestCmaskClear* FindSharedGuestCmaskClear(const GraphicContext& graphics,const HW::Context& context,uint32_t slot,
+                                                std::span<const GuestCmaskClear> plans,
+                                                const TextureCache::ImageDesc& image) {
+    if (context.GetColorControl().mode!=1 || image.info.metadata.kind!=ImageMetadataKind::Cmask || slot>=plans.size()) return nullptr;
+    const auto& target=context.GetRenderTarget(slot);
+    for (uint32_t earlier=0;earlier<slot;++earlier) {
+        const auto& plan=plans[earlier];
+        if (!plan.ready || context.GetRenderTarget(earlier)!=target || !plan.source.IsCompatible(image.info) ||
+            !plan.Matches(image.info,image.view_info)) continue;
+        const uint32_t active=(1u<<earlier)|(1u<<slot);
+        AliasedColorTargets merge;
+        if (PlanAliasedColorTargets(graphics,context,active,merge).empty()) {
+            if (merge.slot[slot]==earlier && merge.component_mask[slot]) return &plan;
+        } else {
+            uint32_t passes=0;
+            if (PlanAliasedColorPasses(graphics,context,active,passes).empty() && passes==active) return &plan;
+        }
+    }
+    return nullptr;
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& r,
+bool RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& r,
                                               uint32_t rt_slot, bool ignore_target_mask,
-                                              bool exact_format, TextureCache::FindImageMemo* memo) {
+                                              bool exact_format, TextureCache::FindImageMemo* memo,
+                                              bool prepare_only) {
 	KYTY_PROFILER_FUNCTION();
 	const auto& hw = buffer.GetRegisters();
 
@@ -55,6 +81,10 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	auto        mask    = render_target_mask_slot(hw.GetRenderTargetMask(), rt_slot);
 	if (ignore_target_mask && rt.base.addr != 0 && mask == 0) {
 		mask = 0x0f;
+	}
+	// Biased CB_COLOR_CONTROL.MODE=Disable writes no color: no target is leased, bound or published.
+	if (Common::GuestMemory::base && hw.GetColorControl().mode == 0) {
+		mask = 0;
 	}
 
 	r             = {};
@@ -71,7 +101,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 			}
 		}
 
-		return;
+		return true;
 	}
 	// EQAA (coverage samples > color fragments, e.g. 4 samples / 2 fragments): the host target
 	// stores one sample per color fragment, matching the depth target such games bind. The extra
@@ -243,6 +273,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 		desc.info.metadata.clear_word =
 		    rt.clear_word0.word0 | (uint64_t {rt.clear_word1.word1} << 32u);
 		desc.info.metadata.clear_register_valid = true;
+		if (Common::GuestMemory::base && has_dcc) TextureCache::NoteGuestDccClear(desc.info.metadata.range.address, desc.info.metadata.clear_word);
 	}
 	desc.view_info.format = target_format.format;
 	desc.view_info.type =
@@ -253,6 +284,108 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	desc.view_info.base_layer  = view.base_layer;
 	desc.view_info.layer_count = view.layer_count;
 	desc.view_info.usage       = vk::ImageUsageFlagBits::eColorAttachment;
+    if (Common::GuestMemory::base) {
+        if (!m_guest_draw_resources || !m_guest_clears) EXIT("GUEST_DRAW_REFUSED phase=target_scope\n");
+        auto& plan=(*m_guest_clears)[rt_slot];
+        const auto* shared=ignore_target_mask ? nullptr : FindSharedGuestCmaskClear(buffer.GetGraphics(),hw,rt_slot,*m_guest_clears,desc);
+        if (prepare_only && !shared) {
+            using namespace LibKernel::Memory;
+            DirectCpuLease lease;
+            GpuCodeRefusal refusal{};
+            DirectCpuStatus status;
+            const char* step="acquire";
+            {
+                const GpuCodeRefusalScope scope(refusal);
+                status=AcquireDirectGpuDrawWriteSpan(desc.info.data.address,desc.info.data.size,lease,/*color_image=*/true);
+                if (status==DirectCpuStatus::Ready) { step="prepare"; status=PrepareDirectCpu(lease,rt.attrib.num_samples==0 && TextureCache::GuestVideoOutColorFootprint(desc.info,desc.info.data)); }
+            }
+            if (status==DirectCpuStatus::RetryMutation || status==DirectCpuStatus::RetryAuthority) {
+                RecordGuestDrawSuspension("color_target",status,refusal.site ? refusal.site : step);
+                return false;
+            }
+            if (status==DirectCpuStatus::CoherenceUnavailable && refusal.site &&
+                std::string_view(refusal.site)=="acquire.live_lease") {
+                const auto held_address=refusal.details[7];
+                const auto held_width=refusal.details[8];
+                const bool same_draw=std::ranges::any_of(*m_guest_draw_resources,[&](const auto& prior) {
+                    return prior.Access()==DirectCpuAccess::GpuDrawWriteSpan &&
+                           prior.GuestAddress()==held_address && prior.Width()==held_width;
+                });
+                std::fprintf(stderr,"GUEST_DRAW_COLOR_LEASE_CONFLICT slot=%u mode=%u mask=%08x held_va=%" PRIx64
+                             " held_width=%" PRIx64 " same_draw=%u first_slot_base=%" PRIx64
+                             " metadata=%u\n",unsigned(rt_slot),unsigned(hw.GetColorControl().mode),
+                             hw.GetRenderTargetMask(),held_address,held_width,unsigned(same_draw),
+                             uint64_t(hw.GetRenderTarget(0).base.addr),unsigned(desc.info.metadata.kind));
+                for (uint32_t earlier=0;earlier<rt_slot;++earlier) {
+                    const auto& prior=(*m_guest_clears)[earlier];
+                    const auto& previous=hw.GetRenderTarget(earlier);
+                    AliasedColorTargets merge;
+                    const auto reason=PlanAliasedColorTargets(buffer.GetGraphics(),hw,(1u<<earlier)|(1u<<rt_slot),merge);
+                    std::fprintf(stderr,"GUEST_DRAW_CMASK_CONFLICT earlier=%u ready=%u prior_metadata=%u regs_equal=%u"
+                                 " image_compatible=%u plan_matches=%u prior_cmask=%" PRIx64 " cmask=%" PRIx64
+                                 " prior_clear=%" PRIx64 " clear=%" PRIx64 " merge_destination=%u merge_reason=%s\n",
+                                 earlier,unsigned(prior.ready),unsigned(prior.source.metadata.kind),unsigned(previous==rt),
+                                 unsigned(prior.source.IsCompatible(desc.info)),unsigned(prior.Matches(desc.info,desc.view_info)),
+                                 uint64_t(previous.cmask.addr),uint64_t(rt.cmask.addr),prior.source.metadata.clear_word,
+                                 desc.info.metadata.clear_word,unsigned(merge.slot[rt_slot]),reason.empty() ? "none" : reason.c_str());
+                }
+            }
+            if (status!=DirectCpuStatus::Ready) EXIT("GUEST_DRAW_REFUSED phase=target_ownership step=%s status=%u slot=%u address=%" PRIx64 " size=%" PRIx64 " site=%s fields=%s values=%" PRIx64 ",%" PRIx64 ",%" PRIx64 ",%" PRIx64 ",%" PRIx64 ",%" PRIx64 ",%" PRIx64 ",%" PRIx64 ",%" PRIx64 "\n",
+                step,unsigned(status),unsigned(rt_slot),desc.info.data.address,desc.info.data.size,refusal.site ? refusal.site : "absent",refusal.fields ? refusal.fields : "none",
+                refusal.details[0],refusal.details[1],refusal.details[2],refusal.details[3],refusal.details[4],refusal.details[5],refusal.details[6],refusal.details[7],refusal.details[8]);
+            static std::atomic_flag large_target_logged=ATOMIC_FLAG_INIT;
+            if (lease.Width()>DirectGpuDrawSpanLimit && !large_target_logged.test_and_set(std::memory_order_relaxed))
+                std::fprintf(stderr,"GUEST_DRAW_LARGE_COLOR_TARGET slot=%u address=%" PRIx64 " size=%" PRIx64 " extent=%ux%ux%u bpe=%u levels=%u layers=%u samples=%u tile=%u metadata=%u\n",
+                    unsigned(rt_slot),lease.GuestAddress(),lease.Width(),unsigned(width),unsigned(height),unsigned(depth),unsigned(bytes_per_element),unsigned(levels),unsigned(desc.info.resources.layers),unsigned(samples),unsigned(rt.attrib3.tile_mode),unsigned(desc.info.metadata.kind));
+            m_guest_draw_resources->push_back(std::move(lease));
+            if (desc.info.HasMetadata()) {
+                const char* reason=nullptr;
+                if (desc.info.metadata.kind==ImageMetadataKind::Cmask) reason=TextureCache::PlanGuestCmaskClear(desc,plan);
+                else {
+                    const auto& cc=hw.GetColorControl(); const bool metadata_pass=cc.mode==2 || cc.mode==6;
+                    // The previous gate, kept only to report the targets this batch newly admits.
+                    const bool legacy_refused=(hw.GetColorControl().mode!=2 && hw.GetColorControl().mode!=6) || hw.GetColorControl().op!=0xcc || mask!=0xf || rt.attrib.force_dest_alpha_to_one || rt.info.format!=Prospero::ChannelLayout::k16_16_16_16 || rt.info.channel_type!=Prospero::ChannelType::kFloat || rt.info.channel_order!=Prospero::ChannelOrder::kStandard || !rt.dcc.data_write_on_dcc_clear_to_reg || rt.dcc.dcc_clear_key_enable || rt.dcc.color_transform || rt.dcc.max_uncompressed_block_size!=2 || rt.dcc.max_compressed_block_size!=1 || rt.dcc.independent_block_size!=HW::ColorDccControl::IndependentBlockSize::Bytes128 || rt.dcc.overwrite_combiner_disable || !rt.attrib3.metadata_pipe_aligned || rt.attrib.num_samples || rt.attrib.num_fragments || rt.attrib2.num_mip_levels || rt.view.current_mip_level || rt.view.base_array_slice_index || rt.view.last_array_slice_index;
+                    // A metadata pass expands keys and writes every channel; a normal draw renders over the expanded plane. The planner decodes
+                    // the clear in the view format. Uniform keys never use the compressed-block encoding (block sizes, color transform,
+                    // combiner), which the native path does not read either; the key layout (pipe alignment, block size, clear key) stays.
+                    const bool pass_refused=metadata_pass ? cc.op!=0xcc || mask!=0xf || rt.attrib.force_dest_alpha_to_one : cc.mode!=1;
+                    const bool layout_refused=rt.dcc.dcc_clear_key_enable || rt.dcc.max_uncompressed_block_size!=2 || !rt.attrib3.metadata_pipe_aligned || rt.attrib.num_samples || rt.attrib.num_fragments || rt.attrib2.num_mip_levels || rt.view.current_mip_level || rt.view.base_array_slice_index || rt.view.last_array_slice_index;
+                    const bool context_refused=(rt.info.cmask_fast_clear_enable && !rt.cmask.addr) || rt.info.fmask_compression_enable || rt.info.fmask_data_compression_disable || rt.info.fmask_one_frag_mode || rt.attrib3.write_vrs_rate_hint_to_cmask;
+                    static std::atomic<uint32_t> widened_prints{0};
+                    const bool legacy_context_refused=!rt.info.cmask_fast_clear_enable || !rt.cmask.addr || context_refused;
+                    const auto print_controls=[&](const char* why) { std::fprintf(stderr,"GUEST_DRAW_DCC_CONTROLS reason=%s slot=%u refused=%u,%u,%u legacy=%u mode=%u op=%x mask=%x force_alpha=%u format=%u type=%u order=%u view_format=%u bpe=%u data_write=%u clear_key=%u transform=%u max_uncomp=%u max_comp=%u independent=%u combiner_off=%u pipe_aligned=%u samples=%u fragments=%u mips=%u mip=%u slices=%u-%u cmask_fc=%u cmask=%llx fmask=%u,%u,%u vrs=%u dcc=%llx+%llx data=%llx extent=%ux%u\n",why,unsigned(rt_slot),unsigned(pass_refused),unsigned(layout_refused),unsigned(context_refused),unsigned(legacy_refused || legacy_context_refused),unsigned(cc.mode),unsigned(cc.op),unsigned(mask),unsigned(rt.attrib.force_dest_alpha_to_one),unsigned(rt.info.format),unsigned(rt.info.channel_type),unsigned(rt.info.channel_order),unsigned(desc.view_info.format),unsigned(desc.info.bytes_per_block),unsigned(rt.dcc.data_write_on_dcc_clear_to_reg),unsigned(rt.dcc.dcc_clear_key_enable),unsigned(rt.dcc.color_transform),unsigned(rt.dcc.max_uncompressed_block_size),unsigned(rt.dcc.max_compressed_block_size),unsigned(rt.dcc.independent_block_size),unsigned(rt.dcc.overwrite_combiner_disable),unsigned(rt.attrib3.metadata_pipe_aligned),unsigned(rt.attrib.num_samples),unsigned(rt.attrib.num_fragments),unsigned(rt.attrib2.num_mip_levels),unsigned(rt.view.current_mip_level),unsigned(rt.view.base_array_slice_index),unsigned(rt.view.last_array_slice_index),unsigned(rt.info.cmask_fast_clear_enable),(unsigned long long)rt.cmask.addr,unsigned(rt.info.fmask_compression_enable),unsigned(rt.info.fmask_data_compression_disable),unsigned(rt.info.fmask_one_frag_mode),unsigned(rt.attrib3.write_vrs_rate_hint_to_cmask),(unsigned long long)desc.info.metadata.range.address,(unsigned long long)desc.info.metadata.range.size,(unsigned long long)desc.info.data.address,unsigned(width),unsigned(height)); };
+                    if (pass_refused || layout_refused || context_refused) print_controls(pass_refused || layout_refused ? "dcc_zero_controls" : "dcc_zero_context");
+                    else if ((legacy_refused || legacy_context_refused) && widened_prints.fetch_add(1)<8) print_controls("admitted");
+                    if (pass_refused || layout_refused) EXIT("GUEST_DRAW_REFUSED phase=dcc_zero_controls\n");
+                    TileSizeAlign cmask{};
+                    if (context_refused || (rt.info.cmask_fast_clear_enable && !TileGetCmaskSize(width,height,1,1,cmask))) EXIT("GUEST_DRAW_REFUSED phase=dcc_zero_context\n");
+                    reason=TextureCache::PlanGuestDccZeroClear(desc,rt.info.cmask_fast_clear_enable ? rt.cmask.addr : 0,rt.info.cmask_fast_clear_enable ? cmask.size : 0,plan);
+                    if (reason && reason!=TextureCache::kGuestPlanRetry) print_controls(reason);
+                }
+                if (reason==TextureCache::kGuestPlanRetry) {
+                    RecordGuestDrawSuspension("color_target",{},"metadata_plan");
+                    return false;
+                }
+                if (reason) EXIT("GUEST_DRAW_REFUSED phase=%s\n",reason);
+            }
+        } else {
+            const auto found=std::find_if(m_guest_draw_resources->begin(),m_guest_draw_resources->end(),[&](const auto& lease) { return lease.GuestAddress()==desc.info.data.address && lease.Width()==desc.info.data.size; });
+            if (found==m_guest_draw_resources->end()) EXIT("GUEST_DRAW_REFUSED phase=target_changed\n");
+        }
+        const auto& prepared=shared ? *shared : plan;
+        if (prepared.ready) {
+            if (!prepared.Matches(desc.info,desc.view_info) || !TextureCache::GuestCmaskClearCurrent(prepared)) EXIT("GUEST_DRAW_REFUSED phase=metadata_changed\n");
+            desc.guest_cmask=&prepared;
+            desc.info.metadata={};
+        }
+        if (prepare_only && shared) {
+            static std::atomic_flag logged=ATOMIC_FLAG_INIT;
+            if (!logged.test_and_set(std::memory_order_relaxed))
+                std::fprintf(stderr,"GUEST_DRAW_SHARED_CMASK slot=%u earlier=%zu data=%" PRIx64 "+%" PRIx64 "\n",
+                             unsigned(rt_slot),size_t(shared-m_guest_clears->data()),desc.info.data.address,desc.info.data.size);
+        }
+        if (prepare_only) return true;
+    }
 	auto& texture_cache        = m_context.GetTextureCache();
 	r.guest_mip_level          = mip;
 	r.guest_array_layer        = view.base_layer;
@@ -262,6 +395,7 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	}
 	r.export_mapping = target_format.export_mapping;
 	BindRenderTarget(r.image_id);
+	return true;
 }
 
 std::string CheckAliasedColorPasses(std::span<const RenderColorInfo>   colors,

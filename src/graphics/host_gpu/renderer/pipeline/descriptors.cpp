@@ -1,3 +1,6 @@
+#include <stdexcept>
+#include <atomic>
+#include <optional>
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 
 #include "common/alignment.h"
@@ -6,6 +9,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/guestMemory.h"
 #include "common/logging/log.h"
 #include "common/onceValue.h"
 #include "common/profiler.h"
@@ -18,6 +22,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
@@ -32,6 +37,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
 #include "graphics/guest_gpu/gpuCapture.h"
+#include "graphics/shader/shaderCompiler.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -46,6 +52,7 @@
 #include <fmt/ranges.h>
 #include <limits>
 #include <memory>
+#include <tuple>
 #include <mutex>
 #include <set>
 #include <span>
@@ -159,9 +166,12 @@ static bool IsMultisampledTexture(Prospero::ImageType type) {
 	       type == Prospero::ImageType::kColor2DMsaaArray;
 }
 
+static vk::DescriptorBufferInfo NativeUpload(RenderContext& context, std::span<const uint32_t> data);
+
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
+                    std::unique_ptr<Buffer>* guest_snapshots, uint64_t& guest_snapshot_end,
                     const Buffer** obtained = nullptr) {
 	buffer_offset = 0;
 
@@ -182,11 +192,73 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 		EXIT("storage buffer range is unsupported\n");
 	}
 	const LateRead::Scope late_read(LateRead::Site::Descriptor);
-	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
-	    address, size, resource.written,
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id);
+	const auto owner=context.GuestComputeOwner();
+	if (owner && owner->StagesPm4Read(address,size)) {
+		if (!resource.read || resource.written || resource.atomic) throw std::runtime_error("GUEST_GPU_REFUSED phase=pm4_buffer_access");
+		auto* staged=context.GetBufferCache().StageGuestPm4Read(address,size);
+		if (!staged) throw std::runtime_error("GUEST_GPU_REFUSED phase=pm4_buffer_snapshot");
+		if (obtained != nullptr) *obtained=nullptr;
+		return {staged->Handle(),0,ShaderRecompiler::Spirv::StorageDeviceRange(profile,size,resource.subword)};
+	}
+	if (owner && owner->StagesDrawPm4Buffer(address,size)) {
+		using namespace LibKernel::Memory;
+		std::array<uint32_t,DirectGpuDrawPm4BufferSize/sizeof(uint32_t)> words;
+		if (!resource.read || resource.written || resource.atomic || size!=sizeof(words) || !owner->ContainsBacking(address,size) ||
+		    owner->CopyBacking(address,{reinterpret_cast<uint8_t*>(words.data()),sizeof(words)})!=DirectCpuStatus::Ready)
+			throw std::runtime_error("GUEST_DRAW_REFUSED phase=pm4_neighbor_read");
+		const auto binding=NativeUpload(context,words);
+		static std::atomic_flag logged=ATOMIC_FLAG_INIT;
+		if (!logged.test_and_set(std::memory_order_relaxed))
+			std::fprintf(stderr,"GUEST_DRAW_PM4_NEIGHBOR_STAGED address=%llx size=%llx\n",static_cast<unsigned long long>(address),static_cast<unsigned long long>(size));
+		return binding;
+	}
+	auto& cache = context.GetBufferCache();
+	const bool image_sync = resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled());
+	Buffer* buffer = nullptr;
+	uint64_t offset = 0;
+	const bool plain_guest_read = guest_snapshots && owner && resource.read && !resource.written && !resource.atomic &&
+	    !image_sync && !LateRead::Enabled() && !GpuCapture::Enabled();
+	if (plain_guest_read) {
+		const auto aligned_address=Common::AlignDown(address,alignment);
+		const auto adjustment=address-aligned_address;
+		const auto range=ShaderRecompiler::Spirv::StorageDeviceRange(profile,size+adjustment,resource.subword);
+		if (range && adjustment<256 && size+adjustment<=graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
+			if (const auto* imported=cache.ImportGuestComputeRead(aligned_address,size+adjustment)) {
+				if (obtained != nullptr) *obtained=nullptr;
+				buffer_offset=static_cast<uint32_t>(adjustment);
+				PerfStats::Add(PerfStats::Counter::GuestImportedReadBytes,size);
+				return {imported->Handle(),imported->Offset(aligned_address),range};
+			}
+		}
+	}
+	// The packed snapshot starts at an aligned offset and contains no prefix bytes.
+	if (plain_guest_read && address % alignment == 0 && owner->ContainsReadOnlyBacking(address,size)) {
+		const auto capacity = cache.GetUtilityBuffer(MemoryUsage::Stream).Size();
+		const auto start = Common::AlignUp(guest_snapshot_end, alignment);
+		if (size <= capacity && start <= capacity - size) {
+			if (!*guest_snapshots) {
+				*guest_snapshots = std::make_unique<Buffer>(context.GetGraphics(), context.GetCommandScheduler(), MemoryUsage::Stream, 0, vk::BufferUsageFlagBits::eStorageBuffer, capacity);
+			}
+			auto& snapshots = **guest_snapshots;
+			if (const auto mapped = snapshots.Mapped(); !mapped.empty()) {
+				using Libs::LibKernel::Memory::DirectCpuStatus;
+				if (owner->CopyBacking(address,mapped.subspan(start,size)) != DirectCpuStatus::Ready)
+					throw std::runtime_error("GUEST_COMPUTE_REFUSED phase=stream_snapshot");
+				(void)EopAtGpu::OverlayPending(address, mapped.data()+start, size);
+				snapshots.Flush(start,size);
+				PerfStats::Add(PerfStats::Counter::GuestBufferStreamBytes, size);
+				PerfStats::Add(PerfStats::Counter::GuestBufferStreamCopies, 1);
+				buffer = &snapshots;
+				offset = start;
+				guest_snapshot_end = start + size;
+			}
+		}
+	}
+	if (buffer == nullptr) {
+		std::tie(buffer, offset) = cache.ObtainBuffer(address, size, resource.written, image_sync, id);
+	}
 	if (obtained != nullptr) {
-		*obtained = buffer;
+		*obtained = guest_snapshots && buffer == guest_snapshots->get() ? nullptr : buffer;
 	}
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
@@ -330,6 +402,28 @@ ValidateSampledDepthBinding(const RenderContext&                       context,
 	     descriptor_pitch, image.info.pitch, descriptor.Base40(), size, descriptor.fields[0],
 	     descriptor.fields[1], descriptor.fields[2], descriptor.fields[3], descriptor.fields[4],
 	     descriptor.fields[5], descriptor.fields[6], descriptor.fields[7]);
+}
+
+// One predicate for the batch exclusion and the binding: a plain sampled read of the exact Z plane (R32/D32) of the
+// D32 or D32S8 attachment, same extent, pitch and depth tiling, single mip and layer through a 2D view.
+static bool IsSampledDepthAttachmentPlane(const ShaderRecompiler::IR::ImageResource& resource,
+                                          const ShaderTextureResource& descriptor,
+                                          const TextureCache::ImageDesc& sampled, const ImageInfo& target) {
+	const auto& info = sampled.info;
+	const auto& view = sampled.view_info;
+	return !target.data.Empty() && info.data == target.data && resource.read && !resource.written &&
+	       !resource.r128 && !resource.atomic && !resource.atomic64 && !resource.heap &&
+	       resource.resource_class == ShaderRecompiler::IR::ImageResourceClass::Sampled &&
+	       !descriptor.MetaCompress() && info.guest_format == Prospero::BufferFormat::k32Float &&
+	       target.guest_format == Prospero::BufferFormat::k32Float &&
+	       (info.pixel_format == vk::Format::eR32Sfloat || info.pixel_format == vk::Format::eD32Sfloat) &&
+	       (target.pixel_format == vk::Format::eD32Sfloat || target.pixel_format == vk::Format::eD32SfloatS8Uint) &&
+	       info.tile_mode == Prospero::TileMode::kDepth && target.tile_mode == Prospero::TileMode::kDepth &&
+	       info.extent == target.extent && info.pitch == target.pitch && info.samples == 1 && target.samples == 1 &&
+	       info.resources.levels == 1 && info.resources.layers == 1 && target.resources.levels == 1 &&
+	       target.resources.layers == 1 && !info.HasStencil() && !info.HasMetadata() &&
+	       view.type == vk::ImageViewType::e2D && view.base_level == 0 && view.level_count == 1 &&
+	       view.base_layer == 0 && view.layer_count == 1;
 }
 
 static bool IsSupportedStorageTextureDescriptor(const ShaderRecompiler::IR::ImageResource& resource,
@@ -703,7 +797,132 @@ bool SameResolvedTextureDesc(const ResolvedTextureDesc& a, const ResolvedTexture
 	       std::memcmp(&x.tiling, &y.tiling, sizeof(x.tiling)) == 0;
 }
 
+bool SameResolvedTextureBacking(ResolvedTextureDesc a, const ResolvedTextureDesc& b) {
+	// Views retain their own access/swizzle; alias admission compares only shared storage.
+	a.desc.type = b.desc.type;
+	a.desc.view_info = b.desc.view_info;
+	return SameResolvedTextureDesc(a, b);
+}
+
+bool GuestComputeImageAliasesCompatible(const ResolvedTextureDesc& a, const ResolvedTextureDesc& b, LibKernel::Memory::DirectGpuResourceAccess a_access, LibKernel::Memory::DirectGpuResourceAccess b_access, bool draw) {
+	using LibKernel::Memory::DirectGpuResourceAccess;
+	if (SameResolvedTextureBacking(a, b)) return true;
+	const auto single_pixel = [](const ResolvedTextureDesc& image, DirectGpuResourceAccess access) {
+		const auto& info = image.desc.info;
+		return access == DirectGpuResourceAccess::Read && image.desc.type == TextureCache::BindingType::Texture &&
+		       info.type == Prospero::ImageType::kColor2D &&
+		       (info.guest_format == Prospero::BufferFormat::k8_8_8_8UNorm ||
+		        info.guest_format == Prospero::BufferFormat::k8_8_8_8Srgb) &&
+		       info.tile_mode == Prospero::TileMode::kLinear && info.extent == vk::Extent3D {1, 1, 1} &&
+		       info.resources.levels == 1 && info.resources.layers == 1 && info.samples == 1 &&
+		       info.data.size == 256 && !info.HasMetadata() && !info.HasStencil();
+	};
+	// The widened cache leases can overlap even when the canonical texture bytes are disjoint.
+	if (draw && single_pixel(a, a_access) && single_pixel(b, b_access)) {
+		const auto& x = a.desc.info.data;
+		const auto& y = b.desc.info.data;
+		if (x.End() <= y.address || y.End() <= x.address) return true;
+	}
+	// Depth planes keep one guest slice per layer, which the old linear_size equality always held.
+	const auto read_view = [](const ResolvedTextureDesc& d, DirectGpuResourceAccess access) {
+		const auto& i = d.desc.info;
+		return access == DirectGpuResourceAccess::Read && d.desc.type == TextureCache::BindingType::Texture &&
+		       i.guest_format == Prospero::BufferFormat::k16UNorm && i.tile_mode == Prospero::TileMode::kDepth &&
+		       i.samples == 1 && i.resources.levels == 1 && i.first_tail_level > 0 && !i.IsVolume() &&
+		       (i.IsDepth() || i.LinearLayout().mips[0].size == i.tiled_slice_stride) && !i.HasMetadata() && !i.HasStencil() &&
+		       i.pixel_format == d.pixel_format && d.view_format == d.pixel_format;
+	};
+	if (!read_view(a, a_access) || !read_view(b, b_access)) return false;
+	const auto depth = vk::Format::eD16Unorm, color = vk::Format::eR16Unorm;
+	if (!((a.pixel_format == depth && b.pixel_format == color) || (a.pixel_format == color && b.pixel_format == depth))) return false;
+	// The depth-plane and ordinary texture paths encode the unused tail differently; main derives the staging stride.
+	auto same_format = a;
+	same_format.pixel_format = same_format.view_format = same_format.desc.info.pixel_format = b.pixel_format;
+	same_format.desc.info.first_tail_level = b.desc.info.first_tail_level;
+	return SameResolvedTextureBacking(same_format, b);
+}
+
 } // namespace
+
+#if defined(KYTY_FEX_TEST_HOOKS)
+bool GuestComputeImageBackingForTest() {
+	ResolvedTextureDesc sampled {};
+	sampled.pixel_format = sampled.view_format = vk::Format::eR16G16B16A16Sfloat;
+	sampled.desc.type = TextureCache::BindingType::Texture;
+	sampled.desc.info.data = {0x10000, 0x800000};
+	sampled.desc.info.pixel_format = sampled.pixel_format;
+	sampled.desc.info.guest_format = Prospero::BufferFormat::k16_16_16_16Float;
+	sampled.desc.info.extent = vk::Extent3D {1024, 1024, 1};
+	sampled.desc.info.bytes_per_block = 8;
+	sampled.desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+	sampled.desc.view_info.mapping = {vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eG, vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eA};
+	auto storage = sampled;
+	storage.desc.type = TextureCache::BindingType::Storage;
+	storage.desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+	storage.desc.view_info.mapping = vk::ComponentMapping {};
+	if (SameResolvedTextureDesc(sampled, storage) || !SameResolvedTextureBacking(sampled, storage)) return false;
+	const auto sampled_view = sampled.desc.view_info, storage_view = storage.desc.view_info;
+	if (!SameResolvedTextureBacking(storage, sampled) || sampled.desc.view_info != sampled_view || storage.desc.view_info != storage_view) return false;
+	storage.desc.info.data.size += 4;
+	if (SameResolvedTextureBacking(sampled, storage)) return false;
+	storage = sampled;
+	storage.desc.info.mip_layout[0].pitch += 1;
+	if (SameResolvedTextureBacking(sampled, storage)) return false;
+
+	using Access = LibKernel::Memory::DirectGpuResourceAccess;
+	auto tiny = sampled;
+	tiny.pixel_format = tiny.view_format = tiny.desc.info.pixel_format = vk::Format::eR8G8B8A8Unorm;
+	tiny.desc.info.guest_format = Prospero::BufferFormat::k8_8_8_8UNorm;
+	tiny.desc.info.type = Prospero::ImageType::kColor2D;
+	tiny.desc.info.tile_mode = Prospero::TileMode::kLinear;
+	tiny.desc.info.bytes_per_block = 4;
+	tiny.desc.info.extent = vk::Extent3D {1, 1, 1};
+	tiny.desc.info.data = {0x571a7c400, 0};
+	tiny.desc.info.UpdateSize();
+	auto adjacent = tiny;
+	adjacent.desc.info.data.address += 0x200;
+	if (tiny.desc.info.data.size != 256 ||
+	    !GuestComputeImageAliasesCompatible(tiny, adjacent, Access::Read, Access::Read, true) ||
+	    !GuestComputeImageAliasesCompatible(adjacent, tiny, Access::Read, Access::Read, true) ||
+	    GuestComputeImageAliasesCompatible(tiny, adjacent, Access::Read, Access::Read, false) ||
+	    GuestComputeImageAliasesCompatible(tiny, adjacent, Access::Read, Access::ReadWrite, true)) return false;
+	auto srgb = tiny;
+	srgb.pixel_format = srgb.view_format = srgb.desc.info.pixel_format = vk::Format::eR8G8B8A8Srgb;
+	srgb.desc.info.guest_format = Prospero::BufferFormat::k8_8_8_8Srgb;
+	srgb.desc.info.data = {0x571a7c200, 0};
+	srgb.desc.info.UpdateSize();
+	if (srgb.desc.info.data.size != 256 ||
+	    !GuestComputeImageAliasesCompatible(tiny, srgb, Access::Read, Access::Read, true) ||
+	    !GuestComputeImageAliasesCompatible(srgb, tiny, Access::Read, Access::Read, true) ||
+	    GuestComputeImageAliasesCompatible(tiny, srgb, Access::Read, Access::Read, false) ||
+	    GuestComputeImageAliasesCompatible(tiny, srgb, Access::Read, Access::ReadWrite, true)) return false;
+	adjacent.desc.info.data.address -= 0x180;
+	if (GuestComputeImageAliasesCompatible(tiny, adjacent, Access::Read, Access::Read, true)) return false;
+	srgb.desc.info.data.address = tiny.desc.info.data.address;
+	if (GuestComputeImageAliasesCompatible(tiny, srgb, Access::Read, Access::Read, true)) return false;
+
+	sampled.pixel_format = sampled.view_format = sampled.desc.info.pixel_format = vk::Format::eR16Unorm;
+	sampled.desc.info.guest_format = Prospero::BufferFormat::k16UNorm;
+	sampled.desc.info.bytes_per_block = 2;
+	sampled.desc.info.type = Prospero::ImageType::kColor2D;
+	sampled.desc.info.tile_mode = Prospero::TileMode::kDepth;
+	sampled.desc.info.resources.layers = 3;
+	sampled.desc.info.extent = vk::Extent3D {1536, 1536, 1};
+	sampled.desc.info.data = {0x10000, 0};
+	sampled.desc.info.UpdateSize();
+	auto depth = sampled;
+	depth.pixel_format = depth.view_format = depth.desc.info.pixel_format = vk::Format::eD16Unorm;
+	depth.desc.info.data.size = 0;
+	depth.desc.info.UpdateSize();
+	if (sampled.desc.info.LinearLayout().slice_stride == depth.desc.info.LinearLayout().slice_stride ||
+	    sampled.desc.info.first_tail_level == depth.desc.info.first_tail_level ||
+	    !GuestComputeImageAliasesCompatible(sampled, depth, Access::Read, Access::Read, false) ||
+	    !GuestComputeImageAliasesCompatible(depth, sampled, Access::Read, Access::Read, false) ||
+	    GuestComputeImageAliasesCompatible(sampled, depth, Access::ReadWrite, Access::Read, false)) return false;
+	depth.desc.info.mip_layout[0].pitch += 1;
+	return !GuestComputeImageAliasesCompatible(sampled, depth, Access::Read, Access::Read, false);
+}
+#endif
 
 // The part of ResolveTexture before the texture cache lookup: no texture cache, no guest memory
 // except, for image heap resources, whether the image is mapped (false: bind nothing).
@@ -798,14 +1017,65 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	const auto pixel_format = resolved->pixel_format;
 	const auto view_format  = resolved->view_format;
 	auto       desc         = resolved->desc;
+ // PrepareGuestResourceBatch left this plane to the target lease under the same predicate: bind the attachment image itself, never a second image of its plane.
+ if(!storage && m_guest_clears && m_guest_draw_resources && m_guest_depth_sampled_read==LibKernel::Memory::DirectCpuStatus::Ready &&
+    desc.info.data==m_guest_depth_sampled_info.data) {
+  const auto& target=m_guest_depth_sampled_info;
+  auto& image=texture_cache.GetImage(m_guest_depth_sampled_image);
+  if(!IsSampledDepthAttachmentPlane(resource,descriptor,desc,target) || !image.registered || !image.info.IsDepth() || image.depth_id ||
+     image.info.data!=target.data || image.info.extent!=target.extent || image.info.pitch!=target.pitch || image.info.pixel_format!=target.pixel_format ||
+     image.info.tile_mode!=target.tile_mode || image.info.samples!=target.samples) throw std::runtime_error("GUEST_COMPUTE_REFUSED phase=depth_sampled_view");
+  if(!ValidateSampledDepthBinding(m_context,resource,descriptor,image,pixel_format,desc.info.data.size)) return {.layout=vk::ImageLayout::eGeneral};
+  return TextureBinding {m_guest_depth_sampled_image,nullptr,std::move(desc)};
+ }
+ if(const auto owner=m_context.GuestComputeOwner()) {
+  const auto canonical=owner->CanonicalAddress(desc.info.data.address,desc.info.data.size);
+  if(canonical) desc.info.data.address=canonical;
+  else if((!storage && !resource.read) || (!resource.r128 && descriptor.MetaCompress()) || !m_context.BorrowedGuestImage(desc.info.data,storage))
+   throw std::runtime_error("GUEST_COMPUTE_REFUSED phase=image_not_admitted");
+ }
+ std::optional<vk::ClearColorValue> dcc_constant;
+ if(const auto owner=m_context.GuestComputeOwner();owner && desc.info.HasMetadata()) {
+  // PrepareGuestResourceBatch leased this range for reading (and writing for a storage image); keys other than 0xff would need the native clear/decompression path.
+  const auto range=desc.info.metadata.range;std::vector<uint8_t> keys(TextureCache::GuestDccReadRefusal(desc.info,storage) ? 0 : range.size);
+  const auto status=keys.empty() || !owner->ContainsBacking(range.address,range.size) ? LibKernel::Memory::DirectCpuStatus::AccessDenied : owner->CopyBacking(range.address,keys);
+  // Keys uniformly 0x20 (register clear): the texture pipe cannot decode them and the native path never applies a noted CB word to a texture, so it binds the raw data; do the same,
+  // unless a host-only constant clear of this range left the raw data stale (the native path would keep that clear).
+  // Not for a storage write: publishing would replace the clear held in the CB register by the stale raw data.
+  const bool register_clear=!storage && status==LibKernel::Memory::DirectCpuStatus::Ready && TextureCache::GuestDccRegisterClear(keys) && !TextureCache::GuestDccHostCleared(range.address);
+  if(static std::atomic<uint32_t> printed{0};register_clear && printed.load(std::memory_order_relaxed)<8 && printed.fetch_add(1)<8) std::fprintf(stderr,"GUEST_DCC_REGISTER_CLEAR_RAW address=%llx data=%llx+%llx\n",(unsigned long long)range.address,(unsigned long long)desc.info.data.address,(unsigned long long)desc.info.data.size);
+  // Uniform constant keys (0x00/0x40/0x80/0xc0): like the native path, the image is cleared to the decoded color, on the host only (read lease).
+  if(vk::ClearColorValue clear{};!register_clear && status==LibKernel::Memory::DirectCpuStatus::Ready && TextureCache::GuestDccConstantClear(desc,keys,clear)) { dcc_constant=clear;TextureCache::NoteGuestDccHostClear(range.address); }
+  if(!register_clear && !dcc_constant && (status!=LibKernel::Memory::DirectCpuStatus::Ready || !TextureCache::GuestDccUncompressed(keys))) {
+   const bool uniform=!keys.empty() && std::all_of(keys.begin(),keys.end(),[&](auto key){return key==keys.front();});
+   // Diagnostic: the image data the batch leased (elements equal to the first, first 16 bytes) and the last CB clear word noted for this DCC range.
+   std::vector<uint8_t> data(status==LibKernel::Memory::DirectCpuStatus::Ready ? desc.info.data.size : 0);
+   const bool data_read=!data.empty() && owner->CopyBacking(desc.info.data.address,data)==LibKernel::Memory::DirectCpuStatus::Ready;
+   const size_t element=std::max<size_t>(desc.info.bytes_per_block,1);
+   // Counts, not a flag: the range includes tile padding an image writer may leave untouched.
+   uint64_t elements=0,equal=0,mismatch=UINT64_MAX;
+   if(data_read) for(size_t at=0;at+element<=data.size();at+=element,++elements) { if(std::memcmp(data.data(),data.data()+at,element)==0) ++equal; else if(mismatch==UINT64_MAX) mismatch=at; }
+   std::array<uint64_t,2> head{};if(data_read) std::memcpy(head.data(),data.data(),std::min<size_t>(sizeof(head),data.size()));
+   uint64_t clear_word=0;const bool clear_noted=TextureCache::LastGuestDccClear(range.address,clear_word);
+   char what[512];std::snprintf(what,sizeof(what),"GUEST_COMPUTE_REFUSED phase=%s status=%u address=%llx size=%llx first=%02x uniform=%u guest_format=%u view_format=%u data=%llx+%llx extent=%ux%ux%u data_read=%u data_equal=%llu/%llu first_mismatch=%llx data_head=%016llx,%016llx clear_noted=%u clear_word=%016llx",storage ? "image_dcc_write_keys" : "image_dcc_keys",unsigned(status),(unsigned long long)range.address,(unsigned long long)range.size,keys.empty() || status!=LibKernel::Memory::DirectCpuStatus::Ready ? 0u : unsigned(keys.front()),unsigned(uniform && status==LibKernel::Memory::DirectCpuStatus::Ready),unsigned(desc.info.guest_format),unsigned(resolved->view_format),(unsigned long long)desc.info.data.address,(unsigned long long)desc.info.data.size,desc.info.extent.width,desc.info.extent.height,desc.info.extent.depth,unsigned(data_read),(unsigned long long)equal,(unsigned long long)elements,(unsigned long long)mismatch,(unsigned long long)head[0],(unsigned long long)head[1],unsigned(clear_noted),(unsigned long long)clear_word);
+   std::fprintf(stderr,"%s\n",what);
+   throw std::runtime_error(what);
+  }
+  desc.info.metadata={};find_memo=nullptr;
+ }
 
+	desc.guest_sampled_snapshot=Common::GuestMemory::base && !storage &&
+	                            !resolved->desc.info.HasMetadata() && !descriptor.MetaCompress();
 	auto id = [&] {
 		PerfStats::ScopedTimer find_timer(PerfStats::Counter::BindFindImageNs, PerfStats::SrtProfEnabled());
-		return texture_cache.FindImage(desc, false, find_memo);
+		return texture_cache.FindImage(desc, false, find_memo, !resolved->desc.info.HasMetadata() && !descriptor.MetaCompress());
 	}();
 	if (!id) {
 		// Another extent at the address holds it; the heap retries once an image is created.
 		return {.desc = std::move(desc), .layout = vk::ImageLayout::eGeneral};
+	}
+	if (dcc_constant) {
+		texture_cache.ClearGuestDccConstant(id, desc, *dcc_constant);
 	}
 	auto*      image               = &texture_cache.GetImage(id);
 	const bool stencil_association = static_cast<bool>(image->depth_id);
@@ -906,6 +1176,10 @@ void RenderExecutor::DropTextureDescMemos() noexcept {
 bool RenderExecutor::ResolveKeptTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                         const ShaderRecompiler::IR::DescriptorValue& value,
                                         TextureBinding& out, bool verify) {
+	// ResolveTexture applies the current guest lease and decodes its DCC keys.
+	if (Common::GuestMemory::base != 0) {
+		return false;
+	}
 	auto* const table = resource.heap ? nullptr : TextureDescMemo(false);
 	if (table == nullptr) {
 		return false;
@@ -1156,6 +1430,550 @@ static bool ResolveTextureDesc(const RenderContext& context,
 	return true;
 }
 
+LibKernel::Memory::DirectCpuStatus RenderExecutor::PrepareGuestComputeResources(const ComputeCpuSnapshot& cpu,std::shared_ptr<LibKernel::Memory::DirectGpuResourceBatch>& out,std::vector<GuestComputeWrite>& writes,GuestRange borrowed,bool overwrite_borrowed) {
+ using namespace LibKernel::Memory;
+ const auto info=cpu.SpecializedResourceInfo();
+ if(cpu.has_address_writes) return GpuCodeRefuse("compute.resources.address_writes","none",{},nullptr,nullptr,DirectCpuStatus::UnsupportedDomain);
+ if(cpu.scratch_dwords) return GpuCodeRefuse("compute.resources.scratch","none",{},nullptr,nullptr,DirectCpuStatus::UnsupportedDomain);
+ if(!cpu.code || !ComputeCodeSnapshotCurrent(*cpu.code)) return GpuCodeRefuse("compute.resources.code_snapshot","none",{},nullptr,nullptr,DirectCpuStatus::UnsupportedDomain);
+ const std::array<GuestResourceStage,1> stages{{{&info,&cpu.resources}}};
+ std::vector<GuestRange> fixed_reads;
+ if(!borrowed.Empty()) {
+  fixed_reads.push_back({cpu.code->guest_address,cpu.code->code.size()*sizeof(uint32_t)});
+  for(const auto& read:cpu.projected_reads) fixed_reads.push_back({read.address,read.Bytes().size()});
+ }
+ const auto status=PrepareGuestResourceBatch(stages,fixed_reads,out,writes,true,false,borrowed,overwrite_borrowed);
+ if(status!=DirectCpuStatus::Ready) return status;
+ if(!out) return GpuCodeRefuse("compute.resources.empty","none",{},nullptr,nullptr,DirectCpuStatus::UnsupportedDomain);
+ for(const auto& read:fixed_reads) if(!out->ContainsReadOnlyBacking(read.address,read.size))
+  return GpuCodeRefuse("compute.resources.borrowed_snapshot_range","address,size",{read.address,read.size});
+ return DirectCpuStatus::Ready;
+}
+// A native output stays GPU-only under the watch of its own pages: a CPU read through another view of the same bytes would
+// miss it. The written ranges are derived as PrepareGuestResourceBatch leases them; anything it would not lease refuses.
+bool RenderExecutor::NativeOutputViewsUnique(const ComputeCpuSnapshot& cpu) {
+#if defined(KYTY_FEX_GUEST)
+ const auto info=cpu.SpecializedResourceInfo();
+ const auto& resources=cpu.resources;
+ if(resources.buffers.size()!=info.buffers.size() || resources.images.size()!=info.images.size()) return false;
+ for(size_t i=0;i<info.buffers.size();++i) {
+  const auto& resource=info.buffers[i];
+  if(!resource.written) continue;
+  const auto descriptor=DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);auto size=descriptor.GetSize();
+  if(size && !descriptor.Stride() && descriptor.OutOfBounds()==2 && !resource.scalar) size=std::max(size,uint64_t(resource.max_byte_extent));
+  if(!descriptor.Base48() || !size) continue;
+  if(descriptor.NumRecords()==UINT32_MAX || resource.indirect_root!=ShaderRecompiler::IR::BufferResource::NoIndirectBuffer ||
+     resource.image_alias!=ShaderRecompiler::IR::BufferResource::NoImageAlias || !LibKernel::Memory::SingleCpuGpuView(descriptor.Base48(),size)) return false;
+ }
+ for(size_t i=0;i<info.images.size();++i) {
+  const auto& resource=info.images[i];
+  if(!resource.written) continue;
+  if(resource.heap) return false;
+  const auto descriptor=DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
+  if(descriptor.IsNull()) continue;
+  ResolvedTextureDesc resolved;
+  if(!ResolveTextureDesc(m_context,resource,descriptor,resolved) ||
+     !LibKernel::Memory::SingleCpuGpuView(resolved.desc.info.data.address,resolved.desc.info.data.size)) return false;
+ }
+ return true;
+#else
+ (void)cpu;
+ return false;
+#endif
+}
+// One lease batch over every stage's buffers and images plus fixed reads (vertex fetch). No request
+// leaves out null and Ready: such a draw needs no scope.
+LibKernel::Memory::DirectCpuStatus RenderExecutor::PrepareGuestResourceBatch(std::span<const GuestResourceStage> stages,std::span<const GuestRange> fixed_reads,std::shared_ptr<LibKernel::Memory::DirectGpuResourceBatch>& out,std::vector<GuestComputeWrite>& writes,bool retry_texture_lock,bool has_index,GuestRange borrowed,bool overwrite_borrowed,std::span<const std::shared_ptr<const LibKernel::Memory::DirectCpuRecord>> retained_writers) {
+ using namespace LibKernel::Memory;
+ const auto refuse=[](const char* why,DirectCpuStatus status=DirectCpuStatus::UnsupportedDomain) { return GpuCodeRefuse(why,"none",{},nullptr,nullptr,status); };
+ out=nullptr;
+ std::vector<DirectGpuResourceRequest> requests;
+ std::vector<ResolvedTextureDesc> images;
+ bool matched_borrow=false,matched_overwrite=false;
+ enum class RequestKind : uint8_t { Fetch,Index,Buffer,Image,Dcc };
+ constexpr const char* KindName[]{"fetch","index","buffer","image","dcc"};
+ std::vector<RequestKind> kinds;
+ const auto draw_root=m_guest_clears ? GuestDrawPm4Root() : nullptr;
+ const auto add=[&](uint64_t address,uint64_t size,bool read,bool written,RequestKind kind,bool depth_array_read=false) {
+  const bool image=kind==RequestKind::Image;
+  const auto limit=depth_array_read ? DirectGpuDepthArrayReadSize : (image ? DirectGpuResourceSpanLimit : DirectGpuDrawSpanLimit);
+  if(!GuestRange{address,size}.Valid() || (address|size)%4 || size>limit || requests.size()==GpuCodeAliasLimit) return false;
+  requests.push_back({address,size,written ? (read ? DirectGpuResourceAccess::ReadWrite : DirectGpuResourceAccess::Write) : DirectGpuResourceAccess::Read});
+  requests.back().depth_array_read=depth_array_read;
+  kinds.push_back(kind);return true;
+ };
+ writes.clear();
+ for(const auto& range:fixed_reads) {
+  // Vertex fetch sizes are element-granular; the cache footprint below widens to its pages.
+  const GuestRange aligned{range.address&~uint64_t(3),((range.End()+3)&~uint64_t(3))-(range.address&~uint64_t(3))};
+  const auto kind=has_index && &range==&fixed_reads.back() ? RequestKind::Index : RequestKind::Fetch;
+  if(!add(aligned.address,aligned.size,true,false,kind)) return refuse("draw.resources.vertex_range");
+  images.emplace_back();
+ }
+ for(const auto& stage:stages) {
+ const auto& info=*stage.info;const auto& resources=*stage.resources;
+ if(info.uses_dma && !GuestDmaProbe()) return refuse("compute.resources.dma");
+ if(info.uses_gds && !(stage.pixel_gds_append && info.UsesOnlyGdsAppend())) return refuse("compute.resources.gds");
+ if(info.uses_image_heap) return refuse("compute.resources.image_heap");
+ if(resources.buffers.size()!=info.buffers.size() || resources.images.size()!=info.images.size()) return refuse("compute.resources.snapshot_shape");
+ for(size_t i=0;i<info.buffers.size();++i) {
+  const auto& resource=info.buffers[i];const auto descriptor=DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]);auto size=descriptor.GetSize();
+  if(size && !descriptor.Stride() && descriptor.OutOfBounds()==2 && !resource.scalar) size=std::max(size,uint64_t(resource.max_byte_extent));
+  if(!descriptor.Base48() || !size) continue;
+  const auto alignment=m_context.GetGraphics().StorageMinAlignment();const auto limit=m_context.GetGraphics().GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+  if(!alignment || alignment>256 || size>limit || alignment-1>limit-size) return refuse("compute.resources.buffer_alignment_or_range");
+  if(descriptor.NumRecords()==UINT32_MAX || resource.indirect_root!=ShaderRecompiler::IR::BufferResource::NoIndirectBuffer || resource.image_alias!=ShaderRecompiler::IR::BufferResource::NoImageAlias || !add(descriptor.Base48(),size,resource.read,resource.written,RequestKind::Buffer)) return refuse("compute.resources.buffer_domain");
+  if(resource.atomic) requests.back().pm4_exact_read=false;
+  const auto end=descriptor.Base48()+size;
+  if(draw_root && resource.read && !resource.written && !resource.atomic && size==DirectGpuDrawPm4BufferSize &&
+     end%TRACKER_PAGE_SIZE==draw_root->GuestAddress()%TRACKER_PAGE_SIZE && (descriptor.fields[1]&0xffff0000u)==0x00010000u &&
+     descriptor.fields[3]==0x30005004u) {
+   // A later draw may still use the buffer immediately before an earlier retained root.
+   auto& neighbor=requests.back().staged_before_draw_root;
+   if(end==draw_root->GuestAddress()) neighbor=draw_root;
+   else if(const auto found=FindRetainedDirectPm4Root(end,neighbor);found!=DirectCpuStatus::Ready) return found;
+  }
+  images.emplace_back();if(resource.written) writes.push_back({descriptor.Base48(),size,false});
+ }
+ for(size_t i=0;i<info.images.size();++i) {
+  const auto& resource=info.images[i];const auto descriptor=DecodeNativeDescriptor<ShaderTextureResource>(resources.images[i]);
+  if(resource.heap || resource.atomic64) return GpuCodeRefuse("compute.resources.image_heap_or_atomic64","heap,atomic64,read,written",{uint64_t(resource.heap),uint64_t(resource.atomic64),uint64_t(resource.read),uint64_t(resource.written)});
+  if(descriptor.IsNull()) continue;
+  ResolvedTextureDesc resolved;if(!ResolveTextureDesc(m_context,resource,descriptor,resolved)) return refuse("compute.resources.image_description");
+  const auto& image_info=resolved.desc.info;
+  // shape: stencil | depth<<1 | read<<2 | written<<3 | samples<<8 | levels<<16 | layers<<32.
+  // A read DCC image also leases its metadata; ResolveTexture binds it without metadata once every key is uncompressed.
+  // ResolveTextureDesc keeps no metadata for a kDepth tile: a T# that reads HTile (MetaCompress, as for DCC) may hold a clear
+  // that only HTile encodes, and the guest plane would then be sampled without that expansion. Bits 0-7 are the mip stats id.
+  if(const auto control=descriptor.fields[6]&0x00ffffffu;!resource.r128 && descriptor.MetaCompress() && (image_info.IsDepth() || descriptor.TileMode()==Prospero::TileMode::kDepth)) return GpuCodeRefuse("compute.resources.image_depth_htile","address,size,metadata_control,metadata_address,tile_mode",{image_info.data.address,image_info.data.size,control,uint64_t(descriptor.MetaAddr())<<8u,uint64_t(descriptor.TileMode())});
+  const char* shape=TextureCache::GuestImageShapeRefusal(image_info,resource.written);
+  if(shape) return GpuCodeRefuse(shape,"metadata_kind,shape,guest_format,tile_mode,address,size,extent,metadata_address,metadata_size,view_format",{uint64_t(image_info.metadata.kind),uint64_t(image_info.HasStencil())|uint64_t(image_info.IsDepth())<<1|uint64_t(resource.read)<<2|uint64_t(resource.written)<<3|uint64_t(image_info.samples)<<8|uint64_t(image_info.resources.levels&0xffff)<<16|uint64_t(image_info.resources.layers)<<32,uint64_t(image_info.guest_format),uint64_t(image_info.tile_mode),image_info.data.address,image_info.data.size,uint64_t(image_info.extent.width)|uint64_t(image_info.extent.height)<<20|uint64_t(image_info.extent.depth)<<40,image_info.metadata.range.address,image_info.metadata.range.size,uint64_t(resolved.view_format)});
+  const auto& view=resolved.desc.view_info;
+  const bool depth_array_read=(!m_guest_clears || stage.pixel) && resource.read && !resource.written && !resource.r128 && resource.depth_compare &&
+      resource.resource_class==ShaderRecompiler::IR::ImageResourceClass::Sampled &&
+      descriptor.Type()==Prospero::ImageType::kColor2DArray && !descriptor.MetaCompress() &&
+      image_info.guest_format==Prospero::BufferFormat::k32Float && image_info.pixel_format==vk::Format::eD32Sfloat &&
+      image_info.tile_mode==Prospero::TileMode::kDepth && !image_info.HasStencil() && !image_info.HasMetadata() &&
+      image_info.extent==vk::Extent3D{1536,1536,1} && image_info.resources.layers==16 && image_info.samples==1 &&
+      image_info.resources.levels==1 && image_info.data.size==DirectGpuDepthArrayReadSize &&
+      view.type==vk::ImageViewType::e2DArray && view.base_layer==0 && view.layer_count==16 &&
+      view.base_level==0 && view.level_count==1;
+  // The draw's read-only depth attachment, sampled through its image (ResolveTexture): its target lease holds the plane once GPU_READ is granted.
+  if(m_guest_clears && m_guest_draw_resources && m_guest_depth_sampled_image &&
+     IsSampledDepthAttachmentPlane(resource,descriptor,resolved.desc,m_guest_depth_sampled_info)) {
+   const auto& target=m_guest_depth_sampled_info;
+   const auto lease=std::ranges::find_if(*m_guest_draw_resources,[&](const auto& held) { return held.Access()==DirectCpuAccess::GpuDrawWriteSpan && held.GuestAddress()==target.data.address && held.Width()==target.data.size; });
+   if(lease!=m_guest_draw_resources->end()) {
+    if(!m_guest_depth_sampled_read) m_guest_depth_sampled_read=QueryDirectGpuDrawLeaseRead(*lease);
+    const auto readable=*m_guest_depth_sampled_read;
+    if(readable==DirectCpuStatus::RetryMutation || readable==DirectCpuStatus::RetryAuthority) { m_guest_depth_sampled_read.reset();return refuse("draw.depth_sampled.read",readable); }
+    // The query records its own refusal site; falling back to the batch would hide it behind gpu_resource.live_lease.
+    if(readable!=DirectCpuStatus::Ready) return readable;
+    // No aspect is written or cleared: FinishGuestDrawResources must not publish the present S8 plane either.
+    if(target.HasStencil()) m_guest_stencil_unwritten=target.stencil.address;
+    continue;
+   }
+  }
+  if(!borrowed.Empty() && image_info.data==borrowed) {
+   const bool sampled=resource.read && !resource.written && resource.resource_class==ShaderRecompiler::IR::ImageResourceClass::Sampled;
+   const bool storage=overwrite_borrowed && resource.written && !resource.read && !matched_overwrite &&
+                      resource.resource_class==ShaderRecompiler::IR::ImageResourceClass::Storage;
+   if((!sampled && !storage) || (!resource.r128 && descriptor.MetaCompress()) ||
+      !m_context.GetTextureCache().CanBorrowRetainedGuestImage(resolved.desc))
+    return refuse("compute.resources.borrowed_view");
+   matched_borrow=true;
+   matched_overwrite|=storage;
+   continue;
+  }
+  if(!add(image_info.data.address,image_info.data.size,resource.read,resource.written,RequestKind::Image,depth_array_read)) {
+   const auto pair=[&](size_t word) { return uint64_t(descriptor.fields[word+1])<<32 | descriptor.fields[word]; };
+   return GpuCodeRefuse("compute.resources.image_range",
+      "address,size,requests,image_index,access,view_layers,words01,words23,words45,words67",
+      {image_info.data.address,image_info.data.size,requests.size(),i,
+       uint64_t(resource.read)|uint64_t(resource.written)<<1|uint64_t(resource.r128)<<2|uint64_t(resource.depth_compare)<<3,
+       uint64_t(view.base_layer)<<32|view.layer_count,pair(0),pair(2),pair(4),pair(6)});
+  }
+  images.push_back(resolved);if(resource.written) writes.push_back({resolved.desc.info.data.address,resolved.desc.info.data.size,true});
+  if(image_info.HasMetadata()) {
+   const auto range=image_info.metadata.range;
+   if(!add(range.address,range.size,true,resource.written,RequestKind::Dcc)) return GpuCodeRefuse("compute.resources.image_dcc_range","address,size,requests",{range.address,range.size,requests.size()});
+   images.emplace_back();
+   if(resource.written) writes.push_back({range.address,range.size,false,true});
+   // ResolveTexture copies sampled draw keys from backing, so they do not need a buffer-cache footprint.
+   if(resource.read && !resource.written && image_info.metadata.kind==ImageMetadataKind::Dcc &&
+      !((range.address|range.size)&0xfffu) && m_guest_clears) {
+    requests.back().sampled_draw_dcc=true;
+    for(const auto& plan:*m_guest_clears) {
+     const auto target=plan.source.metadata.range;
+     if(!plan.ready || plan.source.metadata.kind!=ImageMetadataKind::Dcc || ((target.address|target.size)&0xfffu)) continue;
+     const auto shares_page=[](GuestRange left,GuestRange right) {
+      return left.End()<=right.address && (left.End()-1)/TRACKER_PAGE_SIZE==right.address/TRACKER_PAGE_SIZE;
+     };
+     if(shares_page(range,target) || shares_page(target,range)) {
+      requests.back().shared_draw_dcc_keys=&plan.keys;
+     requests.back().pm4_exact_read=false;
+      break;
+     }
+    }
+   }
+  }
+ }
+ }
+ if(!borrowed.Empty() && !matched_borrow) return refuse("compute.resources.borrowed_absent");
+ if(overwrite_borrowed && (!matched_overwrite || !writes.empty())) return refuse("compute.resources.borrowed_overwrite");
+ if(requests.empty()) return DirectCpuStatus::Ready;
+ if(!m_context.GetCommandScheduler().NoPrivateCallbacksGuest() || !m_context.GetGraphics().release_waits_for_submission_fence) return refuse("compute.resources.callbacks_or_fence");
+ auto logical=requests;
+ for(auto& request:requests) request.pm4_exact_read=false;
+ const auto span_limit=std::any_of(logical.begin(),logical.end(),[](const auto& request) { return !request.depth_array_read && request.size>DirectGpuDrawSpanLimit; }) ? DirectGpuResourceSpanLimit : DirectGpuDrawSpanLimit;
+ const auto can_cover=[](const DirectGpuResourceRequest& request,GuestRange range,uint64_t limit) {
+  return range.Valid() && (request.depth_array_read ? range.address==request.address && range.size==request.size : range.size<=limit);
+ };
+ const auto union_limit=m_guest_clears ? span_limit : DirectGpuResourceSpanLimit;
+ // Close the complete batch before any CreateBuffer/FindImage/JoinOverlap effect.
+ const auto plan=[&]() -> DirectCpuStatus {
+ for(auto& request:requests) { if(request.ExactFootprint()) continue; const auto range=m_context.GetBufferCache().PlanGuestComputeFootprint(request.address,request.size);if(!can_cover(request,range,span_limit)) return refuse("compute.resources.cache_footprint");request.address=range.address;request.size=range.size; }
+ for(size_t pass=0;pass<requests.size();++pass) {
+  bool changed=false;
+  for(size_t i=0;i<requests.size();++i) for(size_t j=0;j<i;++j) if(!requests[i].ExactFootprint() && !requests[j].ExactFootprint() && requests[i].address<requests[j].address+requests[j].size && requests[j].address<requests[i].address+requests[i].size) {
+   const auto begin=std::min(requests[i].address,requests[j].address),end=std::max(requests[i].address+requests[i].size,requests[j].address+requests[j].size);
+   if(!can_cover(requests[i],{begin,end-begin},union_limit) || !can_cover(requests[j],{begin,end-begin},union_limit))
+    return GpuCodeRefuse("compute.resources.cache_union_limit","left_address,left_size,left_kind,right_address,right_size,right_kind,union_address,union_size,limit,depth_mask",
+        {requests[i].address,requests[i].size,uint64_t(kinds[i]),requests[j].address,requests[j].size,uint64_t(kinds[j]),begin,end-begin,union_limit,uint64_t(requests[i].depth_array_read)|(uint64_t(requests[j].depth_array_read)<<1)});
+   changed|=requests[i].address!=begin || requests[j].address!=begin || requests[i].size!=end-begin || requests[j].size!=end-begin;
+   requests[i].address=requests[j].address=begin;requests[i].size=requests[j].size=end-begin;
+  }
+  if(!changed) break;
+  if(pass+1==requests.size()) return refuse("compute.resources.cache_union_unclosed");
+ }
+ return DirectCpuStatus::Ready;
+ };
+ auto planned=plan();
+ if(planned!=DirectCpuStatus::Ready) return planned;
+ auto owner=std::make_shared<DirectGpuResourceBatch>();
+ GpuCodeRefusal acquire_refusal{};
+ DirectCpuStatus acquired;
+  {
+   const GpuCodeRefusalScope scope(acquire_refusal);
+   const auto* deferred_label=!borrowed.Empty() && m_context.m_retained_guest_label ? &m_context.m_retained_guest_label->lease : nullptr;
+   acquired=AcquireDirectGpuResourceBatch(requests,*owner,logical,deferred_label,retained_writers);
+  }
+ if(acquired!=DirectCpuStatus::Ready) {
+  const std::string_view site=acquire_refusal.site ? acquire_refusal.site : "";
+  if(m_guest_clears && (site=="pm4_prefix.tail.pm4_virtual" || site=="pm4_prefix.tail.pm4_physical" ||
+                          site=="gpu_resource.pm4_overlap_virtual" || site=="gpu_resource.pm4_overlap_physical")) {
+   const auto root=draw_root ? draw_root->GuestAddress() : 0;
+   const auto root_size=draw_root ? draw_root->Commands().size_bytes() : 0;
+   for(size_t i=0;i<requests.size();++i) {
+    const auto& request=requests[i];
+    const auto& reported=site.starts_with("gpu_resource.") ? logical[i] : request;
+    if(reported.address!=acquire_refusal.details[0] || reported.size!=acquire_refusal.details[1]) continue;
+    std::fprintf(stderr,"GUEST_DRAW_PM4_RESOURCE root=%llx+%zx kind=%s request=%zu logical=%llx+%llx planned=%llx+%llx access=%u staged=%u\n",
+        static_cast<unsigned long long>(root),root_size,KindName[unsigned(kinds[i])],i,
+        static_cast<unsigned long long>(logical[i].address),static_cast<unsigned long long>(logical[i].size),
+        static_cast<unsigned long long>(request.address),static_cast<unsigned long long>(request.size),
+        unsigned(request.access),unsigned(bool(request.staged_before_draw_root)));
+   }
+  }
+  return acquire_refusal.site ?
+      GpuCodeRefuse(acquire_refusal.site,acquire_refusal.fields,acquire_refusal.details,acquire_refusal.literal,acquire_refusal.inventory_branch,acquired) : acquired;
+ }
+ const auto admitted=owner->Requests();
+ const bool exact_pm4=std::ranges::any_of(admitted,&DirectGpuResourceRequest::pm4_exact_read);
+ for(size_t i=0;i<admitted.size();++i) {
+  const auto& request=admitted[i];
+  if(request.pm4_exact_read || owner->CanonicalAddress(request.address,request.size)) continue;
+  DirectGpuAliasFailure failure{};
+  (void)owner->CanonicalAddress(request.address,request.size,&failure);
+  const auto* keys=request.shared_draw_dcc_keys;
+  std::fprintf(stderr,"GUEST_RESOURCE_ALIAS_UNION request=%zu kind=%s reason=%s logical=%llx+%llx planned=%llx+%llx union_phys=%llx+%llx shared_target=%llx+%llx\n",
+      i,KindName[unsigned(kinds[i])],failure.physical_size ? "no_covering_anchor" : "no_source",
+      (unsigned long long)logical[i].address,(unsigned long long)logical[i].size,
+      (unsigned long long)request.address,(unsigned long long)request.size,
+      (unsigned long long)failure.physical_begin,(unsigned long long)failure.physical_size,
+      (unsigned long long)(keys ? keys->GuestAddress() : 0),(unsigned long long)(keys ? keys->Width() : 0));
+  for(size_t j=0;j<admitted.size();++j) if(failure.members[j]) {
+   const auto* shared=admitted[j].shared_draw_dcc_keys;
+   std::fprintf(stderr,"GUEST_RESOURCE_ALIAS_MEMBER request=%zu kind=%s access=%u logical=%llx+%llx planned=%llx+%llx phys=%llx+%llx shared_target=%llx+%llx\n",
+       j,KindName[unsigned(kinds[j])],unsigned(admitted[j].access),(unsigned long long)logical[j].address,(unsigned long long)logical[j].size,
+       (unsigned long long)admitted[j].address,(unsigned long long)admitted[j].size,(unsigned long long)*failure.members[j],(unsigned long long)admitted[j].size,
+       (unsigned long long)(shared ? shared->GuestAddress() : 0),(unsigned long long)(shared ? shared->Width() : 0));
+  }
+  return refuse("compute.resources.alias_union_unrepresentable");
+ }
+ for(size_t i=0;i<admitted.size();++i) for(size_t j=0;j<i;++j) if(owner->StorageOverlaps(i,j)) {
+  if(admitted[i].pm4_exact_read!=admitted[j].pm4_exact_read)
+   return refuse("gpu_resource.pm4_shared_cache_page",DirectCpuStatus::CoherenceUnavailable);
+  const bool image=kinds[i]==RequestKind::Image;
+  if(image!=(kinds[j]==RequestKind::Image)) {
+   // The cache footprint can widen a texture and its neighbouring buffers into one storage span. Read on both sides, both
+   // copies come from the same guest bytes, which the clean checks below require for every alias in both caches; any
+   // writer of that storage meets this pair check itself. DCC keys stay refused: the draw may write them. Retained writers
+   // stay refused too: the texture clean check below skips their images.
+   const auto other=image ? kinds[j] : kinds[i];
+   const bool read_only=logical[i].access==DirectGpuResourceAccess::Read && logical[j].access==DirectGpuResourceAccess::Read;
+   const bool shared_bytes=logical[i].address<logical[j].address+logical[j].size && logical[j].address<logical[i].address+logical[i].size;
+   if(read_only && other!=RequestKind::Dcc && retained_writers.empty()) {
+    if(static std::atomic<uint32_t> traced{0};traced.fetch_add(1,std::memory_order_relaxed)<32)
+     std::fprintf(stderr,"GUEST_RESOURCE_BUFFER_IMAGE_READ request_i=%zu kind_i=%s logical_i=%llx+%llx planned_i=%llx+%llx request_j=%zu kind_j=%s logical_j=%llx+%llx planned_j=%llx+%llx shared_bytes=%u\n",
+         i,KindName[unsigned(kinds[i])],(unsigned long long)logical[i].address,(unsigned long long)logical[i].size,(unsigned long long)admitted[i].address,(unsigned long long)admitted[i].size,
+         j,KindName[unsigned(kinds[j])],(unsigned long long)logical[j].address,(unsigned long long)logical[j].size,(unsigned long long)admitted[j].address,(unsigned long long)admitted[j].size,unsigned(shared_bytes));
+    continue;
+   }
+   return GpuCodeRefuse("compute.resources.buffer_image_alias",
+       "request_i,request_j,kind_i,kind_j,access_i,access_j,address_i,size_i,address_j,size_j",
+       {i,j,uint64_t(kinds[i]),uint64_t(kinds[j]),uint64_t(logical[i].access),uint64_t(logical[j].access),
+        logical[i].address,logical[i].size,logical[j].address,logical[j].size});
+  }
+  if(image) { auto a=images[i],b=images[j];a.desc.info.data.address=owner->CanonicalAddress(logical[i].address,logical[i].size);b.desc.info.data.address=owner->CanonicalAddress(logical[j].address,logical[j].size);
+   if(!GuestComputeImageAliasesCompatible(a,b,logical[i].access,logical[j].access,m_guest_clears!=nullptr))
+    return GpuCodeRefuse("compute.resources.image_alias_layout",
+        "request_i,request_j,address_i,size_i,address_j,size_j,format_i,format_j,access_i,access_j",
+        {i,j,a.desc.info.data.address,a.desc.info.data.size,b.desc.info.data.address,b.desc.info.data.size,
+         uint64_t(a.desc.info.guest_format),uint64_t(b.desc.info.guest_format),uint64_t(logical[i].access),uint64_t(logical[j].access)});
+  }
+ }
+ const auto clean=[&](const auto& alias) {
+  if(!m_context.GetBufferCache().GuestComputeClean(alias.address,alias.size,*owner)) return refuse("compute.resources.cache_dirty_pending_or_widened",DirectCpuStatus::CoherenceUnavailable);
+  if(!retained_writers.empty() && m_context.RetainedGuestImageId({alias.address,alias.size})) return DirectCpuStatus::Ready;
+  return m_context.GetTextureCache().GuestComputeClean(alias.address,alias.size,retry_texture_lock);
+ };
+ for(size_t l=0;l<owner->Leases().size();++l) for(const auto& alias:owner->Leases()[l].Aliases()) {
+  if(owner->Leases()[l].SharesPm4Page()) continue; // Exact snapshots are qualified after queue retirement at scope entry.
+  // The probe names this check's refusal; it is passed on unchanged, or replaced by the check after a publication.
+  GpuCodeRefusal probe{};
+  auto status=[&] { const GpuCodeRefusalScope scope(probe);return clean(alias); }();
+  const std::string_view site=probe.site ? probe.site : "";
+  // A batch with an exact PM4 read publishes nothing that could reach live PM4, except a dirty image
+  // of a page-footprint lease whose publication stays in that lease's pages: images and cached buffers there lie inside them.
+  // Qualify refused live PM4 on those pages (virtual and physical); StorageOverlaps refused sharing them with an exact read.
+  const uint64_t begin=alias.address-alias.address%TRACKER_PAGE_SIZE,end=Common::AlignUp(alias.address+alias.size,TRACKER_PAGE_SIZE);
+  const bool pm4_inside=exact_pm4 && status==DirectCpuStatus::CoherenceUnavailable && site=="compute.scope.texture_dirty" &&
+      !admitted[l].ExactFootprint() && m_context.GetTextureCache().NativeYieldContained(alias.address,alias.size,true) &&
+      std::ranges::all_of(m_context.GetBufferCache().BufferRanges(begin,end-begin),[&](const GuestRange& range) { return range.address>=begin && range.End()<=end; });
+  if(status!=DirectCpuStatus::Ready && probe.site && std::string_view(probe.site)=="compute.scope.texture_dirty") {
+   // Names the gate that kept the publication back, and the images left GPU-only in the lease's pages.
+   const auto retained=std::atomic_load(&m_context.m_retained_guest_images);
+   if(static std::atomic<uint32_t> traced{0};traced.fetch_add(1,std::memory_order_relaxed)<16) {
+    std::fprintf(stderr,"GUEST_SCOPE_TEXTURE_DIRTY alias=%llx+%llx exact_pm4=%u exact_footprint=%u pm4_inside=%u retained=%u borrowed=%u\n",
+        (unsigned long long)alias.address,(unsigned long long)alias.size,unsigned(exact_pm4),unsigned(admitted[l].ExactFootprint()),unsigned(pm4_inside),
+        retained ? unsigned(retained->count) : 0u,unsigned(!borrowed.Empty()));
+    m_context.GetTextureCache().TraceScopeDirtyImages(begin,end-begin);
+   }
+   if(exact_pm4 && !pm4_inside) return GpuCodeRefuse("compute.scope.pm4_batch_texture_dirty",probe.fields,probe.details,nullptr,nullptr,status);
+  }
+  if(status!=DirectCpuStatus::Ready) return probe.site ? GpuCodeRefuse(probe.site,probe.fields,probe.details,probe.literal,probe.inventory_branch,status) : status;
+ }
+ owner->SetLogicalRequests(std::move(logical));
+ out=std::move(owner);return DirectCpuStatus::Ready;
+}
+
+LibKernel::Memory::DirectCpuStatus RenderExecutor::PrepareGuestIndirectComputeResources(const GuestIndirectComputePreparation& group,GuestIndirectComputeResources& out) {
+ using namespace LibKernel::Memory;
+ const auto refuse=[](const char* site) { return GpuCodeRefuse(site); };
+ const auto& cpu=*group.cpu;
+ if(!cpu.code || !ComputeCodeSnapshotCurrent(*cpu.code) || cpu.scratch_dwords || cpu.has_address_writes)
+  return refuse("compute.indirect_group.program");
+ const auto info=cpu.SpecializedResourceInfo();
+ if((info.uses_dma && !(info.bvh && GuestDmaProbe() && !m_context.GetGraphics().ray_query_enabled)) ||
+    info.uses_gds || info.uses_image_heap || cpu.resources.images.size()!=info.images.size())
+  return refuse("compute.indirect_group.resources");
+ const GuestResourceStage stage{&info,&cpu.resources};
+ std::vector<GuestRange> reads{group.arguments,{cpu.code->guest_address,cpu.code->code.size()*sizeof(uint32_t)}};
+ for(const auto& read:cpu.projected_reads) reads.push_back({read.address,read.Bytes().size()});
+ std::vector<GuestComputeWrite> outputs;
+ const auto retained=std::atomic_load(&m_context.m_retained_guest_images);
+ if(retained && retained->count!=2) return refuse("compute.indirect_group.retained_count");
+ for(size_t i=0;i<info.images.size();++i) {
+  const auto& image=info.images[i];
+  const auto descriptor=DecodeNativeDescriptor<ShaderTextureResource>(cpu.resources.images[i]);
+  if(descriptor.IsNull()) continue;
+  ResolvedTextureDesc resolved;
+  if(!ResolveTextureDesc(m_context,image,descriptor,resolved)) return refuse("compute.indirect_group.output");
+  const auto& image_info=resolved.desc.info;
+  if(retained && m_context.RetainedGuestImageId(image_info.data)) {
+   auto view=resolved.desc;
+   view.info.metadata={}; // The metadata is checked under the admitted scope before binding.
+   if(!image.written || !m_context.GetTextureCache().CanBorrowRetainedGuestImage(view))
+    return refuse("compute.indirect_group.output_view");
+  }
+  if(!image.written) continue;
+  if(image.resource_class!=ShaderRecompiler::IR::ImageResourceClass::Storage) return refuse("compute.indirect_group.output");
+  outputs.push_back({image_info.data.address,image_info.data.size,true});
+  if(image_info.HasMetadata()) {
+   if(image_info.metadata.kind!=ImageMetadataKind::Dcc) return refuse("compute.indirect_group.metadata");
+   const auto keys=image_info.metadata.range;
+   outputs.push_back({keys.address,keys.size,false,true});
+  }
+ }
+ if(std::ranges::count(outputs,true,&GuestComputeWrite::image)!=2)
+  return refuse("compute.indirect_group.output_count");
+ std::array<std::shared_ptr<const DirectCpuRecord>,2> writers;
+ if(retained) for(size_t i=0;i<writers.size();++i) {
+  const auto& image=retained->images[i];
+  if(std::ranges::find(outputs,GuestComputeWrite{image.range.address,image.range.size,true})==outputs.end())
+   return refuse("compute.indirect_group.output_changed");
+  writers[i]=image.writer;
+ }
+ std::vector<GuestComputeWrite> writes;
+ const auto status=PrepareGuestResourceBatch(std::span(&stage,1),reads,out.owner,writes,true,false,{},false,
+                                            std::span(writers).first(retained ? writers.size() : 0));
+ if(status!=DirectCpuStatus::Ready) return status;
+ if(!out.owner || std::ranges::any_of(writes,[&](const auto& write) { return std::ranges::find(outputs,write)==outputs.end(); }))
+  return refuse("compute.indirect_group.unexpected_write");
+ for(const auto& read:reads)
+  if(!out.owner->ContainsReadOnlyBacking(read.address,read.size)) return refuse("compute.indirect_group.read_footprint");
+ size_t i=0;
+ for(const auto& output:outputs) {
+  if(!output.image) continue;
+  const auto address=out.owner->CanonicalAddress(output.address,output.size);
+  if(!address) return refuse("compute.indirect_group.output_backing");
+  out.images[i++]={address,output.size};
+ }
+ if(out.images[0].End()>out.images[1].address && out.images[1].End()>out.images[0].address)
+  return refuse("compute.indirect_group.output_alias");
+ out.writes=std::move(outputs);
+ return DirectCpuStatus::Ready;
+}
+
+LibKernel::Memory::DirectCpuStatus RenderExecutor::PrepareGuestComputePairResources(const ComputeCpuSnapshot& producer,const ComputeCpuSnapshot& consumer,uint64_t label64,uint64_t label32,uint64_t writeback,GuestComputePairResources& out) {
+ using namespace LibKernel::Memory;
+ const auto refuse=[](const char* site) { return GpuCodeRefuse(site); };
+ const bool global_writeback=!label32 && !writeback;
+ if(!producer.code || !consumer.code || global_writeback==producer.code->SameSource(*consumer.code) ||
+    !ComputeCodeSnapshotCurrent(*producer.code) || !ComputeCodeSnapshotCurrent(*consumer.code))
+  return refuse("compute.pair.code_identity");
+ if(producer.scratch_dwords || consumer.scratch_dwords || producer.has_address_writes || consumer.has_address_writes)
+  return refuse("compute.pair.program");
+ if(!producer.resources.specialization_reads.empty() && (!global_writeback || producer.projected_reads.empty()))
+  return refuse("compute.pair.producer_reads");
+ if(!global_writeback && (writeback%256 || label32<writeback || label32-writeback>252)) return refuse("compute.pair.writeback");
+
+ auto first=producer.SpecializedResourceInfo();
+ auto second=consumer.SpecializedResourceInfo();
+ if(first.uses_dma || second.uses_dma) return refuse("compute.pair.dma");
+
+ const std::array stages{GuestResourceStage{&first,&producer.resources},GuestResourceStage{&second,&consumer.resources}};
+ const GuestRange code{producer.code->guest_address,producer.code->code.size()*sizeof(uint32_t)};
+ const GuestRange next_code{consumer.code->guest_address,consumer.code->code.size()*sizeof(uint32_t)};
+ std::vector<GuestRange> fixed_reads{code};
+ if(global_writeback) fixed_reads.push_back(next_code);
+ for (const auto& read : producer.projected_reads) fixed_reads.push_back({read.address,read.Bytes().size()});
+ for (const auto& read : consumer.projected_reads) fixed_reads.push_back({read.address,read.Bytes().size()});
+ GuestComputePairResources pair;
+ pair.publish_before_label=global_writeback;
+ std::vector<GuestComputeWrite> publications;
+ auto status=PrepareGuestResourceBatch(stages,fixed_reads,pair.owner,publications,true);
+ if(status!=DirectCpuStatus::Ready) return status;
+ // Each local dispatch may write one image and its DCC plane. Their keys must be uncompressed
+ // under the live scope before the producer is recorded.
+ const bool paired_dcc=!global_writeback && publications.size()==4 &&
+                       publications[0].image && publications[1].dcc_keys &&
+                       publications[2].image && publications[3].dcc_keys;
+ if(paired_dcc) {
+  pair.dcc_keys={publications[1],publications[3]};
+  publications.erase(publications.begin()+3);
+  publications.erase(publications.begin()+1);
+ }
+ if(publications.empty() || publications.size()>2 ||
+    std::ranges::any_of(publications,[](const auto& write) { return !write.image || write.dcc_keys; }))
+  return refuse("compute.pair.publications");
+ if(!pair.owner || !pair.owner->ContainsReadOnlyBacking(code.address,code.size) ||
+    !pair.owner->ContainsReadOnlyBacking(next_code.address,next_code.size))
+  return refuse("compute.pair.code_footprint");
+ for (const auto* stage : {&producer,&consumer}) for (const auto& read : stage->projected_reads) {
+  if (!pair.owner->ContainsReadOnlyBacking(read.address,read.Bytes().size())) return refuse("compute.pair.srt_footprint");
+ }
+ // The batch appends the producer's writes before the consumer's writes.
+ pair.image=publications.front();
+ if(publications.size()==2) pair.consumer_write=publications.back();
+ const auto writer=pair.owner->CanonicalAddress(pair.image.address,pair.image.size);
+ using ShaderRecompiler::IR::ImageResourceClass;
+ if(!writer) return refuse("compute.pair.image_link");
+ const auto canonical_range=[&](uint64_t address,uint64_t size) {
+  return GuestRange{pair.owner->CanonicalAddress(address,size),size};
+ };
+ const auto overlaps=[](GuestRange a,GuestRange b) {
+  return a.address<b.End() && b.address<a.End();
+ };
+ std::array<GuestRange,2> canonical_keys{};
+ if(paired_dcc) {
+  for(size_t i=0;i<canonical_keys.size();++i)
+   canonical_keys[i]=canonical_range(pair.dcc_keys[i].address,pair.dcc_keys[i].size);
+  if(!canonical_keys[0].Valid() || !canonical_keys[1].Valid() || overlaps(canonical_keys[0],canonical_keys[1]))
+   return refuse("compute.pair.dcc_overlap");
+ }
+ bool matched_first_keys=false;
+ bool matched_consumer_write=false;
+ // An inactive descriptor from the same shader can still carry a static write flag.
+ for(size_t index=0;index<second.buffers.size();++index) {
+  if(!second.buffers[index].written) continue;
+  const auto descriptor=DecodeNativeDescriptor<ShaderBufferResource>(consumer.resources.buffers[index]);
+  if(descriptor.Base48() && descriptor.GetSize()) return refuse("compute.pair.consumer_buffer_write");
+ }
+ for(size_t index=0;index<second.images.size();++index) {
+  const auto& image=second.images[index];
+  const auto descriptor=DecodeNativeDescriptor<ShaderTextureResource>(consumer.resources.images[index]);
+  if(descriptor.IsNull()) continue;
+  const bool dcc=!image.r128 && descriptor.MetaCompress();
+  if(dcc && !paired_dcc) return refuse("compute.pair.consumer_metadata");
+  if(image.written) {
+   ResolvedTextureDesc output;
+   if(!pair.consumer_write || matched_consumer_write || image.resource_class!=ImageResourceClass::Storage ||
+      !ResolveTextureDesc(m_context,image,descriptor,output))
+    return refuse("compute.pair.consumer_output");
+   const auto output_keys=output.desc.info.metadata.range;
+   if(paired_dcc ? canonical_range(output_keys.address,output_keys.size)!=canonical_keys[1] : output.desc.info.HasMetadata())
+    return refuse("compute.pair.consumer_output_keys");
+   const auto& range=output.desc.info.data;
+   const auto actual=pair.owner->CanonicalAddress(range.address,range.size);
+   const auto expected=pair.owner->CanonicalAddress(pair.consumer_write->address,pair.consumer_write->size);
+   if(!actual || actual!=expected || range.size!=pair.consumer_write->size ||
+      (writer<actual+range.size && actual<writer+pair.image.size))
+    return refuse("compute.pair.consumer_output_range");
+   matched_consumer_write=true;
+   continue;
+  }
+  if(image.resource_class==ImageResourceClass::Storage) return refuse("compute.pair.consumer_storage");
+  if(!image.read) continue;
+  ResolvedTextureDesc info;
+  if(!ResolveTextureDesc(m_context,image,descriptor,info)) {
+   if(dcc) return refuse("compute.pair.consumer_metadata");
+   continue;
+  }
+  auto& desc=info.desc.info;
+  const bool linked=desc.data.size==pair.image.size && pair.owner->CanonicalAddress(desc.data.address,desc.data.size)==writer;
+  if(dcc) {
+   const auto keys=canonical_range(desc.metadata.range.address,desc.metadata.range.size);
+   if(!linked) {
+    if(!keys.Valid() || overlaps(keys,canonical_keys[0]) || overlaps(keys,canonical_keys[1]))
+     return refuse("compute.pair.auxiliary_dcc_overlap");
+    continue;
+   }
+   if(keys!=canonical_keys[0]) return refuse("compute.pair.consumer_metadata");
+   matched_first_keys=true;
+   desc.metadata={};
+  }
+  if(!linked || desc.HasMetadata()) continue;
+  desc.data.address=writer;
+  pair.consumer_image=desc;
+ }
+ if(pair.consumer_image.data.Empty() || (paired_dcc && !matched_first_keys)) return refuse("compute.pair.image_link");
+ if(bool(pair.consumer_write)!=matched_consumer_write) return refuse("compute.pair.unmatched_publication");
+
+ // The aligned writeback block fits in the label32 page. The 64-bit label can share a GPU read page.
+ status=pair.owner->AcquireDisjointPm4Label64(label64,DirectCpuAccess::Write64,pair.label64_write);
+ if(status!=DirectCpuStatus::Ready) return GpuCodeRefuse("compute.pair.label64_write","address",{label64},nullptr,nullptr,status);
+ if(!global_writeback) {
+  status=pair.owner->AcquireDisjointPm4Label64(label64,DirectCpuAccess::Read64,pair.labels[0]);
+  if(status!=DirectCpuStatus::Ready) return GpuCodeRefuse("compute.pair.label64_read","address",{label64},nullptr,nullptr,status);
+  status=AcquireDirectCpu(label32,DirectCpuAccess::Read32,pair.labels[1]);
+  if(status!=DirectCpuStatus::Ready) return GpuCodeRefuse("compute.pair.label32","address",{label32},nullptr,nullptr,status);
+ }
+ out=std::move(pair);
+ return DirectCpuStatus::Ready;
+}
+
 static vk::Sampler NativeSampler(RenderContext& context, const ShaderRecompiler::IR::CompiledShaderInfo& program, uint32_t index, const ShaderRecompiler::IR::DescriptorValue& value) {
 	auto        descriptor = DecodeNativeDescriptor<ShaderSamplerResource>(value);
 	const auto& sampler = program.info.samplers[index];
@@ -1194,6 +2012,7 @@ void RenderExecutor::BindImage(ImageId id, bool storage) {
 	}
 	image.binding.is_bound = true;
 	image.binding.shader_write |= storage;
+	image.usage.storage |= storage;
 	m_bound_images.push_back(id);
 }
 
@@ -1518,7 +2337,8 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	PerfStats::ScopedTimer bind_timer(PerfStats::Counter::BindFindBuffersNs, PerfStats::BindProfEnabled());
 	auto& cache = m_context.GetBufferCache();
 	const bool memo_stats = PerfStats::BindMemoStatsEnabled();
-	const int  memo_mode  = BindMemoMode(cache);
+	const auto owner=m_context.GuestComputeOwner();
+	const int memo_mode = owner && std::ranges::any_of(owner->Requests(), &LibKernel::Memory::DirectGpuResourceRequest::pm4_exact_read) ? 0 : BindMemoMode(cache);
 	BufferCache::UploadBatch upload_batch(cache);
 	for (auto* stage: stages) {
 		auto& prepared = *stage;
@@ -1626,7 +2446,14 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				source = {};
 				continue;
 			}
-			source = {address, size, cache.FindBuffer(address, size)};
+			auto selected=address;
+			bool staged=false;
+			if (owner) {
+				staged=owner->StagesPm4Read(address,size) || owner->StagesDrawPm4Buffer(address,size);
+				if (!staged) selected=owner->CanonicalAddress(address,size);
+				if (!selected) throw std::runtime_error("GUEST_COMPUTE_REFUSED buffer_not_admitted");
+			}
+			source = {selected, size, staged ? NULL_BUFFER_ID : cache.FindBuffer(selected, size)};
 		}
 	}
 }
@@ -1637,6 +2464,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto& program   = *prepared.runtime->program;
 	const auto& snapshot  = *prepared.runtime->resources;
 	const auto& layout    = program.bindings;
+	// A biased compute scope retires before the next dispatch can reuse its host snapshots.
+	// Separate storage survives submissions triggered by the regular upload rings during binding.
+	auto* const guest_snapshots = program.stage == ShaderType::Compute && !program.info.uses_dma ? &m_guest_compute_snapshots : nullptr;
+	uint64_t guest_snapshot_end = 0;
 
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword,
@@ -1651,7 +2482,8 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.buffer_stats.resize(prepared.buffers.size());
 	}
 	auto&     cache     = m_context.GetBufferCache();
-	const int memo_mode = BindMemoMode(cache);
+	const auto owner=m_context.GuestComputeOwner();
+	const int memo_mode = owner && std::ranges::any_of(owner->Requests(), &LibKernel::Memory::DirectGpuResourceRequest::pm4_exact_read) ? 0 : BindMemoMode(cache);
 	if (memo_mode != 0) {
 		prepared.buffer_memo.resize(prepared.buffers.size());
 	}
@@ -1680,7 +2512,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				const auto    uploads0 = cache.SyncUploads();
 				const auto    other0   = cache.SyncOther();
 				const Buffer* buffer   = nullptr;
-				prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, &buffer);
+				prepared.buffers[index] = NativeStorageBuffer(m_context, source, resource, buffer_offset, guest_snapshots, guest_snapshot_end, &buffer);
 				const auto& info   = prepared.buffers[index];
 				const bool  stream = info.buffer == cache.GetUtilityBuffer(MemoryUsage::Stream).Handle();
 				const bool  other  = cache.SyncOther() != other0;
@@ -1720,13 +2552,13 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			const auto upload0 = cache.SyncUploads();
 			const auto other0  = cache.SyncOther();
 			prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-			                                              resource, buffer_offset);
+			                                              resource, buffer_offset, guest_snapshots, guest_snapshot_end);
 			NoteBindStats(cache, prepared.buffer_stats[index], prepared.buffer_sources[index], resource,
 			              prepared.buffers[index], buffer_offset, epoch0, upload0, other0, StatsNs(c0, c1),
 			              StatsNs(c1, StatsClock::now()));
 		} else {
 			prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-			                                              resource, buffer_offset);
+			                                              resource, buffer_offset, guest_snapshots, guest_snapshot_end);
 		}
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
@@ -1786,6 +2618,7 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		}
 	}
 }
+
 
 void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
                                              std::span<RenderColorInfo> colors) {
@@ -1860,6 +2693,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	m_descriptor_writes.clear();
 	size_t image_cursor = 0;
 	std::array<vk::DescriptorBufferInfo, 2> address_buffers;
+	const auto profile_owner = pipeline_bind_point == vk::PipelineBindPoint::eCompute &&
+	                           Common::GuestMemory::base && PerfStats::GuestComputeFlowEnabled()
+	                               ? m_context.GuestComputeOwner() : nullptr;
 
 	std::vector<ImageId> general_done; // images this commit already moved to General (force_general)
 	for (auto* prepared: prepared_bindings) {
@@ -1940,6 +2776,16 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				image.Transit(layout, vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			}
 			binding.layout = image.backing.state.layout;
+			if (profile_owner) {
+				const auto& resource = program.info.images[i];
+				const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(prepared->runtime->resources->images[i]);
+				std::array<uint32_t, 9> words;
+				std::ranges::copy(descriptor.fields, words.begin());
+				words.back() = uint32_t(binding.layout);
+				const uint64_t formats = uint64_t(uint32_t(view.format)) << 32 | uint32_t(image.info.pixel_format);
+				const auto& data = binding.desc.info.data;
+				profile_owner->TraceComputeFlow('I', data.address, data.size, unsigned(resource.read) | unsigned(resource.written) << 1, formats, words);
+			}
 			if (binding.first_sample) {
 				auto& companion = m_context.GetTextureCache().GetImage(image.first_sample_id);
 				companion.Transit(companion.ReadLayout(), vk::AccessFlagBits2::eShaderRead, {},

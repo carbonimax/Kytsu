@@ -2,26 +2,47 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/guestMemory.h"
 #include "common/onceValue.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/memTrackProf.h"
+#include "graphics/host_gpu/renderer/cache/recorderHostCopy.h"
+#include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cmdRecord.h"
 #include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
+#include "kernel/memory.h"
+#if defined(KYTY_FEX_GUEST)
+#include "fex/fexGuest.h"
+#endif
 #include "graphics/host_gpu/renderer/unmapWaitPolicy.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 #include <type_traits>
 
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+
+// KYTY_FEX_FIXTURE_ALIAS_READ: P never waits on itself; refused with the counters first, also where KYTY_FINAL empties EXIT_IF.
+static void ExitIfAliasReadPrioritySelfWait(const CommandScheduler* scheduler) {
+	if (Common::GuestMemory::AliasReadFixture() && g_deferred_callback_scheduler == scheduler) {
+		LibKernel::Memory::PrintAliasReadCounters();
+		EXIT("ALIAS_READ refuse=priority_self_wait\n");
+	}
+}
 
 namespace {
 
@@ -54,6 +75,7 @@ struct DeferredSubmit {
 		{
 			Common::LockGuard lock(d.graphics->queue_mutex);
 			result = d.graphics->queue.submit(1, &submit_info, nullptr);
+			++d.graphics->queue_work_serial;
 		}
 		if (result != vk::Result::eSuccess) {
 			d.graphics->ReportDeviceLost(result, "vkQueueSubmit");
@@ -144,6 +166,7 @@ CommandScheduler::~CommandScheduler() {
 }
 
 void CommandScheduler::Shutdown() {
+	CancelGpuCodePreparation(LibKernel::Memory::GpuCodePreparation::CancelReason::SchedulerShutdown);
 	if (m_record_main) {
 		CmdRecord::DrainAll();
 	}
@@ -175,6 +198,7 @@ void CommandScheduler::Shutdown() {
 		RetireFences(UINT64_MAX);
 	}
 	PopPendingOperations();
+    m_guest_roots.clear();
 	DrainPriorityOperations();
 	m_priority_thread.request_stop();
 	m_operation_available.notify_all();
@@ -189,6 +213,26 @@ void CommandScheduler::Shutdown() {
 		m_operation_state = OperationState::Closed;
 	}
 	m_operation_available.notify_all();
+}
+
+bool CommandScheduler::RetireBootstrap() {
+ if (!GuestGpu::IsGpuThread() || InDeferredOperation() || Active() || CurrentTick()!=1 || m_command.IsInvalid() || m_private_bootstrap_retired || GpuCodePreparing() || !m_guest_roots.empty() || m_pre_submit || m_external_wait_value) return false;
+ {
+  std::lock_guard lock(m_operation_mutex);
+  if (m_operation_state!=OperationState::Open) return false;
+ }
+ if (!NoPrivateCallbacksGuest()) return false;
+ // Called before the CP queue loop: this unbound command can contain constructor work only.
+ const uint64_t tick=Submit();
+ WaitRetired(tick); WaitPriorityOperations(tick); PopPendingOperations();
+ if (tick!=1 || CurrentTick()!=2 || Active() || !m_command.IsInvalid() || !NoPrivateCallbacksGuest()) return false;
+ {
+  std::lock_guard lock(m_operation_mutex);
+  if (m_operation_state!=OperationState::Open) return false;
+ }
+ m_private_bootstrap_retired=true;
+ std::fputs("BOOTSTRAP_RETIRED tick=1\n",stderr);
+ return true;
 }
 
 void CommandScheduler::Begin(HW::Context& registers, HW::UserConfig& user_config,
@@ -212,20 +256,20 @@ void CommandScheduler::EndRendering() {
 	m_command.EndRendering();
 }
 
-void CommandScheduler::Flush() {
+void CommandScheduler::Flush(std::source_location origin) {
 	SubmitInfo submit;
-	Flush(submit);
+	Flush(submit, origin);
 }
 
-void CommandScheduler::Flush(SubmitInfo& submit) {
+void CommandScheduler::Flush(SubmitInfo& submit, std::source_location origin) {
 	PerfStats::ScopedTimer back_timer(PerfStats::Counter::BackFlushNs, PerfStats::BackProfEnabled());
 	if (PerfStats::BackProfEnabled()) PerfStats::Add(PerfStats::Counter::BackFlushCount, 1);
 	CpPipeline::Drain();
-	Submit(submit);
+	Submit(submit, origin);
 	BeginNext();
 }
 
-void CommandScheduler::Finish() {
+void CommandScheduler::Finish(std::source_location origin) {
 	CpPipeline::Drain();
 	CheckActive();
 	{
@@ -233,14 +277,91 @@ void CommandScheduler::Finish() {
 		SealReleasesLocked();
 	}
 	if (!m_command.IsInvalid()) {
-		Submit();
+		Submit({}, origin);
 	}
 	m_master.Wait(CurrentTick() - 1);
 	BeginNext();
 	PopPendingOperations();
 }
 
-void CommandScheduler::Wait(uint64_t tick) {
+// Finish with a deadline, without popping: PopReady and callbacks may wait for fences and priority
+// operations without bound, so the caller pops once its bounded waits passed. False begins nothing.
+bool CommandScheduler::FinishUntil(std::chrono::steady_clock::time_point deadline, std::source_location origin) {
+	CpPipeline::Drain();
+	CheckActive();
+	if (!m_command.IsInvalid()) {
+		Submit({}, origin);
+	}
+	const auto tick = CurrentTick() - 1;
+	if (!m_master.WaitUntil(tick, deadline)) {
+		return false;
+	}
+	BeginNext();
+	return true;
+}
+
+bool CommandScheduler::CheckRetiredLocalBuffer(const LibKernel::Memory::GpuCodePreparation* capture, std::queue<PendingOperation>* releases, bool draw_uploads) {
+	const bool own_capture = capture && m_gpu_code_preparation.get() == capture &&
+	                         capture->phase == LibKernel::Memory::GpuCodePreparation::Phase::Submit;
+	if (!GuestGpu::IsGpuThread() || InDeferredOperation() || !Active() || !m_release_waits_for_fence ||
+	    (!own_capture && (GpuCodePreparing() || GpuCodeConsumer())) || m_pre_submit || m_late_pre_submit ||
+	    m_graphics.host_memory_import_enabled || m_external_wait_value > m_external_waited ||
+	    !m_guest_roots.empty() || !CpPipeline::BackIdle()) return false;
+	if (m_command.IsInvalid() || m_command.m_handle_used.load(std::memory_order_relaxed) != draw_uploads || m_command.m_rendering ||
+	    m_command.m_upload_post_pending || m_command.m_draw_write_stages || (m_record_main && !CmdRecord::Idle())) return false;
+	const auto previous = CurrentTick() - 1;
+	if (previous == 0 || !m_master.IsFree(previous)) return false;
+	std::unique_lock operations(m_operation_mutex, std::try_to_lock);
+	if (!operations.owns_lock() || m_operation_state != OperationState::Open || !m_pending_operations.empty() ||
+	    (!releases && !m_pending_releases.empty()) || !m_priority_operations.empty() || m_priority_active_tick != 0) return false;
+	std::unique_lock fences(m_fence_mutex, std::try_to_lock);
+	if (!fences.owns_lock() || m_retired_tick != previous || !m_submitted_fences.empty()) return false;
+	if (releases) releases->swap(m_pending_releases);
+	return true;
+}
+
+bool CommandScheduler::CheckRetiredSharedQueueLocked(const LibKernel::Memory::GpuCodePreparation* capture, std::queue<PendingOperation>* releases, bool draw_uploads) {
+	return !m_graphics.queue_has_external_producer && !m_graphics.readback_queue &&
+	       m_last_direct_queue_serial != 0 && m_last_direct_queue_serial == m_graphics.queue_work_serial &&
+	       CheckRetiredLocalBuffer(capture, releases, draw_uploads);
+}
+
+bool CommandScheduler::TryReuseRetiredSharedQueue(Common::UniqueFunction<void> completion, uint64_t draw_upload_tick) {
+	// The draw proved the buffer empty before recording only its target upload.
+	if (draw_upload_tick && (draw_upload_tick != CurrentTick() || completion)) return false;
+	if (!m_graphics.queue_mutex.TryLock()) return false;
+	const auto unlock=[this](void*) { m_graphics.queue_mutex.Unlock(); };
+	const std::unique_ptr<void,decltype(unlock)> queue_scope(this,unlock);
+	if (!CheckRetiredSharedQueueLocked(nullptr, nullptr, draw_upload_tick != 0)) return false;
+	if (!completion) return true;
+	{
+		std::unique_lock operations(m_operation_mutex, std::try_to_lock);
+		// A producer could have added work since the retirement check. Keep its callback order.
+		if (!operations.owns_lock() || m_operation_state != OperationState::Open || !m_pending_operations.empty() ||
+		    !m_pending_releases.empty() || !m_priority_operations.empty() || m_priority_active_tick != 0) return false;
+		m_priority_operations.push({std::move(completion), CurrentTick() - 1, false});
+		m_priority_ranges.emplace_back(0, UINT64_MAX); // m_priority_ranges parallels m_priority_operations; the range is unknown here
+	}
+	m_operation_available.notify_one();
+	return true;
+}
+
+bool CommandScheduler::TryDrainRetiredReleases() {
+	std::queue<PendingOperation> releases;
+	if (!m_graphics.queue_mutex.TryLock()) return false;
+	const auto unlock=[this](void*) { m_graphics.queue_mutex.Unlock(); };
+	std::unique_ptr<void,decltype(unlock)> queue_scope(this,unlock);
+	// Only destruction callbacks are eligible. The empty buffer cannot reference their resources.
+	if (!CheckRetiredSharedQueueLocked(nullptr, &releases)) return false;
+	queue_scope.reset();
+	while (!releases.empty()) {
+		RunOperation(std::move(releases.front().callback));
+		releases.pop();
+	}
+	return true;
+}
+
+void CommandScheduler::Wait(uint64_t tick, std::source_location origin) {
 	CpPipeline::Drain();
 	EXIT_IF(tick > CurrentTick());
 	if (tick == CurrentTick()) {
@@ -248,8 +369,9 @@ void CommandScheduler::Wait(uint64_t tick) {
 		// A stream-buffer wrap can wait while a draw is being prepared through a reference to
 		// Current(). The wrapper stays stable while its pooled Vulkan buffer is retired. Deferred
 		// resources are released only at the next GPU operation boundary.
-		const auto submitted_tick = Submit();
+		const auto submitted_tick = Submit({}, origin);
 		EXIT_IF(submitted_tick != tick);
+		if (PerfStats::BindProfEnabled()) PerfStats::Add(PerfStats::Counter::SchedulerWaitSubmits, 1);
 		m_master.Wait(tick);
 		BeginNext();
 	} else {
@@ -257,18 +379,24 @@ void CommandScheduler::Wait(uint64_t tick) {
 	}
 }
 
-void CommandScheduler::WaitRetired(uint64_t tick) {
+void CommandScheduler::WaitRetired(uint64_t tick, std::source_location origin) {
 	m_master.Wait(tick);
 	if (m_release_waits_for_fence) {
-		EXIT_IF(RetireFences(tick) < tick);
+		const auto retired=RetireFences(tick);
+		EXIT_IF(retired < tick);
 	}
 }
 
 void CommandScheduler::PopPendingOperations() {
+	if (GpuCodePreparing()) return;
+	// The identity view keeps the previous Refresh cadence. Elsewhere PopReady refreshes only on a miss, as on main.
+	if (Common::GuestMemory::guest_identity) m_master.Refresh();
 	PopReady(m_pending_operations, UINT64_MAX);
 	if (m_release_waits_for_fence) {
-		PopReady(m_pending_releases, RetireFences(0));
+		const auto retired=RetireFences(0);
+		PopReady(m_pending_releases, retired);
 	}
+    ReapGuestRoots();
 }
 
 void CommandScheduler::PopReady(std::queue<PendingOperation>& queue, uint64_t retired_tick) {
@@ -323,19 +451,19 @@ void CommandScheduler::SealReleasesLocked() {
 	m_unsealed_releases.clear();
 }
 
-void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t begin,
-                                              uint64_t end) {
-	QueueOperation(m_priority_operations, std::move(operation), begin, end);
+void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& operation, uint64_t begin, uint64_t end, bool after_submission_fence) {
+	QueueOperation(m_priority_operations, std::move(operation), begin, end, after_submission_fence);
 }
 
-void CommandScheduler::QueueOperation(std::queue<PendingOperation>& queue, Common::UniqueFunction<void>&& operation,
-                                      uint64_t begin, uint64_t end) {
+void CommandScheduler::QueueOperation(std::queue<PendingOperation>& queue, Common::UniqueFunction<void>&& operation, uint64_t begin, uint64_t end, bool after_submission_fence) {
 	const bool priority = &queue == &m_priority_operations;
 	CheckActive();
 	EXIT_IF(!operation);
 	std::unique_lock lock(m_operation_mutex);
+	EXIT_IF(GpuCodePreparing());
+	EXIT_IF(after_submission_fence && (!priority || !m_release_waits_for_fence || m_operation_state != OperationState::Open));
 	if (m_operation_state == OperationState::Open) {
-		queue.push({std::move(operation), CurrentTick()});
+		queue.push({std::move(operation), CurrentTick(), after_submission_fence});
 		if (priority) {
 			m_priority_ranges.emplace_back(begin, end);
 			m_priority_ranged += begin < end ? 1 : 0;
@@ -373,6 +501,10 @@ bool CommandScheduler::HasPendingPriorityOperations(uint64_t vaddr, uint64_t siz
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 	MemTrackProf::SetThreadKind(MemTrackProf::ThreadKind::Deferred, "deferred");
+#if defined(KYTY_FEX_GUEST)
+	// guest_identity: this host thread writes guest memory (deferred GPU readbacks, labels) that guest threads poll.
+	if (Common::GuestMemory::guest_identity) Loader::FexGuest::EnableHardwareTsoHostThread("priority_ops");
+#endif
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
 		{
@@ -392,6 +524,12 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 		}
 		m_master.Wait(operation.tick);
 		if (!stop.stop_requested()) {
+			if (operation.after_submission_fence) {
+				// The timeline may signal before Submit registers its fence under the queue lock.
+				{ Common::LockGuard submitted(m_graphics.queue_mutex); }
+				// Do not hold the fence mutex while waiting alongside bounded CP waits.
+				EXIT_IF(!WaitFencesUntil(operation.tick, std::chrono::steady_clock::time_point::max()));
+			}
 			RunOperation(std::move(operation.callback));
 		}
 		{
@@ -403,6 +541,7 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 }
 
 void CommandScheduler::DrainPriorityOperations() {
+	ExitIfAliasReadPrioritySelfWait(this);
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
 	m_operation_available.wait(
@@ -410,6 +549,7 @@ void CommandScheduler::DrainPriorityOperations() {
 }
 
 void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
+	ExitIfAliasReadPrioritySelfWait(this);
 	EXIT_IF(g_deferred_callback_scheduler == this);
 	std::unique_lock lock(m_operation_mutex);
 	m_operation_available.wait(lock, [this, tick] {
@@ -425,6 +565,38 @@ bool CommandScheduler::PriorityOperationsPending(uint64_t tick) {
 	std::lock_guard lock(m_operation_mutex);
 	return (m_priority_active_tick != 0 && m_priority_active_tick <= tick) ||
 	       (!m_priority_operations.empty() && m_priority_operations.front().tick <= tick);
+}
+
+bool CommandScheduler::WaitPriorityOperationsUntil(uint64_t tick, std::chrono::steady_clock::time_point deadline) {
+	ExitIfAliasReadPrioritySelfWait(this);
+	EXIT_IF(g_deferred_callback_scheduler == this);
+	std::unique_lock lock(m_operation_mutex);
+	return m_operation_available.wait_until(lock, deadline, [this, tick] {
+		const bool active_before_or_at = m_priority_active_tick != 0 && m_priority_active_tick <= tick;
+		const bool queued_before_or_at =
+		    !m_priority_operations.empty() && m_priority_operations.front().tick <= tick;
+		return !active_before_or_at && !queued_before_or_at;
+	});
+}
+
+bool CommandScheduler::WaitFencesUntil(uint64_t tick, std::chrono::steady_clock::time_point deadline) {
+	for (;;) {
+		{
+			std::lock_guard lock(m_fence_mutex);
+			const auto pending = std::find_if(m_submitted_fences.begin(), m_submitted_fences.end(), [&](const auto& submitted) {
+				if (submitted.tick > tick) return false;
+				const auto result = m_graphics.device.getFenceStatus(submitted.fence);
+				if (result != vk::Result::eSuccess && result != vk::Result::eNotReady) {
+					m_graphics.ReportDeviceLost(result, "vkGetFenceStatus");
+					EXIT("vkGetFenceStatus failed: %s, tick=%" PRIu64 "\n", vk::to_string(result).c_str(), submitted.tick);
+				}
+				return result == vk::Result::eNotReady;
+			});
+			if (pending == m_submitted_fences.end()) return true;
+		}
+		if (std::chrono::steady_clock::now() >= deadline) return false;
+		std::this_thread::sleep_for(std::chrono::microseconds(100));
+	}
 }
 
 void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {
@@ -554,13 +726,20 @@ static uint64_t IdleSubmitMinFrameUs() {
 }
 
 bool CommandScheduler::IdleSubmitDue() {
-	if (m_command.IsInvalid() || PerfStats::t_work_recorded.load(std::memory_order_relaxed) - m_work_at_begin < IdleSubmitMinWork()) {
+	const auto work = PerfStats::t_work_recorded.load(std::memory_order_relaxed);
+	if (m_command.IsInvalid() || work - m_work_at_begin < IdleSubmitMinWork()) {
 		return false;
 	}
 	if (!IdleSubmitSplitsPasses() && m_command.Rendering()) {
 		return false;
 	}
 	if (PerfStats::RecentFrameUs() < IdleSubmitMinFrameUs()) {
+		return false;
+	}
+	// The work hint also counts preparation attempts and fills that finished on the CPU.
+	if (Common::GuestMemory::base && HasRetiredEmptyLocalBuffer()) {
+		m_work_at_begin = work;
+		if (PerfStats::BindProfEnabled()) PerfStats::Add(PerfStats::Counter::IdleRetirementReuses, 1);
 		return false;
 	}
 	const auto submitted = CurrentTick() - 1;
@@ -579,11 +758,13 @@ bool CommandScheduler::IdleSubmitDue() {
 	return m_master.KnownGpuTick() >= submitted;
 }
 
-uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location origin) {
+	EXIT_IF(GpuCodePreparing() && !m_gpu_code_flush);
 	CpSplitProf::NoteSubmitOrWait();
 	// KYTY_CP_PIPELINE: the GPU thread reads the command buffer state only once the back is idle.
 	CpPipeline::Drain();
 	EXIT_IF(m_command.IsInvalid());
+	const bool locally_retired_empty = PerfStats::BindProfEnabled() && HasRetiredEmptyLocalBuffer();
 	if (m_pre_submit != nullptr) [[unlikely]] {
 		m_pre_submit(m_pre_submit_context);
 	}
@@ -629,7 +810,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	uint64_t   tick;
 	// Hosts whose releases wait for a submission fence submit directly (the fence belongs to the
 	// submission the GPU thread retires).
-	const auto fence = m_release_waits_for_fence ? AcquireFence() : vk::Fence{};
+	const auto fence = m_gpu_code_flush ? m_gpu_code_fence : m_release_waits_for_fence ? AcquireFence() : vk::Fence{};
 	if (m_capturing && !m_release_waits_for_fence && CmdRecord::DefersSubmit()) {
 		tick = m_master.NextTick();
 		submit.AddSignal(m_master.Handle(), tick);
@@ -642,7 +823,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		result = vk::Result::eSuccess;
 	} else {
 		CmdRecord::Drain(); // End may be queued; wait before taking the queue lock.
-		Common::LockGuard lock(graphics.queue_mutex);
+		if (!m_gpu_code_flush) graphics.queue_mutex.Lock();
+		const auto unlock_queue=[&](void*) { if (!m_gpu_code_flush) graphics.queue_mutex.Unlock(); };
+		std::unique_ptr<void,decltype(unlock_queue)> queue_scope(&graphics,unlock_queue);
 		tick = m_master.NextTick();
 		submit.AddSignal(m_master.Handle(), tick);
 
@@ -662,14 +845,19 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
-		result = graphics.queue.submit(1, &submit_info, fence);
+		{
+			result = graphics.queue.submit(1, &submit_info, fence);
+		}
+		m_last_direct_queue_serial = ++graphics.queue_work_serial;
 		if (fence != nullptr && result == vk::Result::eSuccess) {
-			std::lock_guard fences(m_fence_mutex);
-			m_submitted_fences.push_back({tick, fence});
+			if (m_gpu_code_flush) m_submitted_fences.push_back({tick,fence});
+			else { std::lock_guard fences(m_fence_mutex); m_submitted_fences.push_back({tick,fence}); }
 		}
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 	PerfStats::Add(PerfStats::Counter::Submits, 1);
+	PerfStats::NoteSubmitOrigin(origin, locally_retired_empty);
+	if (m_gpu_code_flush && PerfStats::BindProfEnabled()) PerfStats::Add(PerfStats::Counter::GuestCodeCaptureSubmits, 1);
 
 	if (result != vk::Result::eSuccess) {
 		graphics.ReportDeviceLost(result, "vkQueueSubmit");
@@ -683,9 +871,11 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	return tick;
 }
 
-void CommandScheduler::BeginNext() {
+void CommandScheduler::BeginNext(std::source_location origin) {
 	CheckActive();
 	BeginCommand();
 }
+
+#include "graphics/host_gpu/renderer/gpuCodePreparation.inc.h"
 
 } // namespace Libs::Graphics

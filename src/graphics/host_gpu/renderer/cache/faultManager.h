@@ -11,6 +11,11 @@ namespace Libs::Graphics {
 
 class BufferCache;
 
+// The DMA probe diagnostic (read-only DMA compute with an empty BDA table): off in every build.
+[[nodiscard]] constexpr bool GuestDmaProbe() noexcept { return false; }
+// Named stop of a probe collection: the shader counts past the area it can store, so pages were lost.
+[[nodiscard]] const char* GuestDmaProbeFaultRefusal(uint32_t count) noexcept;
+
 class FaultManager {
 	static constexpr size_t MaxPendingFaults = 8;
 
@@ -21,8 +26,13 @@ public:
 
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return &m_fault_buffer; }
 	void                  ProcessFaultBuffer();
+	// Probe: records the collection, waits for it on this thread and prints its pages; no deferred callback,
+	// no FindBuffer, so it runs with or without a resource owner.
+	void                  ProbeGuestFaults(uint64_t hash, const char* kind);
 
 private:
+	uint8_t*              RecordCollection();
+
 	GraphicContext&                            m_graphics;
 	CommandScheduler&                          m_scheduler;
 	BufferCache&                               m_buffer_cache;

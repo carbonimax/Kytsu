@@ -192,6 +192,7 @@ CompiledShaderInfo Program::TakeCompiledInfo() && {
 	    .has_address_writes = has_address_writes,
 	    .info               = std::move(info),
 	    .bindings           = std::move(bindings),
+	    .scratch_dwords     = scratch_dwords,
 	    .subgroup_size      = wave_size,
 	};
 	for (const auto& output: result.info.outputs) {

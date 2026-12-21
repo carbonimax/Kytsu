@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/renderer/renderDraw.h"
 
 #include "common/assert.h"
+#include "common/guestMemory.h"
+#include "graphics/shader/shaderCompiler.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -20,6 +22,7 @@
 #include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
+#include "graphics/host_gpu/renderer/cache/refreshProf.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/meshIndirectPolicy.h"
@@ -36,6 +39,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/shader.h"
+#include "graphics/shader/shaderBindings.h"
 #include "kernel/eventQueue.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
@@ -266,7 +270,8 @@ static void LogDrawInputState(const CommandBuffer& buffer, const RenderColorInfo
 		     " stride=%u records=%u fetch_index=%u\n",
 		     log_id, bi, b.addr, b.stride, b.num_records, b.fetch_index);
 
-		const auto* bytes = reinterpret_cast<const uint8_t*>(b.addr);
+		// Biased domain: b.addr is a guest address, never readable as a host pointer here.
+		const auto* bytes = Common::GuestMemory::base != 0 ? nullptr : reinterpret_cast<const uint8_t*>(b.addr);
 		if (bytes != nullptr && b.stride != 0) {
 			const uint32_t records = std::min<uint32_t>(b.num_records, 4u);
 			for (uint32_t rec = 0; rec < records; rec++) {
@@ -459,6 +464,16 @@ struct DrawCallInfo {
 	[[nodiscard]] const char* Name() const { return indexed ? "DrawIndex" : "DrawIndexAuto"; }
 };
 
+static vk::ImageAspectFlags DepthLoadClearAspects(const RenderDepthInfo& depth, bool meta_clear) {
+	vk::ImageAspectFlags aspects;
+	if (depth.depth_clear_enable || depth.guest_htile_clear ||
+	    (meta_clear && (depth.desc.view_info.aspect & vk::ImageAspectFlagBits::eDepth)))
+		aspects |= vk::ImageAspectFlagBits::eDepth;
+	if (depth.stencil_clear_enable || (meta_clear && depth.desc.info.metadata.stencil_compressed))
+		aspects |= vk::ImageAspectFlagBits::eStencil;
+	return aspects;
+}
+
 static bool KeepDepthAttachmentLayout() {
 	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
 	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
@@ -645,6 +660,12 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		}
 	}
 	if (depth.image_id) {
+		// KYTY_REFRESH_PROF: whether this draw writes the stencil plane FindDepthTarget marks GPU-modified. The load clears are
+		// set below: a register clear counts here, an HTile clear (which may expand stencil) stays unknown.
+		const RefreshProf::ThreadMark stencil_mark(RefreshProf::t_draw_stencil,
+		                                           depth.stencil_clear_enable || (depth.AttachmentWriteAspects() & vk::ImageAspectFlagBits::eStencil) ? RefreshProf::StencilWritten
+		                                           : depth.desc.info.metadata.kind == ImageMetadataKind::Htile                                          ? RefreshProf::StencilUnknown
+		                                                                                                                                                : RefreshProf::StencilUnwritten);
 		depth.desc.info.metadata.clear_word = std::bit_cast<uint32_t>(depth.depth_clear_value);
 		// The image keeps the clear value for pending HTile clears applied outside a depth bind.
 		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
@@ -655,19 +676,15 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		if (!depth.desc.info.metadata.stencil_compressed) {
 			meta_aspects &= ~vk::ImageAspectFlags {vk::ImageAspectFlagBits::eStencil};
 		}
-		depth.load_clear_aspects = {};
+		depth.load_clear_aspects = DepthLoadClearAspects(depth, false);
 		const auto meta_layers = std::min(state.num_layers, depth.desc.view_info.layer_count);
 		// A load clear in a pass rendering fewer layers than the view also cleared the other
 		// layers (seen on AMD): use it only when the pass renders the whole view.
 		if (cache.ConsumeMetaClears(buffer, depth.image_id, depth.desc.view_info.base_layer, meta_layers,
 		                            meta_aspects, {depth.depth_clear_value, depth.stencil_clear_value},
 		                            meta_layers == depth.desc.view_info.layer_count)) {
-			depth.load_clear_aspects = meta_aspects;
+			depth.load_clear_aspects |= meta_aspects;
 		}
-		if (depth.depth_clear_enable)
-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
-		if (depth.stencil_clear_enable)
-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
 		auto& image = cache.GetImage(depth.image_id);
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
 		if (depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) {
@@ -922,7 +939,11 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 			continue;
 		}
 		range.acquired_end = range.base_address + size;
-		std::tie(range.buffer, range.offset) = cache.ObtainBuffer(range.base_address, size, false);
+		if (const auto owner=buffer.GetContext().GuestComputeOwner(); owner && owner->StagesPm4Read(range.base_address,size)) {
+			range.offset=range.base_address%16;
+			range.buffer=cache.StageGuestPm4Read(range.base_address,size,range.offset);
+			if (!range.buffer) EXIT("GUEST_DRAW_REFUSED phase=pm4_vertex_snapshot\n");
+		} else std::tie(range.buffer, range.offset) = cache.ObtainBuffer(range.base_address, size, false);
 	}
 
 	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
@@ -1064,6 +1085,8 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	// Keep restart off in that case; fail if we actually find the value.
 	// Scan before preparing draw resources: readback can restart the command buffer.
 	EXIT_NOT_IMPLEMENTED(source.address == 0);
+	// Biased domain: the indices exist only as the draw's lease copy, taken after this point.
+	if (Common::GuestMemory::base != 0) EXIT("GUEST_DRAW_REFUSED phase=index_restart reset=%x mask=%x\n", reset_index, index_mask);
 	const auto* indices = reinterpret_cast<const uint8_t*>(source.address);
 	for (uint64_t offset = 0; offset < source.size; offset += element_size) {
 		uint32_t index = 0;
@@ -2204,7 +2227,7 @@ void RenderExecutor::LogAsyncTargets(char kind, const DrawRenderState& state, ui
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
                                          const DrawCallInfo& draw, DrawRenderState& state,
                                          const DrawEmitInfo&          emit,
-                                         const DrawIndexBufferSource& index_source) {
+                                         const DrawIndexBufferSource& index_source,std::span<const GuestComputeWrite> guest_writes) {
 	auto&      ucfg                     = buffer.GetUserConfig();
 	const bool primitive_restart_enable = state.primitive_restart_enable;
 	if (CopyDepthToColor(buffer, draw, emit, state)) {
@@ -2216,8 +2239,19 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 	const auto& mesh        = state.vertex_info[0].mesh;
 	const auto& limits      = m_context.GetGraphics().mesh_shader_properties;
 	uint32_t    mesh_groups = 0;
+	const bool  guest_mesh  = mesh_active && mesh.guest_auto;
+	uint16_t    guest_mesh_index = 0;
 	if (mesh_active) {
 		EXIT_NOT_IMPLEMENTED(mesh.fast_launch && (draw.indexed || primitive_restart_enable));
+		if (guest_mesh && draw.indexed) {
+			// shortcut: one 16-bit point index fits in the draw constants; wider draws need a bound host buffer.
+			if (ucfg.GetPrimType()!=Prospero::PrimitiveType::kPointList || draw.index_count!=1 ||
+			    primitive_restart_enable || index_source.guest_element_size!=sizeof(guest_mesh_index) ||
+			    index_source.size!=sizeof(guest_mesh_index) || !index_source.host_data || emit.first_instance) {
+				EXIT("GUEST_DRAW_REFUSED phase=mesh_point_index\n");
+			}
+			std::memcpy(&guest_mesh_index,index_source.host_data,sizeof(guest_mesh_index));
+		}
 		static std::atomic_bool restart_warned = false;
 		if (primitive_restart_enable && !restart_warned.exchange(true, std::memory_order_relaxed)) {
 			std::printf("Warning: primitive restart is not implemented for mesh shaders; "
@@ -2241,7 +2275,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 	// exists before the descriptors bind, so creating it merges no buffer this draw binds.
 	uint64_t index_begin = 0;
 	uint64_t index_end   = 0;
-	if (mesh_active && draw.indexed) {
+	if (mesh_active && draw.indexed && !guest_mesh) {
 		const auto size = static_cast<uint64_t>(draw.index_count) * index_source.guest_element_size;
 		index_begin     = index_source.address & ~uint64_t {3};
 		index_end       = (index_source.address + size + 3u) & ~uint64_t {3};
@@ -2271,7 +2305,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		if (!mesh_active) {
 			AcquireVertexBuffers(buffer, state.vertex_info[0], vertex_bindings);
 			index_binding = PrepareIndexBuffer(buffer, index_source);
-		} else if (draw.indexed) {
+		} else if (draw.indexed && !guest_mesh) {
 			const auto [indices, offset] =
 			    m_context.GetBufferCache().ObtainBuffer(index_begin, index_end - index_begin, false);
 			mesh_indices = indices->BufferDeviceAddress() + offset + (index_source.address & 3u);
@@ -2317,6 +2351,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 	}
 	// Aliased targets without an exact shared attachment draw one pass each, in slot order.
 	const bool passes = state.aliased_passes != 0;
+	const auto& depth = state.depth_info;
+	if (depth.guest_htile_clear && passes) EXIT("GUEST_DRAW_REFUSED phase=depth_htile_passes\n");
 	if (passes) {
 		std::array<GuestRange, ShaderVertexInputInfo::RES_MAX + 2> fixed_reads {};
 		uint32_t                                                   fixed_count = 0;
@@ -2427,6 +2463,16 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		}
 		PerfStats::ScopedTimer back_timer(PerfStats::Counter::BackTargetsNs, back_prof);
 		renderings[pass] = AcquireRenderTargets(buffer, colors, count, state.depth_info, feedback[pass], stages);
+		if (depth.guest_htile_clear &&
+		    (!renderings[pass].depth_stencil_attachment.depth_clear ||
+		     renderings[pass].width != depth.desc.info.extent.width ||
+		     renderings[pass].height != depth.desc.info.extent.height ||
+		     renderings[pass].num_layers != 1 || depth.desc.info.resources.layers != m_guest_htile_slice+1 ||
+		     depth.desc.view_info.base_layer != m_guest_htile_slice || depth.desc.view_info.layer_count != 1)) {
+			EXIT("GUEST_DRAW_REFUSED phase=depth_htile_clear_extent render=%ux%u+%u depth=%ux%u\n",
+			     renderings[pass].width,renderings[pass].height,renderings[pass].num_layers,
+			     depth.desc.info.extent.width,depth.desc.info.extent.height);
+		}
 		if (layer_window != 0 && renderings[pass].num_layers > layer_window) {
 			layer_windows[pass] = SplitLayers(m_context.GetTextureCache(), {colors, count}, state.depth_info,
 			                                  renderings[pass], layer_window);
@@ -2469,7 +2515,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			shader_write_stages |= ShaderPipelineStages(NativeShaderStage(stage.logical_stage));
 		}
 	}
-	if (state.ps_active && HasShaderBufferWrites(state.ps_input_info.stage)) {
+	const bool guest_pixel_gds = m_guest_draw_resources && state.ps_active &&
+	                             state.ps_input_info.stage.program->info.UsesOnlyGdsAppend();
+	// The biased draw's leased writes are all pixel-stage writes, including storage images.
+	if (state.ps_active && (HasShaderBufferWrites(state.ps_input_info.stage) || !guest_writes.empty() || guest_pixel_gds)) {
 		shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
 	}
 	if (shader_write_stages) {
@@ -2479,7 +2528,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 	// barriers, as their shader writes are unordered on the guest GPU too: the first draw waits
 	// for earlier accesses, the pass end makes all the writes visible to later work.
 	const auto sync_epoch   = GuestSyncEpoch();
-	const bool chain_writes = shader_write_stages && pass_count == 1 && layer_windows[0].empty() && DrawWriteChaining();
+	const bool chain_writes = shader_write_stages && guest_writes.empty() && !guest_pixel_gds && pass_count == 1 &&
+	                          layer_windows[0].empty() && DrawWriteChaining();
 	const bool chained      = chain_writes && buffer.DrawWritesChained(sync_epoch);
 	if (buffer.DrawWritesStale(sync_epoch)) {
 		m_context.GetCommandScheduler().EndRendering();
@@ -2504,8 +2554,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 				    draw.index_count,
 				    static_cast<uint32_t>(emit.vertex_offset),
 				    index_source.guest_element_size,
-				    static_cast<uint32_t>(mesh_indices),
-				    static_cast<uint32_t>(mesh_indices >> 32u)};
+				    guest_mesh ? uint32_t(guest_mesh_index) : static_cast<uint32_t>(mesh_indices),
+				    guest_mesh ? 0u : static_cast<uint32_t>(mesh_indices >> 32u)};
 			}
 			vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
 			                        sizeof(draw_data), draw_data.data());
@@ -2575,6 +2625,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			if (window == 0) {
 				first_query = occlusion_query;
 			}
+			m_guest_draw_emitted = true;
 			if (mesh_task) {
 				vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 			} else if (mesh_active) {
@@ -2589,6 +2640,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 					}
 					vk_buffer.drawMeshTasksEXT(slice.groups, slice.instances, 1);
 				});
+				if (guest_mesh && draw.indexed) {
+					static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+					if (!logged.test_and_set(std::memory_order_relaxed)) {
+						std::fprintf(stderr,"GUEST_MESH_INDEXED_POINT recorded index=%u instances=%u\n",
+						             unsigned(guest_mesh_index),draw.instance_count);
+					}
+				}
 			} else if (args_buffer.first == nullptr) {
 				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
 			} else if (draw.indexed) {
@@ -2613,6 +2671,31 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 	} else if (shader_write_stages) {
 		m_context.GetCommandScheduler().EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
+	}
+	if (guest_pixel_gds) {
+		auto barrier = MakeGdsDependency(m_context.GetBufferCache().GetGdsBuffer()->Handle());
+		barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+		vk_buffer.pipelineBarrier(vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eHost,
+		                          {}, 0, nullptr, 1, &barrier, 0, nullptr);
+		static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+		if (!logged.test_and_set(std::memory_order_relaxed)) {
+			std::fprintf(stderr,"GUEST_DRAW_GDS_APPEND_RECORDED shader=%016llx\n",
+			             static_cast<unsigned long long>(state.ps_input_info.stage.program->shader_hash));
+		}
+	}
+	if (!guest_writes.empty()) {
+		const auto owner=m_context.GuestComputeOwner();
+		EXIT_IF(!owner || !shader_write_stages || !m_guest_draw_emitted);
+		PublishGuestComputeResources(*owner,guest_writes);
+		static std::atomic<uint32_t> logged{0};
+		const bool has_image=std::ranges::any_of(guest_writes,&GuestComputeWrite::image);
+		const uint32_t publication_flag=has_image ? 4u : (guest_writes.size()>1 ? 2u : 1u);
+		if (!(logged.fetch_or(publication_flag,std::memory_order_relaxed)&publication_flag)) {
+			for (const auto& write:guest_writes)
+				std::fprintf(stderr,"GUEST_DRAW_%s_PUBLISHED address=%llx bytes=%llu\n",write.image ? "IMAGE" : "BUFFER",
+				             static_cast<unsigned long long>(write.address),static_cast<unsigned long long>(write.size));
+		}
 	}
 }
 
@@ -2687,13 +2770,15 @@ static bool RunArgsFallback(Body&& body) {
 	return done;
 }
 
-bool RenderExecutor::DrawIndex(CommandBuffer& buffer,
-                               const DrawIndexArgs& args) {
+bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
+                               const DrawIndexArgs& args, std::shared_ptr<GpuCodeSelection>* selection) {
+	EXIT_NOT_IMPLEMENTED(buffer.GetUserConfig().HasUnsupportedStereoDrawState());
+	if (Common::GuestMemory::base != 0) return GuestDraw(submit_id, buffer, &args, nullptr, selection);
 	CpSplitProf::ItemScope split_item(CpSplitProf::ItemKind::Draw);
 	if (CpPipeline::FrontActive() && PipelineDraw(buffer, &args, nullptr)) {
 		return true;
 	}
-	return RunArgsFallback([&] { return DrawIndexBody(buffer, args, nullptr, nullptr, DrawPrepared::No); });
+	return RunArgsFallback([&] { return DrawIndexBody(submit_id, buffer, args, nullptr, nullptr, DrawPrepared::No); });
 }
 
 // `prepared`, or a value-initialized local state, which KYTY_DRAW_STATE_IN_PLACE=0 builds in both cases.
@@ -2710,7 +2795,14 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer,
 
 // `prepared`: the draw's programs were already looked up into it (KYTY_CP_PIPELINE); `record`: run
 // from a pipeline record.
-bool RenderExecutor::DrawIndexBody(CommandBuffer& buffer,
+// Counts each body run by its result (PERF entries); false suspends the PM4 slice on the biased route.
+bool RenderExecutor::DrawIndexBody(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args, DrawRenderState* prepared, CpPipeline::DrawRecord* record, DrawPrepared stage) {
+	const bool drawn=DrawIndexBodyImpl(submit_id,buffer,args,prepared,record,stage);
+	PerfStats::Add(drawn ? PerfStats::Counter::DrawBodyTrue : PerfStats::Counter::DrawBodyFalse,1);
+	return drawn;
+}
+
+bool RenderExecutor::DrawIndexBodyImpl(uint64_t submit_id, CommandBuffer& buffer,
                                    const DrawIndexArgs& args, DrawRenderState* prepared,
                                    CpPipeline::DrawRecord* record, DrawPrepared stage) {
 	KYTY_PROFILER_FUNCTION();
@@ -2723,7 +2815,7 @@ bool RenderExecutor::DrawIndexBody(CommandBuffer& buffer,
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
 
-	Common::LockGuard lock(m_context.GetMutex());
+	RenderContextLock lock(m_context.GetMutex());
 	if (args.index_count == 0 || (args.instance_count == 0 && args.indirect.address == 0)) {
 		return true;
 	}
@@ -2784,9 +2876,7 @@ bool RenderExecutor::DrawIndexBody(CommandBuffer& buffer,
 	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source);
 
 	std::vector<uint16_t> expanded_indices;
-	if (index_source.guest_element_size == 1) {
-		EXIT_NOT_IMPLEMENTED(args.index_addr == nullptr);
-		const auto* src = static_cast<const uint8_t*>(args.index_addr);
+	const auto expand_indices = [&](const uint8_t* src) {
 		expanded_indices.resize(args.index_count);
 		for (uint32_t i = 0; i < args.index_count; i++) {
 			expanded_indices[i] =
@@ -2794,6 +2884,10 @@ bool RenderExecutor::DrawIndexBody(CommandBuffer& buffer,
 		}
 		index_source.host_data = expanded_indices.data();
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
+	};
+	if (index_source.guest_element_size == 1 && Common::GuestMemory::base == 0) {
+		EXIT_NOT_IMPLEMENTED(args.index_addr == nullptr);
+		expand_indices(static_cast<const uint8_t*>(args.index_addr));
 	}
 
 	const DrawCallInfo draw {true, args.index_count, args.instance_count};
@@ -2802,28 +2896,664 @@ bool RenderExecutor::DrawIndexBody(CommandBuffer& buffer,
 		return true;
 	}
 
+	// Biased draws: the indices are one copy from the draw's lease batch; the GPU gets exactly those bytes.
+	const auto end_scope = [](RenderContext* context) { context->EndGuestComputeResources(); context->SetGuestDrawTargets(nullptr); };
+	std::unique_ptr<RenderContext, decltype(end_scope)> guest_scope(nullptr, end_scope);
+	std::vector<GuestComputeWrite> guest_writes;
+	std::vector<uint8_t> guest_indices;
+	if (Common::GuestMemory::base != 0) {
+		if (BeginGuestDrawResources(submit_id, state, guest_writes, {index_source.address, index_source.size}) != LibKernel::Memory::DirectCpuStatus::Ready) {
+			ResetBindings();
+			return false;
+		}
+		if (m_context.GuestComputeOwner()) guest_scope.reset(&m_context);
+		guest_indices.resize(index_source.size);
+		const auto read = guest_scope ? m_context.GuestComputeOwner()->CopyBacking(index_source.address, guest_indices) : LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+		if (read != LibKernel::Memory::DirectCpuStatus::Ready) EXIT("GUEST_DRAW_REFUSED phase=index_read address=%llx size=%llx status=%u\n", static_cast<unsigned long long>(index_source.address), static_cast<unsigned long long>(index_source.size), unsigned(read));
+		if (index_source.guest_element_size == 1) expand_indices(guest_indices.data());
+		else index_source.host_data = guest_indices.data();
+	}
 	LogDrawStateIfNeeded(buffer, draw, state, args.index_type_and_size,
 	                     args.index_addr);
 	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info, args.offset_source,
 	                                  args.base_vertex, args.first_instance, args.indirect);
 	if (emit) {
-		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
+		ExecutePreparedDraw(buffer, draw, state, *emit, index_source, guest_writes);
 	}
 	ResetBindings();
+	if(guest_scope && KeepDrawScopeForReadback(state,guest_writes)) (void)guest_scope.release();
 	return emit.has_value();
 }
 
+bool RenderExecutor::KeepDrawScopeForReadback(const DrawRenderState& state,std::span<const GuestComputeWrite> writes) const {
+    constexpr bool enabled = Common::GuestMemory::FexBuild; // frozen at its validated value
+    if(!enabled || !m_guest_draw_emitted || !writes.empty() || state.color_count!=1 || state.depth_info.image_id ||
+       !m_guest_htile.Empty() || !m_guest_draw_resources || m_guest_draw_resources->size()!=1 ||
+       !m_guest_clears || std::ranges::any_of(*m_guest_clears,&GuestCmaskClear::ready)) return false;
+    const auto& color=state.color_info[0];
+    const auto& lease=m_guest_draw_resources->front();
+    return color.image_id && !color.desc.info.HasMetadata() && !color.desc.info.IsDepth() &&
+           color.desc.info.data==GuestRange{lease.GuestAddress(),lease.Width()};
+}
+
+void RenderExecutor::FinishGuestDrawResources() {
+    if (!m_guest_draw_resources || m_guest_draw_resources->empty()) return;
+    auto& textures=m_context.GetTextureCache();
+    auto& scheduler=m_context.GetCommandScheduler();
+    const bool readback_in_scope=m_context.HasGuestDrawTargets();
+    std::vector<uint64_t> published;
+    // An abandoned draw publishes nothing: a CMASK clear its target lookup materialized stays
+    // encoded in the unchanged guest metadata and is rebuilt by the next lookup.
+    if (m_guest_draw_emitted) {
+        if (!m_guest_htile.Empty()) {
+            using namespace LibKernel::Memory;
+            auto stored=m_guest_htile_attachments;
+            const bool has_stencil=stored.back().lease!=nullptr;
+            auto attachments=std::span(stored).first(has_stencil ? 3 : 2);
+            std::array<std::vector<uint8_t>,2> staged;
+            const auto planes=attachments.first(attachments.size()-1);
+            auto& htile=attachments.back();
+            for (size_t i=0;i<planes.size();++i) {
+                const auto& attachment=planes[i];
+                const auto address=attachment.lease->GuestAddress();
+                // Every plane is captured before the draw: one without before stops the emulator.
+                if (attachment.before.empty()) {
+                    EXIT("GUEST_DRAW_REFUSED phase=x86_depth_keep_lost plane=%zu address=%llx\n",i,static_cast<unsigned long long>(address));
+                }
+                if (address==m_guest_depth_unwritten || address==m_guest_stencil_unwritten) continue;
+                staged[i].resize(attachment.before.size());
+            }
+            textures.StageGuestDrawReadbacks(planes,std::span(staged).first(planes.size()),*htile.lease);
+            for (size_t i=0;i<planes.size();++i) {
+                if (staged[i].empty()) continue;
+                auto& attachment=planes[i];
+                if (m_guest_htile_slice!=0) {
+                    const auto active=GuestHtileLastSlice(std::span(staged[i]),m_guest_htile_slice);
+                    if (i!=0 || active.empty()) EXIT("GUEST_DRAW_REFUSED phase=depth_htile_readback_slice\n");
+                    // The depth round-trip can change inactive pixels even when the draw only binds the other slice.
+                    std::copy_n(attachment.before.begin(),staged[i].size()-active.size(),staged[i].begin());
+                }
+                attachment.after=staged[i];
+            }
+            std::vector<uint32_t> expanded;
+            if (m_guest_htile_clear) {
+                if (attachments.front().after.empty()) EXIT("GUEST_DRAW_REFUSED phase=depth_htile_missing_z\n");
+                expanded=m_guest_htile_words;
+                const auto keys=GuestHtileLastSlice(std::span(expanded),m_guest_htile_slice);
+                if (keys.empty() || expanded.size()*sizeof(uint32_t)!=htile.before.size()) EXIT("GUEST_DRAW_REFUSED phase=depth_htile_publish_slice\n");
+                std::ranges::fill(keys,GuestHtileZExpandedWord);
+                htile.after={reinterpret_cast<const uint8_t*>(expanded.data()),htile.before.size()};
+            }
+            DirectCpuStatus status=DirectCpuStatus::RetryAuthority;
+            GpuCodeRefusal refusal{};
+            GpuCodeRefusal first_epoch_busy{};
+            GpuCodeRefusal last_epoch_busy{};
+            unsigned attempts=0,reads_served=0;
+            // A ReadMemory served below must not write under a lease this draw still holds, whatever the alias.
+            // The commit compares and writes the attachments captured with a before (the keys always).
+            std::array<DirectGpuDrawAttachment,3> committed{};
+            size_t committed_count=0;
+            for (const auto& attachment:attachments) if (!attachment.before.empty()) committed[committed_count++]=attachment;
+            const auto publish_start=std::chrono::steady_clock::now();
+            const auto publish_deadline=publish_start+Libs::LibKernel::Memory::GuestStallLimit;
+            // Retain the retired bytes during brief contention. Replaying the draw would repeat GPU effects.
+            do {
+                refusal={};
+                {
+                    const GpuCodeRefusalScope scope(refusal);
+                    status=CommitDirectGpuDrawAttachments(std::span(committed).first(committed_count));
+                }
+                if (refusal.site && std::string_view(refusal.site)=="authority.retry.epoch_try" && refusal.details[1]) {
+                    if (!first_epoch_busy.site) first_epoch_busy=refusal;
+                    last_epoch_busy=refusal;
+                }
+                ++attempts;
+                if (status!=DirectCpuStatus::RetryAuthority && status!=DirectCpuStatus::RetryMutation) break;
+                // A Runtime release can hold E or the VM operation lock while waiting for its unmap.
+                using Selection=GuestGpu::RuntimeUnmapSelection;
+                const auto selection=status==DirectCpuStatus::RetryAuthority ? Selection::Either : Selection::ReleaseOnly;
+                const auto served=std::chrono::steady_clock::now()<publish_deadline ? m_context.GetGpu().ProcessOneRuntimeUnmap(publish_deadline,selection) : CommandOriginGuest::Unknown;
+                if (served==CommandOriginGuest::RuntimeReleaseUnmap) {
+                    static std::atomic_uint logged=0;
+                    if (logged.fetch_add(1,std::memory_order_relaxed)<8) std::fprintf(stderr,"GUEST_HTILE_RUNTIME_RELEASE_UNMAP acknowledged=1\n");
+                } else if (served==CommandOriginGuest::FreshRuntimeUnmap) {
+                    static std::atomic_uint logged=0;
+                    if (logged.fetch_add(1,std::memory_order_relaxed)<8) std::fprintf(stderr,"GUEST_HTILE_FRESH_UNMAP acknowledged=1 attempts=%u\n",attempts);
+                } else if (served==CommandOriginGuest::ReadMemory) {
+                    static std::atomic_uint logged=0;
+                    if (logged.fetch_add(1,std::memory_order_relaxed)<8) std::fprintf(stderr,"GUEST_HTILE_READ_MEMORY served=%u attempts=%u\n",reads_served+1,attempts);
+                    ++reads_served;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            } while (std::chrono::steady_clock::now()<publish_deadline);
+            if (status!=DirectCpuStatus::Ready) {
+                const auto elapsed=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-publish_start).count();
+                m_context.GetGpu().LogRetryWitness("GUEST_HTILE_EPOCH","GUEST_HTILE_QUEUE",first_epoch_busy,last_epoch_busy);
+                // A retry status here means the bound expired, not a refusal of the draw.
+                const bool timeout=status==DirectCpuStatus::RetryAuthority || status==DirectCpuStatus::RetryMutation;
+                EXIT("GUEST_DRAW_REFUSED phase=%s status=%u site=%s detail=%s value0=%llu attempts=%u elapsed_ms=%lld reads_served=%u\n",
+                     timeout ? "depth_htile_publish_timeout" : "depth_htile_publish",unsigned(status),refusal.site ? refusal.site : "absent",refusal.literal ? refusal.literal : "absent",
+                     static_cast<unsigned long long>(refusal.details[0]),attempts,static_cast<long long>(elapsed),reads_served);
+            }
+            static std::atomic_uint logged[2]{};
+            if (logged[has_stencil].fetch_add(1,std::memory_order_relaxed) < 16) {
+                std::fprintf(stderr,"GUEST_HTILE_DRAW mode=%s htile=%llx+%llx z=%llx z_published=%u s_published=%u attempts=%u planes=%zu slice=%u\n",
+                             m_guest_htile_clear ? "materialized" : "expanded",
+                             static_cast<unsigned long long>(htile.lease->GuestAddress()),
+                             static_cast<unsigned long long>(htile.lease->Width()),
+                             static_cast<unsigned long long>(m_guest_htile_depth),
+                             unsigned(!attachments.front().after.empty()),unsigned(has_stencil && !attachments[1].after.empty()),attempts,attachments.size()-1,m_guest_htile_slice);
+            }
+        }
+        for (const auto& lease:*m_guest_draw_resources) {
+            const auto address=lease.GuestAddress();
+            if (!m_guest_htile.Empty() && std::ranges::any_of(m_guest_htile_attachments,
+                [&](const auto& attachment) { return attachment.lease==&lease; })) continue;
+            if (address!=m_guest_depth_unwritten && textures.DownloadGuestDraw(lease)) {
+                published.push_back(address);
+            }
+        }
+        // A clear plan publishes expanded keys only over color bytes this draw published.
+        if (m_guest_clears) for (auto& plan:*m_guest_clears) if (plan.ready && std::ranges::find(published,plan.source.data.address)!=published.end()) textures.PublishGuestCmaskClear(plan);
+    }
+    if(readback_in_scope) {
+        // The target copy retires with the draw before releasing the descriptor inputs.
+        m_context.EndGuestComputeResources();
+        m_context.SetGuestDrawTargets(nullptr);
+        if(!published.empty() && PerfStats::BindProfEnabled())
+            PerfStats::Add(PerfStats::Counter::GuestDrawReadbackInScope,1);
+    }
+    const RefreshProf::ThreadMark drop_site(RefreshProf::t_drop_site,m_guest_draw_emitted ? RefreshProf::DropDrawEnd : RefreshProf::DropDrawEndAbandoned);
+    for (const auto& lease:*m_guest_draw_resources) {
+        for (const auto& alias:lease.Aliases()) {
+            textures.UnmapMemory(alias.address,alias.size);
+            m_context.GetBufferCache().RetireGuestDrawBacking(alias.address,alias.size);
+        }
+    }
+    if (RenderContext::ReuseGuestDrawScopeRetirement() && scheduler.TryDrainRetiredReleases()) {
+        if (PerfStats::BindProfEnabled()) PerfStats::Add(PerfStats::Counter::GuestDrawFinishRetirementReuses,1);
+        return;
+    }
+    const auto tick=scheduler.CurrentTick();
+    m_context.WaitGuestScopeTick(tick,"draw_finish"); scheduler.Wait(tick); scheduler.WaitRetired(tick); scheduler.WaitPriorityOperations(tick); scheduler.PopPendingOperations();
+}
+// Prints what the shader binary declares, so a resource-domain refusal names the resources to port.
+static void PrintGuestDrawCodeMetadata(const char* stage,const ComputeCodeSnapshot& code) {
+    const auto& data=code.metadata; const auto* users=data.user_data;
+    uint32_t live_direct=0;
+    if (users && users->direct_resource_offset) for (uint32_t i=0;i<std::min<uint32_t>(users->direct_resource_count,32);++i) if (users->direct_resource_offset[i]!=ILLEGAL_DIRECT_OFFSET) live_direct|=1u<<i;
+    std::fprintf(stderr,"GUEST_DRAW_CODE_METADATA stage=%s address=%llx type=%u scratch_dwords=%u user_data=%u eud_dwords=%u srt_dwords=%u direct_count=%u direct_live_mask=%x sharp_counts=%u,%u,%u,%u\n",stage,static_cast<unsigned long long>(code.guest_address),unsigned(data.type),data.scratch_size_dwords,unsigned(users!=nullptr),users ? unsigned(users->eud_size_dw) : 0u,users ? unsigned(users->srt_size_dw) : 0u,users ? unsigned(users->direct_resource_count) : 0u,live_direct,users ? unsigned(users->sharp_resource_count[0]) : 0u,users ? unsigned(users->sharp_resource_count[1]) : 0u,users ? unsigned(users->sharp_resource_count[2]) : 0u,users ? unsigned(users->sharp_resource_count[3]) : 0u);
+}
+bool GuestPixelDrawWriteBufferSupported(std::size_t index,const ShaderRecompiler::IR::DescriptorValue& value) noexcept {
+	const auto& words=value.dwords;
+	constexpr std::array strides{0u,8u,12u};
+	return index>0 && index<strides.size() && value.dword_count==4 && (words[0] || (words[1]&0xffffu)) && !(words[0]&7u) &&
+	       (words[1]>>16)==strides[index] && words[2]==0x100000u && words[3]==0x5204u;
+}
+
+static bool GuestPixelDrawWriteImageShape(std::size_t index,const ShaderRecompiler::IR::DescriptorValue& value) noexcept {
+	const auto& words=value.dwords;
+	// The observed R32_UINT 128x128 storage view has one 64 KiB tile, one mip and no metadata.
+	return index==0 && value.dword_count==8 && (words[0] || (words[1]&0xffu)) && !(words[0]&0xffu) &&
+	       (words[1]&~0xffu)==0xc1400000u && words[2]==0x001fc01fu && words[3]==0x91b00204u &&
+	       words[4]==0 && words[5]==0x00700000u && words[6]==0 && words[7]==0;
+}
+
+bool GuestPixelDrawWriteImageSupported(std::size_t index,const ShaderRecompiler::IR::ImageResource& image,const ShaderRecompiler::IR::DescriptorValue& value) noexcept {
+	using namespace ShaderRecompiler;
+	if (!GuestPixelDrawWriteImageShape(index,value) || !image.written ||
+	    image.resource_class!=IR::ImageResourceClass::Storage || image.descriptor_index==UINT32_MAX ||
+	    image.atomic64 || image.heap) return false;
+	if (!image.atomic) return !image.read;
+	return image.read && image.descriptor_index==0 && image.numeric_class==Prospero::TextureNumericClass::Uint &&
+	       image.dimension==Decoder::ImageDimension::Dim2D && image.mip_mode==IR::ImageMipMode::None &&
+	       image.mip_count==1 && !image.r128 && !image.depth_compare;
+}
+
+// Biased draws use one lease batch over shader resources and vertex fetch, opened after the target leases.
+LibKernel::Memory::DirectCpuStatus RenderExecutor::BeginGuestDrawResources(uint64_t submit_id,const DrawRenderState& state,std::vector<GuestComputeWrite>& writes,GuestRange index) {
+	using namespace LibKernel::Memory;
+	const auto print=[](const char* stage,const char* kind,size_t index,const ShaderRecompiler::IR::DescriptorValue& value) {
+		std::fprintf(stderr,"GUEST_DRAW_RESOURCE stage=%s kind=%s index=%zu descriptor=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x dwords=%u\n",stage,kind,index,value.dwords[0],value.dwords[1],value.dwords[2],value.dwords[3],value.dwords[4],value.dwords[5],value.dwords[6],value.dwords[7],value.dword_count);
+	};
+	std::array<GuestResourceStage,4> stages{};
+	size_t stage_count=0;
+	const auto add_stage=[&](const char* name,const ShaderStageRuntime& stage,bool pixel) {
+		if (!stage || stage_count==stages.size()) EXIT("GUEST_DRAW_REFUSED phase=resource_stage stage=%s\n",name);
+		const auto& program=*stage.program;
+		const auto& resources=*stage.resources;
+		if (program.has_address_writes || program.scratch_dwords) EXIT("GUEST_DRAW_REFUSED phase=resource_writes stage=%s address_writes=%u scratch=%u\n",name,unsigned(program.has_address_writes),program.scratch_dwords);
+		for (size_t i=0;i<program.info.buffers.size();++i) if (program.info.buffers[i].written) {
+			if (pixel && !state.aliased_passes && i<resources.buffers.size() &&
+			    program.info.buffers[i].descriptor_index!=UINT32_MAX && GuestPixelDrawWriteBufferSupported(i,resources.buffers[i])) continue;
+			if (i<resources.buffers.size()) print(name,"buffer",i,resources.buffers[i]);
+			std::fflush(stderr);
+			EXIT("GUEST_DRAW_REFUSED phase=resource_writes stage=%s buffer=%zu\n",name,i);
+		}
+		for (size_t i=0;i<program.info.images.size();++i) if (const auto& image=program.info.images[i];image.written) {
+			if (pixel && !state.aliased_passes && i<resources.images.size() &&
+			    GuestPixelDrawWriteImageSupported(i,image,resources.images[i])) {
+				if (image.atomic && !(m_context.GetGraphics().GetFormatProperties(vk::Format::eR32Uint).optimalTilingFeatures &
+				                      vk::FormatFeatureFlagBits::eStorageImageAtomic)) {
+					EXIT("GUEST_DRAW_REFUSED phase=image_atomic_format format=R32_UINT\n");
+				}
+				continue;
+			}
+			const bool shape=i<resources.images.size() && GuestPixelDrawWriteImageShape(i,resources.images[i]);
+			if (i<resources.images.size()) print(name,"image",i,resources.images[i]);
+			std::fprintf(stderr,"GUEST_DRAW_IMAGE_WRITE_REFUSAL submit=%llx stage=%s index=%zu shape=%u aliased_passes=%x class=%u binding=%u read=%u atomic=%u atomic64=%u heap=%u numeric=%u dimension=%u mip_mode=%u r128=%u\n",
+			             static_cast<unsigned long long>(submit_id),name,i,unsigned(shape),unsigned(state.aliased_passes),
+			             unsigned(image.resource_class),image.descriptor_index,unsigned(image.read),unsigned(image.atomic),
+			             unsigned(image.atomic64),unsigned(image.heap),unsigned(image.numeric_class),unsigned(image.dimension),
+			             unsigned(image.mip_mode),unsigned(image.r128));
+			std::fflush(stderr);
+			EXIT("GUEST_DRAW_REFUSED phase=resource_writes stage=%s image=%zu\n",name,i);
+		}
+		const bool pixel_gds_append = pixel && !state.aliased_passes && program.info.UsesOnlyGdsAppend() &&
+		                              m_context.GetBufferCache().GetGdsBuffer()->IsCoherent();
+		stages[stage_count++]={&program.info,&resources,pixel_gds_append,pixel};
+	};
+	for (const auto& vertex:state.VertexStages()) add_stage("vs",vertex.stage,false);
+	if (state.ps_active) add_stage("ps",state.ps_input_info.stage,true);
+	// The merged, clamped vertex ranges that AcquireVertexBuffers obtains.
+	const auto& vs=state.vertex_info[0];
+	std::array<GuestRange,ShaderVertexInputInfo::RES_MAX+1> fetch{};
+	size_t fetch_count=0;
+	for (int i=0;i<vs.buffers_num && i<ShaderVertexInputInfo::RES_MAX;++i) {
+		const auto size=VertexBufferDescriptorSize(i,vs);
+		if (!size) continue;
+		const auto address=vs.buffers[i].addr;
+		if (!address || size>UINT64_MAX-address) EXIT("GUEST_DRAW_REFUSED phase=vertex_range binding=%d address=%llx size=%llx\n",i,static_cast<unsigned long long>(address),static_cast<unsigned long long>(size));
+		fetch[fetch_count++]={address,size};
+	}
+	std::sort(fetch.begin(),fetch.begin()+fetch_count,[](const GuestRange& a,const GuestRange& b) { return a.address<b.address; });
+	size_t merged=0;
+	for (size_t i=0;i<fetch_count;++i) {
+		if (merged && fetch[merged-1].End()>=fetch[i].address) { fetch[merged-1].size=std::max(fetch[merged-1].End(),fetch[i].End())-fetch[merged-1].address; continue; }
+		fetch[merged++]=fetch[i];
+	}
+	fetch_count=merged;
+	for (size_t i=0;i<fetch_count;++i) fetch[i].size=ClampRangeSize(fetch[i].address,fetch[i].size);
+	// The indices stay a separate request after the vertex ranges: the batch unites overlaps, the alias check below does not see them.
+	if (index.size) fetch[fetch_count]=index;
+	const size_t fixed_count=fetch_count+(index.size ? 1 : 0);
+	// An uncompressed Z plane, or one with expanded HTile captured for this draw, can share its
+	// read-only attachment image. PrepareGuestResourceBatch checks the target lease's GPU_READ right.
+	m_guest_depth_sampled_image={}; m_guest_depth_sampled_info={}; m_guest_depth_sampled_read.reset();
+	if (state.depth_info.image_id && m_guest_draw_resources) {
+		auto depth=state.depth_info;
+		const auto& info=depth.desc.info;
+		const auto& view=depth.desc.view_info;
+		depth.load_clear_aspects=DepthLoadClearAspects(depth,false);
+		const bool expanded_htile=!m_guest_htile.Empty() && m_guest_htile_depth==info.data.address &&
+		                          m_guest_htile_slice==view.base_layer && !m_guest_htile_clear;
+		if (depth.CanSampleGuestAttachment(expanded_htile)) {
+			m_guest_depth_sampled_image=depth.image_id; m_guest_depth_sampled_info=info;
+		}
+	}
+	std::shared_ptr<DirectGpuResourceBatch> owner;
+	GpuCodeRefusal refusal{};
+	DirectCpuStatus status;
+	{ GpuCodeRefusalScope scope(refusal);status=PrepareGuestResourceBatch(std::span(stages).first(stage_count),std::span(fetch).first(fixed_count),owner,writes,true,index.size!=0); }
+	if (status==DirectCpuStatus::RetryMutation || status==DirectCpuStatus::RetryAuthority) {
+		const bool texture_lock=refusal.site && std::string_view(refusal.site)=="compute.scope.texture_lock";
+		if (!texture_lock || BeginGuestDrawPreparation(submit_id)!=std::chrono::steady_clock::time_point{}) {
+			RecordGuestDrawSuspension("resource_batch",status,refusal.site);
+			static std::atomic_flag logged=ATOMIC_FLAG_INIT;
+			if (texture_lock && !logged.test_and_set(std::memory_order_relaxed)) std::fprintf(stderr,"GUEST_DRAW_RESOURCE_RETRY submit=%llx site=%s address=%llx size=%llx\n",static_cast<unsigned long long>(submit_id),refusal.site,static_cast<unsigned long long>(refusal.details[0]),static_cast<unsigned long long>(refusal.details[1]));
+			return status;
+		}
+		status=DirectCpuStatus::CoherenceUnavailable;
+	}
+	if (status!=DirectCpuStatus::Ready) {
+		for (size_t s=0;s<stage_count;++s) {
+			const char* name=s+1==stage_count && state.ps_active ? "ps" : "vs";
+			for (size_t i=0;i<stages[s].resources->buffers.size();++i) print(name,"buffer",i,stages[s].resources->buffers[i]);
+			for (size_t i=0;i<stages[s].resources->images.size();++i) print(name,"image",i,stages[s].resources->images[i]);
+		}
+		std::fflush(stderr);
+		std::fprintf(stderr,"GUEST_RESOURCE_REFUSAL fields=%s values=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx\n",refusal.fields ? refusal.fields : "absent",(unsigned long long)refusal.details[0],(unsigned long long)refusal.details[1],(unsigned long long)refusal.details[2],(unsigned long long)refusal.details[3],(unsigned long long)refusal.details[4],(unsigned long long)refusal.details[5],(unsigned long long)refusal.details[6],(unsigned long long)refusal.details[7],(unsigned long long)refusal.details[8],(unsigned long long)refusal.details[9]);
+		const auto& plane=state.depth_info.desc.info.data;
+		if (refusal.site && std::string_view(refusal.site)=="gpu_resource.live_lease" &&
+		    plane.address==refusal.details[5] && plane.size==refusal.details[6]) {
+			auto depth=state.depth_info;
+			const auto& view=depth.desc.view_info;
+			const auto& metadata=depth.desc.info.metadata;
+			const bool meta_clear=metadata.kind==ImageMetadataKind::Htile &&
+			    m_context.GetTextureCache().IsMetaCleared(metadata.range.address,view.base_layer);
+			depth.load_clear_aspects=DepthLoadClearAspects(depth,meta_clear);
+			std::fprintf(stderr,"GUEST_DRAW_DEPTH_RESOURCE_REFUSAL submit=%llx address=%llx size=%llx write_aspects=%x load_clear=%x z_test=%u z_write=%u z_clear=%u htile=%u htile_clear=%u stencil=%u view_format=%u width=%u height=%u samples=%u base_layer=%u layer_count=%u base_level=%u level_count=%u\n",
+			             static_cast<unsigned long long>(submit_id),static_cast<unsigned long long>(plane.address),static_cast<unsigned long long>(plane.size),
+			             static_cast<unsigned>(static_cast<vk::ImageAspectFlags::MaskType>(depth.AttachmentWriteAspects())),
+			             static_cast<unsigned>(static_cast<vk::ImageAspectFlags::MaskType>(depth.load_clear_aspects)),
+			             unsigned(depth.depth_test_enable),unsigned(depth.depth_write_enable),unsigned(depth.depth_clear_enable),
+			             unsigned(!m_guest_htile.Empty()),unsigned(depth.guest_htile_clear),unsigned(depth.desc.info.HasStencil()),
+			             unsigned(view.format),unsigned(depth.desc.info.extent.width),unsigned(depth.desc.info.extent.height),
+			             unsigned(depth.desc.info.samples),unsigned(view.base_layer),unsigned(view.layer_count),unsigned(view.base_level),unsigned(view.level_count));
+		}
+		EXIT("GUEST_DRAW_REFUSED phase=resources status=%u site=%s writes=%zu fetch=%zu submit=%llx\n",unsigned(status),refusal.site ? refusal.site : "absent",writes.size(),fetch_count,(unsigned long long)submit_id);
+	}
+	if (!owner) return DirectCpuStatus::Ready;
+	// AcquireVertexBuffers binds the raw guest address; an aliased view would bypass the batch anchor.
+	for (size_t i=0;i<fetch_count;++i) if (!owner->StagesPm4Read(fetch[i].address,fetch[i].size) && owner->CanonicalAddress(fetch[i].address,fetch[i].size)!=fetch[i].address) EXIT("GUEST_DRAW_REFUSED phase=vertex_alias address=%llx size=%llx\n",static_cast<unsigned long long>(fetch[i].address),static_cast<unsigned long long>(fetch[i].size));
+	if (!m_guest_draw_resources) EXIT("GUEST_DRAW_REFUSED phase=resource_targets_missing\n");
+	const auto& targets=*m_guest_draw_resources;
+	for (const auto& held:owner->Leases()) for (const auto& target:targets) {
+		const bool guest=held.GuestAddress()<target.GuestAddress()+target.Width() && target.GuestAddress()<held.GuestAddress()+held.Width();
+		const bool storage=held.StorageAddress()<target.StorageAddress()+target.StorageSize() && target.StorageAddress()<held.StorageAddress()+held.StorageSize();
+		if (guest || storage) EXIT("GUEST_DRAW_REFUSED phase=resource_target_alias resource=%llx+%llx target=%llx+%llx\n",static_cast<unsigned long long>(held.GuestAddress()),static_cast<unsigned long long>(held.Width()),static_cast<unsigned long long>(target.GuestAddress()),static_cast<unsigned long long>(target.Width()));
+	}
+	// Load the targets now: inside the scope a target refresh could not widen the buffer cache.
+	auto& cache=m_context.GetTextureCache();
+	const auto draw_upload_tick=[&]() -> uint64_t {
+		if (!RenderContext::ReuseGuestDrawScopeRetirement() || state.color_count!=1 || state.depth_info.image_id ||
+		    targets.size()!=1 || !writes.empty() || !m_guest_htile.Empty() || !m_guest_clears ||
+		    std::ranges::any_of(*m_guest_clears,&GuestCmaskClear::ready) || m_context.HasRetainedGuestImages() ||
+		    m_context.GetBufferCache().HasAsyncReadbacks() || GpuCapture::Recording() ||
+		    std::ranges::any_of(std::span(stages).first(stage_count),[](const auto& stage) { return stage.info->uses_dma || stage.info->uses_gds || stage.info->uses_image_heap; })) return 0;
+		const auto& color=state.color_info[0];
+		const auto& target=targets.front();
+		if (!color.image_id || color.desc.info.HasMetadata() || color.desc.info.samples!=1 ||
+		    color.desc.info.data!=GuestRange{target.GuestAddress(),target.Width()}) return 0;
+		{
+			std::scoped_lock cache_lock(cache.m_lock);
+			const auto* image=cache.m_slot_images.try_get(color.image_id);
+			if (!image || image->info.data!=color.desc.info.data || image->info.HasMetadata() || image->info.IsDepth() || image->info.samples!=1) return 0;
+		}
+		auto& scheduler=m_context.GetCommandScheduler();
+		return scheduler.TryReuseRetiredSharedQueue() ? scheduler.CurrentTick() : 0;
+	}();
+	for (uint32_t i=0;i<state.color_count;++i) if (state.color_info[i].image_id) (void)cache.FindRenderTarget(state.color_info[i].image_id,state.color_info[i].desc);
+	if (state.depth_info.image_id) {
+		(void)cache.FindDepthTarget(state.depth_info.image_id,state.depth_info.desc);
+	}
+	m_context.SetGuestDrawTargets(&targets);
+	refusal={};
+	{ GpuCodeRefusalScope scope(refusal);status=m_context.BeginGuestComputeResources(owner,true,{},{},false,draw_upload_tick); }
+	if (status!=DirectCpuStatus::Ready) {
+		m_context.SetGuestDrawTargets(nullptr);
+		const auto& details=refusal.details;
+		if (status==DirectCpuStatus::RetryAuthority) {
+			if (BeginGuestDrawPreparation(submit_id)!=std::chrono::steady_clock::time_point{}) {
+				RecordGuestDrawSuspension("resource_scope",status,refusal.site);
+				static std::atomic_flag logged=ATOMIC_FLAG_INIT;
+				if (!logged.test_and_set(std::memory_order_relaxed)) std::fprintf(stderr,"GUEST_DRAW_SCOPE_RETRY submit=%llx site=%s address=%llx size=%llx\n",static_cast<unsigned long long>(submit_id),refusal.site ? refusal.site : "absent",static_cast<unsigned long long>(details[0]),static_cast<unsigned long long>(details[1]));
+				return status;
+			}
+			status=DirectCpuStatus::CoherenceUnavailable;
+		}
+		EXIT("GUEST_DRAW_REFUSED phase=resource_scope status=%u site=%s fields=%s values=%llx,%llx,%llx,%llx\n",
+		     unsigned(status),refusal.site ? refusal.site : "absent",refusal.fields ? refusal.fields : "none",
+		     static_cast<unsigned long long>(details[0]),static_cast<unsigned long long>(details[1]),
+		     static_cast<unsigned long long>(details[2]),static_cast<unsigned long long>(details[3]));
+	}
+	// Covering anchors first, as the compute scope does.
+	std::vector<GuestRange> cache_ranges;
+	cache_ranges.reserve(owner->Requests().size());
+	for (size_t r=0;r<owner->Requests().size();++r) {
+		const auto& request=owner->Requests()[r];
+		// The index stream, sampled DCC keys and staged PM4 neighbor are copied from backing.
+		if ((index.size && r==fetch_count) || request.ExactFootprint()) continue;
+		const auto canonical=owner->CanonicalAddress(request.address,request.size);
+		if (!canonical) EXIT("GUEST_DRAW_REFUSED phase=resource_canonical address=%llx\n",static_cast<unsigned long long>(request.address));
+		cache_ranges.push_back({canonical,request.size});
+	}
+	std::stable_sort(cache_ranges.begin(),cache_ranges.end(),[](const auto& a,const auto& b) { return a.size>b.size; });
+	for (const auto& range:cache_ranges) if (!m_context.GetBufferCache().CanReadMemoryExact(range.address,range.size)) (void)m_context.GetBufferCache().FindBuffer(range.address,range.size);
+	return DirectCpuStatus::Ready;
+}
+const char* GuestDrawDepthReason(const HW::Context& context) noexcept {
+    const auto& dc=context.GetDepthControl(); const auto& rc=context.GetRenderControl();
+    // Copies are refused before the depth target's early returns can skip them.
+    if (rc.copy_depth_to_color || rc.copy_stencil_to_color) return "depth_copy";
+    if ((context.GetColorControl().mode==2 || context.GetColorControl().mode==6) && (dc.z_enable || dc.z_write_enable || dc.stencil_enable || dc.depth_bounds_enable || rc.depth_clear_enable || rc.stencil_clear_enable)) return "depth_domain";
+    return nullptr;
+}
+const char* GuestIndexRangeReason(uint64_t address,uint32_t count,uint32_t index_type) noexcept {
+    if (index_type>2) return "index_type";
+    const uint64_t element=index_type==0 ? 2 : index_type==1 ? 4 : 1;
+    // The host copy: 8-bit indices widen to 16 bits; one batch request bounds both.
+    const uint64_t size=uint64_t(count)*element,host=uint64_t(count)*(element==1 ? 2 : element);
+    // AgcDcbDrawIndex only needs an even address; the copy is byte-wise into an aligned host stream.
+    if (!address || address%(element==1 ? 1 : 2)) return "index_align";
+    if (!count || host>LibKernel::Memory::DirectGpuDrawSpanLimit || !Common::GuestMemory::Valid(address,size)) return "index_range";
+    return nullptr;
+}
+bool GuestMeshSinglePointIndexSupported(const DrawIndexArgs& args) noexcept {
+    return args.index_count==1 && args.index_type_and_size==0 &&
+           args.base_vertex==0 && args.first_instance==0 && args.offset_source==DrawOffsetSource::IndirectArgs;
+}
+const char* GuestEliminateFastClearReason(const HW::Context& context,const DrawAutoArgs& args) noexcept {
+    if (context.GetColorControl().mode!=2) return "metadata-mode";
+    if (args.vertex_count!=3 || args.instance_count!=1 || args.first_vertex || args.first_instance || args.offset_source!=DrawOffsetSource::DrawState) return "metadata-shape";
+    bool selected=false;
+    for (uint32_t slot=0;slot<RENDER_COLOR_ATTACHMENTS_MAX;++slot) {
+        if (!render_target_mask_slot(context.GetRenderTargetMask(),slot)) continue;
+        selected=true; const auto& rt=context.GetRenderTarget(slot);
+        if (!rt.base.addr || !Common::GuestMemory::Valid(rt.base.addr,1)) return "metadata-target";
+        if (rt.info.dcc_compression_enable || rt.info.fmask_compression_enable || rt.info.fmask_data_compression_disable || rt.info.fmask_one_frag_mode || rt.dcc_addr.addr || (rt.info.cmask_fast_clear_enable ? !rt.cmask.addr : rt.cmask.addr!=0) || rt.dcc.data_write_on_dcc_clear_to_reg || rt.dcc.dcc_clear_key_enable || rt.dcc.color_transform || rt.attrib3.write_vrs_rate_hint_to_cmask) return "metadata-backing-required";
+        if (rt.attrib.num_samples || rt.attrib.num_fragments) return "metadata-msaa";
+        if (rt.attrib3.dimension>2) return "metadata-dimension";
+    }
+    return selected ? nullptr : "metadata-no-target";
+}
+
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
+bool RenderExecutor::GuestDraw(uint64_t submit_id,CommandBuffer& buffer,const DrawIndexArgs* index_args,const DrawAutoArgs* auto_args,std::shared_ptr<GpuCodeSelection>* selection) {
+	return GuestDrawRoute(submit_id,buffer,index_args,auto_args,selection);
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+bool RenderExecutor::GuestDrawRoute(uint64_t submit_id,CommandBuffer& buffer,const DrawIndexArgs* index_args,const DrawAutoArgs* auto_args,std::shared_ptr<GpuCodeSelection>* selection) {
+	{
+		if (index_args ? index_args->indirect.address : auto_args->indirect.address) EXIT("GUEST_DRAW_REFUSED phase=indirect-domain\n");
+		if (index_args ? !index_args->index_count || !index_args->instance_count : !auto_args->vertex_count || !auto_args->instance_count) return true;
+		if (index_args) if (const auto* why=GuestIndexRangeReason(reinterpret_cast<uint64_t>(index_args->index_addr),index_args->index_count,index_args->index_type_and_size)) EXIT("GUEST_DRAW_REFUSED phase=%s address=%llx count=%u type=%u\n",why,static_cast<unsigned long long>(reinterpret_cast<uint64_t>(index_args->index_addr)),index_args->index_count,index_args->index_type_and_size);
+        std::vector<LibKernel::Memory::DirectCpuLease> targets;
+        std::array<GuestCmaskClear,RENDER_COLOR_ATTACHMENTS_MAX> clears;
+        EXIT_IF(m_guest_draw_resources || m_guest_clears);
+        m_guest_draw_resources=&targets; m_guest_clears=&clears; m_guest_draw_emitted=false; m_guest_depth_unwritten=0;
+        m_guest_stencil_unwritten=0; m_guest_htile={}; m_guest_htile_depth=0; m_guest_htile_slice=0; m_guest_htile_clear=false;
+        m_guest_depth_sampled_image={}; m_guest_depth_sampled_info={}; m_guest_depth_sampled_read.reset();
+        const auto finish=[this](void*) { FinishGuestDrawResources(); m_context.SetGuestDrawAttachmentSnapshots({}); m_guest_draw_resources=nullptr; m_guest_clears=nullptr; m_guest_depth_sampled_image={}; m_guest_depth_sampled_info={}; m_guest_depth_sampled_read.reset(); };
+        std::unique_ptr<void,decltype(finish)> resources(this,finish);
+        const auto& regs=buffer.GetRegisters();
+        // Native ConsumeMetadataColorOperation: FCE (2) and DCC decompress (6) expand the targets' clears without a draw,
+        // which the metadata plans below materialize and publish; FMASK decompress (5) only skips the draw.
+        const auto mode=regs.GetColorControl().mode;
+        const bool metadata=mode==2 || mode==6;
+        if (static std::atomic<uint32_t> printed{0};mode!=1 && mode!=2 && printed.load(std::memory_order_relaxed)<8 && printed.fetch_add(1)<8) std::fprintf(stderr,"GUEST_DRAW_COLOR_MODE mode=%u op=%02x target_mask=%08x indexed=%u\n",unsigned(mode),unsigned(regs.GetColorControl().op),regs.GetRenderTargetMask(),unsigned(index_args!=nullptr));
+        if (mode==5) {
+            for (uint32_t slot=0;slot<RENDER_COLOR_ATTACHMENTS_MAX;++slot) if (const auto& rt=regs.GetRenderTarget(slot);render_target_mask_slot(regs.GetRenderTargetMask(),slot) && rt.base.addr && (rt.info.fmask_compression_enable || rt.info.fmask_data_compression_disable || rt.attrib.num_samples || rt.attrib.num_fragments)) EXIT("GUEST_DRAW_REFUSED phase=color_mode_fmask slot=%u\n",slot);
+            ResetBindings(); return true;
+        }
+        // Mode 0 (Disable) draws through the normal path with no color target (ResolveRenderColorTarget).
+        if (mode!=0 && mode!=1 && !metadata) EXIT("GUEST_DRAW_REFUSED phase=color_mode mode=%u op=%02x target_mask=%08x\n",unsigned(mode),unsigned(regs.GetColorControl().op),regs.GetRenderTargetMask());
+        // Metadata draws are the 3-vertex auto clears only; an indexed one is refused here.
+        if (metadata && (index_args || auto_args->vertex_count!=3 || auto_args->instance_count!=1 || auto_args->first_vertex || auto_args->first_instance || auto_args->offset_source!=DrawOffsetSource::DrawState)) EXIT("GUEST_DRAW_REFUSED phase=metadata_shape\n");
+        if (const auto* why=GuestDrawDepthReason(regs)) EXIT("GUEST_DRAW_REFUSED phase=%s\n",why);
+        if (metadata) {
+            for (uint32_t slot=0;slot<RENDER_COLOR_ATTACHMENTS_MAX;++slot) if (render_target_mask_slot(regs.GetRenderTargetMask(),slot)) {
+                RenderColorInfo target{};
+                if (!ResolveRenderColorTarget(buffer,target,slot,false,false,nullptr,true)) {
+                    resources.release(); m_guest_draw_resources=nullptr; m_guest_clears=nullptr; return false;
+                }
+            }
+            if (targets.empty()) EXIT("GUEST_DRAW_REFUSED phase=metadata_no_target\n");
+            for (const auto& plan:clears) if (plan.ready && !TextureCache::GuestCmaskClearCurrent(plan)) EXIT("GUEST_DRAW_REFUSED phase=metadata_changed\n");
+            for (uint32_t slot=0;slot<RENDER_COLOR_ATTACHMENTS_MAX;++slot) if (render_target_mask_slot(regs.GetRenderTargetMask(),slot)) {
+                // Nothing to expand (no metadata, or keys and CMASK already 0xff): the target is neither written nor published.
+                const auto& plan=clears[slot];
+                if (!plan.ready || (plan.bytes.front()==0xff && (plan.auxiliary_bytes.empty() || plan.auxiliary_bytes.front()==0xff))) continue;
+                RenderColorInfo target{};
+                ResolveRenderColorTarget(buffer,target,slot);
+                if (!target.image_id) EXIT("GUEST_DRAW_REFUSED phase=metadata_target\n");
+                (void)m_context.GetTextureCache().FindRenderTarget(target.image_id,target.desc);
+            }
+            m_guest_draw_emitted=true; ResetBindings(); return true;
+        }
+		const auto& shaders=buffer.GetShaders();
+		const auto& context=buffer.GetRegisters();
+		using Prospero::ShaderBinaryType;
+		const auto& vs=shaders.GetVs();
+		const bool merged=(context.GetShaderStages()&0x20u)!=0;
+		const auto primitive=buffer.GetUserConfig().GetPrimType();
+		const auto ps=shaders.GetPs().ps_regs.data_addr;
+		const bool unsupported_mesh_index=index_args &&
+		    (!GuestMeshSinglePointIndexSupported(*index_args) || (context.GetShaderStages() & (3u << 19u)));
+		if (primitive==Prospero::PrimitiveType::kPatch || (!merged && vs.gs_regs.rsrc2.lds_size) ||
+		    (merged && (unsupported_mesh_index || primitive!=Prospero::PrimitiveType::kPointList || !vs.gs_regs.rsrc2.lds_size || !ps))) {
+			EXIT("GUEST_DRAW_REFUSED phase=stage-domain stages=%x gs_lds=%u primitive=%u restart=%x es=%llx gs=%llx gs_userdata=%llx ps=%llx indexed=%u indices=%u type=%u address=%llx instances=%u base_vertex=%d first_instance=%u\n",
+			     unsigned(context.GetShaderStages()),unsigned(vs.gs_regs.rsrc2.lds_size),unsigned(primitive),
+			     unsigned(buffer.GetUserConfig().GetPrimitiveResetControl()),
+			     static_cast<unsigned long long>(vs.es_regs.data_addr),static_cast<unsigned long long>(vs.gs_regs.data_addr),
+			     static_cast<unsigned long long>(vs.gs_regs.user_data_addr),static_cast<unsigned long long>(ps),
+			     unsigned(index_args!=nullptr),index_args ? index_args->index_count : 0u,
+			     index_args ? index_args->index_type_and_size : 0u,
+			     index_args ? reinterpret_cast<unsigned long long>(index_args->index_addr) : 0ull,
+			     index_args ? index_args->instance_count : 0u,index_args ? index_args->base_vertex : 0,
+			     index_args ? index_args->first_instance : 0u);
+		}
+		if (merged && !m_context.GetGraphics().mesh_shader_enabled) EXIT("GUEST_DRAW_REFUSED phase=mesh-feature\n");
+		const std::array<uint64_t,3> addresses{vs.es_regs.data_addr,ps,vs.gs_regs.data_addr};
+		const size_t count=merged ? 3 : ps ? 2 : 1;
+		std::array<std::shared_ptr<const ComputeCodeSnapshot>,3> snapshots;
+		std::shared_ptr<GpuCodeSelection> local_selection;
+		auto& pending=selection ? *selection : local_selection;
+		auto deadline=std::chrono::steady_clock::time_point::max();
+		GpuCodeRequest request;
+		const auto open_request=[&] {
+			LibKernel::Memory::GpuCodeRefusal request_refusal{};
+			LibKernel::Memory::DirectCpuStatus request_status;
+			{
+				LibKernel::Memory::GpuCodeRefusalScope scope(request_refusal);
+				LibKernel::Memory::GpuCodeRefusalInvocation invocation;
+				request_status=PrepareGuestDrawCodeRequest(submit_id,request,deadline);
+			}
+			if(request_status!=LibKernel::Memory::DirectCpuStatus::Ready) EXIT("GUEST_DRAW_REFUSED phase=code-request status=%u reason=%s\n",unsigned(request_status),request_refusal.literal ? request_refusal.literal : "absent");
+		};
+		if(selection) open_request();
+		// SnapshotGpuCodeSet claims its own refusal record, separate from request preparation.
+		LibKernel::Memory::GpuCodeRefusal capture_refusal{};LibKernel::Memory::GpuCodeRefusalScope capture_scope(capture_refusal);
+		const auto status=SnapshotGpuCodeSet(std::span(addresses).first(count),std::span(snapshots).first(count),pending,LibKernel::Memory::GpuCodeRoute::DirectOnly,request,deadline,{},selection!=nullptr);
+		if (status==LibKernel::Memory::DirectCpuStatus::RetryAuthority ||
+		    (status==LibKernel::Memory::DirectCpuStatus::RetryMutation && request.Valid() && request.IsDraw())) {
+			RecordGuestDrawSuspension("code_capture",status,capture_refusal.site);
+			resources.release(); m_guest_draw_resources=nullptr; m_guest_clears=nullptr; return false;
+		}
+		if (status!=LibKernel::Memory::DirectCpuStatus::Ready) EXIT("GUEST_DRAW_REFUSED phase=code-capture status=%u vs=%llx ps=%llx color_mode=%u site=%s fields=%s values=%llx,%llx,%llx,%llx,%llx,%llx\n",unsigned(status),(unsigned long long)addresses[0],(unsigned long long)addresses[1],unsigned(context.GetColorControl().mode),capture_refusal.site ? capture_refusal.site : "absent",capture_refusal.fields ? capture_refusal.fields : "absent",(unsigned long long)capture_refusal.details[0],(unsigned long long)capture_refusal.details[1],(unsigned long long)capture_refusal.details[2],(unsigned long long)capture_refusal.details[3],(unsigned long long)capture_refusal.details[4],(unsigned long long)capture_refusal.details[5]);
+		if(request.IsDraw()) FinishGuestDrawCodeCapture(submit_id);
+		const char* code_reason=GraphicsCodeMetadataReason(snapshots[0]->metadata,snapshots[2] ? ShaderBinaryType::kGsFront : ShaderBinaryType::kGs);
+		if (!code_reason && ps) code_reason=GraphicsCodeMetadataReason(snapshots[1]->metadata,ShaderBinaryType::kPs);
+		if (!code_reason && snapshots[2]) code_reason=GraphicsCodeMetadataReason(snapshots[2]->metadata,ShaderBinaryType::kGsBack);
+		if (code_reason) {
+			PrintGuestDrawCodeMetadata("vs",*snapshots[0]);
+			if (ps) PrintGuestDrawCodeMetadata("ps",*snapshots[1]);
+			if (snapshots[2]) {
+				const auto& back=*snapshots[2];
+				PrintGuestDrawCodeMetadata("gs",back);
+				const auto* users=back.metadata.user_data;
+				constexpr auto slot=uint32_t(DirectResourceType::PtrExtendedUserData);
+				if (users && users->eud_size_dw && users->direct_resource_offset && users->direct_resource_count>slot) {
+					std::fprintf(stderr,"GUEST_DRAW_GS_EUD s0s1=%llx slot_sgpr=%u front_user_sgprs=%u hash=%llx prefix=",
+					             static_cast<unsigned long long>(vs.gs_regs.user_data_addr),unsigned(users->direct_resource_offset[slot]),
+					             unsigned(vs.gs_regs.rsrc2.user_sgpr),static_cast<unsigned long long>(back.hash));
+					for (const auto word:std::span(back.code).first(std::min<size_t>(32,back.code.size()))) std::fprintf(stderr,"%08x,",word);
+					std::fputc('\n',stderr);
+				}
+			}
+			std::fflush(stderr);
+			EXIT("GUEST_DRAW_REFUSED phase=resource-domain reason=%s\n",code_reason);
+		}
+		// The vertex tables may be GPU-only: read them here, where GPU authority can be taken.
+		auto vertex_tables=ShaderPrefetchGuestVertexTablesGuest(shaders.GetVs(),context,snapshots[0],request);
+		if (vertex_tables!=LibKernel::Memory::DirectCpuStatus::Ready) {
+			resources.release(); m_guest_draw_resources=nullptr; m_guest_clears=nullptr; return false;
+		}
+		const auto clear_tables=[](void*) { ShaderClearGuestVertexTables(); };
+		std::unique_ptr<void,decltype(clear_tables)> tables_scope(this,clear_tables);
+		// A GPU-only SRT stops a stage's walk under the context lock: replay it here, then retry the draw.
+		const auto clear_srt=[](void*) { ClearFrozenGuestSrt(); ResetDeferredBodyGeneration(); };
+		std::unique_ptr<void,decltype(clear_srt)> srt_scope(this,clear_srt);
+		const GraphicsCodeSnapshots guest_code{snapshots[0],snapshots[1],snapshots[2]};
+		for (;;) {
+			{
+				for (uint32_t slot=0;slot<RENDER_COLOR_ATTACHMENTS_MAX;++slot) if (render_target_mask_slot(regs.GetRenderTargetMask(),slot)) {
+					RenderColorInfo target{};
+					if (!ResolveRenderColorTarget(buffer,target,slot,false,false,nullptr,true)) {
+						resources.release(); m_guest_draw_resources=nullptr; m_guest_clears=nullptr; return false;
+					}
+				}
+				if (RenderDepthInfo depth{}; !ResolveRenderDepthTarget(buffer,depth,nullptr,true)) {
+					resources.release(); m_guest_draw_resources=nullptr; m_guest_clears=nullptr; return false;
+				}
+			}
+			// A draw may look up several variants of its programs (sample count, merged targets, layer window), each with
+			// its own plan. Every plan is replayed once, so the loop ends with the draw's last variant.
+			std::vector<const ShaderRecompiler::IR::ResourcePlan*> replayed;
+			for (;;) {
+				DrawRenderState state{};
+				state.guest_code=&guest_code;
+				if (!GetDrawTopology(buffer.GetUserConfig(),state.topology)) EXIT("GUEST_DRAW_REFUSED phase=topology\n");
+				// The caches refuse out-of-batch effects by exception; stop before the finisher publishes.
+				try {
+					ResetDeferredBodyGeneration();
+					const bool drawn=index_args ? DrawIndexBody(submit_id,buffer,*index_args,&state,nullptr,DrawPrepared::No) : DrawAutoBody(submit_id,buffer,*auto_args,&state,nullptr,DrawPrepared::No);
+					// Bit 64 Serve: a seal that missed a lock in its generation try is proven here, past the context lock. A draw not
+					// recorded has nothing to prove; a recorded one cannot be taken back, so an unproven one stops.
+					if (m_guest_draw_emitted && !VerifyDeferredBodyGeneration()) {
+						unsigned late_status=0;
+						const char* late_site=DeferredBodyGenerationLate(&late_status);
+						EXIT("GUEST_DRAW_REFUSED phase=srt_body_generation_late status=%u site=%s\n",late_status,late_site);
+					}
+					ResetDeferredBodyGeneration();
+					return drawn;
+				}
+				catch (const GuestSrtReplay& replay) {
+					// A stage already replayed that still reads outside its frozen copy is refused.
+					if (std::find(replayed.begin(),replayed.end(),replay.plan)!=replayed.end()) EXIT("GUEST_DRAW_REFUSED phase=srt_materialize hash=%016llx address=%llx dwords=%u status=%u reads=%zu user_data=%zu route=gpu\n",static_cast<unsigned long long>(replay.hash),static_cast<unsigned long long>(replay.address),replay.dwords,replay.status,replay.plan->srt_reads.size(),replay.user_data.size());
+					replayed.push_back(replay.plan);
+					const bool pm4=request.IsDraw();
+					const auto srt_deadline=pm4 ? BeginGuestDrawPreparation(submit_id) : std::chrono::steady_clock::now()+Libs::LibKernel::Memory::GuestStallLimit;
+					bool replayed_srt=false;
+					replayed_srt=ReplayGuestSrt(replay,srt_deadline,pm4);
+					if (!replayed_srt) {
+						EXIT_IF(m_guest_draw_emitted);
+						ResetBindings();
+						return false;
+					}
+					continue;
+				}
+				catch (const std::exception& exception) { EXIT("GUEST_DRAW_REFUSED phase=resource_scope_exception what=%s\n",exception.what()); }
+				catch (...) { EXIT("GUEST_DRAW_REFUSED phase=resource_scope_exception what=unknown\n"); }
+				break;
+			}
+			EXIT_IF(m_guest_draw_emitted || !targets.empty());
+		}
+	}
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args,std::shared_ptr<GpuCodeSelection>* selection) {
+	EXIT_NOT_IMPLEMENTED(buffer.GetUserConfig().HasUnsupportedStereoDrawState());
+	if (Common::GuestMemory::base!=0) return GuestDraw(submit_id,buffer,nullptr,&args,selection);
 	CpSplitProf::ItemScope split_item(CpSplitProf::ItemKind::Draw);
 	if (CpPipeline::FrontActive() && PipelineDraw(buffer, nullptr, &args)) {
 		return true;
 	}
-	return RunArgsFallback([&] { return DrawAutoBody(buffer, args, nullptr, nullptr, DrawPrepared::No); });
+	return RunArgsFallback([&] { return DrawAutoBody(submit_id, buffer, args, nullptr, nullptr, DrawPrepared::No); });
+}
+
+// Counts each body run by its result (PERF entries); false suspends the PM4 slice on the biased route.
+bool RenderExecutor::DrawAutoBody(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args, DrawRenderState* prepared, CpPipeline::DrawRecord* record, DrawPrepared stage) {
+	const bool drawn=DrawAutoBodyImpl(submit_id,buffer,args,prepared,record,stage);
+	PerfStats::Add(drawn ? PerfStats::Counter::DrawBodyTrue : PerfStats::Counter::DrawBodyFalse,1);
+	return drawn;
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-bool RenderExecutor::DrawAutoBody(CommandBuffer& buffer,
+bool RenderExecutor::DrawAutoBodyImpl(uint64_t submit_id, CommandBuffer& buffer,
                                   const DrawAutoArgs& args, DrawRenderState* prepared,
                                   CpPipeline::DrawRecord* record, DrawPrepared stage) {
 	KYTY_PROFILER_FUNCTION();
@@ -2836,7 +3566,7 @@ bool RenderExecutor::DrawAutoBody(CommandBuffer& buffer,
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
 
-	Common::LockGuard lock(m_context.GetMutex());
+	RenderContextLock lock(m_context.GetMutex());
 	if (args.indirect.address == 0 && (args.vertex_count == 0 || args.instance_count == 0)) {
 		return true;
 	}
@@ -2903,14 +3633,26 @@ bool RenderExecutor::DrawAutoBody(CommandBuffer& buffer,
 		return true;
 	}
 
+	// Biased draws: the resource scope covers the bindings and the draw, after the target leases.
+	const auto end_scope = [](RenderContext* context) { context->EndGuestComputeResources(); context->SetGuestDrawTargets(nullptr); };
+	std::unique_ptr<RenderContext, decltype(end_scope)> guest_scope(nullptr, end_scope);
+	std::vector<GuestComputeWrite> guest_writes;
+	if (Common::GuestMemory::base != 0) {
+		if (BeginGuestDrawResources(submit_id, state, guest_writes) != LibKernel::Memory::DirectCpuStatus::Ready) {
+			ResetBindings();
+			return false;
+		}
+		if (m_context.GuestComputeOwner()) guest_scope.reset(&m_context);
+	}
 	LogDrawStateIfNeeded(buffer, draw, state, 0, nullptr);
 	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info, args.offset_source,
 	                                  static_cast<int32_t>(args.first_vertex), args.first_instance,
 	                                  args.indirect);
 	if (emit) {
-		ExecutePreparedDraw(buffer, draw, state, *emit, {});
+		ExecutePreparedDraw(buffer, draw, state, *emit, {}, guest_writes);
 	}
 	ResetBindings();
+	if(guest_scope && KeepDrawScopeForReadback(state,guest_writes)) (void)guest_scope.release();
 	return emit.has_value();
 }
 
@@ -3011,6 +3753,7 @@ int DrawStateInPlaceMode() noexcept {
 		return;
 	}
 	if (mode == 2) std::memset(static_cast<void*>(&state), 0xa5, sizeof(state));
+	state.guest_code = nullptr;
 	// The lookup rebuilds the pixel stage and the stages it uses (PrepareProgram), the target resolution
 	// the color entries it uses; the rest is read before being written.
 	std::construct_at(&state.depth_info);    // ResolveRenderDepthTarget may leave it untouched
@@ -3281,9 +4024,10 @@ bool RenderExecutor::PipelineDraw(CommandBuffer& buffer,
 		}
 		const auto stage = heap ? DrawPrepared::LookedUpHeapBegun : DrawPrepared::LookedUp;
 		if (indexed) {
-			DrawIndexBody(buffer, *index_args, &record.state, nullptr, stage);
+			// submit_id 0: biased draws never reach the pipeline (DrawIndex/DrawAuto take GuestDraw first).
+			DrawIndexBody(0, buffer, *index_args, &record.state, nullptr, stage);
 		} else {
-			DrawAutoBody(buffer, *auto_args, &record.state, nullptr, stage);
+			DrawAutoBody(0, buffer, *auto_args, &record.state, nullptr, stage);
 		}
 		if (verify) {
 			CpPipeline::EndVerifyDraw();
@@ -3337,10 +4081,10 @@ void RenderExecutor::PipelineExecute(void* context, CpPipeline::DrawRecord& reco
 		CpPipeline::CheckWalkPatch(record.walk_patch, buffer.GetShaders());
 	}
 	if (record.indexed) {
-		self->DrawIndexBody(buffer, record.index_args, &record.state, &record,
+		self->DrawIndexBody(0, buffer, record.index_args, &record.state, &record,
 		                    DrawPrepared::LookedUp);
 	} else {
-		self->DrawAutoBody(buffer, record.auto_args, &record.state, &record,
+		self->DrawAutoBody(0, buffer, record.auto_args, &record.state, &record,
 		                   DrawPrepared::LookedUp);
 	}
 	// KYTY_IDLE_SUBMIT: the GPU thread only checks it between packets with an idle back thread.

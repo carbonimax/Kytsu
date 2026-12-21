@@ -40,6 +40,7 @@ struct ResourceSnapshot {
 	UniformFill                 uniform_fill;
 	// A walked descriptor count depends on the dispatch's workgroup counts.
 	bool                        workgroup_counts = false;
+	bool operator==(const ResourceSnapshot&) const = default;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

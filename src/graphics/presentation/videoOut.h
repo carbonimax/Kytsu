@@ -16,12 +16,69 @@ class Presenter;
 
 namespace Libs::VideoOut {
 
-struct VideoOutBufferAttribute2;
-struct VideoOutFlipStatus;
-struct VideoOutVblankStatus;
-struct VideoOutOutputStatus;
-struct VideoOutOutputOptions;
-struct VideoOutBuffers;
+struct VideoOutBufferAttribute2 {
+	uint32_t reserved0;
+	uint32_t tiling_mode;
+	uint32_t aspect_ratio;
+	uint32_t width;
+	uint32_t height;
+	uint32_t pitch_in_pixel;
+	uint64_t option;
+	uint64_t pixel_format;
+	uint64_t dcc_cb_register_clear_color;
+	uint32_t dcc_control;
+	uint32_t pad0;
+	uint64_t reserved1[3];
+};
+static_assert(sizeof(VideoOutBufferAttribute2)==80 && alignof(VideoOutBufferAttribute2)==8);
+
+struct VideoOutFlipStatus {
+	uint64_t count                    = 0;
+	uint64_t processTime              = 0;
+	uint64_t reserved0                = 0;
+	int64_t  flipArg                  = 0;
+	uint64_t reserved1                = 0;
+	uint64_t processTimeCounter       = 0;
+	int32_t  gcQueueNum               = 0;
+	int32_t  flipPendingNum           = 0;
+	int32_t  currentBuffer            = 0;
+	uint32_t reserved2                = 0;
+	uint64_t submitProcessTimeCounter = 0;
+	uint64_t reserved3[7]             = {};
+};
+static_assert(sizeof(VideoOutFlipStatus)==128 && alignof(VideoOutFlipStatus)==8);
+
+struct VideoOutVblankStatus {
+	uint64_t count              = 0;
+	uint64_t processTime        = 0;
+	uint64_t reserved           = 0;
+	uint64_t processTimeCounter = 0;
+	uint8_t  flags              = 0;
+	uint8_t  phase              = 0;
+	uint8_t  pad1[6]            = {};
+};
+static_assert(sizeof(VideoOutVblankStatus)==40 && alignof(VideoOutVblankStatus)==8 &&
+              offsetof(VideoOutVblankStatus,flags)==32 && offsetof(VideoOutVblankStatus,phase)==33);
+struct VideoOutOutputStatus {
+	uint32_t resolution   = 0;
+	uint32_t dynamicRange = 0;
+	uint64_t refreshRate  = 0;
+	uint64_t flags        = 0;
+	uint64_t reserved[3]  = {};
+};
+static_assert(sizeof(VideoOutOutputStatus) == 0x30); // Also used by VideoOutVrrStatus.
+struct VideoOutOutputOptions {
+	uint32_t internalData[16] = {};
+};
+static_assert(sizeof(VideoOutOutputOptions)==64 && alignof(VideoOutOutputOptions)==4);
+
+struct VideoOutBuffers {
+	const void* data;
+	const void* metadata;
+	const void* reserved[2];
+};
+static_assert(sizeof(VideoOutBuffers)==32 && alignof(VideoOutBuffers)==8);
+
 struct VideoOutColorSettings;
 
 class VideoOutDriver final {
@@ -99,6 +156,7 @@ KYTY_SYSV_ABI int VideoOutAllowOutputResolutionWqhdDetection(int handle);
 KYTY_SYSV_ABI int VideoOutVrrPegToFixedRate(int handle, uint64_t arg1, uint64_t arg2);
 KYTY_SYSV_ABI int VideoOutVrrUnpegFromFixedRate(int handle);
 KYTY_SYSV_ABI int VideoOutInitializeOutputOptions(VideoOutOutputOptions* options);
+int ValidateOutputConfigHeader(int handle, const void* reserved_ptr, uint64_t reserved);
 KYTY_SYSV_ABI int VideoOutIsOutputSupported(int handle, uint64_t mode,
                                             const VideoOutOutputOptions* options,
                                             void* reserved_ptr, uint64_t reserved);

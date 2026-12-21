@@ -34,6 +34,9 @@ void Install(vk::Device device);
 void SetTarget(vk::CommandBuffer buffer) noexcept;
 // GPU thread: wait until the recorder thread has recorded every captured call.
 void Drain() noexcept;
+// The calling thread is the recorder thread (mode 1).
+[[nodiscard]] bool IsRecorderThread() noexcept;
+[[nodiscard]] bool Idle() noexcept;
 // Any thread with no Vulkan queue lock held (shutdown): wait until every published call ran.
 void DrainAll() noexcept;
 // GPU thread, with the PERF report.

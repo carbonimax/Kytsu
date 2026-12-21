@@ -96,11 +96,6 @@ void MasterSemaphore::Wait(uint64_t tick) {
 		return;
 	}
 
-	vk::SemaphoreWaitInfo wait_info {};
-	wait_info.semaphoreCount = 1;
-	wait_info.pSemaphores    = &m_semaphore;
-	wait_info.pValues        = &tick;
-
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
 	const bool             gpu_thread = PerfStats::IsGpuThread();
@@ -120,13 +115,40 @@ void MasterSemaphore::Wait(uint64_t tick) {
 			return;
 		}
 	}
-	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
+	const bool completed = WaitTimeline(tick, UINT64_MAX);
+	EXIT_IF(!completed);
+}
+
+bool MasterSemaphore::WaitUntil(uint64_t tick, std::chrono::steady_clock::time_point deadline) {
+	Refresh();
+	if (IsFree(tick)) {
+		return true;
+	}
+
+	const auto now = std::chrono::steady_clock::now();
+	if (now >= deadline) {
+		return false;
+	}
+	const auto remaining = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
+	return WaitTimeline(tick, static_cast<uint64_t>(remaining.count())) && IsFree(tick);
+}
+
+bool MasterSemaphore::WaitTimeline(uint64_t tick, uint64_t timeout_ns) {
+	vk::SemaphoreWaitInfo wait_info {};
+	wait_info.semaphoreCount = 1;
+	wait_info.pSemaphores    = &m_semaphore;
+	wait_info.pValues        = &tick;
+	const auto result = m_graphics.device.waitSemaphores(&wait_info, timeout_ns);
+	if (result == vk::Result::eTimeout && timeout_ns != UINT64_MAX) {
+		return false;
+	}
 	m_graphics.ReportDeviceLost(result, "vkWaitSemaphores");
 	if (result != vk::Result::eSuccess) {
 		ReportSemaphoreFailure("Wait", result, tick);
 	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 	Refresh();
+	return true;
 }
 
 } // namespace Libs::Graphics

@@ -1,4 +1,6 @@
 #include "libs/agc.h"
+#include "common/guestMemory.h"
+#include "graphics/agcGuest.h"
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
@@ -12,6 +14,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/presentation/presenter.h"
@@ -30,9 +33,11 @@
 #include <atomic>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <vector>
+#include <type_traits>
 
 namespace Libs::Graphics {
 
@@ -104,6 +109,10 @@ void GraphicsDbgDumpDcb(const char* type, uint32_t num_dw, const uint32_t* cmd_b
 	static std::atomic_int id = 0;
 
 	if (Config::CommandBufferDumpEnabled() && num_dw > 0 && cmd_buffer != nullptr) {
+		// Identity view: read only a registered span with no pending VM mutation (a skipped dump is only a missing log).
+		auto status = LibKernel::Memory::DirectCpuStatus::Ready;
+		const auto hold = LibKernel::Memory::RetainIdentityPm4(reinterpret_cast<uint64_t>(cmd_buffer), uint64_t(num_dw) * 4, &status);
+		if (status != LibKernel::Memory::DirectCpuStatus::Ready) return;
 		Common::File f;
 		auto         file_name = Config::GetCommandBufferDumpFolder() /
 		                         fmt::format("{:04d}_{:04d}_buffer_{}.log",
@@ -4294,6 +4303,8 @@ uint32_t* KYTY_SYSV_ABI AgcDcbWaitUntilSafeForRendering(CommandBuffer* buf,
 	return cmd;
 }
 
+#include "graphics/agcGuest.inc.h"
+
 } // namespace Agc
 
 namespace AgcDriver {
@@ -4329,10 +4340,14 @@ int Initialize() {
 		           "Graphics5Driver: driver memory cannot be placed at 0x%016" PRIx64
 		           " (host placed it at 0x%016" PRIx64 "); the driver function table is disabled\n",
 		           DriverDmemBase, reinterpret_cast<uint64_t>(address));
+		if (Common::GuestMemory::guest_identity) {
+			std::fprintf(stderr, "GUEST_IDENTITY_REFUSED reason=agc_driver_unplaced addr=0x%" PRIx64 " host=0x%" PRIx64 "\n", DriverDmemBase,
+			             reinterpret_cast<uint64_t>(address));
+		}
 		g_driver_dmem.unavailable = true;
 		return OK;
 	}
-	std::memset(address, 0, DriverDmemSize);
+	std::memset(Common::GuestMemory::Pointer<void>(DriverDmemBase, DriverDmemSize), 0, DriverDmemSize);
 	struct FunctionShaderBindings {
 		uint64_t code;
 		uint32_t user_data[2];
@@ -4355,9 +4370,9 @@ int Initialize() {
 	    static_cast<uint32_t>(function_table >> 32u) | 0x00100000u,
 	    static_cast<uint32_t>(functions.size()), 0x5204u,
 	};
-	std::memcpy(reinterpret_cast<void*>(function_table), functions.data(), sizeof(functions));
-	std::memcpy(reinterpret_cast<void*>(code_address), validator.data(), sizeof(validator));
-	std::memcpy(reinterpret_cast<void*>(base), descriptor.data(), sizeof(descriptor));
+	std::memcpy(Common::GuestMemory::Pointer<void>(function_table, sizeof(functions)), functions.data(), sizeof(functions));
+	std::memcpy(Common::GuestMemory::Pointer<void>(code_address, sizeof(validator)), validator.data(), sizeof(validator));
+	std::memcpy(Common::GuestMemory::Pointer<void>(base, sizeof(descriptor)), descriptor.data(), sizeof(descriptor));
 	g_driver_dmem.physical_offset = physical_offset;
 	return OK;
 }
@@ -4381,9 +4396,22 @@ struct TessellationDriverState {
 
 static TessellationDriverState g_tessellation_driver_state {};
 
+// Identity view: the commands are registered, with no pending VM mutation over them, before the dump and the queue read them;
+// the registration then follows the submission until the CP leaves them. No wait here: the caller holds E, which is never held
+// across a wait. The bridged submits registered the span with E dropped (fexGuest X86Path), so this shares their owner.
+static std::shared_ptr<const void> hold_commands(const uint32_t* commands, uint32_t size_in_dwords) {
+	std::shared_ptr<const void> hold;
+	if (const auto status = LibKernel::Memory::HoldIdentityPm4(reinterpret_cast<uint64_t>(commands), uint64_t(size_in_dwords) * 4, hold, false);
+	    status != LibKernel::Memory::DirectCpuStatus::Ready) {
+		EXIT("IDENTITY_PM4_SUBMIT_REFUSED status=%u address=%llx dwords=%x\n", unsigned(status), static_cast<unsigned long long>(reinterpret_cast<uint64_t>(commands)), size_in_dwords);
+	}
+	return hold;
+}
+
 static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
+	auto hold = hold_commands(dcb, size_in_dwords);
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
-	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords});
+	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords}, std::move(hold));
 }
 
 int KYTY_SYSV_ABI AgcDriverSubmitDcb(const Packet* packet) {
@@ -4442,8 +4470,9 @@ static void submit_acb(uint32_t queue, uint32_t* acb, uint32_t size_in_dwords) {
 		return;
 	}
 
+	auto hold = hold_commands(acb, size_in_dwords);
 	GraphicsDbgDumpDcb("a", size_in_dwords, acb);
-	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords});
+	g_renderer->GetGpu().SubmitCompute(queue, std::span {acb, size_in_dwords}, std::move(hold));
 }
 
 static uint32_t get_driver_queue(const void* queue_context) {
@@ -4623,6 +4652,17 @@ int KYTY_SYSV_ABI AgcDriverRegisterDefaultOwner() {
 	return static_cast<int>(0x8a6c9018u);
 }
 
+bool AgcDriverRendererPresent() { return g_renderer!=nullptr; }
+bool AgcDriverSubmitGuestRootGraphics(std::shared_ptr<const LibKernel::Memory::DirectPm4ReadLease> root) {
+	if (!g_renderer || !root || root->Commands().empty()) return false;
+	g_renderer->GetGpu().SubmitGuestRootGraphics(std::move(root));
+	return true;
+}
+bool AgcDriverSubmitGuestRoot(uint32_t queue,std::shared_ptr<const LibKernel::Memory::DirectPm4ReadLease> root) {
+	if (!g_renderer || !GuestAcbQueueSupported(queue) || !root || root->Commands().empty()) return false;
+	g_renderer->GetGpu().SubmitComputeGuestRoot(queue,std::move(root));
+	return true;
+}
 } // namespace AgcDriver
 
 } // namespace Libs::Graphics

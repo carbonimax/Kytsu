@@ -284,6 +284,32 @@ ImageSubresource ImageInfo::SubresourceOf(const ImageInfo& container) const noex
 	return {};
 }
 
+bool ImageInfo::ReadbackOverwritesBacking() const noexcept {
+	if (type != Prospero::ImageType::kColor2D || resources.levels != 1 || resources.layers != 1 ||
+	    extent.depth != 1 || !extent.width || !extent.height || samples != 1 || HasMetadata() ||
+	    ImageAspectMask(pixel_format) != vk::ImageAspectFlagBits::eColor ||
+	    GetColorTransform() != ColorTransform::None || tiling.texel_width != 1 || tiling.texel_height != 1) {
+		return false;
+	}
+	const auto& mip = mip_layout[0];
+	const auto& block = tiling.block;
+	if (!std::has_single_bit(block.bytes_per_element) || block.bytes_per_element > 16) return false;
+	const uint64_t row_bytes = uint64_t{extent.width} * block.bytes_per_element;
+	if (mip.offset || mip.size != data.size || mip.pitch != extent.width ||
+	    mip.height != extent.height || data.size % row_bytes || data.size / row_bytes != extent.height) {
+		return false;
+	}
+	if (!IsTiled()) return true;
+	// A whole standard tile permutes its elements without leaving any byte unwritten.
+	return (block.family == TileBlockFamily::Standard256B || block.family == TileBlockFamily::Standard4KB ||
+	        block.family == TileBlockFamily::Standard64KB) &&
+	       first_tail_level != 0 && !mip.tail_x && !mip.tail_y &&
+	       block.block_depth == 1 && block.block_width && block.block_height &&
+	       extent.width % block.block_width == 0 && extent.height % block.block_height == 0 &&
+	       uint64_t{block.block_width} * block.block_height * block.bytes_per_element == block.block_size &&
+	       tiled_slice_stride == data.size;
+}
+
 std::optional<ImageInfo> ImageInfo::Layers(uint32_t first, uint32_t count) const {
 	const auto layers = resources.layers;
 	if (first == 0 && count == layers) {
@@ -328,16 +354,18 @@ uint64_t ImageInfo::LinearSize(uint32_t levels) const {
 }
 
 std::vector<vk::BufferImageCopy> ImageInfo::BufferCopies(uint64_t buffer_offset,
-                                                         uint32_t levels) const {
+                                                         uint32_t levels, uint32_t first_level) const {
 	levels = levels == 0 ? resources.levels : levels;
-	EXIT_IF(levels > resources.levels || levels > mip_layout.size() || tiling.texel_width == 0 ||
+	EXIT_IF(first_level >= resources.levels || levels > resources.levels - first_level ||
+	        first_level + levels > mip_layout.size() || tiling.texel_width == 0 ||
 	        tiling.texel_height == 0);
+	const uint32_t end_level = first_level + levels;
 	const auto                       aspect = DataAspect(pixel_format);
 	const auto                       linear = LinearLayout();
 	std::vector<vk::BufferImageCopy> copies;
 	std::array<uint32_t, 16>         image_heights {};
 	uint64_t                         count = 0;
-	for (uint32_t level = 0; level < levels; ++level) {
+	for (uint32_t level = first_level; level < end_level; ++level) {
 		const auto& mip    = linear.mips[level];
 		const auto  active = MipExtent(level);
 		if (linear.slice_stride == 0) {
@@ -356,7 +384,7 @@ std::vector<vk::BufferImageCopy> ImageInfo::BufferCopies(uint64_t buffer_offset,
 		count += image_heights[level] != 0 ? 1u : active.depth;
 	}
 	copies.reserve(static_cast<size_t>(count));
-	for (uint32_t level = 0; level < levels; ++level) {
+	for (uint32_t level = first_level; level < end_level; ++level) {
 		const auto&         mip    = linear.mips[level];
 		const auto          active = MipExtent(level);
 		vk::BufferImageCopy copy {};

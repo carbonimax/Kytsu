@@ -1,4 +1,7 @@
+#include <stdexcept>
 #include "common/assert.h"
+#include "common/guestMemory.h"
+#include "graphics/shader/shaderCompiler.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -8,12 +11,14 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/gpuCapture.h"
 #include "gpu_blit_shaders/gpu_dispatch_threads_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/dispatchChainPolicy.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
@@ -42,6 +47,7 @@
 #include <cstring>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -313,6 +319,10 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 	}
 	auto& cache = context.GetBufferCache();
 	if (indirect_args != 0) {
+		// KYTY_FEX_FIXTURE_ALIAS_READ: the counts below are read through the guest address, with no admission.
+		if (Common::GuestMemory::AliasReadFixture()) {
+			LibKernel::Memory::AliasReadRefuseTerminal(LibKernel::Memory::AliasReadRefusal::RawReadGpuDirty, "dispatch_shared_memory", indirect_args, sizeof(input.workgroup_counts));
+		}
 		cache.ReadMemory(indirect_args, sizeof(vk::DispatchIndirectCommand));
 		std::memcpy(input.workgroup_counts, reinterpret_cast<const void*>(indirect_args),
 		            sizeof(input.workgroup_counts));
@@ -612,14 +622,268 @@ static void ChainDispatchBarrier(RenderContext& context, const CommandBuffer& bu
 	}
 }
 
-void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
-                                    uint32_t thread_group_x, uint32_t thread_group_y,
-                                    uint32_t thread_group_z, uint32_t mode, bool async_compute) {
+void RenderExecutor::PublishGuestComputeResources(LibKernel::Memory::DirectGpuResourceBatch& owner,std::span<const GuestComputeWrite> writes,bool dispatch,bool allow_mirror,const GuestComputePairResources* deferred_release,GuestRange borrowed,ImageId mip_image,uint32_t mip_level) {
+ using namespace LibKernel::Memory;
+ constexpr bool batch_enabled = Common::GuestMemory::FexBuild; // frozen at its validated value
+ constexpr bool keep_image = false; // frozen at its validated value
+ const bool finishing_borrow=!borrowed.Empty();
+ if(finishing_borrow && !m_context.RecordRetainedGuestImage(borrowed))
+  throw std::runtime_error("GUEST_COMPUTE_REFUSED missing_retained_image");
+ const auto finish_release=[&] {
+  if(!deferred_release) return;
+  deferred_release->label64_write.Store64(*deferred_release->deferred_label);
+  deferred_release=nullptr;
+ };
+ uint64_t remaining=64*1024*1024;
+ const bool batch=dispatch && batch_enabled && !writes.empty() && std::ranges::all_of(writes,[&](const auto& write) {
+  if(write.size>remaining) return false;
+  remaining-=write.size;
+  if(!write.dcc_keys && !write.image) return true;
+  const auto canonical=owner.CanonicalAddress(write.address,write.size);
+  if(!canonical) return false;
+  if(write.dcc_keys) {
+   // The batch records all image copies before changing any keys in the guest backing.
+   return std::ranges::none_of(writes,[&](const auto& other) {
+    if(&other==&write) return false;
+    const auto address=owner.CanonicalAddress(other.address,other.size);
+    return !address || (canonical<address+other.size && address<canonical+write.size);
+   });
+  }
+  return m_context.GetTextureCache().CanBatchGuestComputeDownload(canonical,write.size);
+ });
+ if(!batch) {
+  PerfStats::ScopedTimer timer(PerfStats::Counter::GuestDispatchPublishInitialRetireNs,PerfStats::t_profile_guest_dispatch_scope);
+  if(owner.WaitGpuRetired()!=DirectCpuStatus::Ready) throw std::runtime_error("GUEST_COMPUTE_REFUSED dispatch_fence");
+  if(finishing_borrow) m_context.CompleteRetainedGuestImage();
+ }
+ const auto publish_dcc_keys=[&](const GuestComputeWrite& write,bool needs_retirement) {
+  std::vector<uint8_t> keys(write.size);
+  if(owner.CopyBacking(write.address,keys)!=DirectCpuStatus::Ready) throw std::runtime_error("GUEST_COMPUTE_REFUSED phase=dcc_keys_read");
+  if(TextureCache::GuestDccUncompressed(keys)) return false;
+  std::fill(keys.begin(),keys.end(),uint8_t{0xff});
+  if((needs_retirement && owner.WaitGpuRetired()!=DirectCpuStatus::Ready) || owner.PublishRetiredBacking(write.address,keys)!=DirectCpuStatus::Ready)
+   throw std::runtime_error("GUEST_COMPUTE_REFUSED phase=dcc_keys_publication");
+  return true;
+ };
+ struct PendingPublication {
+  GuestComputeWrite write;
+  uint64_t canonical;
+  GuestRange publication;
+  std::unique_ptr<Buffer> buffer;
+ };
+ std::vector<PendingPublication> pending;
+ std::optional<size_t> reusable_readback;
+ // Keep all staging memory alive through the real fence, including when recording a later copy throws.
+ const auto retire=[&](void*) { if(owner.WaitGpuRetired()!=DirectCpuStatus::Ready) EXIT("GUEST_COMPUTE_REFUSED phase=batch_readback_fence\n"); };
+ std::unique_ptr<void,decltype(retire)> fence(nullptr,retire);
+ const bool trace=PerfStats::t_profile_guest_dispatch_scope && PerfStats::GuestComputeFlowEnabled();
+ std::vector<GuestComputeWrite> published;
+ for(const auto& write:writes) {
+  const auto canonical=owner.CanonicalAddress(write.address,write.size);if(!canonical) throw std::runtime_error("GUEST_COMPUTE_REFUSED publication_not_admitted");
+  if(std::any_of(published.begin(),published.end(),[&](const auto& previous){return previous.address==canonical && previous.size==write.size && previous.image==write.image && previous.dcc_keys==write.dcc_keys;})) continue;
+  bool did_publish=!batch;
+  if(batch) {
+   auto& entry=pending.emplace_back(PendingPublication{write,canonical,{write.address,write.size},nullptr});
+   if(!fence) fence.reset(&owner);
+   if(!write.dcc_keys) {
+    auto flags=vk::BufferUsageFlags(vk::BufferUsageFlagBits::eTransferDst);
+    if(write.image) flags|=vk::BufferUsageFlagBits::eTransferSrc|vk::BufferUsageFlagBits::eStorageBuffer;
+    if(!reusable_readback) {
+     if(m_guest_compute_readback && m_guest_compute_readback->Size()>=write.size) {
+      if(PerfStats::t_profile_guest_dispatch_scope) PerfStats::Add(PerfStats::Counter::GuestDispatchReusedReadbackBuffers,1);
+     } else {
+      const auto reuse_flags=vk::BufferUsageFlagBits::eTransferDst|vk::BufferUsageFlagBits::eTransferSrc|vk::BufferUsageFlagBits::eStorageBuffer;
+      m_guest_compute_readback=std::make_unique<Buffer>(m_context.GetGraphics(),m_context.GetCommandScheduler(),MemoryUsage::Download,0,reuse_flags,write.size);
+     }
+     entry.buffer=std::move(m_guest_compute_readback);
+     reusable_readback=pending.size()-1;
+    } else {
+     entry.buffer=std::make_unique<Buffer>(m_context.GetGraphics(),m_context.GetCommandScheduler(),MemoryUsage::Download,0,flags,write.size);
+    }
+    if(write.image) entry.publication=m_context.GetTextureCache().RecordGuestComputeDownload(canonical,write.size,write.address,owner,*entry.buffer,mip_image,mip_level);
+    else m_context.GetBufferCache().RecordGuestComputeDownload(canonical,write.size,*entry.buffer,owner.ReadbackCpuAccess(write.address,write.size));
+   }
+  }
+  else if(write.dcc_keys) did_publish=publish_dcc_keys(write,true);
+  else if(write.image) m_context.GetTextureCache().DownloadGuestCompute(canonical,write.size,write.address,owner);
+  else m_context.GetBufferCache().DownloadGuestCompute(canonical,write.size,write.address,owner);
+  published.push_back({canonical,write.size,write.image,write.dcc_keys});
+  if(did_publish) {
+   if(trace) owner.TraceComputeFlow('W',write.address,write.size,write.dcc_keys ? 2u : unsigned(write.image));
+   finish_release();
+  }
+ }
+ fence.reset();
+ if(batch && finishing_borrow) m_context.CompleteRetainedGuestImage();
+ size_t dcc_checks=0,dcc_updates=0;
+ for(const auto& [write,canonical,publication,result]:pending) {
+  if(write.dcc_keys) {
+   EXIT_IF(result);
+   ++dcc_checks;
+   if(publish_dcc_keys(write,false)) {
+    ++dcc_updates;
+    if(trace) owner.TraceComputeFlow('W',write.address,write.size,2u);
+   }
+   continue;
+  }
+  const auto offset=publication.address-write.address;
+  result->Invalidate(offset,publication.size);
+  if(owner.PublishRetiredBacking(publication.address,result->Mapped().subspan(offset,publication.size))!=DirectCpuStatus::Ready)
+   throw std::runtime_error("GUEST_COMPUTE_REFUSED phase=batch_readback_publication");
+  if(write.image) m_context.GetTextureCache().CompleteGuestComputeDownload(canonical,write.size);
+  if(trace) owner.TraceComputeFlow('W',publication.address,publication.size,unsigned(write.image));
+  finish_release();
+ }
+ // The bound image has already lost its DCC descriptor, so keep those publications out of the mirror.
+ if(allow_mirror && keep_image && dcc_checks==0) {
+  for(auto it=pending.rbegin();it!=pending.rend();++it) {
+   if(it->write.image && it->publication.size==it->write.size &&
+      m_context.GetTextureCache().KeepGuestComputeImage(it->canonical,it->write.size,it->buffer)) break;
+  }
+ }
+ // A retained image owns its postimage until the backing comparison.
+ if(reusable_readback) m_guest_compute_readback=std::move(pending[*reusable_readback].buffer);
+ if(batch && PerfStats::t_profile_guest_dispatch_scope) {
+  PerfStats::Add(PerfStats::Counter::GuestDispatchBatchedReadbackCopies,pending.size()-dcc_checks);
+  PerfStats::Add(PerfStats::Counter::GuestDispatchBatchedDccChecks,dcc_checks);
+  PerfStats::Add(PerfStats::Counter::GuestDispatchBatchedDccUpdates,dcc_updates);
+ }
+ if(PerfStats::t_profile_guest_dispatch_scope && !published.empty() &&
+    std::none_of(published.begin(),published.end(),[](const auto& write) { return write.image || write.dcc_keys; })) {
+  PerfStats::Add(PerfStats::Counter::GuestDispatchBufferOnlyGroups,1);
+  PerfStats::Add(PerfStats::Counter::GuestDispatchBufferOnlyCopies,published.size());
+ }
+}
+bool RenderExecutor::ResidentGuestComputeKeysCurrent(const GuestComputePairResources& pair) {
+ for(const auto& keys:pair.dcc_keys) {
+  if(!keys.size) continue;
+  std::vector<uint8_t> current(keys.size);
+  if(pair.owner->CopyBacking(keys.address,current)!=LibKernel::Memory::DirectCpuStatus::Ready ||
+     !TextureCache::GuestDccUncompressed(current)) return false;
+ }
+ return true;
+}
+
+bool RenderExecutor::ResidentGuestComputeImageCurrent(GuestComputePairResources& pair,bool retain_handle) {
+ auto& cache=m_context.GetTextureCache();
+ std::scoped_lock lock(cache.m_lock);
+ const auto& info=pair.consumer_image;
+ const auto images=cache.FindImagesInRegion(info.data.address,info.data.size);
+ if(images.size()!=1 || images.front()!=pair.producer_image) return false;
+ const auto& image=cache.m_slot_images[pair.producer_image];
+ if(!image.registered || image.IsGpuModified()==pair.producer_published || image.IsCpuDirty() || image.IsBufferModified() ||
+    image.binding.needs_rebind || image.info.HasMetadata() ||
+    image.info.resources.levels!=info.resources.levels || !TextureCache::SameBacking(image.info,info,true)) return false;
+ if(retain_handle) pair.producer_handle=image.backing.image;
+ return pair.producer_handle && image.backing.image==pair.producer_handle;
+}
+
+bool RenderExecutor::DeferResidentGuestComputeLabel(uint64_t value) {
+ constexpr bool enabled = Common::GuestMemory::FexBuild; // frozen at its validated value
+ if(!enabled || !m_resident_compute_pair || GpuCapture::Recording() || !CpPipeline::BackIdle() ||
+    !m_context.GetCommandScheduler().NoPrivateCallbacksGuest()) return false;
+ auto& pair=*m_resident_compute_pair;
+ if(!pair.publish_before_label || pair.producer_published || pair.deferred_label || !pair.consumer_write) return false;
+ // The admitted global continuation has no guest memory or IRQ effects between this label and B.
+ pair.deferred_label=value;
+ return true;
+}
+
+void RenderExecutor::PublishResidentGuestComputeProducer() {
+ RenderContextLock lock(m_context.GetMutex());
+ auto& pair=*m_resident_compute_pair;
+ if(pair.producer_published || pair.deferred_label || !ResidentGuestComputeImageCurrent(pair)) EXIT("GUEST_COMPUTE_REFUSED phase=resident_release_image");
+ PerfStats::GuestDispatchProfileScope profile;
+ PerfStats::ScopedTimer timer(PerfStats::Counter::GuestDispatchPublishNs,PerfStats::t_profile_guest_dispatch_scope);
+ try {
+  // The guest can observe the render result once RELEASE exposes the label.
+  PublishGuestComputeResources(*pair.owner,std::span(&pair.image,1),true,/*allow_mirror=*/false);
+  pair.producer_published=true;
+ } catch(const std::exception& exception) {
+  EXIT("GUEST_COMPUTE_REFUSED phase=resident_release exception=%s\n",exception.what());
+ }
+}
+
+bool RenderExecutor::GuestIndirectComputeImagesCurrent(GuestIndirectComputeResources& group,const PreparedBindings& bindings) {
+ auto& cache=m_context.GetTextureCache();
+ std::scoped_lock lock(cache.m_lock);
+ for(size_t i=0;i<group.images.size();++i) {
+  const auto& range=group.images[i];
+  const auto binding=std::ranges::find_if(bindings.images,[&](const auto& candidate) {
+   return candidate.image_id && candidate.desc.info.data==range && candidate.desc.type==TextureCache::BindingType::Storage;
+  });
+  if(binding==bindings.images.end()) return false;
+  const auto ids=cache.FindImagesInRegion(range.address,range.size);
+  if(ids.size()!=1 || ids.front()!=binding->image_id) return false;
+  const auto& image=cache.m_slot_images[ids.front()];
+  if(!image.registered || !image.backing.image || image.IsCpuDirty() || image.IsBufferModified() ||
+     image.binding.needs_rebind || image.info.HasMetadata()) return false;
+  if(group.dispatched && (!image.IsGpuModified() || group.ids[i]!=ids.front() || group.handles[i]!=image.backing.image))
+   return false;
+  group.ids[i]=ids.front();
+  group.handles[i]=image.backing.image;
+ }
+ return true;
+}
+
+void RenderExecutor::PublishResidentGuestComputePair(bool consumed,bool retain_consumer) {
+ if(!m_resident_compute_pair) return;
+ RenderContextLock lock(m_context.GetMutex());
+ auto pair=std::move(*m_resident_compute_pair);
+ m_resident_compute_pair.reset();
+ if((!pair.producer_published || consumed) && !ResidentGuestComputeImageCurrent(pair))
+  EXIT("GUEST_COMPUTE_REFUSED phase=resident_publication_image_changed\n");
+ try {
+  if(pair.dcc_keys[0].size) {
+   EXIT_IF(!pair.consumer_write || pair.producer_published || pair.deferred_label || retain_consumer);
+   const std::array writes{pair.image,pair.dcc_keys[0],*pair.consumer_write,pair.dcc_keys[1]};
+   PublishGuestComputeResources(*pair.owner,std::span(writes).first(consumed ? 4 : 2),true,/*allow_mirror=*/false);
+  } else if(pair.producer_published) {
+   if(consumed && pair.consumer_write) PublishGuestComputeResources(*pair.owner,std::span(&*pair.consumer_write,1),true);
+  } else {
+   const auto* deferred_release=pair.deferred_label ? &pair : nullptr;
+   const bool keep=retain_consumer && consumed && pair.consumer_write && deferred_release &&
+       m_context.RetainGuestComputeImage({pair.consumer_write->address,pair.consumer_write->size});
+   if(consumed && pair.consumer_write && !keep) {
+    const std::array writes{pair.image,*pair.consumer_write};
+    PublishGuestComputeResources(*pair.owner,writes,true,/*allow_mirror=*/true,deferred_release);
+   } else {
+    PublishGuestComputeResources(*pair.owner,std::span(&pair.image,1),true,/*allow_mirror=*/true,deferred_release);
+   }
+  }
+  ResetBindings();
+  m_context.EndGuestComputeResources();
+ } catch(const std::exception& exception) {
+  EXIT("GUEST_COMPUTE_REFUSED phase=resident_publication exception=%s\n",exception.what());
+ }
+ if(pair.deferred_label && PerfStats::GuestComputeFlowEnabled())
+  std::fprintf(stderr,"GUEST_COMPUTE_BATCH_RELEASE consumed=%u bytes=%llu\n",unsigned(consumed),static_cast<unsigned long long>(pair.image.size));
+ if(consumed) {
+  if(pair.dcc_keys[0].size && PerfStats::BindProfEnabled())
+   std::fprintf(stderr,"GUEST_COMPUTE_RESIDENT_DCC_PAIR bytes=%llu\n",static_cast<unsigned long long>(pair.image.size));
+  if(pair.publish_before_label) std::fprintf(stderr,"GUEST_COMPUTE_GLOBAL_PAIR bytes=%llu\n",static_cast<unsigned long long>(pair.image.size));
+  std::fprintf(stderr,"GUEST_COMPUTE_RESIDENT_PAIR bytes=%llu\n",static_cast<unsigned long long>(pair.image.size));
+ }
+}
+
+// Counts each entry by its status: a retried dispatch enters again (PERF entries).
+LibKernel::Memory::DirectCpuStatus RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode, bool async_compute, const std::shared_ptr<const ComputeCodeSnapshot>& guest_code, std::chrono::steady_clock::time_point prepare_deadline, std::shared_ptr<const ComputeCpuSnapshot>* observed, GuestComputePairPreparation* pair_preparation, const std::shared_ptr<const ComputeCpuSnapshot>& resident_consumer,bool retain_consumer,GuestRange borrowed,const std::shared_ptr<const ComputeCpuSnapshot>& borrowed_cpu,bool keep_borrowed,bool overwrite_borrowed,const GuestIndirectComputePreparation* indirect_group) {
+	auto status=DispatchDirectImpl(buffer,thread_group_x,thread_group_y,thread_group_z,mode,async_compute,guest_code,prepare_deadline,observed,pair_preparation,resident_consumer,retain_consumer,borrowed,borrowed_cpu,keep_borrowed,overwrite_borrowed,indirect_group);
+	PerfStats::Add(PerfStats::Counter(uint32_t(PerfStats::Counter::DispatchDirectReady)+uint32_t(status)),1);
+	return status;
+}
+
+LibKernel::Memory::DirectCpuStatus RenderExecutor::DispatchDirectImpl(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode, bool async_compute, const std::shared_ptr<const ComputeCodeSnapshot>& guest_code, std::chrono::steady_clock::time_point prepare_deadline, std::shared_ptr<const ComputeCpuSnapshot>* observed, GuestComputePairPreparation* pair_preparation, const std::shared_ptr<const ComputeCpuSnapshot>& resident_consumer,bool retain_consumer,GuestRange borrowed,const std::shared_ptr<const ComputeCpuSnapshot>& borrowed_cpu,bool keep_borrowed,bool overwrite_borrowed,const GuestIndirectComputePreparation* indirect_group) {
 	PerfStats::ScopedTimer perf_timer(PerfStats::Counter::DispatchNs, PerfStats::Counter::DispatchCount);
+	PerfStats::GuestDispatchProfileScope guest_dispatch_profile;
 	PerfStats::NoteWork();
 	CpSplitProf::ItemScope split_item(CpSplitProf::ItemKind::Dispatch);
 	EXIT_IF(buffer.IsInvalid());
-	m_context.GetCommandScheduler().StartOperation();
+	if (resident_consumer) {
+		if(!m_context.GetCommandScheduler().NoPrivateCallbacksGuest()) return LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+	} else {
+		m_context.GetCommandScheduler().StartOperation();
+	}
 	auto& sh_ctx = buffer.GetShaders();
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
@@ -630,15 +894,170 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 			     thread_group_x, thread_group_y, thread_group_z, mode,
 			     sh_ctx.GetCs().cs_regs.data_addr);
 		}
-		return;
+		return LibKernel::Memory::DirectCpuStatus::Ready;
 	}
 
-	Common::LockGuard lock(m_context.GetMutex());
+ std::shared_ptr<const ComputeCpuSnapshot> owned_cpu;
+ std::shared_ptr<LibKernel::Memory::DirectGpuResourceBatch> resource_owner;
+ std::vector<GuestComputeWrite> resource_writes;
+ GuestComputePairResources pair;
+ GuestIndirectComputeResources group;
+ const auto prepare_single=[&](const ComputeCpuSnapshot& cpu) {
+  LibKernel::Memory::DirectCpuStatus status;
+  LibKernel::Memory::GpuCodeRefusal resource_refusal{};
+  {
+   PerfStats::ScopedTimer timer(PerfStats::Counter::GuestDispatchBatchNs,PerfStats::t_profile_guest_dispatch_scope);
+   LibKernel::Memory::GpuCodeRefusalScope scope(resource_refusal);
+   status=PrepareGuestComputeResources(cpu,resource_owner,resource_writes,borrowed,overwrite_borrowed);
+  }
+  if(status!=LibKernel::Memory::DirectCpuStatus::Ready && !borrowed.Empty()) {
+   if(PerfStats::GuestComputeFlowEnabled()) {
+    const auto* site=resource_refusal.site ? resource_refusal.site : "batch";
+    if(std::strcmp(site,"gpu_resource.live_lease")==0) {
+     const auto& d=resource_refusal.details;
+     std::fprintf(stderr,"GUEST_COMPUTE_BORROW_REFUSED site=%s request=%llx+%llx physical=%llx+%llx rights=%llx held=%llx+%llx held_physical=%llx+%llx held_access=%llu\n",
+                  site,(unsigned long long)d[0],(unsigned long long)d[1],(unsigned long long)d[2],(unsigned long long)d[3],
+                  (unsigned long long)d[4],(unsigned long long)d[5],(unsigned long long)d[6],(unsigned long long)d[7],
+                  (unsigned long long)d[8],(unsigned long long)d[9]);
+    } else {
+     std::fprintf(stderr,"GUEST_COMPUTE_BORROW_REFUSED site=%s\n",site);
+    }
+   }
+   return status;
+  }
+  if(status==LibKernel::Memory::DirectCpuStatus::RetryMutation || status==LibKernel::Memory::DirectCpuStatus::RetryAuthority) {
+   RecordGuestComputeSuspension("compute_resource_batch",status,resource_refusal.site);
+   if(resource_refusal.site && std::strcmp(resource_refusal.site,"compute.scope.texture_lock")==0) {
+    static std::atomic_flag logged=ATOMIC_FLAG_INIT;
+    if(!logged.test_and_set(std::memory_order_relaxed)) std::fprintf(stderr,"GUEST_COMPUTE_RESOURCE_RETRY site=%s shader=%llx address=%llx size=%llx\n",resource_refusal.site,static_cast<unsigned long long>(cpu.code->hash),static_cast<unsigned long long>(resource_refusal.details[0]),static_cast<unsigned long long>(resource_refusal.details[1]));
+   }
+   return LibKernel::Memory::DirectCpuStatus::RetryMutation;
+  }
+  if(status!=LibKernel::Memory::DirectCpuStatus::Ready) std::fprintf(stderr,"GUEST_RESOURCE_REFUSAL fields=%s values=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx shader=%llx\n",resource_refusal.fields ? resource_refusal.fields : "absent",(unsigned long long)resource_refusal.details[0],(unsigned long long)resource_refusal.details[1],(unsigned long long)resource_refusal.details[2],(unsigned long long)resource_refusal.details[3],(unsigned long long)resource_refusal.details[4],(unsigned long long)resource_refusal.details[5],(unsigned long long)resource_refusal.details[6],(unsigned long long)resource_refusal.details[7],(unsigned long long)resource_refusal.details[8],(unsigned long long)resource_refusal.details[9],static_cast<unsigned long long>(cpu.code ? cpu.code->hash : 0));
+  if(status!=LibKernel::Memory::DirectCpuStatus::Ready) EXIT("GUEST_COMPUTE_REFUSED phase=resources status=%u site=%s\n",unsigned(status),resource_refusal.site ? resource_refusal.site : "absent");
+  return status;
+ };
+ const auto cleanup=[this](void*) {
+  PerfStats::ScopedTimer timer(PerfStats::Counter::GuestDispatchCleanupNs,PerfStats::t_profile_guest_dispatch_scope);
+  RenderContextLock lock(m_context.GetMutex());ResetBindings();m_context.EndGuestComputeResources();
+ };
+ std::unique_ptr<void,decltype(cleanup)> resource_scope(nullptr,cleanup);
+ bool carry_borrowed=false;
+ try {
+	if (resident_consumer) {
+		if(!m_resident_compute_pair || !ResidentGuestComputeImageCurrent(*m_resident_compute_pair) ||
+		   !ResidentGuestComputeKeysCurrent(*m_resident_compute_pair))
+			return LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+		owned_cpu=resident_consumer;
+	} else if(indirect_group) {
+		RenderContextLock lock(m_context.GetMutex());
+		if(GpuCapture::Recording() || !CpPipeline::BackIdle() || Config::ReadbackStorageImagesEnabled() ||
+		   m_context.GetBufferCache().HasAsyncReadbacks() || m_context.GuestComputeOwner())
+			return LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+		LibKernel::Memory::GpuCodeRefusal refusal{};
+		const LibKernel::Memory::GpuCodeRefusalScope scope(refusal);
+		const auto status=PrepareGuestIndirectComputeResources(*indirect_group,group);
+		if(status!=LibKernel::Memory::DirectCpuStatus::Ready) {
+			if(PerfStats::BindProfEnabled()) std::fprintf(stderr,"GUEST_INDIRECT_COMPUTE_REFUSED status=%u site=%s\n",unsigned(status),refusal.site ? refusal.site : "resources");
+			return status;
+		}
+		owned_cpu=indirect_group->cpu;
+		resource_owner=group.owner;
+	} else if (Common::GuestMemory::base!=0 && sh_ctx.GetCs().cs_regs.data_addr) {
+        const auto& code=guest_code;
+        if(!borrowed.Empty() && (!borrowed_cpu || borrowed_cpu->code!=code))
+         return LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+        auto status=code && code->guest_address==sh_ctx.GetCs().cs_regs.data_addr && ComputeCodeSnapshotCurrent(*code) ? LibKernel::Memory::DirectCpuStatus::Ready : LibKernel::Memory::DirectCpuStatus::CoherenceUnavailable;
+		if (status!=LibKernel::Memory::DirectCpuStatus::Ready && !borrowed.Empty()) return status;
+		if (status!=LibKernel::Memory::DirectCpuStatus::Ready) EXIT("GUEST_COMPUTE_REFUSED phase=code status=%u\n",unsigned(status));
+		auto cpu=borrowed_cpu;
+		LibKernel::Memory::GpuCodeRefusal diagnostic{};
+		{
+			PerfStats::ScopedTimer timer(PerfStats::Counter::GuestDispatchCpuPrepareNs,PerfStats::t_profile_guest_dispatch_scope);
+			if (pair_preparation && !pair_preparation->label32 && !pair_preparation->writeback) {
+				// Use the same bounded reader for both stages so the common scope can verify their backing.
+				LibKernel::Memory::GpuCodeRefusal projection_refusal{};
+				LibKernel::Memory::GpuCodeRefusalScope scope(projection_refusal);
+				status=m_context.GetPipelineCache().PrepareGuestComputeCpu(sh_ctx.GetCs(),mode,thread_group_x,thread_group_y,thread_group_z,async_compute,code,prepare_deadline,cpu,/*projected_consumer=*/true);
+				if (status!=LibKernel::Memory::DirectCpuStatus::Ready && PerfStats::GuestComputeFlowEnabled())
+					std::fprintf(stderr,"GUEST_COMPUTE_GLOBAL_PRODUCER_PREPARE status=%u site=%s\n",unsigned(status),projection_refusal.site ? projection_refusal.site : "absent");
+			}
+			if (!cpu) {
+				LibKernel::Memory::GpuCodeRefusalScope scope(diagnostic);
+				status=m_context.GetPipelineCache().PrepareGuestComputeCpu(sh_ctx.GetCs(),mode,thread_group_x,thread_group_y,thread_group_z,async_compute,code,prepare_deadline,cpu);
+			}
+		}
+		const bool expired=std::chrono::steady_clock::now()>=prepare_deadline;
+		if(expired) status=LibKernel::Memory::DirectCpuStatus::CoherenceUnavailable;
+		if (status!=LibKernel::Memory::DirectCpuStatus::Ready && !borrowed.Empty()) {
+			if(PerfStats::GuestComputeFlowEnabled())
+				std::fprintf(stderr,"GUEST_COMPUTE_BORROW_REFUSED site=%s\n",diagnostic.site ? diagnostic.site : "cpu_prepare");
+			return status;
+		}
+		if (cpu && !borrowed.Empty() && (cpu->has_address_writes || cpu->plan.info.uses_dma || cpu->plan.info.uses_gds || cpu->plan.info.uses_image_heap))
+			return LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+		if(status==LibKernel::Memory::DirectCpuStatus::RetryMutation || status==LibKernel::Memory::DirectCpuStatus::RetryAuthority) {
+			RecordGuestComputeSuspension("compute_cpu_prepare",status,diagnostic.site);
+			return LibKernel::Memory::DirectCpuStatus::RetryMutation;
+		}
+		if (status!=LibKernel::Memory::DirectCpuStatus::Ready) {
+			char line[2048];
+			const int length=std::snprintf(line,sizeof(line),"COMPUTE_PREPARE_REFUSAL site=%s fields=%s literal=%s values=%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx,%llx status=%u captured_status_present=%u captured_status=%u deadline_expired=%u shader=%llx mode=%x groups=%u,%u,%u\n",diagnostic.site ? diagnostic.site : "absent",diagnostic.fields ? diagnostic.fields : "absent",diagnostic.literal ? diagnostic.literal : "absent",(unsigned long long)diagnostic.details[0],(unsigned long long)diagnostic.details[1],(unsigned long long)diagnostic.details[2],(unsigned long long)diagnostic.details[3],(unsigned long long)diagnostic.details[4],(unsigned long long)diagnostic.details[5],(unsigned long long)diagnostic.details[6],(unsigned long long)diagnostic.details[7],(unsigned long long)diagnostic.details[8],(unsigned long long)diagnostic.details[9],unsigned(status),unsigned(diagnostic.site!=nullptr),unsigned(diagnostic.status),unsigned(expired),(unsigned long long)code->guest_address,mode,thread_group_x,thread_group_y,thread_group_z);
+			if (length<0 || size_t(length)>=sizeof(line)) std::fputs("COMPUTE_PREPARE_REFUSAL site=absent fields=absent literal=absent values=absent captured_status_present=0 format_error=1\n",stderr);
+			else std::fputs(line,stderr);
+			std::fflush(stderr);
+			return status;
+		}
+		if (observed) *observed=cpu;
+  if(borrowed.Empty() && cpu->plan.info.buffers.size()==1 && cpu->plan.info.images.empty() && cpu->plan.info.samplers.empty()) {
+   RenderContextLock lock(m_context.GetMutex());
+   uint64_t address=0,size=0;std::array<uint32_t,4> values{};
+   if(ResolveGuestComputeBufferFill(*cpu,address,size,values)) {
+    {
+     PerfStats::ScopedTimer timer(PerfStats::Counter::GuestDispatchFillNs,PerfStats::t_profile_guest_dispatch_scope);
+     status=m_context.ExecuteGuestComputeBufferFill(*cpu);
+    }
+    if(status==LibKernel::Memory::DirectCpuStatus::RetryMutation || status==LibKernel::Memory::DirectCpuStatus::RetryAuthority) {
+     RecordGuestComputeSuspension("compute_fill",status);
+     return LibKernel::Memory::DirectCpuStatus::RetryMutation;
+    }
+    if(status!=LibKernel::Memory::DirectCpuStatus::Ready) EXIT("GUEST_COMPUTE_REFUSED phase=fill status=%u\n",unsigned(status));
+    return LibKernel::Memory::DirectCpuStatus::Ready;
+   }
+  }
+  if(pair_preparation) {
+   auto& next=*pair_preparation;
+   {
+    LibKernel::Memory::GpuCodeRefusal refusal{};
+    const LibKernel::Memory::GpuCodeRefusalScope scope(refusal);
+    next.cpu_status=m_context.GetPipelineCache().PrepareGuestComputeCpu(next.registers,next.mode,next.groups[0],next.groups[1],next.groups[2],async_compute,next.consumer_code,prepare_deadline,next.consumer,/*projected_consumer=*/true);
+    if(refusal.site) next.site=refusal.site;
+   }
+  }
+  RenderContextLock lock(m_context.GetMutex());
+  if(pair_preparation) {
+   auto& next=*pair_preparation;
+   if(next.consumer && !next.consumer->resources.images.empty()) {
+    LibKernel::Memory::GpuCodeRefusal refusal{};
+    const LibKernel::Memory::GpuCodeRefusalScope scope(refusal);
+    next.admission=PrepareGuestComputePairResources(*cpu,*next.consumer,next.label64,next.label32,next.writeback,pair);
+    next.site=refusal.site ? refusal.site : "compute.pair.lease";
+    if(next.admission==LibKernel::Memory::DirectCpuStatus::Ready) {
+     resource_owner=pair.owner;
+     resource_writes.push_back(pair.image);
+     if(pair.dcc_keys[0].size) resource_writes.push_back(pair.dcc_keys[0]);
+    }
+   }
+  }
+  if(!resource_owner && (status=prepare_single(*cpu))!=LibKernel::Memory::DirectCpuStatus::Ready) return status;
+  owned_cpu=std::move(cpu);
+	}
+	RenderContextLock lock(m_context.GetMutex());
 	if (sh_ctx.GetCs().cs_regs.data_addr == 0) {
 		LOGF("GraphicsRenderDispatchDirect: temporary: ignoring dispatch with null CS shader, "
 		     "groups=%ux%ux%u mode=%u\n",
 		     thread_group_x, thread_group_y, thread_group_z, mode);
-		return;
+		return LibKernel::Memory::DirectCpuStatus::Ready;
 	}
 	const ImportShaderScope import_scope(m_context.GetBufferCache(), sh_ctx.GetCs().cs_regs.data_addr);
 	NoteEmptyProgram(sh_ctx.GetCs().cs_regs.data_addr);
@@ -683,9 +1102,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 	bool found_program = false;
 	{
 		CpSplitProf::LookupScope lookup;
-		found_program = static_cast<bool>(m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info));
+		found_program = static_cast<bool>(owned_cpu ? m_context.GetPipelineCache().GetPreparedComputeProgram(cs_regs,input_info,*owned_cpu) : m_context.GetPipelineCache().GetComputeProgram(cs_regs,input_info));
 	}
-	if (!found_program) return;
+	if (!found_program) return resident_consumer || indirect_group || !borrowed.Empty() ? LibKernel::Memory::DirectCpuStatus::UnsupportedDomain : LibKernel::Memory::DirectCpuStatus::Ready;
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -694,12 +1113,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 
 	const auto& program   = *input_info.stage.program;
 	const auto& resources = *input_info.stage.resources;
-	if (resources.specialization_reads.empty() &&
+	if (!owned_cpu && resources.specialization_reads.empty() &&
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
 		ResetBindings();
-		return;
+		return LibKernel::Memory::DirectCpuStatus::Ready;
 	}
 
 	if (use_thread_dimensions) {
@@ -710,8 +1129,128 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+ if(owned_cpu && !resident_consumer) {
+  // Pipeline creation only needs the retained snapshot and can block in the driver.
+  // Keep CPU page access until the pipeline is ready and we are about to bind resources.
+  const auto& cpu=owned_cpu;
+  if(!ComputeCodeSnapshotCurrent(*cpu->code)) {
+   if(indirect_group) return LibKernel::Memory::DirectCpuStatus::CoherenceUnavailable;
+   if(!borrowed.Empty()) return LibKernel::Memory::DirectCpuStatus::RetryMutation;
+   EXIT("GUEST_COMPUTE_REFUSED phase=code_after_pipeline\n");
+  }
+  using LibKernel::Memory::DirectCpuStatus;
+  LibKernel::Memory::GpuCodeRefusal scope_refusal{};
+  const auto begin_scope=[&] {
+   resource_scope.reset(&m_context);
+   LibKernel::Memory::GpuCodeRefusalScope scope(scope_refusal);
+   return m_context.BeginGuestComputeResources(resource_owner,true,{},borrowed,overwrite_borrowed);
+  };
+  // The next dispatch can overwrite the still-protected image. Publish this dispatch's other image normally.
+  carry_borrowed=keep_borrowed &&
+                 (overwrite_borrowed || (resource_writes.size()==1 && resource_writes.front().image && !resource_writes.front().dcc_keys)) &&
+                 (!m_context.HasRetainedGuestLabel() || m_context.SignalRetiredGuestLabel());
+  auto status=begin_scope();
+  if(indirect_group) {
+   if(status!=DirectCpuStatus::Ready) return status;
+   const auto& code=*cpu->code;
+   const std::span words(reinterpret_cast<const uint8_t*>(code.code.data()),std::span(code.code).size_bytes());
+   if(!ComputeCodeSnapshotCurrent(code) || !group.owner->MatchesBacking(code.guest_address,words) ||
+      !cpu->ProjectedReadsMatch(*group.owner) || !group.owner->MatchesBacking(indirect_group->arguments.address,indirect_group->bytes))
+    return DirectCpuStatus::CoherenceUnavailable;
+   for(const auto& write:group.writes) {
+    if(!write.dcc_keys) continue;
+    std::vector<uint8_t> keys(write.size);
+    if(group.owner->CopyBacking(write.address,keys)!=DirectCpuStatus::Ready || !TextureCache::GuestDccUncompressed(keys))
+     return DirectCpuStatus::CoherenceUnavailable;
+   }
+  }
+  if(pair.owner) {
+   const auto code_matches=[&](const ComputeCodeSnapshot& code) {
+    const std::span bytes(reinterpret_cast<const uint8_t*>(code.code.data()),code.code.size()*sizeof(uint32_t));
+    return pair.owner->MatchesBacking(code.guest_address,bytes) && ComputeCodeSnapshotCurrent(code);
+   };
+   const bool code_live=status==DirectCpuStatus::Ready &&
+       code_matches(*cpu->code) && (!pair.publish_before_label || code_matches(*pair_preparation->consumer_code));
+   const bool srt_live=code_live && cpu->ProjectedReadsMatch(*pair.owner) && pair_preparation->consumer->ProjectedReadsMatch(*pair.owner);
+   const bool keys_live=srt_live && ResidentGuestComputeKeysCurrent(pair);
+   if(keys_live && pair_preparation->retain_output) {
+    status=LibKernel::Memory::PrepareDirectCpu(pair.label64_write);
+    if(status==DirectCpuStatus::Ready && !pair.publish_before_label) status=LibKernel::Memory::PrepareDirectCpu(pair.labels[0]);
+   }
+   if(keys_live && status==DirectCpuStatus::Ready) {
+    pair_preparation->image_bytes=pair.image.size;
+    pair_preparation->site="compute.pair.code_live";
+   } else {
+    pair_preparation->admission=status==DirectCpuStatus::Ready ? DirectCpuStatus::CoherenceUnavailable : status;
+    pair_preparation->site=scope_refusal.site ? scope_refusal.site : (keys_live ? "compute.pair.label64_prepare" :
+        (srt_live ? "compute.pair.dcc_keys" : (code_live ? "compute.pair.srt_bytes" : "compute.pair.code_bytes")));
+    resource_scope.reset();
+    resource_owner.reset();
+    pair={};
+    scope_refusal={};
+    status=prepare_single(*cpu);
+    if(status!=DirectCpuStatus::Ready) return status;
+    status=begin_scope();
+   }
+  }
+  if(status!=LibKernel::Memory::DirectCpuStatus::Ready) {
+   resource_scope.reset();
+   if(!borrowed.Empty()) return status;
+   const auto& details=scope_refusal.details;
+   if(status==LibKernel::Memory::DirectCpuStatus::RetryAuthority) {
+    RecordGuestComputeSuspension("compute_resource_scope",status,scope_refusal.site);
+    static std::atomic_flag logged=ATOMIC_FLAG_INIT;
+    if(!logged.test_and_set(std::memory_order_relaxed)) std::fprintf(stderr,"GUEST_COMPUTE_SCOPE_RETRY site=%s shader=%llx address=%llx size=%llx\n",scope_refusal.site ? scope_refusal.site : "absent",static_cast<unsigned long long>(cpu->code->hash),static_cast<unsigned long long>(details[0]),static_cast<unsigned long long>(details[1]));
+    return LibKernel::Memory::DirectCpuStatus::RetryMutation;
+   }
+   EXIT("GUEST_COMPUTE_REFUSED phase=resource_scope status=%u site=%s shader=%llx fields=%s values=%llx,%llx,%llx,%llx\n",
+        unsigned(status),scope_refusal.site ? scope_refusal.site : "absent",static_cast<unsigned long long>(cpu->code->hash),scope_refusal.fields ? scope_refusal.fields : "none",
+        static_cast<unsigned long long>(details[0]),static_cast<unsigned long long>(details[1]),static_cast<unsigned long long>(details[2]),static_cast<unsigned long long>(details[3]));
+  }
+  if(!borrowed.Empty()) {
+   const auto& code=*cpu->code;
+   const std::span bytes(reinterpret_cast<const uint8_t*>(code.code.data()),code.code.size()*sizeof(uint32_t));
+   if(!ComputeCodeSnapshotCurrent(code) || !resource_owner->MatchesBacking(code.guest_address,bytes) ||
+      !cpu->ProjectedReadsMatch(*resource_owner)) {
+    if(PerfStats::GuestComputeFlowEnabled()) std::fputs("GUEST_COMPUTE_BORROW_REFUSED site=protected_snapshot\n",stderr);
+    return DirectCpuStatus::CoherenceUnavailable;
+   }
+  }
+  PerfStats::ScopedTimer timer(PerfStats::Counter::GuestDispatchAnchorsNs,PerfStats::t_profile_guest_dispatch_scope);
+  // Create covering anchors first; partial aliases cannot grow StreamScore while being bound.
+  std::vector<GuestRange> cache_ranges;cache_ranges.reserve(resource_owner->Requests().size());
+  for(const auto& request:resource_owner->Requests()) {
+   if(request.pm4_exact_read) continue;
+   const auto canonical=resource_owner->CanonicalAddress(request.address,request.size);
+   if(!canonical) throw std::runtime_error("GUEST_COMPUTE_REFUSED cache_not_admitted");
+   if(indirect_group && m_context.RetainedGuestImageId({canonical,request.size})) continue;
+   cache_ranges.push_back({canonical,request.size});
+  }
+  std::stable_sort(cache_ranges.begin(),cache_ranges.end(),[](const auto& a,const auto& b){return a.size>b.size;});
+  for(const auto& range:cache_ranges) if(!m_context.GetBufferCache().CanReadMemoryExact(range.address,range.size)) (void)m_context.GetBufferCache().FindBuffer(range.address,range.size);
+ }
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
+	const auto binds_resident_image=[&] {
+		return std::ranges::any_of(bindings.images,[&](const auto& binding) {
+			return binding.image_id==m_resident_compute_pair->producer_image &&
+			       binding.desc.info.data==m_resident_compute_pair->consumer_image.data;
+		});
+	};
+	if (resident_consumer && !binds_resident_image()) {
+		ResetBindings();
+		return LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+	}
+ if(!borrowed.Empty()) {
+  const auto image=m_context.BorrowedGuestImage(borrowed,overwrite_borrowed);
+  const auto type=overwrite_borrowed ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
+  if(!image || std::ranges::none_of(bindings.images,[&](const auto& binding) {
+   return binding.image_id==image && binding.desc.info.data==borrowed && binding.desc.type==type;
+  })) {
+   if(PerfStats::GuestComputeFlowEnabled()) std::fputs("GUEST_COMPUTE_BORROW_REFUSED site=binding\n",stderr);
+   return LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+  }
+ }
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
 		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
@@ -719,7 +1258,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 	PreparedBindings* descriptor_stage = &bindings;
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
-	if (program.info.uses_dma) {
+	if (program.info.uses_dma && Common::GuestMemory::base == 0) {
 		static std::atomic<uint32_t> bda_logs {0};
 		if (m_context.GetBufferCache().ImportShader() != 0 && bda_logs.fetch_add(1) < 16) {
 			LOGF("BufferCache: KYTY_MEM_IMPORT shader 0x%016" PRIx64 " also reads by device address\n",
@@ -732,7 +1271,23 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 		PerfStats::ScopedTimer heap_timer(PerfStats::Counter::BindHeapNs, PerfStats::BindProfEnabled());
 		m_context.GetImageHeap().Rebind(*this);
 	}
+	// Every native binding is registered and current here, and resident images keep no guest siblings (KeepBeside):
+	// RebindImages resolves nothing again and frees no image.
 	RebindImages(bindings);
+	if (resident_consumer) {
+		const bool producer_current=ResidentGuestComputeImageCurrent(*m_resident_compute_pair);
+		if (!producer_current || !binds_resident_image()) {
+			if (!producer_current && !m_resident_compute_pair->producer_published)
+				throw std::runtime_error("GUEST_COMPUTE_REFUSED resident_image_changed_during_binding");
+			ResetBindings();
+			return LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+		}
+	}
+	if(indirect_group && (!GuestIndirectComputeImagesCurrent(group,bindings) ||
+	   (m_context.HasRetainedGuestImages() &&
+	    (m_context.RetainedGuestImageId(group.images[0])!=group.ids[0] ||
+	     m_context.RetainedGuestImageId(group.images[1])!=group.ids[1]))))
+		return LibKernel::Memory::DirectCpuStatus::CoherenceUnavailable;
 	BindSharedMemory(m_context, input_info, bindings);
 	{
 		BufferCache::UploadBatch upload_batch(m_context.GetBufferCache(), true);
@@ -752,7 +1307,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 		                           ShaderRecompiler::IR::ImageResourceClass::Storage;
 	                }) ||
 	    has_storage_writes;
-	const int                        chain_mode = DispatchChainMode();
+	// Biased dispatches publish their writes after the dispatch: keep its trailing barrier, no chain.
+	const int                        chain_mode = Common::GuestMemory::base != 0 ? 0 : DispatchChainMode();
 	CommandBuffer::DispatchRecording recording(buffer, chain_mode != 0 && !program.info.uses_image_heap,
 	                                           has_storage_writes);
 	auto              vk_buffer        = buffer.Handle();
@@ -854,13 +1410,79 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer,
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	PerfStats::Add(PerfStats::Counter::DispatchEmits, 1);
 
 	// The removed host fence also ordered read-only dispatches before later writers. A chain
 	// defers this barrier to the next command that is not a chained dispatch.
 	if (chain_mode == 0) {
 		ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	}
+ if(pair.owner && pair_preparation->retain_output && CpPipeline::BackIdle() &&
+    !Config::ReadbackStorageImagesEnabled() && !m_context.GetBufferCache().HasAsyncReadbacks()) {
+  for(const auto& binding:bindings.images) {
+   if(binding.image_id && binding.desc.info.data==pair.consumer_image.data && binding.desc.type==TextureCache::BindingType::Storage) {
+    pair.producer_image=binding.image_id;
+    break;
+   }
+  }
+  if(pair.producer_image && m_context.GetCommandScheduler().NoPrivateCallbacksGuest() && ResidentGuestComputeImageCurrent(pair,/*retain_handle=*/true)) {
+   m_resident_compute_pair=std::move(pair);
+   (void)resource_scope.release();
+   resource_owner.reset();
+  }
+ }
+ if(indirect_group) {
+  // The detached writers alone survive cleanup. Uncompressed keys were verified before binding.
+  if(m_context.HasRetainedGuestImages() || m_context.RetainGuestComputeImages(group.images)) resource_owner.reset();
+  else resource_writes=std::move(group.writes);
+ }
+ if(resident_consumer) PublishResidentGuestComputePair(/*consumed=*/true,retain_consumer);
+ if(resource_owner) {
+  PerfStats::ScopedTimer timer(PerfStats::Counter::GuestDispatchPublishNs,PerfStats::t_profile_guest_dispatch_scope);
+  if(carry_borrowed && overwrite_borrowed) m_context.NoteRetainedGuestImageWrite();
+  ImageId mip_image{};
+  uint32_t mip_level=0;
+  if(owned_cpu && !owned_cpu->has_address_writes && borrowed.Empty() && !indirect_group && !resident_consumer &&
+     !pair.owner && !m_context.HasRetainedGuestImages() && !program.info.uses_dma && !program.info.uses_gds &&
+     !program.info.uses_image_heap && resource_writes.size()==1 && resource_writes.front().image) {
+   const auto& write=resource_writes.front();
+   const TextureBinding* output=nullptr;
+   for(size_t i=0;i<bindings.images.size();++i) {
+    if(!program.info.images[i].written) continue;
+    if(output) {
+     output=nullptr;
+     break;
+    }
+    output=&bindings.images[i];
+   }
+   if(output && output->image_id && output->image_view && output->mip_views.empty() &&
+      output->desc.type==TextureCache::BindingType::Storage && output->desc.view_info.level_count==1 &&
+      output->desc.view_info.base_layer==0 && output->desc.view_info.layer_count==1 &&
+      output->desc.info.data==GuestRange{resource_owner->CanonicalAddress(write.address,write.size),write.size}) {
+    mip_image=output->image_id;
+    mip_level=output->desc.view_info.base_level;
+   }
+  }
+  PublishGuestComputeResources(*resource_owner,resource_writes,true,/*allow_mirror=*/true,nullptr,
+                               carry_borrowed ? GuestRange{} : borrowed,mip_image,mip_level);
+  if(carry_borrowed && overwrite_borrowed)
+   std::fprintf(stderr,"GUEST_COMPUTE_RETAINED_OVERWRITE_CARRY bytes=%llu\n",static_cast<unsigned long long>(borrowed.size));
+  if(!borrowed.Empty() && PerfStats::GuestComputeFlowEnabled()) {
+   std::fprintf(stderr,"GUEST_COMPUTE_BORROW_PASS bytes=%llu\n",static_cast<unsigned long long>(borrowed.size));
+   if(carry_borrowed || overwrite_borrowed)
+    std::fprintf(stderr,"GUEST_COMPUTE_RETAINED_%s bytes=%llu\n",carry_borrowed ? "CARRY" : "OVERWRITE",static_cast<unsigned long long>(borrowed.size));
+  }
+ }
+ // DMA probe: collect this dispatch's faults now, owner or not, before the next batch.
+ if(program.info.uses_dma && Common::GuestMemory::base!=0) {
+  if(!owned_cpu) EXIT("GUEST_DMA_PROBE_REFUSED phase=no_snapshot\n");
+  PerfStats::ScopedTimer timer(PerfStats::Counter::GuestDispatchDmaNs,PerfStats::t_profile_guest_dispatch_scope);
+  m_context.GetBufferCache().ProbeGuestDmaFaults(owned_cpu->code->hash,GuestDmaKind(owned_cpu->plan));
+ }
 	ResetBindings();
+	return LibKernel::Memory::DirectCpuStatus::Ready;
+ } catch(const std::exception& exception) { resource_scope.reset();EXIT("GUEST_COMPUTE_REFUSED phase=owned_transaction exception=%s\n",exception.what()); }
+ catch(...) {resource_scope.reset();EXIT("GUEST_COMPUTE_REFUSED phase=owned_transaction unknown_exception\n");}
 }
 
 // Indirect dispatches whose arguments are thread counts read them on the CPU, which waits when
@@ -975,13 +1597,15 @@ void RenderExecutor::RecordDispatchGroups(vk::CommandBuffer vk_buffer,
 bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer,
                                       uint64_t args_addr, uint32_t mode, bool async_compute) {
 	PerfStats::ScopedTimer perf_timer(PerfStats::Counter::DispatchNs, PerfStats::Counter::DispatchCount);
+	PerfStats::Add(PerfStats::Counter::DispatchIndirectEntries,1);
+	PerfStats::GuestDispatchProfileScope guest_dispatch_profile;
 	PerfStats::NoteWork();
 	CpSplitProf::ItemScope split_item(CpSplitProf::ItemKind::Dispatch);
 	const bool threads = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	EXIT_IF(buffer.IsInvalid() || args_addr == 0 || (args_addr & 3u) != 0 ||
 	        (threads && !DispatchThreadsGpuEnabled()));
 	m_context.GetCommandScheduler().StartOperation();
-	Common::LockGuard lock(m_context.GetMutex());
+	RenderContextLock lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
 	if (!m_context.GetBufferCache().HasGpuDirtyBytes(args_addr, sizeof(args)) &&
 	    LibKernel::Memory::TryReadBacking(args_addr, &args, sizeof(args)) &&
@@ -1078,6 +1702,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer,
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
 	vk_buffer.dispatchIndirect(indirect_buffer, indirect_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	PerfStats::Add(PerfStats::Counter::DispatchEmits, 1);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 	ResetBindings();
 	return true;

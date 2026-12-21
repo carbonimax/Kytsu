@@ -4,6 +4,7 @@
 #include "common/common.h"
 
 #include <memory>
+#include <optional>
 #include <span>
 
 namespace Libs::Graphics {
@@ -35,7 +36,7 @@ public:
 	[[nodiscard]] bool           NeedsSystemOverlayRefresh() const noexcept;
 	[[nodiscard]] RenderContext& Renderer() const noexcept;
 	void                         Present(Frame& frame);
-	void                         Present(std::span<const Layer> layers);
+	void                         Present(std::span<const Layer> layers, std::optional<int64_t> guest_flip = {});
 	void                         ClearLayer(int bus);
 	void                         Discard(Frame& frame);
 

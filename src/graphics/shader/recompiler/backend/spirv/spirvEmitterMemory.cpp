@@ -1752,11 +1752,15 @@ void DefineGetBdaPointer(EmitterState& state) {
 
 	const auto extended = Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), address,
 	                             ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase));
+	// A hole address (between the lower range and the extended base) would alias an extended page: it takes the
+	// extended base itself, whose page lies past the table, so it reads as zero and records no fault.
+	const auto lower    = Binary(state, spv::OpULessThan, TypeBool(state), address,
+	                             ConstantU64(state, LOWER_ADDRESS_SIZE));
 	const auto packed   = Select(
 	    state, type, extended,
 	    Binary(state, spv::OpISub, type, address,
 	           ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase - LOWER_ADDRESS_SIZE)),
-	    address);
+	    Select(state, type, lower, address, ConstantU64(state, LibKernel::Memory::kExtendedMemoryBase)));
 	const auto page64   = Binary(state, spv::OpShiftRightLogical, type, packed,
 	                             ConstantU32(state, BufferCache::CACHING_PAGEBITS));
 	// A page past the table is missing. Narrowed to 32 bits it would index the table and the

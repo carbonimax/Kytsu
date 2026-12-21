@@ -137,11 +137,17 @@ struct DepthZInfo {
 	bool                   expclear_enabled   = false;
 	bool                   partially_resident = false;
 	uint8_t                max_mip_level      = 0;
+#if defined(KYTY_FEX_GUEST)
+	uint8_t sw_mode = 0; // DB_Z_INFO.SW_MODE (bits 8:4)
+#endif
 
 	[[nodiscard]] static DepthZInfo Decode(uint32_t value) {
 		DepthZInfo info;
 		info.format                = static_cast<Prospero::DepthFormat>(value & 0x3u);
 		info.num_samples           = (value >> 2u) & 0x3u;
+#if defined(KYTY_FEX_GUEST)
+		info.sw_mode = static_cast<uint8_t>((value >> 4u) & 0x1fu);
+#endif
 		info.texture_compatibility = static_cast<Prospero::TextureCompatiblePlaneCompression>(
 		    value & static_cast<uint32_t>(Prospero::TextureCompatiblePlaneCompression::kBitMask));
 		info.partially_resident = (value & 0x00001000u) != 0;
@@ -495,6 +501,7 @@ struct CsStageRegisters {
 	uint8_t  tidig_comp_cnt            = 0;
 	uint16_t lds_size                  = 0;
 	uint8_t  shared_vgprs              = 0;
+	bool operator==(const CsStageRegisters&) const = default;
 };
 
 struct EsStageRegisters {
@@ -910,6 +917,27 @@ private:
 	ShaderRegisters m_sh_regs;
 };
 
+struct GdsOaCounter {
+	uint32_t counter = 0;
+	uint32_t address = 0;
+
+	[[nodiscard]] uint32_t GetSpaceAvailable() const { return counter; }
+	[[nodiscard]] uint32_t GetAddressBytes() const { return address & 0x0000ffffu; }
+	[[nodiscard]] uint32_t GetCrawlerType() const { return (address >> 16u) & 0x3u; }
+	[[nodiscard]] uint32_t GetCrawlerId() const { return (address >> 20u) & 0xfu; }
+	[[nodiscard]] bool     IsCounterEnabled() const { return (address & 0x80000000u) != 0; }
+	[[nodiscard]] bool IsAllocationCrawlerDisabled() const { return (address & 0x40000000u) != 0; }
+};
+
+struct GdsOaState {
+	static constexpr uint32_t COUNTERS_NUM = 8;
+
+	uint32_t     cntl = 0;
+	GdsOaCounter counters[COUNTERS_NUM];
+
+	[[nodiscard]] uint32_t GetIndex() const { return cntl & (COUNTERS_NUM - 1u); }
+};
+
 class UserConfig {
 public:
 	UserConfig()  = default;
@@ -927,6 +955,10 @@ public:
 	[[nodiscard]] uint32_t GetObjectId() const { return m_object_id; }
 	void SetPrimitiveResetControl(uint32_t control) { m_primitive_reset_control = control; }
 	[[nodiscard]] uint32_t GetPrimitiveResetControl() const { return m_primitive_reset_control; }
+	void SetGeStereoControl(uint32_t value) { m_ge_stereo_cntl = static_cast<uint8_t>(value); }
+	[[nodiscard]] uint32_t GetGeStereoControl() const { return m_ge_stereo_cntl; }
+	// shortcut: preserve bases and refuse draw use until viewport/slice payload translation exists.
+	[[nodiscard]] bool HasUnsupportedStereoDrawState() const { return m_ge_stereo_cntl != 0; }
 
 	[[nodiscard]] const GeControl& GetGeControl() const { return m_ge_cntl; }
 	void                           SetGeControl(const GeControl& control) { m_ge_cntl = control; }
@@ -941,7 +973,9 @@ private:
 
 	GeControl    m_ge_cntl;
 	GeUserVgprEn m_ge_user_vgpr_en;
+	uint8_t      m_ge_stereo_cntl = 0; // Occupies padding in the native capture layout.
 };
+static_assert(sizeof(UserConfig) == 24);
 
 class Shader {
 public:

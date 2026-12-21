@@ -3,6 +3,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/guestMemory.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
@@ -40,6 +41,7 @@ struct CachedImageView {
 struct ImageUsage {
 	bool render_target = false;
 	bool video_out     = false;
+	bool storage       = false;
 };
 
 // KYTY_SKIP_REPEATED_IMAGE_BARRIERS=0 disables (in-session A/B flag repeated_image_barriers): image
@@ -192,7 +194,7 @@ public:
 			}
 		}
 	}
-	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
+	void               ClearGpuModified() noexcept { m_gpu_modified = false; stencil_writes = 0; }
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
 	void               MarkBufferModified() {
@@ -255,6 +257,8 @@ public:
 	// Another description of the same guest bytes stays registered beside this one while both
 	// only mirror those bytes (KYTY_IMAGE_CHURN_OPT); a GPU write to either drops the others.
 	bool             guest_siblings = false;
+	// KYTY_REFRESH_PROF: RefreshProf::StencilWrite marks of the draws that marked this stencil plane GPU-modified.
+	uint8_t          stencil_writes = 0;
 	// Stencil associations that refer to this depth image.
 	std::vector<ImageId> stencil_ids;
 	// The current stencil plane's mapping into the depth image, also retained by its association.

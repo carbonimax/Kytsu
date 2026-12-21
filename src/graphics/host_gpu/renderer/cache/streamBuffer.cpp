@@ -206,7 +206,7 @@ struct ImportedBufferInfo {
 } // namespace
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
-               vk::BufferUsageFlags flags, uint64_t size, const ImportedMemory& imported)
+               vk::BufferUsageFlags flags, uint64_t size, const ImportedMemory& imported, bool fallback)
     : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal),
       m_cpu_address(cpu_address), m_size(size) {
 	EXIT_IF(size == 0 || imported.memory == nullptr);
@@ -219,7 +219,6 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 	// The pointer form returns the result unchecked; the enhanced bindBufferMemory asserts on failure.
 	const auto bound = created == vk::Result::eSuccess ? graphics.device.bindBufferMemory2(1, &bind) : created;
 	if (bound != vk::Result::eSuccess) {
-		// Refused by the driver: device memory, as for a refused import (IsImported() stays false).
 		if (created == vk::Result::eSuccess) {
 			graphics.device.destroyBuffer(m_buffer);
 		}
@@ -227,7 +226,9 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t c
 		if (imported.owned) {
 			graphics.device.freeMemory(imported.memory);
 		}
-		AllocateDevice(graphics, MemoryUsage::DeviceLocal, cpu_address, flags, size, false, false);
+		if (fallback) {
+			AllocateDevice(graphics, MemoryUsage::DeviceLocal, cpu_address, flags, size, false, false);
+		}
 		return;
 	}
 	m_import_memory = imported.memory;

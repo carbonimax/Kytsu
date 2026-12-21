@@ -8,6 +8,7 @@
 #include "graphics/shader/shaderBindings.h"
 
 #include <array>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -113,6 +114,7 @@ struct ShaderMeshInputInfo: ShaderWorkgroupInputInfo {
 	bool     fast_launch           = false;
 	bool     input_primitive_id    = false;
 	bool     output_primitive_id   = false;
+	bool guest_auto = false; // Guest mesh uses a sequential vertex or one index passed by value.
 
 	[[nodiscard]] constexpr uint32_t InputPrimitiveSize() const {
 		switch (static_cast<Prospero::PrimitiveType>(input_primitive)) {
@@ -421,6 +423,7 @@ struct ShaderMappedData {
 
 void ShaderInit();
 void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
+ShaderMappedData ShaderGetMappedMetadata(uint64_t address,std::shared_ptr<const void>* owner);
 uint32_t ShaderPixelExportTarget(uint32_t shader_mask, uint32_t export_index);
 
 void     ShaderDbgDumpInputInfo(const ShaderVertexInputInfo& info);

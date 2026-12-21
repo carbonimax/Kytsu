@@ -5,6 +5,10 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#include "common/guestMemory.h"
+#if defined(KYTY_FEX_GUEST)
+#include "fex/fexGuest.h"
+#endif
 #include "common/logging/log.h"
 #include "common/onceValue.h"
 #include "common/profiler.h"
@@ -13,6 +17,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
@@ -33,8 +38,11 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <chrono>
 #include <span>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -46,10 +54,17 @@
 
 namespace Libs::Graphics {
 
+struct OwnedShaderMetadata {
+	ShaderUserData users {};
+	std::vector<uint16_t> direct;
+	std::array<std::vector<ShaderSharp>,4> sharp;
+	std::vector<ShaderSemantic> semantics;
+};
 // A mapped shader and its vertex metadata, parsed once when it is mapped.
 struct ShaderMapData: ShaderMappedData {
 	ShaderVertexMetadata vertex;
 	const char*          vertex_error = nullptr;
+	std::shared_ptr<OwnedShaderMetadata> owned;
 };
 
 struct ShaderMapEntry {
@@ -90,7 +105,8 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 		EXIT("ShaderMapUserData shader=0x%016" PRIx64 " has invalid shader_size=0x%08" PRIx32 "\n",
 		     addr, data.code_size_bytes);
 	}
-	if (GpuCapture::Enabled()) {
+	const bool guest = Common::GuestMemory::base != 0;
+	if (!guest && GpuCapture::Enabled()) {
 		GpuCapture::Shader shader {.address             = addr,
 		                           .user_data           = reinterpret_cast<uint64_t>(data.user_data),
 		                           .input_semantics     = reinterpret_cast<uint64_t>(data.input_semantics),
@@ -114,14 +130,41 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 		            mapped.input_semantics_snapshot.begin());
 	}
 	// Translation reads the bytes the hash covers.
-	mapped.code_size_bytes = ShaderProgramSize(binary, data.code_size_bytes);
-	const auto hash        = XXH3_64bits(binary, mapped.code_size_bytes);
-	if (PerfStats::CompileLogEnabled()) {
+	if (!guest) mapped.code_size_bytes = ShaderProgramSize(binary, data.code_size_bytes);
+	const auto hash = guest ? uint64_t {0} : XXH3_64bits(binary, mapped.code_size_bytes);
+	if (!guest && PerfStats::CompileLogEnabled()) {
 		PerfStats::CompileLogLine("R %" PRIu64 " %016" PRIx64 " %u %u", PerfStats::SteadyUs(), hash,
 		                          static_cast<uint32_t>(data.type), mapped.code_size_bytes / 4u);
 	}
-	// Pretranslation keys on the same code size as translation.
-	ShaderPretranslate::OnShaderRegistered(addr, hash, mapped);
+	if (!guest) {
+		// Pretranslation keys on the same code size as translation.
+		ShaderPretranslate::OnShaderRegistered(addr, hash, mapped);
+	}
+	if (guest) {
+		mapped.owned=std::make_shared<OwnedShaderMetadata>();
+		auto& owner=*mapped.owned;
+		if (data.num_input_semantics) {
+			EXIT_IF(!data.input_semantics);
+			owner.semantics.assign(data.input_semantics,data.input_semantics+data.num_input_semantics);
+			mapped.input_semantics=owner.semantics.data();
+		}
+		if (data.user_data) {
+			owner.users=*data.user_data;
+			if (owner.users.direct_resource_count) {
+				EXIT_IF(!owner.users.direct_resource_offset);
+				owner.direct.assign(owner.users.direct_resource_offset,owner.users.direct_resource_offset+owner.users.direct_resource_count);
+			}
+			owner.users.direct_resource_offset=owner.direct.data();
+			for (size_t i=0;i<owner.sharp.size();++i) {
+				if (owner.users.sharp_resource_count[i]) {
+					EXIT_IF(!owner.users.sharp_resource_offset[i]);
+					owner.sharp[i].assign(owner.users.sharp_resource_offset[i],owner.users.sharp_resource_offset[i]+owner.users.sharp_resource_count[i]);
+				}
+				owner.users.sharp_resource_offset[i]=owner.sharp[i].data();
+			}
+			mapped.user_data=&owner.users;
+		}
+	}
 	// The register pointers are only valid during this call.
 	mapped.cx_registers = mapped.sh_registers = nullptr;
 	mapped.num_cx_registers = mapped.num_sh_registers = 0;
@@ -137,22 +180,38 @@ static ShaderMapEntry ShaderGetMappedData(uint64_t addr, const char* label) {
 	std::scoped_lock lock(g_shader_map_mutex);
 
 	if (auto iter = g_shader_map->find(addr); iter != g_shader_map->end()) {
-		if (GpuCapture::Recording()) GpuCapture::UseShader(addr);
+		if (Common::GuestMemory::base == 0 && GpuCapture::Recording()) GpuCapture::UseShader(addr);
 		return iter->second;
 	}
 
 	EXIT("%s shader=0x%016" PRIx64 " is missing from ShaderMap\n", label, addr);
 }
 
+ShaderMappedData ShaderGetMappedMetadata(uint64_t address,std::shared_ptr<const void>* owner) {
+	auto entry=ShaderGetMappedData(address,"ShaderGetMappedMetadata");
+	*owner=entry.data.owned;
+	return entry.data;
+}
+#include "graphics/shader/gpuCodeCapture.inc.h"
+static ShaderMapEntry ShaderGetProgramData(uint64_t address,const char* label,const std::shared_ptr<const ComputeCodeSnapshot>& snapshot) {
+	if (!snapshot) { EXIT_NOT_IMPLEMENTED(Common::GuestMemory::base!=0); return ShaderGetMappedData(address,label); }
+	EXIT_IF(snapshot->guest_address!=address || !ComputeCodeSnapshotCurrent(*snapshot));
+	ShaderMapData data {snapshot->metadata};
+	data.vertex_error=ShaderReadVertexMetadata(snapshot->metadata,HW::UserSgprInfo::SGPRS_MAX,data.vertex);
+	return {std::move(data),snapshot->hash};
+}
 static ShaderParams GetShaderParams(uint64_t shader_addr, uint64_t hash,
 	                                std::span<const uint32_t> user_data,
-	                                const ShaderMappedData& data, uint32_t user_data_base = 0) {
+	                                const ShaderMappedData& data, uint32_t user_data_base = 0,const std::shared_ptr<const ComputeCodeSnapshot>& snapshot = {}) {
 	const auto code_words = data.code_size_bytes / sizeof(uint32_t);
-	const auto code = std::span {reinterpret_cast<const uint32_t*>(shader_addr), code_words};
+	EXIT_NOT_IMPLEMENTED(Common::GuestMemory::base!=0 && (!snapshot || !ComputeCodeSnapshotCurrent(*snapshot)));
+	const auto code = snapshot ? std::span<const uint32_t>(snapshot->code) : std::span {reinterpret_cast<const uint32_t*>(shader_addr), code_words};
 	ShaderParams params {
 	    .code            = code,
 	    .user_data_count = static_cast<uint32_t>(user_data.size()) + user_data_base,
 	    .hash            = hash,
+	    .guest_address   = snapshot ? shader_addr : 0,
+	    .guest_snapshot  = snapshot,
 	};
 	EXIT_IF(user_data.size() > HW::UserSgprInfo::SGPRS_MAX ||
 	        params.user_data_count > params.user_data.size());
@@ -381,6 +440,48 @@ static void ShaderSetPixelInputLayout(uint32_t ps_input_ena, uint32_t ps_input_a
 	}
 }
 
+// Biased draws: the used part of the vertex attribute and buffer tables.
+struct GuestVertexTables {
+	uint64_t                                                  attrib       = 0;
+	uint64_t                                                  buffer       = 0;
+	uint32_t                                                  attrib_count = 0;
+	std::array<uint32_t, 64>                                  attrib_words {};
+	std::array<uint32_t, ShaderVertexInputInfo::RES_MAX * 4u> buffer_words {};
+};
+// Read once by ShaderPrefetchGuestVertexTablesGuest outside the render context lock; the static
+// vertex input path of the same draw consumes this copy.
+static thread_local std::optional<GuestVertexTables> g_guest_vertex_tables;
+
+static void ShaderGuestVertexTableAddresses(const ShaderVertexMetadata& metadata, const HW::UserSgprInfo& user_sgpr, GuestVertexTables& tables) {
+	tables.attrib = static_cast<uint64_t>(user_sgpr.value[metadata.vertex_attrib_reg]) | (static_cast<uint64_t>(user_sgpr.value[metadata.vertex_attrib_reg + 1]) << 32u);
+	tables.buffer = static_cast<uint64_t>(user_sgpr.value[metadata.vertex_buffer_reg]) | (static_cast<uint64_t>(user_sgpr.value[metadata.vertex_buffer_reg + 1]) << 32u);
+	tables.attrib_count = 0;
+	for (const auto& in: metadata.input_semantics) tables.attrib_count = std::max<uint32_t>(tables.attrib_count, static_cast<uint32_t>(in.semantic) + 1u);
+}
+
+// One checked read set over both tables. A GPU deadline selects GPU authority and requires GPU_READ.
+static Libs::LibKernel::Memory::DirectCpuStatus ShaderReadGuestVertexTables(const ShaderVertexMetadata& metadata, GuestVertexTables& tables, uint64_t& failed_address, uint32_t& failed_dwords, std::optional<std::chrono::steady_clock::time_point> gpu_deadline = {}, bool retry_at_packet_boundary = false) {
+	using namespace Libs::LibKernel::Memory;
+	DirectCpuSrtReadSet reads;
+	if (gpu_deadline) {
+		if (retry_at_packet_boundary && std::chrono::steady_clock::now() >= *gpu_deadline) return DirectCpuStatus::RetryAuthority;
+		if (const auto status = reads.BeginGpuRead(*gpu_deadline, retry_at_packet_boundary); status != DirectCpuStatus::Ready) return status;
+	}
+	const auto read = [&](uint64_t address, uint32_t* out, uint32_t dwords) {
+		if (dwords == 0 || reads.Read(address, {out, dwords})) return true;
+		failed_address = address;
+		failed_dwords  = dwords;
+		return false;
+	};
+	const auto status = [&] { return reads.Status(); };
+	if (!read(tables.attrib, tables.attrib_words.data(), tables.attrib_count)) return status();
+	uint32_t buffer_count = 0;
+	for (const auto& in: metadata.input_semantics) buffer_count = std::max(buffer_count, (tables.attrib_words[in.semantic] & 0x1fu) + 1u);
+	buffer_count = std::min<uint32_t>(buffer_count, ShaderVertexInputInfo::RES_MAX);
+	if (!read(tables.buffer, tables.buffer_words.data(), buffer_count * 4u)) return status();
+	return reads.Seal();
+}
+
 static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserSgprInfo& user_sgpr,
                                            uint32_t user_sgpr_num, const HW::ShaderRegisters& sh,
                                            const ShaderMapData&   data,
@@ -448,15 +549,33 @@ static bool ShaderGetStaticVertexInputInfo(uint64_t shader_addr, const HW::UserS
 		for (const auto& in: metadata.input_semantics) {
 			attrib_count = std::max<uint32_t>(attrib_count, static_cast<uint32_t>(in.semantic) + 1u);
 		}
-		if (GpuCapture::Recording()) {
+		if (Common::GuestMemory::base == 0 && GpuCapture::Recording()) {
 			GpuCapture::Touch(reinterpret_cast<uint64_t>(attrib), uint64_t {attrib_count} * sizeof(uint32_t));
 			GpuCapture::Touch(reinterpret_cast<uint64_t>(buffer), sizeof(buffer_copy));
 		}
-		if (backing_reads && GuestGpu::IsGpuThread() && attrib_count <= attrib_copy.size()) {
+		if (Common::GuestMemory::base != 0) {
+			// Biased domain: the copy the draw prefetched, else one CPU read set; never the guest pointer.
+			if (attrib_count > attrib_copy.size()) EXIT("GUEST_DRAW_REFUSED phase=vertex_table attribs=%u\n", attrib_count);
+			GuestVertexTables tables;
+			ShaderGuestVertexTableAddresses(metadata, user_sgpr, tables);
+			const auto& frozen = g_guest_vertex_tables;
+			if (frozen && frozen->attrib == tables.attrib && frozen->buffer == tables.buffer && frozen->attrib_count == tables.attrib_count) {
+				tables = *frozen;
+			} else {
+				uint64_t failed_address = 0;
+				uint32_t failed_dwords  = 0;
+				if (const auto status = ShaderReadGuestVertexTables(metadata, tables, failed_address, failed_dwords); status != Libs::LibKernel::Memory::DirectCpuStatus::Ready) EXIT("GUEST_DRAW_REFUSED phase=vertex_table address=%llx dwords=%u status=%u route=cpu\n", static_cast<unsigned long long>(failed_address), failed_dwords, unsigned(status));
+			}
+			attrib_copy = tables.attrib_words;
+			buffer_copy = tables.buffer_words;
+			attrib = attrib_copy.data();
+			buffer = buffer_copy.data();
+		} else if (backing_reads && GuestGpu::IsGpuThread() && attrib_count <= attrib_copy.size()) {
 			const auto read_table = [](const uint32_t* table, uint32_t* out, uint32_t dwords) {
 				const auto address = reinterpret_cast<uint64_t>(table);
 				if (dwords != 0 && !Libs::LibKernel::Memory::TryReadBufferBacking(
 				                       address, out, dwords * sizeof(uint32_t))) {
+					Libs::LibKernel::Memory::GuardNativeRawRead("shader_table", address, uint64_t(dwords) * sizeof(uint32_t));
 					std::memcpy(out, table, dwords * sizeof(uint32_t));
 				}
 			};
@@ -549,6 +668,8 @@ static void ShaderGetStaticInputInfoCS(const HW::ComputeShaderInfo& regs,
 	info.workgroup_register = regs.cs_regs.user_sgpr;
 }
 
+// Earlier guest mesh programs ignore the index passed by value.
+static constexpr uint32_t GuestMeshPrologueKey = 0x3248534du;
 // Only a merged LS+HS program carries VGPRs, so fused programs keep their keys.
 static void AppendTessellationCarry(const ShaderTessellationInputInfo& tess,
                                     std::vector<uint32_t>&             key) {
@@ -612,6 +733,7 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 		            static_cast<uint32_t>(mesh.fast_launch),
 		            static_cast<uint32_t>(mesh.input_primitive_id),
 		            static_cast<uint32_t>(mesh.output_primitive_id)});
+		if (mesh.guest_auto) key.push_back(GuestMeshPrologueKey);
 	}
 	// Each tessellation stage keys only the layout fields its module depends on.
 	const auto& tess = info.tess;
@@ -734,6 +856,7 @@ void BuildStageTranslationKey(const ShaderVertexInputInfo& info, std::vector<uin
 		                       mesh.max_vertices, mesh.max_primitives, mesh.provoking_vertex,
 		                       static_cast<uint32_t>(mesh.fast_launch),
 		                       static_cast<uint32_t>(mesh.input_primitive_id)});
+		if (mesh.guest_auto) key.push_back(GuestMeshPrologueKey);
 	}
 	key.push_back(info.tess.input_control_points);
 	if (info.tess.input_control_points != 0) {
@@ -829,18 +952,71 @@ bool ShaderVertexStageIsMesh(const HW::VertexShaderInfo& regs, const HW::Context
 	       iter->second.data.type == Prospero::ShaderBinaryType::kGs;
 }
 
+Libs::LibKernel::Memory::DirectCpuStatus ShaderPrefetchGuestVertexTablesGuest(const HW::VertexShaderInfo& regs, const HW::Context& context, const std::shared_ptr<const ComputeCodeSnapshot>& snapshot, const GpuCodeRequest& request) {
+	using Libs::LibKernel::Memory::DirectCpuStatus;
+	g_guest_vertex_tables.reset();
+	const auto [data, hash] = ShaderGetProgramData(regs.es_regs.data_addr, "ShaderPrefetchGuestVertexTables():", snapshot);
+	// Same route choice as PrepareProgram: only its static vertex input path reads these tables.
+	const bool merged     = (context.GetShaderStages() & 0x20u) != 0;
+	const bool native_ngg = !merged && data.type == Prospero::ShaderBinaryType::kGs && regs.gs_regs.rsrc2.lds_size != 0;
+	if (merged || native_ngg || data.vertex_error != nullptr || data.vertex.vertex_attrib_reg < 0) return DirectCpuStatus::Ready;
+	GuestVertexTables tables;
+	ShaderGuestVertexTableAddresses(data.vertex, regs.gs_user_sgpr, tables);
+	// The static path logs a null table and refuses an oversized one itself.
+	if (tables.attrib == 0 || tables.buffer == 0 || tables.attrib_count > tables.attrib_words.size()) return DirectCpuStatus::Ready;
+	uint64_t failed_address = 0;
+	uint32_t failed_dwords  = 0;
+	LibKernel::Memory::GpuCodeRefusal refusal{};
+	const LibKernel::Memory::GpuCodeRefusalScope scope(refusal);
+	auto status = ShaderReadGuestVertexTables(data.vertex, tables, failed_address, failed_dwords);
+	const char* route = "cpu";
+	if (status == DirectCpuStatus::AccessDenied || status == DirectCpuStatus::UnsupportedDomain) {
+		route = "gpu";
+		refusal = {};
+		failed_address = 0;
+		failed_dwords = 0;
+		const bool pm4 = request.IsDraw();
+		const auto deadline = pm4 ? BeginGuestDrawPreparation(request.submit) : std::chrono::steady_clock::now() + Libs::LibKernel::Memory::GuestStallLimit;
+		status = ShaderReadGuestVertexTables(data.vertex, tables, failed_address, failed_dwords, deadline, pm4);
+	}
+	if (status == DirectCpuStatus::RetryMutation || status == DirectCpuStatus::RetryAuthority) {
+		RecordGuestDrawSuspension("vertex_tables",status,refusal.site);
+		return status;
+	}
+	if (status != DirectCpuStatus::Ready) EXIT("GUEST_DRAW_REFUSED phase=vertex_table address=%llx dwords=%u status=%u route=%s site=%s detail=%s\n", static_cast<unsigned long long>(failed_address), failed_dwords, unsigned(status), route, refusal.site ? refusal.site : "absent", refusal.literal ? refusal.literal : "absent");
+	g_guest_vertex_tables = tables;
+	return DirectCpuStatus::Ready;
+}
+
+void ShaderClearGuestVertexTables() noexcept { g_guest_vertex_tables.reset(); }
+
+static void SetGuestGraphicsEud(ShaderParams& params,const ShaderMappedData& data,Prospero::ShaderBinaryType stage,bool scratch_enabled,uint32_t user_data_base=0) {
+	if (!Common::GuestMemory::base || !data.user_data || !data.user_data->eud_size_dw) return;
+	if (const char* reason=GraphicsCodeMetadataReason(data,stage)) EXIT("GUEST_DRAW_REFUSED phase=eud_metadata reason=%s\n",reason);
+	const auto reg=user_data_base+data.user_data->direct_resource_offset[uint32_t(DirectResourceType::PtrExtendedUserData)];
+	if (reg+1u>=params.user_data_count || scratch_enabled) EXIT("GUEST_DRAW_REFUSED phase=eud_sgprs pair=%u count=%u scratch=%u\n",unsigned(reg),params.user_data_count,unsigned(scratch_enabled));
+	const auto address=uint64_t(params.user_data[reg])|(uint64_t(params.user_data[reg+1u])<<32u);
+	const uint32_t bytes=data.user_data->eud_size_dw*sizeof(uint32_t);
+	if (!address || (address&3u) || !Common::GuestMemory::Valid(address,bytes)) EXIT("GUEST_DRAW_REFUSED phase=eud_address address=%llx bytes=%u\n",static_cast<unsigned long long>(address),bytes);
+	params.guest_eud_address=address;
+	params.guest_eud_bytes=bytes;
+	params.guest_eud_sgpr=reg;
+}
+
 ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context& context,
-                            const HW::UserConfig& user_config, ShaderVertexInputInfo& info) {
+                            const HW::UserConfig& user_config, ShaderVertexInputInfo& info,const std::shared_ptr<const ComputeCodeSnapshot>& snapshot,const std::shared_ptr<const ComputeCodeSnapshot>& back_snapshot) {
 	const auto& sh     = context.GetShaderRegisters();
-	const auto [data, hash] = ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoVS():");
+	const auto [data, hash] = ShaderGetProgramData(regs.es_regs.data_addr, "ShaderGetInputInfoVS():",snapshot);
 	const bool merged = (context.GetShaderStages() & 0x20u) != 0;
 	// GS_EN controls amplification, not whether an NGG shader uses a workgroup.
 	const bool native_ngg = !merged && data.type == Prospero::ShaderBinaryType::kGs &&
 	                        regs.gs_regs.rsrc2.lds_size != 0;
+	const uint32_t user_data_base = merged || native_ngg ? 8u : 0u;
 	auto        params = GetShaderParams(
 	    regs.es_regs.data_addr, hash,
 	    std::span<const uint32_t>(regs.gs_user_sgpr.value, regs.gs_regs.rsrc2.user_sgpr), data,
-	    merged || native_ngg ? 8u : 0u);
+	    user_data_base,snapshot);
+	if (!merged || data.type==Prospero::ShaderBinaryType::kGs) SetGuestGraphicsEud(params,data,Prospero::ShaderBinaryType::kGs,regs.gs_regs.rsrc2.scratch_en,user_data_base);
 	info.float_mode = regs.gs_regs.rsrc1.float_mode;
 	if (!merged && !native_ngg) {
 		if (!ShaderGetStaticVertexInputInfo(regs.es_regs.data_addr, regs.gs_user_sgpr,
@@ -870,14 +1046,28 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 	const auto fast_launch = (context.GetShaderStages() >> 19u) & 3u;
 	EXIT_NOT_IMPLEMENTED(fast_launch > 1u);
 	mesh.fast_launch = fast_launch != 0;
+	mesh.guest_auto = merged && bool(snapshot);
 	if (data.type == Prospero::ShaderBinaryType::kGsFront) {
 		EXIT_IF(regs.gs_regs.data_addr == 0);
-		const auto [back, back_hash] = ShaderGetMappedData(regs.gs_regs.data_addr, "ShaderGetInputInfoGS():");
+		const auto [back, back_hash] = ShaderGetProgramData(regs.gs_regs.data_addr, "ShaderGetInputInfoGS():",back_snapshot);
 		const auto back_params =
-		    GetShaderParams(regs.gs_regs.data_addr, back_hash, {}, back);
+		    GetShaderParams(regs.gs_regs.data_addr, back_hash, {}, back,0,back_snapshot);
 		params.back_code = back_params.code;
+		params.guest_back_snapshot = back_snapshot;
 		params.user_data[0] = static_cast<uint32_t>(regs.gs_regs.user_data_addr);
 		params.user_data[1] = static_cast<uint32_t>(regs.gs_regs.user_data_addr >> 32u);
+		if (Common::GuestMemory::base && back.user_data && back.user_data->eud_size_dw) {
+			if (const auto* reason=GraphicsCodeMetadataReason(back,Prospero::ShaderBinaryType::kGsBack))
+				EXIT("GUEST_DRAW_REFUSED phase=gs_eud_metadata reason=%s\n",reason);
+			// This back shader loads s[28:29] from s[0:1]+0x50 in its scalar prologue.
+			constexpr uint64_t pointer_offset=0x50;
+			const auto user_table=regs.gs_regs.user_data_addr;
+			if (back_hash!=0xc2799e2240ead27full || regs.gs_regs.rsrc2.scratch_en || !user_table ||
+			    (user_table&3u) || !Common::GuestMemory::Valid(user_table,pointer_offset+8))
+				EXIT("GUEST_DRAW_REFUSED phase=gs_eud_prologue hash=%llx\n",static_cast<unsigned long long>(back_hash));
+			params.guest_eud_pointer_address=user_table+pointer_offset;
+			params.guest_eud_bytes=back.user_data->eud_size_dw*sizeof(uint32_t);
+		}
 		const uint64_t hashes[] = {params.hash, back_params.hash};
 		params.hash = XXH3_64bits(hashes, sizeof(hashes));
 		mesh.scratch_size_dwords = std::max(mesh.scratch_size_dwords, back.scratch_size_dwords);
@@ -1037,20 +1227,22 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 ShaderParams PrepareProgram(
     const HW::PixelShaderInfo& regs, const HW::ShaderRegisters& sh,
     std::span<const Prospero::ColorComponentMapping, 8> target_export_mapping,
-    ShaderPixelInputInfo&                               ps_info) {
-	const auto [data, hash] = ShaderGetMappedData(regs.ps_regs.data_addr, "ShaderGetInputInfoPS():");
+    ShaderPixelInputInfo&                               ps_info,const std::shared_ptr<const ComputeCodeSnapshot>& snapshot) {
+	const auto [data, hash] = ShaderGetProgramData(regs.ps_regs.data_addr, "ShaderGetInputInfoPS():",snapshot);
 	ShaderGetStaticInputInfoPS(regs, sh, target_export_mapping, data, ps_info);
-	return GetShaderParams(
-	    regs.ps_regs.data_addr, hash,
-	    std::span<const uint32_t>(regs.ps_user_sgpr.value, regs.ps_regs.rsrc2.user_sgpr), data);
+	const auto count=regs.ps_regs.rsrc2.user_sgpr;
+	EXIT_IF(count>HW::UserSgprInfo::SGPRS_MAX);
+	auto params=GetShaderParams(regs.ps_regs.data_addr,hash,std::span(regs.ps_user_sgpr.value).first(count),data,0,snapshot);
+	SetGuestGraphicsEud(params,data,Prospero::ShaderBinaryType::kPs,regs.ps_regs.rsrc2.scratch_en);
+	return params;
 }
 
-ShaderParams PrepareProgram(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& info) {
-	const auto [data, hash] = ShaderGetMappedData(regs.cs_regs.data_addr, "ShaderGetInputInfoCS():");
+ShaderParams PrepareProgram(const HW::ComputeShaderInfo& regs, ShaderComputeInputInfo& info,const std::shared_ptr<const ComputeCodeSnapshot>& snapshot) {
+	const auto [data, hash] = ShaderGetProgramData(regs.cs_regs.data_addr, "ShaderGetInputInfoCS():",snapshot);
 	ShaderGetStaticInputInfoCS(regs, data, info);
 	return GetShaderParams(
 	    regs.cs_regs.data_addr, hash,
-	    std::span<const uint32_t>(regs.cs_user_sgpr.value, regs.cs_regs.user_sgpr), data);
+	    std::span<const uint32_t>(regs.cs_user_sgpr.value, regs.cs_regs.user_sgpr), data,0,snapshot);
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)

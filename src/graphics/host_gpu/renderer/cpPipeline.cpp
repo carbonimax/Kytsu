@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 
 #include "common/assert.h"
+#include "common/guestMemory.h"
 #include "common/onceValue.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -8,6 +9,9 @@
 #include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 #include "graphics/host_gpu/renderer/cpPendingWrites.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
+#if defined(KYTY_FEX_GUEST)
+#include "fex/fexGuest.h"
+#endif
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
 #include <algorithm>
@@ -167,6 +171,9 @@ void BackThread() {
 	// The back part runs GPU-thread code paths (caches, recording, inline fault resolution).
 	GuestGpu::MarkHostGpuThread();
 	PerfStats::MarkGpuThread();
+#if defined(KYTY_FEX_GUEST)
+	Loader::FexGuest::EnableHardwareTsoHostThread("cp_back");
+#endif
 	auto& s = S();
 	for (;;) {
 		const auto tail = s.tail.load(std::memory_order_relaxed);
@@ -197,6 +204,10 @@ void BackThread() {
 int Mode() noexcept {
 	static std::atomic<int64_t> mode_once {Common::OnceUnset};
 	const auto mode = static_cast<int>(Common::Once(mode_once, [] {
+		// KYTY_FEX_FIXTURE_ALIAS_READ: records run inline on the GPU thread, no back thread (fixed at load, before any Mode()).
+		if (Common::GuestMemory::AliasReadFixture()) {
+			return 2;
+		}
 		const char* value = std::getenv("KYTY_CP_PIPELINE");
 		const int   m     = value != nullptr ? std::atoi(value) : 1;
 		return m == 0 || m == 2 ? m : 1;

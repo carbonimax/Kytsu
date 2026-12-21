@@ -20,6 +20,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -66,6 +67,21 @@ public:
 	~BufferCache();
 	KYTY_CLASS_NO_COPY(BufferCache);
 
+    void RetireGuestDrawBacking(uint64_t address,uint64_t size,bool retired=false);
+ [[nodiscard]] Buffer* ImportGuestComputeRead(uint64_t address,uint64_t size,bool draw_image_source=false);
+ // Counts a bit 65536 refusal and names its gate once on stderr (X86_GPUWRITE_REFUSED): `gate` indexes the names of
+ // bufferCache.cpp and perfStats.cpp (10: write_failed, a private view made before the tick).
+ static void NoteGpuWriteRefusal(uint32_t gate,uint64_t vaddr,uint64_t size);
+ [[nodiscard]] Buffer* StageGuestPm4Read(uint64_t address,uint64_t size,uint64_t offset=0);
+ void ReleaseGuestComputeReads() { m_guest_compute_read_buffers.clear(); }
+ // GPU thread: whether a buffer imported over the guest backing, which the GPU reads in place
+ // (ImportGuestComputeRead), is held over the range and may still be read there.
+ [[nodiscard]] bool InPlaceReadsOverlap(uint64_t address,uint64_t size);
+ [[nodiscard]] GuestRange PlanGuestComputeFootprint(uint64_t address,uint64_t size);
+ void DownloadGuestCompute(uint64_t address,uint64_t size,uint64_t publish_address,LibKernel::Memory::DirectGpuResourceBatch& owner);
+ void RecordGuestComputeDownload(uint64_t address,uint64_t size,Buffer& result,const char* cpu_access);
+ [[nodiscard]] bool GuestComputeClean(uint64_t address,uint64_t size,const LibKernel::Memory::DirectGpuResourceBatch& owner);
+ [[nodiscard]] bool HasAsyncReadbacks() const noexcept { return m_readback_queue || m_eager; }
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	// Guest read and write faults on tracked memory: like ReadMemory and InvalidateMemory for
@@ -156,6 +172,18 @@ public:
 	};
 	[[nodiscard]] static int UploadBatchMode();
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
+    [[nodiscard]] bool CanReadMemoryExact(uint64_t address,uint64_t size) {
+        const auto* owner=m_page_table.Find(address>>PageTable::kPageBits);
+        return owner && *owner && m_slot_buffers[*owner].IsInBounds(address,size);
+    }
+    // Whole extents of the cached buffers overlapping [address,address+size); cached buffers never overlap.
+    [[nodiscard]] std::vector<GuestRange> BufferRanges(uint64_t address,uint64_t size) {
+        std::vector<GuestRange> ranges;
+        auto it=m_buffers.upper_bound(address);
+        if (it!=m_buffers.begin()) --it;
+        for (;it!=m_buffers.end() && it->first<address+size;++it) if (address<it->first+m_slot_buffers[it->second].Size()) ranges.push_back({it->first,m_slot_buffers[it->second].Size()});
+        return ranges;
+    }
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	// `wait_eager` (GPU thread): bytes held only by a KYTY_EAGER_READBACK download in flight are waited for
 	// (its command buffer was submitted), then count as clean, instead of being read back with their window.
@@ -163,12 +191,59 @@ public:
 	// KYTY_MEM_IMPORT: copies over a CPU read of the backing the WRITE_DATA bytes that WriteGpuOwned put
 	// in the command stream of imported memory and whose command buffer has not completed (GPU thread).
 	void OverlayOwnedWrites(uint64_t vaddr, void* data, uint64_t size);
+	[[nodiscard]] bool WaitReadbacksUntil(std::chrono::steady_clock::time_point deadline);
+	// `clean_registered`: a cached buffer passes; its GPU-modified ranges, pending publishes and tracker bits still refuse.
+	[[nodiscard]] LibKernel::Memory::DirectCpuStatus TryGpuCodeClean(uint64_t address,uint64_t size,bool clean_registered=false) {
+		using S=LibKernel::Memory::DirectCpuStatus;
+		if (!GuestRange{address,size}.Valid()) return S::InvalidRange;
+		if (!clean_registered && IsRegionRegistered(address,size)) return LibKernel::Memory::GpuCodeRefuse("buffer.registered","address,size",{address,size},nullptr,nullptr,S::CoherenceUnavailable);
+		std::unique_lock ranges(m_gpu_ranges_mutex,std::try_to_lock);
+		if (!ranges.owns_lock()) return S::RetryAuthority;
+		if (m_gpu_modified_ranges.Intersects(address,size)) return LibKernel::Memory::GpuCodeRefuse("buffer.modified","address,size",{address,size},nullptr,nullptr,S::CoherenceUnavailable);
+		std::unique_lock pending(m_pending_mutex,std::try_to_lock);
+		if (!pending.owns_lock()) return S::RetryAuthority;
+		const auto publish_count=m_pending_publishes.size();
+		if (publish_count>4096) return LibKernel::Memory::GpuCodeRefuse("buffer.publish_cap","address,size,count,limit",{address,size,publish_count,4096},nullptr,nullptr,S::CoherenceUnavailable);
+		for (const auto& publish:m_pending_publishes) if (publish.begin<address+size && address<publish.end) return LibKernel::Memory::GpuCodeRefuse("buffer.pending_publish","address,size,begin,end",{address,size,publish.begin,publish.end},nullptr,nullptr,S::CoherenceUnavailable);
+		return m_memory_tracker.TryGpuCodeClean(address,size);
+	}
+	// RenderContext::TryCpuWriteFault: like a guest write fault on `page` that needs no flush, without read-ahead.
+	// Refuses on GPU-written bytes or a queued or eager readback over the page, and on a busy lock.
+	[[nodiscard]] bool TryCpuWriteFault(uint64_t page) {
+		{
+			std::unique_lock ranges(m_gpu_ranges_mutex,std::try_to_lock);
+			if (!ranges.owns_lock() || m_gpu_modified_ranges.Intersects(page,TRACKER_PAGE_SIZE)) return false;
+			std::unique_lock pending(m_pending_mutex,std::try_to_lock);
+			if (!pending.owns_lock()) return false;
+			for (const auto& publish:m_pending_publishes) if (publish.begin<page+TRACKER_PAGE_SIZE && page<publish.end) return false;
+			std::unique_lock eager(m_eager_mutex,std::try_to_lock);
+			if (!eager.owns_lock()) return false;
+			for (const auto& entry:m_eager_publishes) if (entry->ranges.Intersects(page,TRACKER_PAGE_SIZE)) return false;
+			if (!m_memory_tracker.TryCpuWriteFault(page)) return false;
+		}
+		QueueBdaSync(page,TRACKER_PAGE_SIZE);
+		return true;
+	}
 	// GPU thread: the tracker page of vaddr may hold GPU-written bytes (page bits only).
 	[[nodiscard]] bool MaybeGpuModifiedPage(uint64_t vaddr) {
 		(void)CpPipeline::ReadHazard(vaddr, sizeof(uint32_t)); // a queued writer marks its pages first
 		return m_memory_tracker.MaybeGpuModifiedOnGpuThread(vaddr, sizeof(uint32_t));
 	}
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
+    const char* WithLoaderCpuWrite(std::span<const LibKernel::Memory::AgcSetFlipView> views,const std::function<const char*()>& effect) {
+        for (const auto& view:views) if (HasGpuDirtyBytes(view.address,view.size)) return "LOADER_WRITE_GPU_DIRTY";
+        return m_memory_tracker.WithLoaderCpuWrite(views,effect);
+    }
+    const char* WithSetFlipCpuWrite(std::span<const LibKernel::Memory::AgcSetFlipView> views,const std::function<const char*()>& effect) {
+        for (size_t index=0;index<views.size();++index) {
+            const auto& view=views[index];
+            if (HasGpuDirtyBytes(view.address,view.size)) {
+                LibKernel::Memory::GpuCodeRefuse("scope.buffer.gpu_dirty","view_count,view_index,address,size,none,none,none,none,none,none",{views.size(),index,view.address,view.size},"AGC_SET_FLIP_CPU_DESTINATION",nullptr,LibKernel::Memory::DirectCpuStatus::CoherenceUnavailable);
+                return "AGC_SET_FLIP_CPU_DESTINATION";
+            }
+        }
+        return m_memory_tracker.WithSetFlipCpuWrite(views,effect);
+    }
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	// Color metadata the GPU found free of the clear keys in `keys` (bits of code >> 5) stays so
@@ -199,6 +274,7 @@ public:
 	[[nodiscard]] uint64_t SyncUploads() const noexcept { return m_sync_uploads; }
 	[[nodiscard]] uint64_t SyncOther() const noexcept { return m_sync_other; }
 	void               ProcessFaultBuffer();
+	void               ProbeGuestDmaFaults(uint64_t hash, const char* kind) { m_fault_manager.ProbeGuestFaults(hash, kind); }
 	// Synchronizes the queued BDA ranges that are mapped, with deferred uploads (see
 	// BeginDeferredUploads).
 	void               SynchronizeBda(const RangeSet& mapped);
@@ -373,7 +449,7 @@ private:
 	void Unregister(BufferId id);
 	template <bool insert>
 	void ChangeRegister(BufferId id);
-	void DeleteBuffer(BufferId id);
+	void DeleteBuffer(BufferId id, bool retired = false);
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                     bool is_written, bool is_texel_buffer,
 	                                     Common::SlotId image = {});
@@ -406,12 +482,14 @@ private:
 	// Synchronous downloads publish before returning; asynchronous callers wait before reuse.
 	template <bool async>
 	[[nodiscard]] bool DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t size);
-	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size);
+	void               ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size, bool binding = true);
 
 	GraphicContext&                                   m_graphics;
 	CommandScheduler&                                 m_scheduler;
 	// Declared first among the owners: imported chunks outlive every buffer bound to them.
 	std::unique_ptr<HostImport>                       m_import;
+	std::unique_ptr<HostImport>                       m_guest_compute_read_import;
+	std::vector<std::unique_ptr<Buffer>>               m_guest_compute_read_buffers;
 	FaultManager                                      m_fault_manager;
 	Buffer                                            m_gds_buffer;
 	Buffer                                            m_bda_pagetable_buffer;

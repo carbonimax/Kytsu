@@ -1516,23 +1516,31 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                                         entry_ir.ShiftLeftLogical(second, u32(18))));
 				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(1),
 				                      entry_ir.ShiftLeftLogical(third, u32(2)));
-				const auto index_bytes  = draw(2);
-				const auto indexed      = entry_ir.INotEqual(index_bytes, u32(0));
-				const auto index_low    = draw(3);
-				const auto byte_offset  = entry_ir.IAdd(entry_ir.BitwiseAnd(index_low, u32(3)),
-				                                           entry_ir.IMul(input_vertex, index_bytes));
-				// Indexed draws pass the device address of their indices.
-				const auto packed_index = entry_ir.Emit(
-				    IR::ValueOpcode::LoadDeviceAddressU32,
-				    {entry_ir.BitwiseAnd(index_low, u32(~3u)), draw(4),
-				     entry_ir.BitwiseAnd(byte_offset, u32(~3u)),
-				     entry_ir.LogicalAnd(indexed, entry_ir.ULessThan(local, vertices))});
-				const auto index = IR::U32(entry_ir.Emit(
-				    IR::ValueOpcode::BitFieldUExtract,
-				    {packed_index, entry_ir.IMul(entry_ir.BitwiseAnd(byte_offset, u32(3)), u32(8)),
-				     entry_ir.IMul(index_bytes, u32(8))}));
-				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
-				                      vertex_index(entry_ir.Select(indexed, index, input_vertex)));
+				if (mesh.guest_auto) {
+					const auto indexed = entry_ir.IEqual(draw(2), u32(2));
+					// Match the native index fetch's zero result outside the input vertices.
+					const auto index = entry_ir.Select(entry_ir.ULessThan(local, vertices), draw(3), u32(0));
+					entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
+					                     vertex_index(entry_ir.Select(indexed, index, input_vertex)));
+				} else {
+					const auto index_bytes  = draw(2);
+					const auto indexed      = entry_ir.INotEqual(index_bytes, u32(0));
+					const auto index_low    = draw(3);
+					const auto byte_offset  = entry_ir.IAdd(entry_ir.BitwiseAnd(index_low, u32(3)),
+					                                           entry_ir.IMul(input_vertex, index_bytes));
+					// Indexed draws pass the device address of their indices.
+					const auto packed_index = entry_ir.Emit(
+					    IR::ValueOpcode::LoadDeviceAddressU32,
+					    {entry_ir.BitwiseAnd(index_low, u32(~3u)), draw(4),
+					     entry_ir.BitwiseAnd(byte_offset, u32(~3u)),
+					     entry_ir.LogicalAnd(indexed, entry_ir.ULessThan(local, vertices))});
+					const auto index = IR::U32(entry_ir.Emit(
+					    IR::ValueOpcode::BitFieldUExtract,
+					    {packed_index, entry_ir.IMul(entry_ir.BitwiseAnd(byte_offset, u32(3)), u32(8)),
+					     entry_ir.IMul(index_bytes, u32(8))}));
+					entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
+					                      vertex_index(entry_ir.Select(indexed, index, input_vertex)));
+				}
 				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(8), instance);
 			}
 		} else if (options.stage == ShaderType::Local) {

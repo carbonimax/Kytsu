@@ -2,6 +2,7 @@
 
 #include "common/abi.h"
 #include "common/assert.h"
+#include "common/guestMemory.h"
 #include "common/onceValue.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
@@ -210,6 +211,8 @@ constexpr uint32_t                                     ProtectedPageSlots = 4096
 constexpr uint32_t                                     ProtectedPageShift = 12;
 alignas(64) std::array<std::atomic<uint64_t>, ProtectedPageSlots> g_protected_pages {};
 std::atomic<ProtectedLoadReader>                       g_protected_reader {nullptr};
+std::atomic<UnmappedLoadProbe>                         g_unmapped_load_probe {nullptr};
+std::atomic<CapturedLoadReader>                        g_captured_load_reader {nullptr};
 std::atomic<uint64_t>                                  g_protected_calls {0};
 std::atomic<uint64_t>                                  g_protected_evictions {0};
 std::atomic<uint64_t>                                  g_protected_ns {0};
@@ -543,29 +546,16 @@ private:
 	size_t                          m_lane_reads = 0;
 };
 
-#if KYTY_SRT_X86_WALKER
-// Emits one x86 function per plan. Each value, per EXEC-mask context, has a state byte (0 unevaluated,
-// 1 unknown or in progress, 2 known, 3 a control Phi holding its first value) and a qword slot.
-// Operands that are unknown, constant or plain user data are folded at emission. Registers: rdi user
-// data, rsi flat buffer, rdx scratch plus m_bias, r8 capture cursor, rbx the protected page list.
-//
-// In place (the default), the first reference to a value evaluates it there, so a walk runs its code in
-// address order. A later reference needs nothing where the value is known on every path to it, else it
-// tests the state; rare paths (first evaluation there, zero reads, protected pages) run out of line,
-// where values are functions at their label. Otherwise (the reference walker of the verify mode)
-// every reference tests the state and calls that function.
-class WalkerCompiler {
+// What the walker knows of each value, per EXEC-mask context, before any user data or memory is read.
+// The x86 walker is emitted from it; the portable one asks it which mask factors the host never evaluates.
+class WalkerAnalysis {
 public:
-	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code, bool in_place):
-	    m_plan(plan), m_code(code), m_memo(1), m_cold(!in_place) {}
+	explicit WalkerAnalysis(const ResourcePlan& plan): m_plan(plan), m_memo(1) {}
 
-	void Compile(std::span<const Value> values);
-	// Values counted as single-use keep no state: false when one was referenced twice after all.
-	bool Consistent() const {
-		return std::ranges::all_of(m_nodes, [](const Node& node) { return node.uses != 1u || node.sites <= 1u; });
-	}
+	// True when `value` has no host value in a lane read under `mask`, whatever the runtime inputs.
+	bool Unknown(Value value, Value mask) { return Evaluate(value, Context(mask)).operand.kind == Kind::Unknown; }
 
-private:
+protected:
 	enum class Kind : uint8_t { Unknown, Constant, UserData, ShaderBase, Node };
 	struct Operand {
 		Kind     kind  = Kind::Unknown;
@@ -596,6 +586,54 @@ private:
 		// Its only reference is in place: no state is kept, and no slot when that reference takes rax.
 		bool                 no_state = false, no_slot = false;
 	};
+	static bool MayBeUnknown(const Operand& operand) {
+		return operand.kind == Kind::Unknown || operand.kind == Kind::Node;
+	}
+
+	uint32_t Context(Value mask) {
+		mask = mask.Resolve();
+		const auto found = std::ranges::find(m_masks, mask);
+		if (found != m_masks.end()) return static_cast<uint32_t>(found - m_masks.begin());
+		m_masks.push_back(mask);
+		m_memo.emplace_back();
+		return static_cast<uint32_t>(m_masks.size() - 1u);
+	}
+
+	Ref Evaluate(Value value, uint32_t context);
+	Operand Analyze(uint32_t index);
+	Operand AnalyzeRead(Node& node, const auto& arg, Operand self);
+
+	const ResourcePlan&                               m_plan;
+	std::vector<Value>                                m_masks {Value {}};
+	std::deque<Node>                                  m_nodes;
+	// Node index per value, per mask context.
+	std::vector<std::unordered_map<const Inst*, uint32_t>> m_memo;
+	std::unordered_map<const Inst*, Value>               m_invariant_phis;
+};
+
+#if KYTY_SRT_X86_WALKER
+// Emits one x86 function per plan. Each value, per EXEC-mask context, has a state byte (0 unevaluated,
+// 1 unknown or in progress, 2 known, 3 a control Phi holding its first value) and a qword slot.
+// Operands that are unknown, constant or plain user data are folded at emission. Registers: rdi user
+// data, rsi flat buffer, rdx scratch plus m_bias, r8 capture cursor, rbx the protected page list.
+//
+// In place (the default), the first reference to a value evaluates it there, so a walk runs its code in
+// address order. A later reference needs nothing where the value is known on every path to it, else it
+// tests the state; rare paths (first evaluation there, zero reads, protected pages) run out of line,
+// where values are functions at their label. Otherwise (the reference walker of the verify mode)
+// every reference tests the state and calls that function.
+class WalkerCompiler: private WalkerAnalysis {
+public:
+	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code, bool in_place):
+	    WalkerAnalysis(plan), m_output(plan), m_code(code), m_cold(!in_place) {}
+
+	void Compile(std::span<const Value> values);
+	// Values counted as single-use keep no state: false when one was referenced twice after all.
+	bool Consistent() const {
+		return std::ranges::all_of(m_nodes, [](const Node& node) { return node.uses != 1u || node.sites <= 1u; });
+	}
+
+private:
 	// Code moved out of the way of a walk, emitted after it.
 	struct Cold {
 		enum class Kind : uint8_t { Call, Guard, Zero, Protected } kind;
@@ -613,24 +651,9 @@ private:
 		const auto& node = m_nodes[index];
 		return node.referenced || node.result == Operand {Kind::Node, index};
 	}
-	static bool MayBeUnknown(const Operand& operand) {
-		return operand.kind == Kind::Unknown || operand.kind == Kind::Node;
-	}
-
-	uint32_t Context(Value mask) {
-		mask = mask.Resolve();
-		const auto found = std::ranges::find(m_masks, mask);
-		if (found != m_masks.end()) return static_cast<uint32_t>(found - m_masks.begin());
-		m_masks.push_back(mask);
-		m_memo.emplace_back();
-		return static_cast<uint32_t>(m_masks.size() - 1u);
-	}
 
 	void AddOutput(Value value, uint32_t gate);
 	void Consume(std::vector<std::vector<uint32_t>>& gates);
-	Ref Evaluate(Value value, uint32_t context);
-	Operand Analyze(uint32_t index);
-	Operand AnalyzeRead(Node& node, const auto& arg, Operand self);
 	void Layout();
 	void Gate(std::vector<uint32_t>& gates, const Xbyak::Label& skip);
 	void Zero(uint32_t offset, uint32_t size);
@@ -656,13 +679,8 @@ private:
 	void EmitCold();
 	Xbyak::Label& NewLabel() { return m_labels.emplace_back(); }
 
-	ResourcePlan&                                     m_plan;
+	ResourcePlan&                                     m_output;
 	Xbyak::CodeGenerator&                             m_code;
-	std::vector<Value>                                m_masks {Value {}};
-	std::deque<Node>                                  m_nodes;
-	// Node index per value, per mask context.
-	std::vector<std::unordered_map<const Inst*, uint32_t>> m_memo;
-	std::unordered_map<const Inst*, Value>               m_invariant_phis;
 	std::vector<Value>                                m_outputs;
 	std::vector<std::vector<uint32_t>>                m_output_gates;
 	// Per user-data base pair of a read, the scratch slot holding the base for the walk.
@@ -740,7 +758,9 @@ void WalkerCompiler::Consume(std::vector<std::vector<uint32_t>>& gates) {
 	}
 }
 
-WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
+#endif
+
+WalkerAnalysis::Ref WalkerAnalysis::Evaluate(Value value, uint32_t context) {
 	value = value.Resolve();
 	if (value.IsEmpty()) return {};
 	if (value.IsImmediate()) {
@@ -805,7 +825,7 @@ WalkerCompiler::Ref WalkerCompiler::Evaluate(Value value, uint32_t context) {
 	return {node.result, node.masked};
 }
 
-WalkerCompiler::Operand WalkerCompiler::Analyze(uint32_t index) {
+WalkerAnalysis::Operand WalkerAnalysis::Analyze(uint32_t index) {
 	auto&       node = m_nodes[index];
 	const auto& inst = *node.inst;
 	const auto  self = Operand {Kind::Node, index};
@@ -895,7 +915,7 @@ WalkerCompiler::Operand WalkerCompiler::Analyze(uint32_t index) {
 	}
 }
 
-WalkerCompiler::Operand WalkerCompiler::AnalyzeRead(Node& node, const auto& arg, Operand self) {
+WalkerAnalysis::Operand WalkerAnalysis::AnalyzeRead(Node& node, const auto& arg, Operand self) {
 	const auto& inst = *node.inst;
 	const auto* handle = inst.Arg(0).ResolveInstruction();
 	if (!IsRawRead(m_plan, inst) || handle == nullptr) return {};
@@ -930,6 +950,7 @@ WalkerCompiler::Operand WalkerCompiler::AnalyzeRead(Node& node, const auto& arg,
 	return self;
 }
 
+#if KYTY_SRT_X86_WALKER
 void WalkerCompiler::Layout() {
 	uint32_t offset = OutputOffset(m_plan) + static_cast<uint32_t>(m_outputs.size()) * 8u;
 	m_shader_base = offset;
@@ -965,7 +986,7 @@ void WalkerCompiler::Layout() {
 		offset += 8u;
 	}
 	// Captured addresses come last; EmitRead counts them.
-	m_plan.srt_captures = offset;
+	m_output.srt_captures = offset;
 }
 
 // Falls through when any gating source is active. The list is not empty.
@@ -2008,9 +2029,9 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		g_inlined.fetch_add(m_nodes[index].placed ? 1u : 0u, std::memory_order_relaxed);
 	}
 	m_plan.srt_scratch.assign(m_plan.srt_captures / 8u + m_captures * (WalkReuseMode() != 0 ? 2u : 1u), 0u);
-	m_plan.srt_user_data = m_user_data;
-	m_plan.srt_restart   = m_restart;
-	m_plan.srt_outputs   = m_shader_base;
+	m_output.srt_user_data = m_user_data;
+	m_output.srt_restart   = m_restart;
+	m_output.srt_outputs   = m_shader_base;
 	c.readyRE();
 	EXIT_IF(Xbyak::GetError() != 0);
 }
@@ -2018,6 +2039,9 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 
 } // namespace
 
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include "graphics/shader/recompiler/ir/passes/portableSrt.inc.h"
+#endif
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 #if KYTY_SRT_X86_WALKER
 	plan.srt_memo_loads = UINT32_MAX;
@@ -2034,14 +2058,17 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 	const auto check_size = plan.srt_code_check != nullptr ? plan.srt_scratch.size() : 0u;
 	if (!compile(plan.srt_code, mode != 0u)) compile(plan.srt_code, false);
 	if (plan.srt_scratch.size() < check_size) plan.srt_scratch.resize(check_size, 0u);
+#elif defined(__aarch64__) || defined(_M_ARM64)
+	(void)values;
+	PreparePortableSrt(plan);
 #else
 	plan.srt_memo_loads = UINT32_MAX;
 	// shortcut: no walker backend on this host, so WalkSrt fails and the plan is not specialized;
-	// add a portable interpreter (or an ARM64 emitter) to render on non-x86 hosts.
+	// add a backend to render on this host.
 	(void)values;
 	static std::atomic<bool> logged {false};
 	if (!logged.exchange(true, std::memory_order_relaxed)) {
-		std::printf("SRT walker: no backend for this host CPU (x86-64 only); resource plans are not walked\n");
+		std::printf("SRT walker: no backend for this host CPU (x86-64 and ARM64 only); resource plans are not walked\n");
 	}
 #endif
 }
@@ -2065,6 +2092,7 @@ uint32_t WalkReuseMode() noexcept {
 
 namespace {
 
+#if KYTY_SRT_X86_WALKER
 // KYTY_SRT_WALK_REUSE: compares the (address, value) pairs a walk recorded with what the walker
 // would load now, loading exactly as it does (LoadGuest), so the exception handler treats these
 // loads as walker loads while t_running_walker points here. Returns 1 when every value matches.
@@ -2131,6 +2159,7 @@ void LogReuseMismatch(const ResourcePlan& plan, const char* what, size_t index, 
 		            static_cast<unsigned long long>(memo), static_cast<unsigned long long>(walked));
 	}
 }
+#endif
 
 } // namespace
 
@@ -2139,7 +2168,11 @@ namespace {
 // One walk; `redo` is set when the hazard hook asks for another (nothing of this one is kept).
 bool WalkSrtOnce(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<uint32_t>& flat,
                  std::vector<std::pair<uint64_t, uint64_t>>* reads, bool& redo) {
-	if (plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
+#if defined(__aarch64__) || defined(_M_ARM64)
+	(void)redo;
+	return WalkPortableSrt(plan,runtime,flat,reads);
+#elif KYTY_SRT_X86_WALKER
+	if (runtime.eud_bytes || plan.srt_code == nullptr || runtime.user_data.size() < plan.srt_user_data) return false;
 	using Walker = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 	const bool     timed  = g_walk_stats.load(std::memory_order_relaxed);
 	const uint32_t reuse  = WalkReuseMode();
@@ -2277,6 +2310,13 @@ bool WalkSrtOnce(const ResourcePlan& plan, const SrtRuntime& runtime, std::vecto
 		}
 	}
 	return true;
+#else
+	(void)plan;
+	(void)runtime;
+	(void)flat;
+	(void)reads;
+	return false;
+#endif
 }
 
 } // namespace
@@ -2351,6 +2391,14 @@ bool WalkStatsEnabled() noexcept {
 
 void SetProtectedLoadReader(ProtectedLoadReader reader) noexcept {
 	g_protected_reader.store(reader, std::memory_order_release);
+}
+
+void SetUnmappedLoadProbe(UnmappedLoadProbe probe) noexcept {
+	g_unmapped_load_probe.store(probe, std::memory_order_release);
+}
+
+void SetCapturedLoadReader(CapturedLoadReader reader) noexcept {
+	g_captured_load_reader.store(reader, std::memory_order_release);
 }
 
 void NoteProtectedLoad(uint64_t address) noexcept {

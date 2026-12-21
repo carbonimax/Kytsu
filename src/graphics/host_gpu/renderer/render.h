@@ -4,6 +4,8 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/guestMemory.h"
+#include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/dispatchChainPolicy.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -14,10 +16,16 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <memory>
 #include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
+
+#if defined(KYTY_FEX_TEST_HOOKS)
+namespace GuestFixtures { inline void WatchLoadTextureRendererContracts(); }
+#endif
 
 namespace Libs::Graphics {
 
@@ -34,6 +42,7 @@ struct DrawEmitInfo;
 struct DrawIndexBufferSource;
 class RenderContext;
 class CommandScheduler;
+class Buffer;
 struct RenderExecutorTestAccess;
 namespace CpPipeline {
 struct DrawRecord;
@@ -155,7 +164,8 @@ inline void                  NoteGuestSync() noexcept {
 inline void NoteStreamPacket() noexcept {
 	g_stream_packet_epoch.fetch_add(1, std::memory_order_relaxed);
 }
-inline void NoteGuestStore() noexcept {
+// Called after the bytes are stored. The range is unused.
+inline void NoteGuestStore(uint64_t address = 0, uint64_t size = UINT64_MAX) noexcept {
 	g_stream_store_epoch.fetch_add(1, std::memory_order_acq_rel);
 }
 [[nodiscard]] inline uint64_t StreamStoreEpoch() noexcept {
@@ -302,6 +312,7 @@ private:
 	GraphicContext&     m_graphics;
 	vk::CommandBuffer   m_buffer = nullptr;
 	mutable RenderState m_render_state;
+	mutable std::atomic_bool m_handle_used {false};
 	mutable bool        m_rendering   = false;
 	mutable bool        m_upload_post_pending = false;
 	struct PendingUploadCopy {
@@ -328,13 +339,33 @@ struct Request;
 }
 
 class RenderExecutor {
+	struct GuestComputePairPreparation {
+		const HW::ComputeShaderInfo& registers;
+		std::array<uint32_t,3> groups;
+		uint32_t mode;
+		uint64_t label64, label32, writeback;
+		std::shared_ptr<const ComputeCodeSnapshot> consumer_code;
+		std::shared_ptr<const ComputeCpuSnapshot> consumer;
+		LibKernel::Memory::DirectCpuStatus cpu_status=LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+		LibKernel::Memory::DirectCpuStatus admission=LibKernel::Memory::DirectCpuStatus::UnsupportedDomain;
+		const char* site="compute.pair.no_consumer";
+		uint64_t image_bytes=0;
+		bool retain_output=false;
+	};
+	struct GuestIndirectComputePreparation {
+		std::shared_ptr<const ComputeCpuSnapshot> cpu;
+		GuestRange arguments;
+		std::span<const uint8_t> bytes;
+	};
 public:
 	explicit RenderExecutor(RenderContext& context): m_context(context) { DropTextureDescMemos(); }
 	~RenderExecutor();
 	KYTY_CLASS_NO_COPY(RenderExecutor);
 
-	void DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y,
-	                    uint32_t thread_group_z, uint32_t mode, bool async_compute);
+	LibKernel::Memory::DirectCpuStatus DispatchDirect(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode, bool async_compute, const std::shared_ptr<const ComputeCodeSnapshot>& guest_code = {}, std::chrono::steady_clock::time_point prepare_deadline = {}, std::shared_ptr<const ComputeCpuSnapshot>* observed = nullptr, GuestComputePairPreparation* pair_preparation = nullptr, const std::shared_ptr<const ComputeCpuSnapshot>& resident_consumer = {},bool retain_consumer=false,GuestRange borrowed={},const std::shared_ptr<const ComputeCpuSnapshot>& borrowed_cpu={},bool keep_borrowed=false,bool overwrite_borrowed=false,const GuestIndirectComputePreparation* indirect_group=nullptr);
+	LibKernel::Memory::DirectCpuStatus DispatchDirectImpl(CommandBuffer& buffer, uint32_t thread_group_x, uint32_t thread_group_y, uint32_t thread_group_z, uint32_t mode, bool async_compute, const std::shared_ptr<const ComputeCodeSnapshot>& guest_code, std::chrono::steady_clock::time_point prepare_deadline, std::shared_ptr<const ComputeCpuSnapshot>* observed, GuestComputePairPreparation* pair_preparation, const std::shared_ptr<const ComputeCpuSnapshot>& resident_consumer,bool retain_consumer,GuestRange borrowed,const std::shared_ptr<const ComputeCpuSnapshot>& borrowed_cpu,bool keep_borrowed,bool overwrite_borrowed,const GuestIndirectComputePreparation* indirect_group);
+	void PublishResidentGuestComputePair(bool consumed=false,bool retain_consumer=false);
+	[[nodiscard]] bool HasResidentGuestComputePair() const noexcept { return m_resident_compute_pair.has_value(); }
 	// False only for thread-count arguments (KYTY_DISPATCH_THREADS_GPU) of a program that needs the
 	// counts on the CPU: nothing was recorded, the caller dispatches directly.
 	bool DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr, uint32_t mode,
@@ -358,17 +389,95 @@ public:
 	static void DropTextureDescMemos() noexcept;
 
 private:
+    void FinishGuestDrawResources();
+    std::vector<LibKernel::Memory::DirectCpuLease>* m_guest_draw_resources=nullptr;
+    // Set when the biased draw records its draw command; the finisher publishes nothing without it.
+    bool m_guest_draw_emitted=false;
+    // Depth lease of a draw that writes no depth; the finisher releases it without publication.
+    uint64_t m_guest_depth_unwritten=0;
+    uint64_t m_guest_stencil_unwritten=0;
+    GuestRange m_guest_htile;
+    uint64_t m_guest_htile_depth=0;
+    uint32_t m_guest_htile_slice=0;
+    bool m_guest_htile_clear=false;
+    // This draw's read-only depth attachment, whose Z plane its shaders may sample through the attachment image under the target lease.
+    // The GPU_READ right of that lease is queried at the first candidate descriptor (empty until then).
+    ImageId m_guest_depth_sampled_image{};
+    ImageInfo m_guest_depth_sampled_info{};
+    std::optional<LibKernel::Memory::DirectCpuStatus> m_guest_depth_sampled_read;
+    std::array<LibKernel::Memory::DirectGpuDrawAttachment,3> m_guest_htile_attachments{};
+    std::array<std::vector<uint8_t>,2> m_guest_depth_bytes;
+    std::vector<uint32_t> m_guest_htile_words;
+ // dcc_keys: the metadata of a written DCC image, published as 0xff (uncompressed) after its data.
+ struct GuestComputeWrite {
+  uint64_t address=0,size=0;
+  bool image=false,dcc_keys=false;
+  bool operator==(const GuestComputeWrite&) const = default;
+ };
+ struct GuestIndirectComputeResources {
+  std::shared_ptr<LibKernel::Memory::DirectGpuResourceBatch> owner;
+  std::vector<GuestComputeWrite> writes;
+  std::array<GuestRange,2> images;
+  std::array<ImageId,2> ids{};
+  std::array<vk::Image,2> handles{};
+  unsigned dispatched=0;
+ };
+ [[nodiscard]] LibKernel::Memory::DirectCpuStatus PrepareGuestIndirectComputeResources(const GuestIndirectComputePreparation& group,GuestIndirectComputeResources& resources);
+ [[nodiscard]] bool GuestIndirectComputeImagesCurrent(GuestIndirectComputeResources& resources,const PreparedBindings& bindings);
+    [[nodiscard]] bool KeepDrawScopeForReadback(const DrawRenderState& state,std::span<const GuestComputeWrite> writes) const;
+ // Each written range has one physical view (SingleCpuGpuView).
+ [[nodiscard]] bool NativeOutputViewsUnique(const ComputeCpuSnapshot& cpu);
+ [[nodiscard]] LibKernel::Memory::DirectCpuStatus PrepareGuestComputeResources(const ComputeCpuSnapshot& cpu,std::shared_ptr<LibKernel::Memory::DirectGpuResourceBatch>& owner,std::vector<GuestComputeWrite>& writes,GuestRange borrowed={},bool overwrite_borrowed=false);
+ struct GuestResourceStage { const ShaderRecompiler::IR::ShaderInfo* info=nullptr; const ShaderRecompiler::IR::ResourceSnapshot* resources=nullptr; bool pixel_gds_append=false; bool pixel=false; };
+ [[nodiscard]] LibKernel::Memory::DirectCpuStatus PrepareGuestResourceBatch(std::span<const GuestResourceStage> stages,std::span<const GuestRange> fixed_reads,std::shared_ptr<LibKernel::Memory::DirectGpuResourceBatch>& owner,std::vector<GuestComputeWrite>& writes,bool retry_texture_lock=false,bool has_index=false,GuestRange borrowed={},bool overwrite_borrowed=false,std::span<const std::shared_ptr<const LibKernel::Memory::DirectCpuRecord>> retained_writers={});
+ struct GuestComputePairResources {
+  std::shared_ptr<LibKernel::Memory::DirectGpuResourceBatch> owner;
+  std::array<LibKernel::Memory::DirectCpuLease,2> labels;
+  LibKernel::Memory::DirectCpuLease label64_write;
+  GuestComputeWrite image;
+  std::optional<GuestComputeWrite> consumer_write;
+  std::array<GuestComputeWrite,2> dcc_keys{};
+  ImageInfo consumer_image;
+  ImageId producer_image{};
+  vk::Image producer_handle{};
+  bool publish_before_label=false;
+  bool producer_published=false;
+  std::optional<uint64_t> deferred_label;
+ };
+ std::optional<GuestComputePairResources> m_resident_compute_pair;
+ [[nodiscard]] bool ResidentGuestComputeImageCurrent(GuestComputePairResources& pair,bool retain_handle=false);
+ [[nodiscard]] bool ResidentGuestComputeKeysCurrent(const GuestComputePairResources& pair);
+ [[nodiscard]] bool DeferResidentGuestComputeLabel(uint64_t value);
+ void PublishResidentGuestComputeProducer();
+ [[nodiscard]] LibKernel::Memory::DirectCpuStatus PrepareGuestComputePairResources(const ComputeCpuSnapshot& producer,const ComputeCpuSnapshot& consumer,uint64_t label64,uint64_t label32,uint64_t writeback,GuestComputePairResources& out);
+ // Biased draws: one batch over the shader resources, vertex fetch and indices, opened after the targets.
+ [[nodiscard]] LibKernel::Memory::DirectCpuStatus BeginGuestDrawResources(uint64_t submit_id, const DrawRenderState& state,std::vector<GuestComputeWrite>& writes,GuestRange index={});
+ // Biased-domain prelude shared by DrawAuto and DrawIndex; exactly one of the two args is set.
+ bool GuestDraw(uint64_t submit_id,CommandBuffer& buffer,const DrawIndexArgs* index_args,const DrawAutoArgs* auto_args,std::shared_ptr<GpuCodeSelection>* selection);
+ // Its body.
+ bool GuestDrawRoute(uint64_t submit_id,CommandBuffer& buffer,const DrawIndexArgs* index_args,const DrawAutoArgs* auto_args,std::shared_ptr<GpuCodeSelection>* selection);
+ void PublishGuestComputeResources(LibKernel::Memory::DirectGpuResourceBatch& owner,std::span<const GuestComputeWrite> writes,bool dispatch=false,bool allow_mirror=true,const GuestComputePairResources* deferred_release=nullptr,GuestRange borrowed={},ImageId mip_image={},uint32_t mip_level=0);
+    std::array<GuestCmaskClear,RENDER_COLOR_ATTACHMENTS_MAX>* m_guest_clears=nullptr;
+
 	// False, with nothing drawn, when the draw's indirect records need CPU counts.
-	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args);
-	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args);
+	// submit_id: the PM4 submission whose preparation deadline a biased draw shares.
+	bool DrawIndex(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args, std::shared_ptr<GpuCodeSelection>* selection = nullptr);
+	bool DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args, std::shared_ptr<GpuCodeSelection>* selection = nullptr);
+	// Callers outside a PM4 submission: no submit id, as before the biased route existed.
+	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args) { return DrawIndex(0, buffer, args); }
+	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) { return DrawAuto(0, buffer, args); }
 
 	// KYTY_CP_PIPELINE (cpPipeline.h). How much of PrepareDrawRenderState already ran: nothing, the
 	// program lookup, or the lookup after the image heap's BeginDraw.
 	enum class DrawPrepared { No, LookedUp, LookedUpHeapBegun };
-	bool DrawIndexBody(CommandBuffer& buffer, const DrawIndexArgs& args,
+	bool DrawIndexBody(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args,
 	                   DrawRenderState* prepared, CpPipeline::DrawRecord* record, DrawPrepared stage);
-	bool DrawAutoBody(CommandBuffer& buffer, const DrawAutoArgs& args,
+	bool DrawAutoBody(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args,
 	                  DrawRenderState* prepared, CpPipeline::DrawRecord* record, DrawPrepared stage);
+	bool DrawIndexBodyImpl(uint64_t submit_id, CommandBuffer& buffer, const DrawIndexArgs& args,
+	                       DrawRenderState* prepared, CpPipeline::DrawRecord* record, DrawPrepared stage);
+	bool DrawAutoBodyImpl(uint64_t submit_id, CommandBuffer& buffer, const DrawAutoArgs& args,
+	                      DrawRenderState* prepared, CpPipeline::DrawRecord* record, DrawPrepared stage);
 	// GPU thread: looks the draw's programs up and queues it; false when it must run here.
 	bool PipelineDraw(CommandBuffer& buffer, const DrawIndexArgs* index_args,
 	                  const DrawAutoArgs* auto_args);
@@ -386,13 +495,15 @@ private:
 
 	void PrepareGraphicsBindings(std::span<PreparedBindings* const> stages,
 	                             std::span<RenderColorInfo> colors);
-	void ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& target,
+	// Only prepare_only can yield; callers discard all prepared leases before suspending PM4.
+	bool ResolveRenderColorTarget(CommandBuffer& buffer, RenderColorInfo& target,
 	                              uint32_t render_target_slot, bool ignore_target_mask = false,
 	                              bool exact_format = false,
-	                              TextureCache::FindImageMemo* memo = nullptr);
+	                              TextureCache::FindImageMemo* memo = nullptr, bool prepare_only = false);
 	// memo (KYTY_TARGET_REUSE, KYTY_BIND_PROF): pass an empty one; FindImage fills it when its search may be kept.
-	void ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepthInfo& target,
-	                              TextureCache::FindImageMemo* memo = nullptr);
+	// False, with nothing acquired, when a biased-domain prepare must retry the draw.
+	bool ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepthInfo& target,
+	                              TextureCache::FindImageMemo* memo = nullptr, bool prepare_only = false);
 	[[nodiscard]] bool DepthStencilCopy(CommandBuffer& buffer);
 	[[nodiscard]] bool CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                   const DrawEmitInfo& emit, DrawRenderState& state);
@@ -402,7 +513,7 @@ private:
 	                                          DrawPrepared prepared = DrawPrepared::No);
 	void ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                         DrawRenderState& state, const DrawEmitInfo& emit,
-	                         const DrawIndexBufferSource& index_source);
+	                         const DrawIndexBufferSource& index_source, std::span<const GuestComputeWrite> guest_writes);
 	// KYTY_ASYNC_PIPELINE: true when each target of the draw was drawn in an earlier guest frame;
 	// notes the targets of a draw that is drawn (not skipped).
 	[[nodiscard]] bool AsyncTargetsDrawnBefore(const DrawRenderState& state, uint64_t frame);
@@ -464,6 +575,7 @@ private:
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
 	GraphicsBindings                     m_graphics_bindings;
 	PreparedBindings                     m_compute_bindings;
+	std::unique_ptr<Buffer>               m_guest_compute_snapshots;
 	DispatchChain::Accesses              m_chain_accesses;
 	std::vector<DispatchChain::Access>   m_chain_guest_accesses;
 	std::vector<ImageId>                  m_bound_images;
@@ -482,8 +594,12 @@ private:
 	uint32_t                              m_pssr_query             = 0;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
+	std::unique_ptr<Buffer>               m_guest_compute_readback;
 
 	friend class CommandProcessor;
+#if defined(KYTY_FEX_TEST_HOOKS)
+	friend void ::GuestFixtures::WatchLoadTextureRendererContracts();
+#endif
 	friend struct RenderExecutorTestAccess;
 };
 

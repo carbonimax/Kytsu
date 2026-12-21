@@ -151,8 +151,7 @@ public:
 		CloseHandle(m_handle);
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 		for (const auto& [_, entry]: m_maps) {
-			EXIT_IF(
-			    !UnmapViewPreservePlaceholder(reinterpret_cast<void*>(entry.vaddr), entry.size));
+			EXIT_IF(!UnmapViewPreservePlaceholder(Common::GuestMemory::Pointer<void>(entry.vaddr, entry.size), entry.size));
 		}
 		munmap(m_backing_base, m_size);
 		close(m_fd);
@@ -178,12 +177,95 @@ public:
 
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
 
+	// Guest-supplied offsets reach the direct CPU access paths below: they stay range-checked.
+	[[nodiscard]] bool IsAvailable() const {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		return m_handle != nullptr && m_backing_base != nullptr;
+#elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+		return m_fd >= 0 && m_backing_base != nullptr;
+#endif
+	}
+	[[nodiscard]] bool RangeOk(uint64_t backing_offset, uint64_t size) const {
+		return size != 0 && backing_offset < m_size && size <= m_size - backing_offset;
+	}
+	DirectCpuStatus CopyGpuCodeBacking(uint64_t offset, std::span<uint32_t> destination) {
+		std::shared_lock lock(m_mutex,std::try_to_lock);
+		if (!lock.owns_lock()) return DirectCpuStatus::RetryAuthority;
+		if (!IsAvailable() || !RangeOk(offset,destination.size_bytes())) return DirectCpuStatus::InvalidRange;
+		std::memcpy(destination.data(),m_backing_base+offset,destination.size_bytes());
+		return DirectCpuStatus::Ready;
+	}
+	bool CopyReadOnlyBacking(uint64_t offset, std::span<uint32_t> destination) {
+		std::shared_lock lock(m_mutex);
+		if (!IsAvailable() || !RangeOk(offset,destination.size_bytes())) return false;
+		std::memcpy(destination.data(),m_backing_base+offset,destination.size_bytes());
+		return true;
+	}
+	bool CompareReadOnlyBacking(std::span<const DirectCpuReadProof> reads) {
+		std::shared_lock lock(m_mutex);
+		if (!IsAvailable()) return false;
+		for (const auto& read:reads) if (read.words.empty() || !RangeOk(read.physical,read.words.size_bytes()) || std::memcmp(m_backing_base+read.physical,read.words.data(),read.words.size_bytes())) return false;
+		return true;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	std::vector<std::pair<uint64_t,uint64_t>> UnmapRanges(uint64_t address, uint64_t size) {
+		std::shared_lock lock(m_mutex);
+		std::vector<std::pair<uint64_t,uint64_t>> result;
+		for (const auto& [_,entry]:m_maps) if (VirtualRangesOverlap(address,size,entry.vaddr,entry.size)) result.emplace_back(entry.vaddr,entry.size);
+		return result;
+	}
+	bool UnmapAffects(uint64_t address,uint64_t size,uint64_t retained,uint64_t retained_size) {
+		for (const auto& [start,bytes]:UnmapRanges(address,size)) if (VirtualRangesOverlap(start,bytes,retained,retained_size)) return true;
+		return false;
+	}
+#endif
+	bool Contains(uint64_t vaddr, uint64_t size) {
+		if (size == 0 || UINT64_MAX - vaddr < size) {
+			return false;
+		}
+		std::shared_lock lock(m_mutex);
+		for (uint64_t current = vaddr; current < vaddr + size;) {
+			const auto* entry = FindContainingUnlocked(current);
+			if (entry == nullptr) {
+				return false;
+			}
+			current = std::min(vaddr + size, entry->vaddr + entry->size);
+		}
+		return true;
+	}
+	bool Matches(uint64_t address, uint64_t size, uint64_t offset, bool try_only=false, DirectCpuStatus* status=nullptr) {
+		if (!IsAvailable() || size==0 || size>UINT64_MAX-address || !RangeOk(offset,size)) return false;
+		std::shared_lock lock(m_mutex,std::defer_lock);
+		if (try_only) {
+			if (!lock.try_lock()) { if (status) *status=DirectCpuStatus::RetryAuthority; return false; }
+			if (m_maps.size()>GpuCodeTableLimit) return false;
+		} else lock.lock();
+		for (uint64_t current=address;current<address+size;) {
+			const auto* entry=FindContainingUnlocked(current);
+			if (entry==nullptr || entry->backing_offset+current-entry->vaddr!=offset+current-address) return false;
+			current=std::min(address+size,entry->vaddr+entry->size);
+		}
+		return true;
+	}
 	void ZeroRange(uint64_t backing_offset, uint64_t size) {
 		std::lock_guard lock(m_mutex);
 		BumpMapGeneration(false);
 		std::memset(m_backing_base + backing_offset, 0, size);
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 		g_test_backing_bytes_zeroed += size;
+#endif
+	}
+	// Released direct memory: the host may reclaim its pages; contents are undefined until rewritten.
+	void DiscardRange(uint64_t backing_offset, uint64_t size) {
+#if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
+		if (!IsAvailable() || !RangeOk(backing_offset, size)) {
+			return;
+		}
+		std::lock_guard lock(m_mutex);
+		madvise(m_backing_base + backing_offset, size, MADV_FREE_REUSABLE);
+#else
+		(void)backing_offset;
+		(void)size;
 #endif
 	}
 
@@ -228,17 +310,22 @@ public:
 		return CoveringMapUnlocked(vaddr, size) != m_maps.end();
 	}
 
-	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
+	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size, bool try_only) {
 		if (data == nullptr || size == 0 || UINT64_MAX - vaddr < size) {
 			return false;
 		}
-		if (TryReadBackingCached(vaddr, data, size)) {
+		if (!try_only && TryReadBackingCached(vaddr, data, size)) {
 			return true;
 		}
 
-		std::shared_lock lock(m_mutex);
+		std::shared_lock lock(m_mutex, std::defer_lock);
+		if (try_only) {
+			if (!lock.try_lock()) return false;
+		} else {
+			lock.lock();
+		}
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
-		if (g_test_backing_read != nullptr) {
+		if (!try_only && g_test_backing_read != nullptr) {
 			g_test_backing_read(vaddr, size);
 		}
 #endif
@@ -256,7 +343,7 @@ public:
 			std::memcpy(destination + (current - vaddr), m_backing_base + offset, bytes);
 			current += bytes;
 		}
-		if (BackingReadCacheEnabled()) {
+		if (!try_only && BackingReadCacheEnabled()) {
 			// Writers bump the generation under the exclusive lock: it is stable here.
 			auto& cache          = t_backing_read_cache;
 			cache.store          = this;
@@ -484,7 +571,7 @@ public:
 #else
 		// Replace only the requested range so concurrent accesses and GPU watch
 		// protections on the surviving mappings remain intact.
-		EXIT_IF(!UnmapViewPreservePlaceholder(reinterpret_cast<void*>(vaddr), size));
+		EXIT_IF(!UnmapViewPreservePlaceholder(Common::GuestMemory::Pointer<void>(vaddr, size), size));
 
 		std::lock_guard lock(m_mutex);
 		BumpMapGeneration(true);
@@ -666,6 +753,9 @@ private:
 	HANDLE m_handle = nullptr;
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	static int GetProtect(VirtualMemory::Mode mode) {
+#if defined(__APPLE__) && defined(__aarch64__)
+		mode = VirtualMemory::WithoutExecute(mode);
+#endif
 		switch (mode) {
 			case VirtualMemory::Mode::Read: return PROT_READ;
 			case VirtualMemory::Mode::Write:
@@ -687,7 +777,8 @@ private:
 			callback(vaddr, size);
 		}
 #endif
-		if (mmap(reinterpret_cast<void*>(vaddr), size, GetProtect(mode), MAP_SHARED | MAP_FIXED,
+		const VirtualMemory::HostChange change;
+		if (mmap(Common::GuestMemory::Pointer<void>(vaddr, size), size, GetProtect(mode), MAP_SHARED | MAP_FIXED,
 		         m_fd, static_cast<off_t>(backing_offset)) == MAP_FAILED) {
 			SetFailure(failure_reason, FailureReason::FixedMapViewFailed);
 			return false;
@@ -698,6 +789,7 @@ private:
 	// Replace the file view atomically instead of exposing an unmapped hole in the
 	// process-lifetime guest reservation.
 	static bool UnmapViewPreservePlaceholder(void* vaddr, uint64_t size) {
+		const VirtualMemory::HostChange change;
 		return mmap(vaddr, size, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) !=
 		       MAP_FAILED;
 	}
@@ -724,6 +816,7 @@ private:
 	// after the bump for lock-free readers on weakly ordered hosts (seqlock writer side).
 	// maps: an m_maps change (false: a locked byte write). Counted per kind with the cache on.
 	void BumpMapGeneration(bool maps) {
+		if (maps) m_map_edits.fetch_add(1, std::memory_order_acq_rel);
 		m_map_generation.fetch_add(1, std::memory_order_release);
 		std::atomic_thread_fence(std::memory_order_release);
 		if (SparseCopyCacheMode() != 0) {
@@ -732,6 +825,8 @@ private:
 	}
 
 public:
+	// Advanced, under m_mutex, before every m_maps change (MapFixed, Unmap), never by a byte write.
+	uint64_t MapEdits() const { return m_map_edits.load(std::memory_order_acquire); }
 	void BumpCounts(uint64_t* maps, uint64_t* bytes) const {
 		*maps  = m_map_bumps.load(std::memory_order_relaxed);
 		*bytes = m_byte_bumps.load(std::memory_order_relaxed);
@@ -793,6 +888,7 @@ private:
 	std::shared_mutex            m_mutex;
 	std::map<uint64_t, MapEntry> m_maps;
 	std::atomic<uint64_t>        m_map_generation {0};
+	std::atomic<uint64_t>        m_map_edits {0};
 	std::atomic<uint64_t>        m_map_bumps {0};  // KYTY_SPARSE_COPY_CACHE != 0 only
 	std::atomic<uint64_t>        m_byte_bumps {0}; // KYTY_SPARSE_COPY_CACHE != 0 only
 };
@@ -805,13 +901,24 @@ public:
 		GetSystemInfo(&info);
 		m_granularity = info.dwAllocationGranularity;
 #endif
+#if defined(__APPLE__) && defined(__aarch64__)
+		const int native_page=::getpagesize();
+		m_host_page=native_page>0 ? static_cast<uint64_t>(native_page) : 0;
+		m_private_ro_domain=Common::GuestMemory::base==Common::GuestMemory::Bias && m_host_page==PageSize() && m_host_page==Graphics::TRACKER_PAGE_SIZE && Common::GuestMemory::base%m_host_page==0;
+#endif
 		ReserveGuestRegions();
-		m_backing = new GuestBackingStore(backing_size);
+		m_backing = std::make_shared<GuestBackingStore>(backing_size);
 	}
 
 	~GuestAddressSpace() {
-		delete m_backing;
-		m_backing = nullptr;
+		EXIT_IF(m_backing.use_count()!=1);
+		m_backing.reset();
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+		if (Common::GuestMemory::base != 0) {
+			EXIT_IF(munmap(reinterpret_cast<void*>(Common::GuestMemory::Bias - Common::GuestMemory::Guard), Common::GuestMemory::Domain + 2 * Common::GuestMemory::Guard) != 0);
+			return;
+		}
+#endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		for (const auto& [start, size]: m_owned) {
 			const auto end     = start + size;
@@ -835,23 +942,35 @@ public:
 		}
 #else
 		for (const auto& [start, size]: m_owned) {
-			munmap(reinterpret_cast<void*>(start), size);
+			munmap(reinterpret_cast<void*>(Common::GuestMemory::HostAddress(start, size)), size);
 		}
 #endif
 	}
 
 	KYTY_CLASS_NO_COPY(GuestAddressSpace);
+	[[nodiscard]] std::shared_ptr<void> RetainBacking() const { return m_backing; }
+	[[nodiscard]] bool BackingExclusivelyOwned() const { return m_backing.use_count()==1; }
 
 	[[nodiscard]] uint64_t GetGranularity() const { return m_granularity; }
+	[[nodiscard]] bool IsBiasedNullPageWord(uint64_t address) const noexcept {
+		// ReserveGuestRegions excludes this page from free space for the entire biased arena lifetime.
+		return Common::GuestMemory::base == Common::GuestMemory::Bias && !(address & 3u) &&
+		       address <= PageSize() - sizeof(uint32_t);
+	}
 	[[nodiscard]] uint64_t GetBackingBase() const { return m_backing->GetBackingBase(); }
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_backing->GetBackingSize(); }
 
 	void ZeroBacking(uint64_t backing_offset, uint64_t size) {
 		m_backing->ZeroRange(backing_offset, size);
 	}
+	void DiscardBacking(uint64_t backing_offset, uint64_t size) { m_backing->DiscardRange(backing_offset, size); }
 
-	[[nodiscard]] bool Owns(uint64_t vaddr, uint64_t size) {
-		std::shared_lock lock(m_mutex);
+	[[nodiscard]] bool Owns(uint64_t vaddr, uint64_t size, bool try_only=false, DirectCpuStatus* status=nullptr) {
+		std::shared_lock lock(m_mutex,std::defer_lock);
+		if (try_only) {
+			if (!lock.try_lock()) { if (status) *status=DirectCpuStatus::RetryAuthority; return false; }
+			if (m_owned.size()>GpuCodeTableLimit) return false;
+		} else lock.lock();
 		return OwnsUnlocked(vaddr, size);
 	}
 
@@ -899,8 +1018,8 @@ public:
 		return true;
 	}
 
-	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size) {
-		return m_backing->TryReadBacking(vaddr, data, size);
+	bool TryReadBacking(uint64_t vaddr, void* data, uint64_t size, bool try_only=false) {
+		return m_backing->TryReadBacking(vaddr, data, size, try_only);
 	}
 
 	[[nodiscard]] bool IsBacked(uint64_t vaddr, uint64_t size) {
@@ -914,6 +1033,18 @@ public:
 		}
 		std::shared_lock lock(m_mutex);
 		return !OverlapsPrivateUnlocked(vaddr, size) && m_backing->ContiguousOffset(vaddr, size, offset);
+	}
+
+	// Memory::AliasReadable, on a page envelope: one shared section, no effect. Holes stay readable (they copy as zeros).
+	AliasRead AliasReadable(uint64_t vaddr, uint64_t size) {
+		if (!OwnsUnlocked(vaddr, size)) {
+			return AliasRead::Mixed;
+		}
+		std::shared_lock lock(m_mutex);
+		if (!OverlapsPrivateUnlocked(vaddr, size)) {
+			return AliasRead::Readable;
+		}
+		return ContainsMappedUnlocked(vaddr, size, MappingType::Private) ? AliasRead::Private : AliasRead::Mixed;
 	}
 
 	// KYTY_MEMTRACK_PROF: 0 = view of the backing, 1 = private mapping, 2 = unknown (or the
@@ -941,8 +1072,10 @@ public:
 		}
 	}
 
+	// unreadable (identity view only, CopySparseMemory in memory.cpp): the private parts are copied without faulting under
+	// the locks below, and the first guest address the CPU cannot read now is stored there (the copy then fails).
 	template <bool copy_private>
-	bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size) {
+	bool CopySparseMemory(uint64_t vaddr, void* data, uint64_t size, [[maybe_unused]] uint64_t* unreadable = nullptr) {
 		// Lock-free path (KYTY_SPARSE_COPY_CACHE, on by default). Invariants it relies on:
 		// - Memory safety: the copy only dereferences the store's writable alias
 		//   [m_backing_base, +m_size), never a guest view. The alias is mapped once by the store's
@@ -1015,29 +1148,214 @@ public:
 				    std::memset(output, 0, length);
 			    };
 			    if constexpr (copy_private) {
+#if defined(KYTY_FEX_GUEST)
+				    // A guest page watched by the GPU tracker would fault here with both address-space locks held, and
+				    // its service takes them again (ProtectTransient, WriteBacking): the caller serves it with no lock.
+				    if (unreadable != nullptr) {
+					    ForEachSparseRange(
+					        m_mapped, start, bytes,
+					        [&](const auto&, uint64_t address, uint64_t length) {
+						        if (*unreadable == 0 && !CopyGuestNoFault(destination + (address - start), address, length, unreadable)) {
+							        std::memset(destination + (address - start), 0, length);
+						        }
+					        },
+					        [&](uint64_t address, uint64_t length) { zero(address, destination + (address - start), length); });
+					    return;
+				    }
+#endif
 				    // Backing gaps can contain private mappings or reservations only.
 				    CopySparseRange(
 				        m_mapped, start, destination, bytes,
 				        [](const auto&, uint64_t address) {
-					        return reinterpret_cast<const void*>(address);
+					        return reinterpret_cast<const void*>(Common::GuestMemory::HostAddress(address));
 				        },
 				        zero);
 			    } else {
 				    zero(start, destination, bytes);
 			    }
 		    });
+		return unreadable == nullptr || *unreadable == 0;
+	}
+
+	bool BackingContains(uint64_t vaddr, uint64_t size) { return m_backing->Contains(vaddr, size); }
+	bool BackingMatches(uint64_t address, uint64_t size, uint64_t offset, bool try_only=false, DirectCpuStatus* status=nullptr) { return m_backing->Matches(address,size,offset,try_only,status); }
+	uint64_t BackingMapEdits() const { return m_backing->MapEdits(); }
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	std::vector<std::pair<uint64_t,uint64_t>> BackingUnmapRanges(uint64_t address,uint64_t size) { return m_backing->UnmapRanges(address,size); }
+	bool BackingUnmapAffects(uint64_t address,uint64_t size,uint64_t retained,uint64_t retained_size) { return m_backing->UnmapAffects(address,size,retained,retained_size); }
+#endif
+	bool InventoryImmutableRoUntil(uint64_t address, uint64_t size, std::chrono::steady_clock::time_point deadline) {
+		if (!OwnsUnlocked(address, size)) return false;
+		std::shared_lock<std::shared_mutex> lock(m_mutex, std::defer_lock);
+		if (deadline == std::chrono::steady_clock::time_point::max()) {
+			lock.lock();
+		} else {
+			while (!lock.try_lock()) {
+				if (std::chrono::steady_clock::now() >= deadline) return false;
+				std::this_thread::yield();
+			}
+			if (std::chrono::steady_clock::now() >= deadline) return false;
+		}
+		const auto end = address + size;
+		auto current = address;
+		while (current < end) {
+			const auto it = FindMappedContainingUnlocked(current);
+			if (it == m_mapped.end() || it->second.type != MappingType::Private || !it->second.immutable_ro) return false;
+			current = std::min(end, it->second.vaddr + it->second.size);
+		}
 		return true;
 	}
+#if defined(KYTY_FEX_GUEST)
+	bool InventoryPrivate(uint64_t address, uint64_t size) {
+		if (!Owns(address,size)) return false;
+		std::shared_lock lock(m_mutex);
+		return ContainsMappedUnlocked(address,size,MappingType::Private);
+	}
+#endif
+#if defined(KYTY_FEX_GUEST)
+	bool InventoryMapping(uint64_t address, uint64_t size) {
+		if (!Owns(address,size)) return false;
+		std::shared_lock lock(m_mutex);
+		return ContainsMappedUnlocked(address,size,MappingType::Backing) && m_backing->Contains(address,size);
+	}
+#endif
+	bool HostReadProof(uint64_t address, uint64_t size, bool read_required, bool writable=false) {
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(KYTY_RENDERER_REPLAY))
+		if (!Common::GuestMemory::Valid(address,size) || !size) return false;
+		const uint64_t host=Common::GuestMemory::HostAddress(address,size);
+		for (uint64_t cursor=host;cursor<host+size;) {
+			mach_vm_address_t start=cursor;
+			mach_vm_size_t bytes=0;
+			vm_region_basic_info_data_64_t info {};
+			mach_msg_type_number_t count=VM_REGION_BASIC_INFO_COUNT_64;
+			mach_port_t object=MACH_PORT_NULL;
+			const auto result=mach_vm_region(mach_task_self(),&start,&bytes,VM_REGION_BASIC_INFO_64,reinterpret_cast<vm_region_info_t>(&info),&count,&object);
+			if (object!=MACH_PORT_NULL) mach_port_deallocate(mach_task_self(),object);
+			if (result!=KERN_SUCCESS || start>cursor || !bytes || bytes>UINT64_MAX-start || start+bytes<=cursor) return false;
+			const auto rights=info.protection;
+			if (writable ? (rights!=VM_PROT_READ && rights!=(VM_PROT_READ|VM_PROT_WRITE)) : (read_required ? rights!=VM_PROT_READ : (rights!=VM_PROT_NONE && rights!=VM_PROT_READ))) return false;
+			cursor=std::min(host+size,start+bytes);
+		}
+		return true;
+#else
+		return false;
+#endif
+	}
+#if defined(KYTY_FEX_GUEST)
+	bool ReadGuestWaitWord(uint64_t address,uint64_t* value) {
+		// Tracker protection changes take this mutex shared, so the proof holds through the load.
+		std::unique_lock lock(m_mutex);
+		if (!HostReadProof(address,sizeof(*value),true,true)) return false;
+		*value=__atomic_load_n(Common::GuestMemory::Pointer<const uint64_t>(address,sizeof(*value)),__ATOMIC_ACQUIRE);
+		return true;
+	}
+#endif
+	bool ReadOnlyAliasesUnlocked(std::span<const DirectCpuAlias> aliases, bool require_read=false) {
+		if (aliases.empty()) return false;
+		for (const auto& alias:aliases) if (!HostReadProof(alias.address,alias.size,require_read)) return false;
+		return true;
+	}
+	bool CopyReadOnlyPrivateCode(uint64_t address, std::span<uint32_t> destination, uint64_t storage, uint64_t size) {
+		if (!Owns(storage,size) || destination.empty() || address<storage || destination.size_bytes()>size || address-storage>size-destination.size_bytes()) return false;
+		std::unique_lock lock(m_mutex);
+		if (!ContainsMappedUnlocked(storage,size,MappingType::Private) || !HostReadProof(storage,size,true)) return false;
+		std::memcpy(destination.data(),Common::GuestMemory::Pointer<const void>(address,destination.size_bytes()),destination.size_bytes());
+		return true;
+	}
+	bool CopyPublishedPrivatePm4Table(uint64_t address, std::span<uint32_t> destination, uint64_t storage, uint64_t size) {
+		if (!Owns(storage,size) || destination.empty() || address<storage || destination.size_bytes()>size || address-storage>size-destination.size_bytes()) return false;
+		std::vector<uint32_t> first(destination.size()),again(destination.size());
+		std::unique_lock lock(m_mutex);
+		if (!ContainsMappedUnlocked(storage,size,MappingType::Private)) return false;
+		for (auto output:{std::span<uint32_t>(first),std::span<uint32_t>(again)}) {
+			if (!HostReadProof(storage,size,true,true)) return false;
+			std::memcpy(output.data(),Common::GuestMemory::Pointer<const void>(address,output.size_bytes()),output.size_bytes());
+		}
+		if (first!=again) return false;
+		std::copy(first.begin(),first.end(),destination.begin());
+		return true;
+	}
+	class PrivateProtection final {
+	public:
+		PrivateProtection(GuestAddressSpace& space,uint64_t address,uint64_t size,bool engage):m_space(space),m_address(address),m_size(size),m_lock(space.m_mutex,std::defer_lock) {
+			if(!engage) return;
+			m_lock.lock();
+			m_valid=space.OwnsUnlocked(address,size) && space.ContainsMappedUnlocked(address,size,MappingType::Private);
+			space.InvalidatePrivateRoUnlocked(address,size);
+		}
+		bool Valid() const { return m_valid; }
+		void PublishRead() { if(m_valid && m_lock.owns_lock()) m_space.CertifyPrivateRoUnlocked(m_address,m_size); }
+		void Unlock() { if(m_lock.owns_lock()) m_lock.unlock(); }
+	private:
+		GuestAddressSpace& m_space;
+		uint64_t m_address,m_size;
+		std::unique_lock<std::shared_mutex> m_lock;
+		bool m_valid=false;
+	};
+	DirectCpuStatus CopyGpuCodePrivate(uint64_t address,std::span<uint32_t> destination,uint64_t storage,uint64_t size,uint64_t domain) {
+		if(!address || address%256 || destination.empty() || !destination.data() || destination.size_bytes()>DirectCpuReadSpanLimit || !Common::GuestMemory::Valid(storage,size) || storage%PageSize() || size%PageSize() || address<storage || destination.size_bytes()>size || address-storage>size-destination.size_bytes()) return DirectCpuStatus::InvalidRange;
+		std::unique_lock lock(m_mutex,std::try_to_lock);
+		if(!lock.owns_lock()) return DirectCpuStatus::RetryAuthority;
+		if(!m_private_ro_domain || domain!=Common::GuestMemory::base || domain!=Common::GuestMemory::Bias) return GpuCodeRefuse("private.ro_domain","none",{},nullptr,nullptr,DirectCpuStatus::CoherenceUnavailable);
+		if(m_owned.size()>GpuCodeTableLimit || m_mapped.size()>GpuCodeTableLimit) return GpuCodeRefuse("private.table_cap");
+		if(!OwnsUnlocked(storage,size) || !ContainsMappedUnlocked(storage,size,MappingType::Private)) return GpuCodeRefuse("private.coverage");
+		const uint64_t end=storage+size;
+		for(uint64_t cursor=storage;cursor<end;) {
+			const auto& region=FindMappedContainingUnlocked(cursor)->second;
+			const uint64_t stop=std::min(end,region.vaddr+region.size);
+			if(!region.ro_valid.load(std::memory_order_acquire) || region.ro_begin>cursor || !region.ro_size || region.ro_size>UINT64_MAX-region.ro_begin || region.ro_begin+region.ro_size<stop) return GpuCodeRefuse("private.ro_certificate","none",{},nullptr,nullptr,DirectCpuStatus::CoherenceUnavailable);
+			cursor=stop;
+		}
+		std::memcpy(destination.data(),Common::GuestMemory::Pointer<const void>(address,destination.size_bytes()),destination.size_bytes());
+		return DirectCpuStatus::Ready;
+	}
+	DirectCpuStatus CopyGpuCodeBacking(uint64_t offset, std::span<uint32_t> destination, const std::shared_ptr<void>& expected) {
+		std::unique_lock lock(m_mutex,std::try_to_lock);
+		if (!lock.owns_lock()) return DirectCpuStatus::RetryAuthority;
+		if (expected!=m_backing) return GpuCodeRefuse("backing.owner_changed","offset",{offset},nullptr,nullptr,DirectCpuStatus::CoherenceUnavailable);
+		return m_backing->CopyGpuCodeBacking(offset,destination);
+	}
+	bool CopyReadOnlyBacking(uint64_t offset, std::span<uint32_t> destination, std::span<const DirectCpuAlias> aliases) {
+		std::unique_lock lock(m_mutex);
+		return ReadOnlyAliasesUnlocked(aliases) && m_backing->CopyReadOnlyBacking(offset,destination);
+	}
+	bool CompareReadOnlyBacking(std::span<const DirectCpuReadProof> reads) {
+		std::unique_lock lock(m_mutex);
+		for (const auto& read:reads) if (!ReadOnlyAliasesUnlocked(read.aliases)) return false;
+		return m_backing->CompareReadOnlyBacking(reads);
+	}
+#if defined(KYTY_FEX_GUEST)
+	const char* AgcSetFlipPublication(const std::function<const char*()>& effect) {
+		std::unique_lock lock(m_mutex,std::try_to_lock);
+		if (!lock.owns_lock()) return "AGC_SET_FLIP_RETRY_AUTHORITY";
+		// Named for the GPU tracker's service (it takes this mutex shared): no service while the effect runs.
+		struct Held { Held() { t_address_space_exclusive = true; } ~Held() { t_address_space_exclusive = false; } } held;
+		return effect();
+	}
+#endif
 
 	bool Protect(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
 		std::lock_guard lock(m_mutex);
-		return ProtectMappedUnlocked(vaddr, size, mode);
+		if(!ProtectMappedUnlocked(vaddr,size,mode,nullptr)) return false;
+		if(mode==VirtualMemory::Mode::Read) CertifyPrivateRoUnlocked(vaddr,size);
+		return true;
 	}
+#if defined(KYTY_FEX_GUEST)
+	const char* RestoreGuardProtection(uint64_t address,uint64_t size,std::chrono::steady_clock::time_point deadline) {
+		std::unique_lock lock(m_mutex,std::try_to_lock);
+		if(!lock.owns_lock()) return "GUARD_RETRY_AUTHORITY";
+		if(std::chrono::steady_clock::now()>=deadline) return "GUARD_RESTORE_TIMEOUT";
+		return ProtectMappedUnlocked(address,size,VirtualMemory::Mode::ReadWrite,nullptr) ? nullptr : "GUARD_RESTORE_OS";
+	}
+#endif
 
-	// Tracker protections only read m_mapped; the page tracker orders them per page.
-	bool ProtectTransient(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+	// Tracker protections only invalidate atomic certificates; structure and bounds stay exclusive.
+	bool ProtectTransient(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode, const char* source) {
+		if (size == 0 || UINT64_MAX - vaddr < size) {
+			return false;
+		}
 		std::shared_lock lock(m_mutex);
-		return ProtectMappedUnlocked(vaddr, size, mode);
+		return ProtectMappedUnlocked(vaddr, size, mode, source ? source : "tracker");
 	}
 
 	bool MapBacking(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
@@ -1058,6 +1376,7 @@ public:
 		const auto host_mode = VirtualMemory::IsExecute(mode)
 		                           ? VirtualMemory::Mode::ExecuteReadWrite
 		                           : VirtualMemory::Mode::ReadWrite;
+		InvalidatePrivateRoUnlocked(vaddr,size);
 		if (m_backing->MapFixed(vaddr, size, backing_offset, host_mode, failure_reason)) {
 			if (!replacing) {
 				AddMappedUnlocked(vaddr, size, MappingType::Backing);
@@ -1075,6 +1394,7 @@ public:
 		if (!ContainsMappedUnlocked(vaddr, size, MappingType::Backing)) {
 			return false;
 		}
+		InvalidatePrivateRoUnlocked(vaddr,size);
 		if (!m_backing->Unmap(vaddr, size)) {
 			return false;
 		}
@@ -1088,6 +1408,90 @@ public:
 		alignment = std::max<uint64_t>(alignment, PageSize());
 		std::shared_lock lock(m_mutex);
 		return FindFreeAlignedUnlocked(search_start, search_end, size, alignment);
+	}
+
+	bool TryFindFreeAlignedUntil(uint64_t search_start, uint64_t search_end, uint64_t size,
+	                             uint64_t alignment, std::chrono::steady_clock::time_point deadline,
+	                             uint64_t* out) {
+		alignment = std::max<uint64_t>(alignment, PageSize());
+		std::shared_lock<std::shared_mutex> lock(m_mutex, std::defer_lock);
+		if (deadline == std::chrono::steady_clock::time_point::max()) {
+			lock.lock();
+		} else {
+			while (!lock.try_lock()) {
+				if (std::chrono::steady_clock::now() >= deadline) return false;
+				std::this_thread::yield();
+			}
+			if (std::chrono::steady_clock::now() >= deadline) return false;
+		}
+		*out = FindFreeAlignedUnlocked(search_start, search_end, size, alignment);
+		return true;
+	}
+
+	enum class ImmutableCommitStatus { Committed, Timeout, Unavailable, CommitFailed, ProtectFailed };
+
+	ImmutableCommitStatus CommitImmutableReadOnlyUntil(uint64_t vaddr, uint64_t size,
+	                                                   std::span<const uint8_t> code, uint8_t fill,
+	                                                   std::chrono::steady_clock::time_point deadline, bool& mutated) {
+		if (!IsPageAligned(vaddr) || !IsPageAligned(size) || size == 0 || code.empty() || code.size() > size) {
+			return ImmutableCommitStatus::Unavailable;
+		}
+		std::unique_lock<std::shared_mutex> lock(m_mutex, std::defer_lock);
+		if (deadline == std::chrono::steady_clock::time_point::max()) {
+			lock.lock();
+		} else {
+			while (!lock.try_lock()) {
+				if (std::chrono::steady_clock::now() >= deadline) return ImmutableCommitStatus::Timeout;
+				std::this_thread::yield();
+			}
+			if (std::chrono::steady_clock::now() >= deadline) return ImmutableCommitStatus::Timeout;
+		}
+		if (FindContaining(vaddr, size) == m_free.end()) return ImmutableCommitStatus::Unavailable;
+		if (std::chrono::steady_clock::now() >= deadline) return ImmutableCommitStatus::Timeout;
+		// Splitting the free range itself may allocate after its first edit.
+		mutated = true;
+		if (!ConsumeUnlocked(vaddr, size)) return ImmutableCommitStatus::CommitFailed;
+		InvalidatePrivateRoUnlocked(vaddr, size);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		auto* ptr = VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(vaddr), size,
+		                          MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+		                          PAGE_READWRITE, nullptr, 0);
+		if (ptr == nullptr || reinterpret_cast<uint64_t>(ptr) != vaddr) {
+			if (ptr != nullptr) {
+				VirtualFree(ptr, 0, MEM_RELEASE);
+			}
+			AddFreeUnlocked(vaddr, size);
+			return ImmutableCommitStatus::CommitFailed;
+		}
+		auto* const dst = reinterpret_cast<uint8_t*>(ptr);
+		std::memset(dst, fill, size);
+		std::memcpy(dst, code.data(), code.size());
+		DWORD old_protect = 0;
+		if (VirtualProtect(ptr, size, PAGE_READONLY, &old_protect) == 0) {
+			VirtualFree(ptr, 0, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+			AddFreeUnlocked(vaddr, size);
+			return ImmutableCommitStatus::ProtectFailed;
+		}
+#else
+		const auto host = Common::GuestMemory::HostAddress(vaddr, size);
+		if (!VirtualMemory::Protect(host, size, VirtualMemory::Mode::ReadWrite)) {
+			AddFreeUnlocked(vaddr, size);
+			return ImmutableCommitStatus::CommitFailed;
+		}
+		auto* const dst = Common::GuestMemory::Pointer<uint8_t>(vaddr, size);
+		std::memset(dst, fill, size);
+		std::memcpy(dst, code.data(), code.size());
+		if (!VirtualMemory::Protect(host, size, VirtualMemory::Mode::Read)) {
+			RestorePlaceholder(vaddr, size);
+			AddFreeUnlocked(vaddr, size);
+			return ImmutableCommitStatus::ProtectFailed;
+		}
+#endif
+		auto [it, inserted] = m_mapped.try_emplace(vaddr, vaddr, size, MappingType::Private);
+		EXIT_IF(!inserted);
+		it->second.immutable_ro = true;
+		CertifyPrivateRoUnlocked(vaddr, size);
+		return ImmutableCommitStatus::Committed;
 	}
 
 	bool ContainsFree(uint64_t vaddr, uint64_t size) {
@@ -1104,6 +1508,7 @@ public:
 		                           ? VirtualMemory::Mode::ExecuteReadWrite
 		                           : VirtualMemory::Mode::ReadWrite;
 
+		InvalidatePrivateRoUnlocked(vaddr,size);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		auto* ptr = VirtualAlloc2(GetCurrentProcess(), reinterpret_cast<void*>(vaddr), size,
 		                          MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
@@ -1118,7 +1523,7 @@ public:
 		AddMappedUnlocked(vaddr, size, MappingType::Private);
 		return true;
 #else
-		if (VirtualMemory::Protect(vaddr, size, host_mode)) {
+		if (VirtualMemory::Protect(Common::GuestMemory::HostAddress(vaddr, size), size, host_mode)) {
 			AddMappedUnlocked(vaddr, size, MappingType::Private);
 			return true;
 		}
@@ -1140,10 +1545,14 @@ public:
 		std::vector<std::pair<uint64_t, uint64_t>> regions;
 		while (current < end) {
 			const auto it       = FindMappedContainingUnlocked(current);
+			if (it->second.immutable_ro) {
+				return false;
+			}
 			const auto part_end = std::min(end, it->second.vaddr + it->second.size);
 			regions.emplace_back(current, part_end - current);
 			current = part_end;
 		}
+		InvalidatePrivateRoUnlocked(vaddr,size);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		for (const auto& [region_vaddr, region_size]: regions) {
 			EXIT_IF(VirtualFree(reinterpret_cast<void*>(region_vaddr), region_size,
@@ -1177,8 +1586,10 @@ public:
 			return false;
 		}
 
-		auto* ptr = reinterpret_cast<uint64_t*>(addr);
+		auto* ptr = Common::GuestMemory::Pointer<uint64_t>(addr, sizeof(uint64_t));
 		*ptr      = 0x4b59545950484f4cull; // "KYTYPHOL"
+		uint64_t snapshot = 0;
+		const bool copied = CopySparseMemory<true>(addr, &snapshot, sizeof(snapshot)) && snapshot == *ptr;
 
 		if (!ReleaseCommitted(addr, PageSize())) {
 			LOGF_COLOR(Log::Color::Red,
@@ -1186,8 +1597,8 @@ public:
 			return false;
 		}
 
-		LOGF_COLOR(Log::Color::Green, "\t guest address-space self-test: ok\n");
-		return true;
+		LOGF_COLOR(copied ? Log::Color::Green : Log::Color::Red, "\t guest address-space self-test: %s\n", copied ? "ok" : "private copy failed");
+		return copied;
 	}
 
 private:
@@ -1197,7 +1608,12 @@ private:
 		uint64_t    vaddr = 0;
 		uint64_t    size  = 0;
 		MappingType type  = MappingType::Private;
+		uint64_t ro_begin=0,ro_size=0;
+		std::atomic<bool> ro_valid{false};
+		bool immutable_ro = false;
+		MappedRegion(uint64_t address,uint64_t bytes,MappingType kind):vaddr(address),size(bytes),type(kind) {}
 	};
+	static_assert(std::atomic<bool>::is_always_lock_free);
 
 	static constexpr uint64_t PageSize() { return 0x4000; }
 
@@ -1214,7 +1630,38 @@ private:
 		return (value & (PageSize() - 1u)) == 0;
 	}
 
-	bool ProtectMappedUnlocked(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode) {
+	bool HostFootprint(uint64_t address,uint64_t size,uint64_t& begin,uint64_t& bytes) const {
+		if(!m_host_page || !size || size>UINT64_MAX-address || Common::GuestMemory::base%m_host_page) return false;
+		begin=address-address%m_host_page;
+		const uint64_t end=address+size,tail=(m_host_page-end%m_host_page)%m_host_page;
+		if(tail>UINT64_MAX-end) return false;
+		bytes=end+tail-begin;
+		return true;
+	}
+	void InvalidatePrivateRoUnlocked(uint64_t address,uint64_t size) {
+		if(!m_private_ro_domain) return;
+		uint64_t begin=0,bytes=0;
+		if(!HostFootprint(address,size,begin,bytes)) {
+			for(auto& [_,region]:m_mapped) if(!region.immutable_ro) region.ro_valid.store(false,std::memory_order_release);
+			return;
+		}
+		auto it=m_mapped.upper_bound(begin);
+		if(it!=m_mapped.begin()) --it;
+		for(;it!=m_mapped.end() && it->second.vaddr<begin+bytes;++it) if(it->second.vaddr+it->second.size>begin && !it->second.immutable_ro) it->second.ro_valid.store(false,std::memory_order_release);
+	}
+	void CertifyPrivateRoUnlocked(uint64_t address,uint64_t size) {
+		uint64_t begin=0,bytes=0;
+		if(!m_private_ro_domain || !HostFootprint(address,size,begin,bytes) || !OwnsUnlocked(begin,bytes) || !ContainsMappedUnlocked(begin,bytes,MappingType::Private)) return;
+		const uint64_t end=address+size;
+		for(uint64_t cursor=address;cursor<end;) {
+			auto& region=FindMappedContainingUnlocked(cursor)->second;
+			const uint64_t stop=std::min(end,region.vaddr+region.size);
+			region.ro_begin=cursor;region.ro_size=stop-cursor;region.ro_valid.store(true,std::memory_order_release);
+			cursor=stop;
+		}
+	}
+	bool ProtectMappedUnlocked(uint64_t vaddr, uint64_t size, VirtualMemory::Mode mode, const char* transient_source) {
+		InvalidatePrivateRoUnlocked(vaddr,size);
 		const auto end = vaddr + size;
 		auto       it  = m_mapped.upper_bound(vaddr);
 		if (it != m_mapped.begin()) {
@@ -1227,7 +1674,13 @@ private:
 			if (range_start >= range_end) {
 				continue;
 			}
-			if (!VirtualMemory::Protect(range_start, range_end - range_start, mode)) {
+			if (region.immutable_ro) {
+				if (transient_source != nullptr) {
+					continue;
+				}
+				return false;
+			}
+			if (!VirtualMemory::Protect(Common::GuestMemory::HostAddress(range_start, range_end - range_start), range_end - range_start, mode)) {
 				return false;
 			}
 		}
@@ -1280,7 +1733,7 @@ private:
 	}
 
 	void AddMappedUnlocked(uint64_t vaddr, uint64_t size, MappingType type) {
-		m_mapped.emplace(vaddr, MappedRegion {vaddr, size, type});
+		m_mapped.try_emplace(vaddr, vaddr, size, type);
 	}
 
 	void RemoveMappedUnlocked(uint64_t vaddr, uint64_t size) {
@@ -1288,15 +1741,18 @@ private:
 		auto       current = vaddr;
 		while (current < end) {
 			const auto it           = FindMappedContainingUnlocked(current);
-			const auto original     = it->second;
+			const MappedRegion original(it->second.vaddr, it->second.size, it->second.type);
+			const bool immutable_ro = it->second.immutable_ro;
 			const auto original_end = original.vaddr + original.size;
 			const auto part_end     = std::min(end, original_end);
 			m_mapped.erase(it);
 			if (original.vaddr < current) {
-				AddMappedUnlocked(original.vaddr, current - original.vaddr, original.type);
+				auto [left, ok] = m_mapped.try_emplace(original.vaddr, original.vaddr, current - original.vaddr, original.type);
+				if (ok) left->second.immutable_ro = immutable_ro;
 			}
 			if (part_end < original_end) {
-				AddMappedUnlocked(part_end, original_end - part_end, original.type);
+				auto [right, ok] = m_mapped.try_emplace(part_end, part_end, original_end - part_end, original.type);
+				if (ok) right->second.immutable_ro = immutable_ro;
 			}
 			current = part_end;
 		}
@@ -1318,7 +1774,98 @@ private:
 	}
 #endif
 
+#if defined(__APPLE__) && defined(__aarch64__)
+	// guest_identity: every host hole of the identity window, read with mach_vm_region, is reserved without replacement
+	// by pieces of 256 MiB, then 32 MiB (the scheme of the Metaspero macOS reservation, by Shafil Alam). A refused piece is
+	// counted and skipped, never forced. Adjacent pieces merge in m_owned as in the Linux path, so Owns() spans them.
+	void ReserveIdentityWindow() {
+		using Common::GuestMemory::IdentityWindowBegin;
+		using Common::GuestMemory::IdentityWindowEnd;
+		std::vector<std::pair<uint64_t, uint64_t>> occupied;
+		for (mach_vm_address_t address = IdentityWindowBegin; address < IdentityWindowEnd;) {
+			mach_vm_size_t                 size   = 0;
+			vm_region_basic_info_data_64_t info {};
+			mach_msg_type_number_t         count  = VM_REGION_BASIC_INFO_COUNT_64;
+			mach_port_t                    object = MACH_PORT_NULL;
+			if (mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS) break;
+			if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+			if (size == 0) break;
+			occupied.emplace_back(static_cast<uint64_t>(address), static_cast<uint64_t>(address + size));
+			address += size;
+		}
+		uint64_t   reserved = 0, refused = 0, pieces = 0, holes = 0;
+		const auto reserve  = [&](uint64_t start, uint64_t end) {
+			constexpr uint64_t Piece = 256ull << 20, Small = 32ull << 20;
+			start = AlignUp(start, PageSize());
+			end   = AlignDown(end, PageSize());
+			if (end <= start) return;
+			++holes;
+			for (uint64_t current = start; current < end;) {
+				uint64_t size = std::min(end - current, Piece);
+				if (!VirtualMemory::ReserveFixedNoReplace(current, size)) {
+					if (size > Small && VirtualMemory::ReserveFixedNoReplace(current, Small)) {
+						size = Small;
+					} else {
+						refused += size;
+						current += size;
+						continue;
+					}
+				}
+				AddFreeUnlocked(current, size);
+				if (!m_owned.empty() && m_owned.back().first + m_owned.back().second == current) {
+					m_owned.back().second += size;
+				} else {
+					m_owned.emplace_back(current, size);
+				}
+				reserved += size;
+				++pieces;
+				current += size;
+			}
+		};
+		uint64_t current = IdentityWindowBegin;
+		for (const auto& [mapping_start, mapping_end]: occupied) {
+			if (mapping_end <= current) continue;
+			if (mapping_start >= IdentityWindowEnd) break;
+			if (mapping_start > current) reserve(current, std::min(mapping_start, IdentityWindowEnd));
+			current = std::max(current, mapping_end);
+			if (current >= IdentityWindowEnd) break;
+		}
+		if (current < IdentityWindowEnd) reserve(current, IdentityWindowEnd);
+		std::fprintf(stderr,
+		             "GUEST_IDENTITY on base=0 window=[0x%" PRIx64 ",0x%" PRIx64 ") occupied=%zu holes=%" PRIu64 " pieces=%" PRIu64
+		             " ranges=%zu reserved=0x%" PRIx64 " holes_refused=0x%" PRIx64 "\n",
+		             IdentityWindowBegin, IdentityWindowEnd, occupied.size(), holes, pieces, m_owned.size(), reserved, refused);
+		for (size_t i = 0; i < occupied.size() && i < 32; ++i) {
+			std::fprintf(stderr, "GUEST_IDENTITY occupied[%zu]=[0x%" PRIx64 ",0x%" PRIx64 ")\n", i, occupied[i].first, occupied[i].second);
+		}
+		// Nothing owned: every later guest mapping would fail, far from the cause.
+		if (m_owned.empty()) EXIT("GUEST_IDENTITY_REFUSED reason=window_unreserved\n");
+	}
+#endif
+
 	void ReserveGuestRegions() {
+		if (Common::GuestMemory::base != 0) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
+			using namespace Common::GuestMemory;
+			if (!VirtualMemory::ReserveFixedNoReplace(Bias - Guard, Domain + 2 * Guard)) {
+				EXIT("guest biased arena collision: reservation refused without replacement\n");
+			}
+			AddFreeUnlocked(PageSize(), Domain - PageSize());
+			m_owned.emplace_back(0, Domain);
+			LOGF("guest biased arena reserved: host=0x%016" PRIx64 " size=0x%016" PRIx64 "\n", Bias - Guard, Domain + 2 * Guard);
+			return;
+#else
+			EXIT("guest biased arena requires POSIX virtual memory\n");
+#endif
+		}
+		if (Common::GuestMemory::guest_identity) {
+#if defined(__APPLE__) && defined(__aarch64__)
+			ReserveIdentityWindow();
+#else
+			EXIT("GUEST_IDENTITY_REFUSED reason=platform_not_darwin_arm64\n");
+#endif
+			return;
+		}
 		const std::array<std::pair<uint64_t, uint64_t>, 3> regions {{
 		    {HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_RESERVED_MAX + 1u},
 		    {HOST_USER_MIN, HOST_USER_MAX + 1u},
@@ -1404,6 +1951,7 @@ private:
 			flags |= MAP_FIXED_NOREPLACE;
 #endif
 
+			const VirtualMemory::HostChange change;
 			void* ptr = mmap(reinterpret_cast<void*>(start), size, PROT_NONE, flags, -1, 0);
 			if (ptr == MAP_FAILED || reinterpret_cast<uint64_t>(ptr) != start) {
 				if (ptr != MAP_FAILED) {
@@ -1454,6 +2002,7 @@ private:
 #elif defined(MAP_FIXED_NOREPLACE)
 			flags |= MAP_FIXED_NOREPLACE;
 #endif
+			const VirtualMemory::HostChange change;
 			void* ptr = mmap(reinterpret_cast<void*>(start), end - start, PROT_NONE, flags, -1, 0);
 			if (ptr == MAP_FAILED || reinterpret_cast<uint64_t>(ptr) != start) {
 				if (ptr != MAP_FAILED) {
@@ -1584,7 +2133,8 @@ private:
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 		// The address remains owned for the process lifetime; MAP_FIXED only replaces one of our
 		// mappings and never acquires a new guest address.
-		void* ptr = mmap(reinterpret_cast<void*>(vaddr), size, PROT_NONE,
+		const VirtualMemory::HostChange change;
+		void* ptr = mmap(Common::GuestMemory::Pointer<void>(vaddr, size), size, PROT_NONE,
 		                 MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 		EXIT_IF(ptr == MAP_FAILED);
 #else
@@ -1598,7 +2148,9 @@ private:
 	std::map<uint64_t, MappedRegion>            m_mapped;
 	std::vector<std::pair<uint64_t, uint64_t>> m_owned;
 	uint64_t                                   m_granularity = 0x10000;
-	GuestBackingStore*                         m_backing     = nullptr;
+	uint64_t                                   m_host_page = 0;
+	bool                                       m_private_ro_domain = false;
+	std::shared_ptr<GuestBackingStore>         m_backing;
 	std::atomic<uint64_t>                      m_sparse_checked {0}; // KYTY_SPARSE_COPY_CACHE=2 only
 	std::atomic<uint64_t>                      m_sparse_locked {0};
 	std::atomic<uint64_t>                      m_sparse_stale_bytes {0}; // part of locked, mode 2 only

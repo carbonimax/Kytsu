@@ -6,40 +6,10 @@
 
 #include <cstring>
 #include <memory>
+#include <limits>
+#include <type_traits>
 
 namespace Loader {
-
-static std::unique_ptr<SelfHeader> LoadSelf(Common::File& f) {
-	if (f.Remaining() < sizeof(SelfHeader)) {
-		return nullptr;
-	}
-
-	auto self = std::make_unique<SelfHeader>();
-
-	f.Read(self.get(), sizeof(SelfHeader));
-
-	return self;
-}
-
-static std::unique_ptr<SelfSegment[]> LoadSelfSegments(Common::File& f, uint16_t num) {
-	auto segs = std::make_unique<SelfSegment[]>(num);
-
-	f.Read(segs.get(), sizeof(SelfSegment) * num);
-
-	return segs;
-}
-
-static std::unique_ptr<Elf64_Ehdr> LoadEhdr64(Common::File& f) {
-	if (f.Remaining() < sizeof(Elf64_Ehdr)) {
-		return nullptr;
-	}
-
-	auto ehdr = std::make_unique<Elf64_Ehdr>();
-
-	f.Read(ehdr.get(), sizeof(Elf64_Ehdr));
-
-	return ehdr;
-}
 
 static void SaveEhdr64(Common::File& f, const Elf64_Ehdr* ehdr) {
 	EXIT_IF(ehdr == nullptr);
@@ -51,15 +21,6 @@ static void SaveEhdr64(Common::File& f, const Elf64_Ehdr* ehdr) {
 	EXIT_IF(bytes_written == 0);
 }
 
-static std::unique_ptr<Elf64_Phdr[]> LoadPhdr64(Common::File& f, uint64_t offset, Elf64_Half num) {
-	auto phdr = std::make_unique<Elf64_Phdr[]>(num);
-
-	f.Seek(offset);
-	f.Read(phdr.get(), sizeof(Elf64_Phdr) * num);
-
-	return phdr;
-}
-
 static void SavePhdr64(Common::File& f, uint64_t offset, Elf64_Half num, const Elf64_Phdr* phdr) {
 	EXIT_IF(phdr == nullptr);
 
@@ -69,19 +30,6 @@ static void SavePhdr64(Common::File& f, uint64_t offset, Elf64_Half num, const E
 	f.Write(phdr, sizeof(Elf64_Phdr) * num, &bytes_written);
 
 	EXIT_IF(bytes_written == 0);
-}
-
-static std::unique_ptr<Elf64_Shdr[]> LoadShdr64(Common::File& f, uint64_t offset, Elf64_Half num) {
-	if (num == 0) {
-		return nullptr;
-	}
-
-	auto shdr = std::make_unique<Elf64_Shdr[]>(num);
-
-	f.Seek(offset);
-	f.Read(shdr.get(), sizeof(Elf64_Shdr) * num);
-
-	return shdr;
 }
 
 static void SaveShdr64(Common::File& f, uint64_t offset, Elf64_Half num, const Elf64_Shdr* shdr) {
@@ -97,28 +45,6 @@ static void SaveShdr64(Common::File& f, uint64_t offset, Elf64_Half num, const E
 	f.Write(shdr, sizeof(Elf64_Shdr) * num, &bytes_written);
 
 	EXIT_IF(bytes_written == 0);
-}
-
-static std::unique_ptr<uint8_t[]> LoadDynamic64(Elf64* f, uint64_t offset, uint64_t size) {
-	auto dynamic_data = std::make_unique<uint8_t[]>(size);
-
-	// f.Seek(offset);
-	// f.Read(dynamic_data, size);
-
-	f->LoadSegment(reinterpret_cast<uint64_t>(dynamic_data.get()), offset, size);
-
-	return dynamic_data;
-}
-
-static std::unique_ptr<char[]> LoadStrTable(Common::File& f, uint64_t offset, uint32_t size) {
-	if (size == 0) {
-		return nullptr;
-	}
-
-	auto str_table = std::make_unique<char[]>(size);
-	f.Seek(offset);
-	f.Read(str_table.get(), size);
-	return str_table;
 }
 
 static void DbgPrintEhdr64(Elf64_Ehdr* ehdr, Common::File& f) {
@@ -239,54 +165,68 @@ Elf64::~Elf64() {
 	Clear();
 }
 
+bool Elf64::ReadExactAt(uint64_t offset, void* out, uint64_t size) const {
+ if (offset>m_file_size || size>m_file_size-offset || size>UINT32_MAX) return false;
+ if (!size) return m_f || !m_image.empty();
+ if (!m_image.empty()) { std::memcpy(out, m_image.data()+offset, size); return true; }
+ if (!m_f) return false;
+ uint32_t got=0; int error=0;
+ if (!m_f->Seek(offset)) return false;
+ m_f->Read(out,static_cast<uint32_t>(size),&got,&error);
+ return got==size && error==0;
+}
+
+bool Elf64::SegmentFileRange(uint64_t offset, uint64_t size, uint64_t* physical) const {
+ const auto bounded=[&](uint64_t at) { return at<=m_file_size && size<=m_file_size-at; };
+ if (!m_self) { if (!bounded(offset)) return false; *physical=offset; return true; }
+ bool found=false; uint64_t selected=0;
+ for (uint16_t i=0;i<m_self->segments_num;++i) {
+  const auto& seg=m_self_segments[i];
+  if (!(seg.type&0x800u)) continue;
+  const auto id=(seg.type>>20u)&0xfffu;
+  if (id>=m_ehdr->e_phnum) return false;
+  const auto& ph=m_phdr[id];
+  if (offset<ph.p_offset || offset-ph.p_offset>ph.p_filesz || size>ph.p_filesz-(offset-ph.p_offset)) continue;
+  if (seg.decompressed_size!=ph.p_filesz || seg.compressed_size!=seg.decompressed_size || seg.offset>m_file_size || seg.compressed_size>m_file_size-seg.offset) return false;
+  const auto at=seg.offset+(offset-ph.p_offset);
+  if (!bounded(at) || (found && selected!=at)) return false;
+  found=true; selected=at;
+ }
+ if (!found && m_self->file_size<=m_file_size && size==m_file_size-m_self->file_size) {
+  if(!IsFrozen()) { *physical=m_self->file_size; return true; }
+  for (uint16_t i=0;i<m_ehdr->e_phnum;++i) {
+   const auto& ph=m_phdr[i];
+   if ((ph.p_type==PT_DYNAMIC || ph.p_type==PT_OS_DYNLIBDATA) && offset==ph.p_offset && size==ph.p_filesz) { selected=m_self->file_size; found=true; }
+  }
+ }
+ if (found) *physical=selected;
+ return found;
+}
+
+const uint8_t* Elf64::FrozenTable(uint64_t address, uint64_t size, bool os_offset) const {
+ if (!IsFrozen()) return nullptr;
+ if (os_offset) return m_dynamic_data && address<=m_dynamic_data_size && size<=m_dynamic_data_size-address ? m_dynamic_data.get()+address : nullptr;
+ const uint8_t* result=nullptr;
+ for (uint16_t i=0;i<m_ehdr->e_phnum;++i) {
+  const auto& ph=m_phdr[i];
+  if ((ph.p_type!=PT_LOAD && ph.p_type!=PT_OS_RELRO) || !ph.p_memsz || address<ph.p_vaddr || address-ph.p_vaddr>ph.p_filesz || size>ph.p_filesz-(address-ph.p_vaddr)) continue;
+  uint64_t physical=0;
+  if (ph.p_offset>UINT64_MAX-(address-ph.p_vaddr) || !SegmentFileRange(ph.p_offset+(address-ph.p_vaddr),size,&physical)) return nullptr;
+  const auto* candidate=m_image.data()+physical;
+  if (result && result!=candidate) return nullptr;
+  result=candidate;
+ }
+ return result;
+}
+
 void Elf64::LoadSegment(uint64_t vaddr, uint64_t file_offset, uint64_t size) {
-	EXIT_IF(m_f == nullptr);
-
-	if (m_self != nullptr) {
-		EXIT_IF(m_self_segments == nullptr);
-		EXIT_IF(m_phdr == nullptr);
-
-		for (uint16_t i = 0; i < m_self->segments_num; i++) {
-			const auto& seg = m_self_segments[i];
-			if ((seg.type & 0x800u) != 0) {
-				auto phdr_id = ((seg.type >> 20u) & 0xFFFu);
-
-				EXIT_NOT_IMPLEMENTED(m_ehdr == nullptr || phdr_id >= m_ehdr->e_phnum);
-
-				const auto& phdr = m_phdr[phdr_id];
-
-				if (file_offset >= phdr.p_offset && file_offset < phdr.p_offset + phdr.p_filesz) {
-					EXIT_NOT_IMPLEMENTED(seg.decompressed_size != phdr.p_filesz);
-					EXIT_NOT_IMPLEMENTED(seg.compressed_size != seg.decompressed_size);
-
-					auto offset = file_offset - phdr.p_offset;
-
-					EXIT_NOT_IMPLEMENTED(offset + size > seg.decompressed_size);
-
-					m_f->Seek(offset + seg.offset);
-					m_f->Read(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), size);
-
-					return;
-				}
-			}
-		}
-
-		if (m_f->Size() - m_self->file_size == size) {
-			m_f->Seek(m_self->file_size);
-			m_f->Read(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), size);
-
-			return;
-		}
-
-		EXIT("missing self segment\n");
-	} else {
-		m_f->Seek(file_offset);
-		m_f->Read(reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)), size);
-	}
+ uint64_t physical=0;
+ if(!SegmentFileRange(file_offset,size,&physical) || !ReadExactAt(physical,reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr)),size)) EXIT("ELF segment read diverged\n");
 }
 
 const Elf64_Dyn* Elf64::GetDynValue(Elf64_Sxword tag) const {
-	for (const auto* dyn = GetDynamic(); dyn->d_tag != DT_NULL; dyn++) {
+	for (uint64_t i=0;i<m_dynamic_count && m_dynamic[i].d_tag!=DT_NULL;++i) {
+  const auto* dyn=m_dynamic.get()+i;
 		if (dyn->d_tag == tag) {
 			return dyn;
 		}
@@ -296,7 +236,8 @@ const Elf64_Dyn* Elf64::GetDynValue(Elf64_Sxword tag) const {
 
 std::vector<const Elf64_Dyn*> Elf64::GetDynList(Elf64_Sxword tag) const {
 	std::vector<const Elf64_Dyn*> ret;
-	for (const auto* dyn = GetDynamic(); dyn->d_tag != DT_NULL; dyn++) {
+	for (uint64_t i=0;i<m_dynamic_count && m_dynamic[i].d_tag!=DT_NULL;++i) {
+  const auto* dyn=m_dynamic.get()+i;
 		if (dyn->d_tag == tag) {
 			ret.push_back(dyn);
 		}
@@ -337,6 +278,7 @@ void Elf64::Clear() {
 	}
 
 	m_f.reset();
+ m_image.clear(); m_file_size=0; m_dynamic_count=0; m_dynamic_data_size=0;
 	m_self.reset();
 	m_ehdr.reset();
 	m_self_segments.reset();
@@ -378,7 +320,7 @@ void Elf64::DbgDump(const std::string& folder) {
 	}
 
 	for (uint16_t i = 0; i < m_ehdr->e_shnum; i++) {
-		if (m_shdr[i].sh_size == 0u) {
+		if (m_shdr[i].sh_size == 0u || m_shdr[i].sh_type == SHT_NOBITS) {
 			continue;
 		}
 
@@ -389,10 +331,10 @@ void Elf64::DbgDump(const std::string& folder) {
 		Common::File fout;
 		fout.Create(folder_str + str);
 
-		auto buf = std::make_unique<char[]>(static_cast<uint32_t>(m_shdr[i].sh_size));
+		if(m_shdr[i].sh_size>UINT32_MAX) EXIT("ELF section size unsupported\n");
+  auto buf = std::make_unique<char[]>(static_cast<uint32_t>(m_shdr[i].sh_size));
 
-		m_f->Seek(m_shdr[i].sh_offset);
-		m_f->Read(buf.get(), static_cast<uint32_t>(m_shdr[i].sh_size));
+		if(!ReadExactAt(m_shdr[i].sh_offset,buf.get(),m_shdr[i].sh_size)) EXIT("ELF section read diverged\n");
 		fout.Write(buf.get(), static_cast<uint32_t>(m_shdr[i].sh_size));
 
 		fout.Close();
@@ -420,7 +362,8 @@ void Elf64::DbgDump(const std::string& folder) {
 	fout.Close();
 
 	fout.Create(folder_str + "dynamic.txt");
-	for (const auto* dyn = GetDynamic(); dyn->d_tag != DT_NULL; dyn++) {
+	for (uint64_t i=0;i<m_dynamic_count && m_dynamic[i].d_tag!=DT_NULL;++i) {
+  const auto* dyn=m_dynamic.get()+i;
 		DbgPrintDynamic64(dyn, fout);
 	}
 	fout.Close();
@@ -431,7 +374,7 @@ uint64_t Elf64::GetEntry() {
 }
 
 bool Elf64::IsSelf() const {
-	if (m_f == nullptr || m_f->IsInvalid()) {
+	if (m_image.empty() && (m_f == nullptr || m_f->IsInvalid())) {
 		return false;
 	}
 
@@ -464,7 +407,7 @@ bool Elf64::IsSelf() const {
 }
 
 bool Elf64::IsValid() const {
-	if (m_f == nullptr || m_f->IsInvalid()) {
+	if (m_image.empty() && (m_f == nullptr || m_f->IsInvalid())) {
 		return false;
 	}
 
@@ -531,62 +474,90 @@ bool Elf64::IsValid() const {
 	return true;
 }
 
+bool Elf64::ParseImage(const char** error) {
+ const auto fail=[&](const char* why) { *error=why; return false; };
+ m_self=std::make_unique<SelfHeader>();
+ if (!ReadExactAt(0,m_self.get(),sizeof(SelfHeader))) return fail("ELF_HEADER_RANGE");
+ uint64_t ehdr_pos=0;
+ if (!IsSelf()) m_self.reset();
+ else {
+  const uint64_t bytes=uint64_t(m_self->segments_num)*sizeof(SelfSegment);
+  if (sizeof(SelfHeader)>m_file_size || bytes>m_file_size-sizeof(SelfHeader)) return fail("SELF_SEGMENTS_RANGE");
+  m_self_segments=std::make_unique<SelfSegment[]>(m_self->segments_num);
+  if (!ReadExactAt(sizeof(SelfHeader),m_self_segments.get(),bytes)) return fail("SELF_SEGMENTS_READ");
+  ehdr_pos=sizeof(SelfHeader)+bytes;
+ }
+ m_ehdr=std::make_unique<Elf64_Ehdr>();
+ if (!ReadExactAt(ehdr_pos,m_ehdr.get(),sizeof(Elf64_Ehdr)) || !IsValid()) return fail("ELF_HEADER_INVALID");
+ const auto& h=*m_ehdr;
+ if (h.e_phoff>m_file_size-ehdr_pos || uint64_t(h.e_phnum)*sizeof(Elf64_Phdr)>m_file_size-ehdr_pos-h.e_phoff) return fail("ELF_PH_RANGE");
+ m_phdr=std::make_unique<Elf64_Phdr[]>(h.e_phnum);
+ if (!ReadExactAt(ehdr_pos+h.e_phoff,m_phdr.get(),uint64_t(h.e_phnum)*sizeof(Elf64_Phdr))) return fail("ELF_PH_READ");
+ if (!m_self && h.e_shnum) {
+  if (h.e_shentsize!=sizeof(Elf64_Shdr) || h.e_shoff>m_file_size || uint64_t(h.e_shnum)*sizeof(Elf64_Shdr)>m_file_size-h.e_shoff) return fail("ELF_SH_RANGE");
+  m_shdr=std::make_unique<Elf64_Shdr[]>(h.e_shnum);
+  if (!ReadExactAt(h.e_shoff,m_shdr.get(),uint64_t(h.e_shnum)*sizeof(Elf64_Shdr))) return fail("ELF_SH_READ");
+  for (uint16_t i=0;i<h.e_shnum;++i) if (m_shdr[i].sh_type!=SHT_NOBITS && (m_shdr[i].sh_offset>m_file_size || m_shdr[i].sh_size>m_file_size-m_shdr[i].sh_offset)) return fail("ELF_SECTION_RANGE");
+  if (h.e_shstrndx<h.e_shnum) {
+   const auto& sh=m_shdr[h.e_shstrndx];
+   if (sh.sh_size>UINT32_MAX) return fail("ELF_SHSTR_SIZE");
+   m_str_table_size=static_cast<uint32_t>(sh.sh_size); m_str_table=std::make_unique<char[]>(m_str_table_size);
+   if (!ReadExactAt(sh.sh_offset,m_str_table.get(),sh.sh_size)) return fail("ELF_SHSTR_READ");
+  }
+ }
+ bool dynamic_seen=false,data_seen=false;
+ for (uint16_t i=0;i<h.e_phnum;++i) {
+  const auto& ph=m_phdr[i];
+  if (ph.p_type!=PT_DYNAMIC && ph.p_type!=PT_OS_DYNLIBDATA) continue;
+  uint64_t physical=0;
+  if(ph.p_filesz>UINT32_MAX) return fail("ELF_DYNAMIC_SIZE");
+  if (!SegmentFileRange(ph.p_offset,ph.p_filesz,&physical)) return fail("ELF_DYNAMIC_RANGE");
+  if (ph.p_type==PT_DYNAMIC) {
+   if ((IsFrozen() && dynamic_seen) || !ph.p_filesz || ph.p_filesz%sizeof(Elf64_Dyn)) return fail("ELF_DYNAMIC_LAYOUT");
+   dynamic_seen=true; m_dynamic_count=ph.p_filesz/sizeof(Elf64_Dyn); m_dynamic=std::make_unique<Elf64_Dyn[]>(m_dynamic_count);
+   static_assert(std::is_trivially_copyable_v<Elf64_Dyn> && sizeof(Elf64_Dyn)==16);
+   if (!ReadExactAt(physical,m_dynamic.get(),ph.p_filesz)) return fail("ELF_DYNAMIC_READ");
+   bool terminated=false;
+   for (uint64_t j=0;j<m_dynamic_count;++j) if (m_dynamic[j].d_tag==DT_NULL) { terminated=true; break; }
+   if (!terminated) return fail("ELF_DYNAMIC_UNTERMINATED");
+  } else {
+   if (IsFrozen() && data_seen) return fail("ELF_DYNLIBDATA_DUPLICATE");
+   data_seen=true; m_dynamic_data_size=ph.p_filesz; m_dynamic_data=std::make_unique<uint8_t[]>(ph.p_filesz);
+   if (!ReadExactAt(physical,m_dynamic_data.get(),ph.p_filesz)) return fail("ELF_DYNLIBDATA_READ");
+  }
+ }
+ return true;
+}
+
 void Elf64::Open(const std::filesystem::path& file_name) {
-	Clear();
+ Clear(); m_f=std::make_unique<Common::File>(); m_f->Open(file_name,Common::File::Mode::Read);
+ if (m_f->IsInvalid()) EXIT("Can't open %s\n",Common::PathToString(file_name).c_str());
+ m_file_size=m_f->Size(); const char* error=nullptr;
+ if (!ParseImage(&error)) m_ehdr.reset();
+}
 
-	m_f = std::make_unique<Common::File>();
-	m_f->Open(file_name, Common::File::Mode::Read);
+bool Elf64::OpenFrozen(const std::filesystem::path& file_name, const char** error) {
+ Clear(); *error=nullptr;
+ Common::File disk; disk.Open(file_name,Common::File::Mode::Read);
+ if (disk.IsInvalid()) { *error="FROZEN_OPEN"; return false; }
+ const auto size=disk.Size();
+ if (size<sizeof(Elf64_Ehdr) || size>UINT32_MAX || size>std::numeric_limits<size_t>::max()) { *error="FROZEN_SIZE"; return false; }
+ m_image.resize(static_cast<size_t>(size)); uint32_t got=0; int io_error=0;
+ if (!disk.Seek(0)) { *error="FROZEN_SEEK"; return false; }
+ disk.Read(m_image.data(),static_cast<uint32_t>(size),&got,&io_error);
+ const bool exact=got==size && !io_error && disk.Size()==size; disk.Close();
+ if (!exact) { *error="FROZEN_READ"; return false; }
+ m_file_size=size;
+ return ParseImage(error);
+}
 
-	if (m_f->IsInvalid()) {
-		EXIT("Can't open %s\n", Common::PathToString(file_name).c_str());
-	}
-
-	m_self = LoadSelf(*m_f);
-
-	if (!IsSelf()) {
-		m_self.reset();
-		m_f->Seek(0);
-	} else {
-		m_self_segments = LoadSelfSegments(*m_f, m_self->segments_num);
-	}
-
-	auto ehdr_pos = m_f->Tell();
-
-	m_ehdr = LoadEhdr64(*m_f);
-
-	if (!IsValid()) {
-		m_ehdr.reset();
-	}
-
-	if (m_ehdr != nullptr /*&& m_self == nullptr*/) {
-		m_phdr = LoadPhdr64(*m_f, ehdr_pos + m_ehdr->e_phoff, m_ehdr->e_phnum);
-		if (m_self == nullptr) {
-			m_shdr = LoadShdr64(*m_f, ehdr_pos + m_ehdr->e_shoff, m_ehdr->e_shnum);
-
-			if (m_shdr != nullptr) {
-				if (m_ehdr->e_shstrndx < m_ehdr->e_shnum) {
-					m_str_table_size = static_cast<uint32_t>(m_shdr[m_ehdr->e_shstrndx].sh_size);
-					m_str_table =
-					    LoadStrTable(*m_f, m_shdr[m_ehdr->e_shstrndx].sh_offset, m_str_table_size);
-				}
-			}
-		} else if (m_ehdr->e_shnum != 0) {
-			LOGF("SELF: skipping ELF section table: shoff=0x%016" PRIx64 ", shnum=%" PRIu16 "\n",
-			     m_ehdr->e_shoff, m_ehdr->e_shnum);
-		}
-
-		for (Elf64_Half i = 0; i < m_ehdr->e_phnum; i++) {
-			switch (m_phdr[i].p_type) {
-				case PT_DYNAMIC:
-					m_dynamic = LoadDynamic64(this, m_phdr[i].p_offset, m_phdr[i].p_filesz);
-					break;
-				case PT_OS_DYNLIBDATA:
-					m_dynamic_data = LoadDynamic64(this, m_phdr[i].p_offset, m_phdr[i].p_filesz);
-					break;
-				default: break;
-			}
-		}
-	}
+bool Elf64::OpenFrozen(std::vector<uint8_t>&& image, const char** error) {
+ Clear();
+ *error=nullptr;
+ if(image.size()<sizeof(Elf64_Ehdr) || image.size()>UINT32_MAX) { *error="FROZEN_SIZE"; return false; }
+ m_file_size=image.size();
+ m_image=std::move(image);
+ return ParseImage(error);
 }
 
 void Elf64::Save(const std::filesystem::path& file_name) {
@@ -624,14 +595,14 @@ void Elf64::Save(const std::filesystem::path& file_name) {
 		}
 
 		for (uint16_t i = 0; i < m_ehdr->e_shnum; i++) {
-			if (m_shdr[i].sh_size == 0u) {
+			if (m_shdr[i].sh_size == 0u || m_shdr[i].sh_type == SHT_NOBITS) {
 				continue;
 			}
 
-			auto buf = std::make_unique<char[]>(static_cast<uint32_t>(m_shdr[i].sh_size));
+			if(m_shdr[i].sh_size>UINT32_MAX) EXIT("ELF section size unsupported\n");
+  auto buf = std::make_unique<char[]>(static_cast<uint32_t>(m_shdr[i].sh_size));
 
-			m_f->Seek(m_shdr[i].sh_offset);
-			m_f->Read(buf.get(), static_cast<uint32_t>(m_shdr[i].sh_size));
+			if(!ReadExactAt(m_shdr[i].sh_offset,buf.get(),m_shdr[i].sh_size)) EXIT("ELF section read diverged\n");
 
 			uint32_t bytes_written = 0;
 

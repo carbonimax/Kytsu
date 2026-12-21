@@ -642,6 +642,10 @@ void OpenXrStartSession(GraphicContext& graphics) {
 		DestroyInstance("the headset runs on another GPU; select it with --gpu-index");
 		return;
 	}
+	{
+		Common::LockGuard lock(graphics.queue_mutex);
+		graphics.queue_has_external_producer = true;
+	}
 	g.graphics = &graphics;
 	XrGraphicsBindingVulkanKHR binding {XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR};
 	binding.instance         = static_cast<VkInstance>(graphics.instance);

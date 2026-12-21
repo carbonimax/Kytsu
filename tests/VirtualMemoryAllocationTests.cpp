@@ -1,6 +1,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/hostException.h"
+#include "common/guestMemory.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "common/subsystems.h"
@@ -743,10 +744,12 @@ void TestConcurrentBackingReads() {
 	using namespace Libs::LibKernel::Memory;
 	const char*        test     = "ConcurrentBackingReads";
 	constexpr uint64_t original = 0x123456789abcdef0ull;
+	// CopySparseMemory gained an optional out parameter: the readers keep one signature.
+	constexpr auto copy_sparse = [](uint64_t address, void* data, uint64_t size) { return CopySparseMemory(address, data, size); };
 	for (const auto& readers: {std::pair {&TryReadBacking, &TryReadBacking},
 	                           std::pair {&TryReadBacking, &TryReadSparseBacking},
 	                           std::pair {&TryReadSparseBacking, &TryReadSparseBacking},
-	                           std::pair {&CopySparseMemory, &CopySparseMemory}}) {
+	                           std::pair {+copy_sparse, +copy_sparse}}) {
 		const auto base = MapNamedFlexible(test, SceKernelPageSize, SceKernelProtCpuRw,
 		                                   "concurrent_backing_reads");
 		std::memcpy(reinterpret_cast<void*>(base), &original, sizeof(original));
@@ -781,7 +784,8 @@ void TestBackingReadExcludesWritesAndUnmap() {
 	const char*        test        = "BackingReadExcludesWritesAndUnmap";
 	constexpr uint64_t original    = 0x123456789abcdef0ull;
 	constexpr uint64_t replacement = 0xfedcba9876543210ull;
-	for (const auto read: {TryReadBacking, TryReadSparseBacking, CopySparseMemory}) {
+	constexpr auto copy_sparse = [](uint64_t address, void* data, uint64_t size) { return CopySparseMemory(address, data, size); };
+	for (const auto read: {TryReadBacking, TryReadSparseBacking, +copy_sparse}) {
 		for (const bool unmap: {false, true}) {
 			const auto base = MapNamedFlexible(test, SceKernelPageSize, SceKernelProtCpuRw,
 			                                   "backing_read_exclusion");
@@ -937,6 +941,19 @@ void TestDriverMemoryStartup() {
 	      mapped && info.start == driver_base && info.end == driver_base + driver_size &&
 	          info.is_direct && std::strcmp(info.name, "SceAgcDriver") == 0,
 	      "driver memory is not mapped at its fixed address");
+#if !(defined(__APPLE__) && defined(__x86_64__))
+	std::array<uint32_t, 4> descriptor {};
+	Check(test, Libs::LibKernel::Memory::TryReadBacking(driver_base + 0x40000, descriptor.data(), sizeof(descriptor)), "driver descriptor backing read failed");
+	const uint64_t table = driver_base + 0x40060;
+	Check(test, descriptor == std::array<uint32_t, 4> {static_cast<uint32_t>(table), static_cast<uint32_t>(table >> 32u) | 0x00100000u, 8, 0x5204u}, "driver descriptor does not contain guest table address");
+	std::array<uint64_t, 16> functions {};
+	Check(test, Libs::LibKernel::Memory::TryReadBacking(table, functions.data(), sizeof(functions)), "driver function table backing read failed");
+	const uint64_t code = driver_base + 0x40100;
+	Check(test, functions[4] == code && functions[0] == 0 && functions[5] == 0, "driver function binding or zero-fill is wrong");
+	std::array<uint32_t, 16> validator {};
+	Check(test, Libs::LibKernel::Memory::TryReadBacking(code, validator.data(), sizeof(validator)), "driver shader backing read failed");
+	Check(test, validator.front() == 0xbeeb03ff && validator.back() == 0xbefd210e, "driver shader bytes are wrong");
+#endif
 	const auto after_first = available();
 	Check(test, after_first == before - driver_size, "driver startup did not reserve its direct memory");
 	CheckOk(test, Libs::Graphics::AgcDriver::Initialize(), "AgcDriver::Initialize(repeat)");
@@ -4881,6 +4898,7 @@ void TestMemoryPoolReserveInsideReservation() {
 void TestMemoryPoolAlignmentContracts() {
 	const char* test = "MemoryPoolAlignmentContracts";
 	void*       addr = nullptr;
+	Check(test, Libs::LibKernel::Memory::KernelMemoryPoolDecommit(reinterpret_cast<void*>(uint64_t{0xffffffffffff0000}), 0x10000, 0) == Libs::LibKernel::KERNEL_ERROR_EINVAL, "overflow decommit returns EINVAL before lease mutation preflight");
 
 	CheckFailed(
 	    test,
@@ -7416,6 +7434,117 @@ void TestSmallFiberStacksAndMigration() {
 }
 #endif
 
+// The registry of in-place PM4 spans (identity view): a registration refuses an unmap of its host pages until its owner is
+// released. The guard follows the identity view; it has no off switch.
+void TestIdentityPm4Registry() {
+	const char* test = "IdentityPm4Registry";
+	namespace M      = Libs::LibKernel::Memory;
+	constexpr bool off = false;
+	// A registration needs host read rights: the span is mapped readable.
+	const uint64_t base = MapNamedFlexible(test, 2 * SceKernelPageSize, SceKernelProtCpuRw, "identity-pm4-base");
+	// Only the registry reads this switch here; the mapping itself was made without it.
+	Common::GuestMemory::guest_identity = true;
+	Check(test, M::IdentityPm4Guard() != off, "guard does not follow the identity view");
+	auto status = M::DirectCpuStatus::RetryMutation;
+	// The entry check never waits long for its locks or the range table: RetryAuthority asks the caller to enter again.
+	const auto retain = [&](uint64_t address) {
+		std::shared_ptr<const void> held;
+		for (int attempt = 0; attempt < 100; ++attempt) {
+			held = M::RetainIdentityPm4(address, 0x40, &status);
+			if (status != M::DirectCpuStatus::RetryAuthority) break;
+		}
+		return held;
+	};
+	auto owner  = retain(base + 0x100);
+	Check(test, status == M::DirectCpuStatus::Ready && (owner != nullptr) != off, "registration with no pending mutation");
+	Check(test, M::IdentityPm4Busy(base, 8) != off, "a range sharing the host page of a registered span is not busy");
+	Check(test, !M::IdentityPm4Busy(base + SceKernelPageSize, SceKernelPageSize), "an unrelated page is busy");
+	const int refused = M::KernelMunmap(base, SceKernelPageSize);
+	Check(test, off ? refused == OK : refused == Libs::LibKernel::KERNEL_ERROR_EBUSY, "unmap over a registered span");
+	owner.reset();
+	Check(test, !M::IdentityPm4Busy(base, 2 * SceKernelPageSize), "a released span still refuses");
+	std::shared_ptr<const void> hold, again;
+	// A cold submit registration makes the same checked entry: it may ask to enter again too.
+	for (int attempt = 0; attempt < 100; ++attempt) {
+		status = M::HoldIdentityPm4(base, 0x40, hold, false);
+		if (status != M::DirectCpuStatus::RetryAuthority) break;
+	}
+	Check(test, status == M::DirectCpuStatus::Ready && (hold != nullptr) != off && M::IdentityPm4Busy(base, 8, true) != off, "submit registration");
+	Check(test, M::HoldIdentityPm4(base, 0x40, again, false) == M::DirectCpuStatus::Ready && again == hold, "the live owner of the same span is not shared");
+	hold.reset();
+	again.reset();
+	Check(test, !M::IdentityPm4Busy(base, 2 * SceKernelPageSize, true), "a released submit span still refuses");
+	// A protection change that removes the host read rights refuses over a registered span; one that keeps them does not.
+	const uint64_t flexible = MapNamedFlexible(test, SceKernelPageSize, SceKernelProtCpuRw, "identity-pm4");
+	owner = retain(flexible + 0x40);
+	Check(test, status == M::DirectCpuStatus::Ready && (owner != nullptr) != off, "registration before protection changes");
+	const int no_access = M::KernelMprotect(reinterpret_cast<void*>(flexible), SceKernelPageSize, 0);
+	Check(test, off ? no_access == OK : no_access == Libs::LibKernel::KERNEL_ERROR_EBUSY, "no-access protection over a registered span");
+	CheckOk(test, M::KernelMprotect(reinterpret_cast<void*>(flexible), SceKernelPageSize, SceKernelProtCpuRead), "read-only protection over a registered span");
+	owner.reset();
+	CheckOk(test, M::KernelMprotect(reinterpret_cast<void*>(flexible), SceKernelPageSize, 0), "no-access protection after release");
+	// A remap in place (fixed reservation over the page) refuses over a registered span, then replaces the page once it goes.
+	CheckOk(test, M::KernelMprotect(reinterpret_cast<void*>(flexible), SceKernelPageSize, SceKernelProtCpuRead), "restore read before fixed replacement");
+	owner      = retain(flexible + 0x40);
+	Check(test, status == M::DirectCpuStatus::Ready && owner != nullptr, "registration before fixed replacement");
+	void* same = reinterpret_cast<void*>(flexible);
+	const int replaced = M::KernelReserveVirtualRange(&same, SceKernelPageSize, SceKernelMapFixed, SceKernelPageSize);
+	Check(test, off ? replaced == OK : replaced == Libs::LibKernel::KERNEL_ERROR_EBUSY, "fixed replacement over a registered span");
+	owner.reset();
+	if (!off) CheckOk(test, M::KernelReserveVirtualRange(&same, SceKernelPageSize, SceKernelMapFixed, SceKernelPageSize), "fixed replacement after release");
+	Check(test, same == reinterpret_cast<void*>(flexible), "fixed replacement moved");
+	Common::GuestMemory::guest_identity = false;
+	CheckOk(test, M::KernelMunmap(flexible, SceKernelPageSize), "unmap of the replaced page");
+	CheckOk(test, M::KernelMunmap(off ? base + SceKernelPageSize : base, off ? SceKernelPageSize : 2 * SceKernelPageSize), "unmap after release");
+	std::printf("[host]    %-48s ok guard=%d\n", test, int(!off));
+}
+
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+// Identity view: one tracker call over a read-only, a read-write and a GPU-only page caps each page at its own host rights.
+void TestIdentityTrackerCap() {
+	const char*    test   = "IdentityTrackerCap";
+	namespace M           = Libs::LibKernel::Memory;
+	constexpr int  gpu_rw = 0x30; // PROT_GPU_READ | PROT_GPU_WRITE
+	const uint64_t base   = MapNamedFlexible(test, 3 * SceKernelPageSize, SceKernelProtCpuRw, "identity-tracker-cap");
+	CheckOk(test, M::KernelMprotect(reinterpret_cast<void*>(base), SceKernelPageSize, SceKernelProtCpuRead), "read-only first page");
+	CheckOk(test, M::KernelMprotect(reinterpret_cast<void*>(base + 2 * SceKernelPageSize), SceKernelPageSize, gpu_rw), "GPU-only last page");
+	Common::GuestMemory::guest_identity = true;
+	Check(test, M::ProtectGuestHostMemory(base, 3 * SceKernelPageSize, Common::VirtualMemory::Mode::ReadWrite), "tracker protection over three ranges");
+	Common::GuestMemory::guest_identity = false;
+	// A kernel copy into a host page that is not writable returns EFAULT instead of faulting.
+	const int  zero     = open("/dev/zero", O_RDONLY);
+	const auto writable = [&](uint64_t page) { return read(zero, reinterpret_cast<void*>(base + page * SceKernelPageSize), 8) == 8; };
+	Check(test, zero >= 0, "open /dev/zero");
+	Check(test, !writable(0), "the read-only page became writable");
+	Check(test, writable(1), "the read-write page lost its write right");
+	Check(test, writable(2), "the GPU-only page lost the host rights the CP uses");
+	close(zero);
+	CheckOk(test, M::KernelMunmap(base, 3 * SceKernelPageSize), "unmap");
+	std::printf("[host]    %-48s ok\n", test);
+}
+#endif
+
+// Identity view: a fixed request outside the owned window is moved into it and returns the new address; one inside stays.
+void TestIdentityFixedRelocation() {
+	const char*        test    = "IdentityFixedRelocation";
+	namespace M                = Libs::LibKernel::Memory;
+	constexpr uint64_t outside = 0x2000000000ull; // between the host system-managed and user regions, never owned
+	Check(test, !M::GuestAddressOwnedNoLock(outside), "the outside address is owned");
+	void* inside = nullptr;
+	CheckOk(test, M::KernelReserveVirtualRange(&inside, SceKernelPageSize, 0, SceKernelPageSize), "KernelReserveVirtualRange");
+	Common::GuestMemory::guest_identity = true;
+	void* moved = reinterpret_cast<void*>(outside);
+	CheckOk(test, M::KernelReserveVirtualRange(&moved, SceKernelPageSize, SceKernelMapFixed, SceKernelPageSize), "fixed reservation outside the window");
+	void* same = inside;
+	CheckOk(test, M::KernelReserveVirtualRange(&same, SceKernelPageSize, SceKernelMapFixed, SceKernelPageSize), "fixed reservation inside the window");
+	Common::GuestMemory::guest_identity = false;
+	Check(test, moved != reinterpret_cast<void*>(outside) && M::GuestAddressOwnedNoLock(reinterpret_cast<uint64_t>(moved)), "outside fixed reservation not moved into the window");
+	Check(test, same == inside && moved != inside, "inside fixed reservation moved");
+	CheckOk(test, M::KernelMunmap(reinterpret_cast<uint64_t>(moved), SceKernelPageSize), "unmap of the moved reservation");
+	CheckOk(test, M::KernelMunmap(reinterpret_cast<uint64_t>(same), SceKernelPageSize), "unmap of the inside reservation");
+	std::printf("[host]    %-48s ok moved=%p\n", test, moved);
+}
+
 } // namespace
 
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -7844,6 +7973,14 @@ int main(int argc, char** argv) {
 	if (argc == 3 && std::strcmp(argv[1], "--fault-report") == 0) {
 		ReportFaultTo(argv[2]);
 	}
+#if defined(__APPLE__) && defined(__aarch64__)
+	if (argc == 2 && std::strcmp(argv[1], "--driver-memory-biased-only") == 0) {
+		Common::GuestMemory::EnableBias();
+		InitSubsystems();
+		RunTest(TestDriverMemoryStartup);
+		return g_failed_tests == 0 ? 0 : 1;
+	}
+#endif
 	InitSubsystems();
 	if (argc == 2 && std::strcmp(argv[1], "--memory-bottlenecks-only") == 0) {
 		RunTest(TestFlexibleZeroingTracksBackingLifetime);
@@ -7870,6 +8007,20 @@ int main(int argc, char** argv) {
 		RunTest(TestAsanShadowLifetimeAcrossRangeEdits);
 		RunTest(TestAsanAliasedPhysicalRelease);
 		RunTest(TestAsanPartialFreeAcrossSharedShadowBoundary);
+		return g_failed_tests == 0 ? 0 : 1;
+	}
+	if (argc == 2 && std::strcmp(argv[1], "--identity-pm4-only") == 0) {
+		RunTest(TestIdentityPm4Registry);
+		return g_failed_tests == 0 ? 0 : 1;
+	}
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+	if (argc == 2 && std::strcmp(argv[1], "--identity-tracker-cap-only") == 0) {
+		RunTest(TestIdentityTrackerCap);
+		return g_failed_tests == 0 ? 0 : 1;
+	}
+#endif
+	if (argc == 2 && std::strcmp(argv[1], "--identity-fixed-only") == 0) {
+		RunTest(TestIdentityFixedRelocation);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
 	if (argc == 2 && std::strcmp(argv[1], "--virtual-ranges-only") == 0) {

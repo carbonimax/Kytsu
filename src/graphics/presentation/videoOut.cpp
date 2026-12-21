@@ -5,10 +5,14 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/guestMemory.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#if defined(KYTY_FEX_GUEST)
+#include "fex/fexGuest.h"
+#endif
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
@@ -19,6 +23,7 @@
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
+#include "kernel/memory.h"
 #include "graphics/presentation/window.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
@@ -30,10 +35,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <list>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -104,70 +111,9 @@ struct VideoOutEventState {
 	VideoOutEventQueues output_mode;
 };
 
-struct VideoOutBufferAttribute2 {
-	uint32_t reserved0;
-	uint32_t tiling_mode;
-	uint32_t aspect_ratio;
-	uint32_t width;
-	uint32_t height;
-	uint32_t pitch_in_pixel;
-	uint64_t option;
-	uint64_t pixel_format;
-	uint64_t dcc_cb_register_clear_color;
-	uint32_t dcc_control;
-	uint32_t pad0;
-	uint64_t reserved1[3];
-};
-
-// PS5 layout
-struct VideoOutFlipStatus {
-	uint64_t count                    = 0;
-	uint64_t processTime              = 0;
-	uint64_t reserved0                = 0;
-	int64_t  flipArg                  = 0;
-	uint64_t reserved1                = 0;
-	uint64_t processTimeCounter       = 0;
-	int32_t  gcQueueNum               = 0;
-	int32_t  flipPendingNum           = 0;
-	int32_t  currentBuffer            = 0;
-	uint32_t reserved2                = 0;
-	uint64_t submitProcessTimeCounter = 0;
-	uint64_t reserved3[7]             = {};
-};
-
-// PS5 layout
-struct VideoOutVblankStatus {
-	uint64_t count              = 0;
-	uint64_t processTime        = 0;
-	uint64_t reserved           = 0;
-	uint64_t processTimeCounter = 0;
-	uint8_t  flags              = 0;
-	uint8_t  phase              = 0;
-	uint8_t  pad1[6]            = {};
-};
-
-struct VideoOutOutputStatus {
-	uint32_t resolution   = 0;
-	uint32_t dynamicRange = 0;
-	uint64_t refreshRate  = 0;
-	uint64_t flags        = 0;
-	uint64_t reserved[3]  = {};
-};
-static_assert(sizeof(VideoOutOutputStatus) == 0x30); // Also used by VideoOutVrrStatus.
-
-struct VideoOutOutputOptions {
-	uint32_t internalData[16] = {};
-};
-
 struct VideoOutColorSettings {
 	float    gamma       = 1.0f;
 	uint32_t reserved[3] = {};
-};
-
-struct VideoOutBuffers {
-	const void* data;
-	const void* metadata;
-	const void* reserved[2];
 };
 
 struct VideoOutBuffer {
@@ -252,6 +198,10 @@ private:
 	std::list<Request>   m_requests;
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
+	// Current run of flips deferred because the VM was busy: first one and length; reset by a proven flip.
+	std::chrono::steady_clock::time_point m_mapping_busy_since {};
+	uint32_t                              m_mapping_busy_run   = 0;
+	uint32_t                              m_mapping_busy_flips = 0; // All deferred flips.
 	bool                 m_gpu_waiting     = false;
 	uint64_t             m_next_request_id = 1;
 	// The GPU thread waits on m_submit_slot_cond_var: a queued command must wake it.
@@ -891,7 +841,9 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 				cfg.flip_status.flipPendingNum--;
 				cfg.flip_status.gcQueueNum -= it->source == FlipRequestSource::GpuEop;
 				if (it->state == RequestState::Ready) {
-					m_presenter.Discard(*it->frame);
+					if (it->frame != nullptr) {
+						m_presenter.Discard(*it->frame);
+					}
 					it = queue->erase(it);
 				} else {
 					auto cancelled = it++;
@@ -987,10 +939,28 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 	cfg.flip_status.gcQueueNum     = 0;
 }
 
+#if defined(KYTY_FEX_GUEST)
+using LibKernel::Memory::DirectCpuStatus;
+// A busy VM (held lock, pending transaction or mutation) is transient. Polls the try_lock check, never blocks on the VM locks.
+static DirectCpuStatus CheckVideoOutFootprintUntil(const Graphics::ImageInfo& image,
+                                                   std::chrono::steady_clock::duration wait,
+                                                   const char*&                        stage) {
+	const auto deadline = std::chrono::steady_clock::now() + wait;
+	for (;;) {
+		const auto status = Loader::FexGuest::CheckVideoOutFootprint(image, stage);
+		if (status != DirectCpuStatus::RetryMutation || std::chrono::steady_clock::now() >= deadline) {
+			return status;
+		}
+		std::this_thread::sleep_for(std::chrono::microseconds(100));
+	}
+}
+#endif
+
 void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	VideoOutConfig* cfg        = nullptr;
 	uint64_t        generation = 0;
 	int             index      = 0;
+	bool            gpu_flip   = false;
 	{
 		Common::LockGuard lock(m_mutex);
 		auto request = std::find_if(m_requests.begin(), m_requests.end(),
@@ -1007,6 +977,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		cfg        = request->cfg;
 		generation = request->generation;
 		index      = request->index;
+		gpu_flip   = request->source == FlipRequestSource::GpuEop;
 	}
 
 	bool                special = IsSpecialBufferIndex(index);
@@ -1029,6 +1000,10 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 			}
 			const auto& group   = cfg->groups[surface.group_index];
 			source_info         = group.ImageInfo(surface);
+			// The presenter still refuses guest-owned DCC metadata: refuse a guest-root flip of this exact surface under the same lock, before PrepareFrame.
+			if (gpu_flip && Common::GuestMemory::base && source_info.HasMetadata()) {
+				EXIT("GUEST_PM4_REFUSED phase=flip_surface id=%" PRIu64 " index=%d\n", request_id, index);
+			}
 			video_out_format    = group.attribute.pixel_format;
 			premultiplied_alpha = (group.attribute.option &
 			                       VIDEO_OUT_BUFFER_ATTRIBUTE_OPTION_ALPHA_PREMULTIPLIED) != 0;
@@ -1045,17 +1020,47 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		return;
 	}
 	Graphics::Presenter::Frame* frame = nullptr;
+	bool                        deferred = false;
+	const char*                 stage    = "none";
 	if (special) {
 		frame = &m_presenter.PrepareBlankFrame(m_width, m_height,
 		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, &buffer);
 	} else {
-		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
-		if (headset) {
-			g_headset_mirror = true;
+#if defined(KYTY_FEX_GUEST)
+		// Never block on the VM lock from the CP: its holder can wait for the CP (CpuDestination ->
+		// InvalidateMemory -> WaitWriteBacks -> SendCommandSync). Poll a few ms, then flip without a new image.
+		const auto mapping = CheckVideoOutFootprintUntil(source_info, std::chrono::milliseconds(2), stage);
+		deferred           = mapping == DirectCpuStatus::RetryMutation;
+		if (!deferred && mapping != DirectCpuStatus::Ready) {
+			EXIT("VIDEO_OUT_FLIP_MAPPING_UNPROVEN id=%" PRIu64 " index=%d stage=%s\n", request_id, index, stage);
+		}
+#endif
+		if (!deferred) {
+			frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
+			if (headset) {
+				g_headset_mirror = true;
+			}
 		}
 	}
 
 	Common::LockGuard lock(m_mutex);
+	// A deferred request stays in m_requests with no frame: Flip() completes it (count, flipArg, event)
+	// and the screen keeps the previous image.
+	if (deferred) {
+		const auto now = std::chrono::steady_clock::now();
+		if (m_mapping_busy_run++ == 0) {
+			m_mapping_busy_since = now;
+		} else if (m_mapping_busy_run > 60 && now - m_mapping_busy_since > LibKernel::Memory::GuestStallLimit) {
+			EXIT("VIDEO_OUT_FLIP_MAPPING_BUSY id=%" PRIu64 " index=%d stage=%s run=%" PRIu32 " deferred=%" PRIu32 "\n",
+			     request_id, index, stage, m_mapping_busy_run, m_mapping_busy_flips + 1);
+		}
+		if (++m_mapping_busy_flips <= 16) {
+			std::fprintf(stderr, "VIDEO_OUT_FLIP_DEFERRED id=%" PRIu64 " index=%d stage=%s deferred=%" PRIu32 "\n",
+			             request_id, index, stage, m_mapping_busy_flips);
+		}
+	} else if (!special) {
+		m_mapping_busy_run = 0;
+	}
 	auto prepared = std::find_if(m_requests.begin(), m_requests.end(),
 	                             [request_id](const auto& r) { return r.id == request_id; });
 	if (prepared == m_requests.end()) {
@@ -1195,6 +1200,7 @@ bool FlipQueue::Flip() {
 	          [](const auto& a, const auto& b) { return a.cfg->bus < b.cfg->bus; });
 	bool due = true;
 	std::array<Graphics::Presenter::Layer, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> layers {};
+	std::optional<int64_t>       main_flip;
 	size_t                      layer_count = 0;
 	Graphics::Presenter::Frame* hidden      = nullptr; // The main port behind the headset image.
 	for (size_t i = 0; i < count; i++) {
@@ -1207,10 +1213,11 @@ bool FlipQueue::Flip() {
 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
 		    g_headset_mirror.load(std::memory_order_relaxed)) {
 			hidden = r.frame;
-		} else {
+		} else if (r.frame != nullptr) { // No frame: deferred, keep the previous image.
 			const bool headset    = r.cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
 			layers[layer_count++] = {r.frame, headset ? VIDEO_OUT_BUS_TYPE_MAIN : r.cfg->bus,
 			                         r.premultiplied_alpha};
+			if (layers[layer_count - 1].bus == VIDEO_OUT_BUS_TYPE_MAIN) main_flip = r.flip_arg;
 		}
 	}
 	if (due) {
@@ -1218,7 +1225,7 @@ bool FlipQueue::Flip() {
 			m_presenter.Discard(*hidden);
 		}
 		if (layer_count != 0) {
-			m_presenter.Present(std::span(layers.data(), layer_count));
+			m_presenter.Present(std::span(layers.data(), layer_count), main_flip);
 		}
 		if (requests[0].cfg->bus == 0) {
 			Graphics::PerformanceOverlayRecordFlip(m_width, m_height);
@@ -1482,7 +1489,21 @@ KYTY_SYSV_ABI int VideoOutRegisterBuffers2(int handle, int set_index, int buffer
 		    .data_address     = data_address,
 		    .metadata_address = metadata_address,
 		});
+#if defined(KYTY_FEX_GUEST)
+		// No port lock is held yet: wait for a busy VM instead of refusing the guest.
+		const char* stage   = "none";
+		const auto  mapping = CheckVideoOutFootprintUntil(group.ImageInfo(registrations.back()),
+		                                                  LibKernel::Memory::GuestStallLimit, stage);
+		if (mapping == DirectCpuStatus::RetryMutation) {
+			EXIT("VIDEO_OUT_REGISTER_MAPPING_BUSY buffer=%d stage=%s\n", buffer_index_start + i, stage);
+		}
+		if (mapping != DirectCpuStatus::Ready) {
+			LOGF("VIDEO_OUT_REGISTER_MAPPING_UNPROVEN buffer=%d stage=%s\n", buffer_index_start + i, stage);
+			return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+		}
+#else
 		(void)group.ImageInfo(registrations.back());
+#endif
 	}
 
 	Common::LockGuard lock(ctx->mutex);
@@ -1531,25 +1552,50 @@ KYTY_SYSV_ABI int VideoOutSubmitChangeBufferAttribute2(int handle, int set_index
 		return VIDEO_OUT_ERROR_INVALID_OPTION;
 	}
 
-	Common::LockGuard lock(ctx->mutex);
-	const auto&       current = ctx->groups[set_index];
-	if (!ctx->opened || !current.occupied) {
-		return VIDEO_OUT_ERROR_INVALID_INDEX;
-	}
+	// The port lock is held during the check (Flip() takes it): a busy VM releases it between polls.
+	const auto deadline = std::chrono::steady_clock::now() + LibKernel::Memory::GuestStallLimit;
+	for (;;) {
+		const char* stage = "none";
+		{
+			Common::LockGuard lock(ctx->mutex);
+			const auto&       current = ctx->groups[set_index];
+			if (!ctx->opened || !current.occupied) {
+				return VIDEO_OUT_ERROR_INVALID_INDEX;
+			}
 
-	BufferAttributeGroup replacement {
-	    .attribute = *attribute,
-	    .category  = current.category,
-	    .occupied  = true,
-	};
-	for (const auto& buffer: ctx->buffers) {
-		if (buffer.group_index == set_index) {
-			(void)replacement.ImageInfo(buffer);
+			BufferAttributeGroup replacement {
+			    .attribute = *attribute,
+			    .category  = current.category,
+			    .occupied  = true,
+			};
+			bool busy = false;
+			for (const auto& buffer: ctx->buffers) {
+				if (buffer.group_index == set_index) {
+#if defined(KYTY_FEX_GUEST)
+					const auto mapping = Loader::FexGuest::CheckVideoOutFootprint(replacement.ImageInfo(buffer), stage);
+					if (mapping == DirectCpuStatus::RetryMutation) {
+						busy = true;
+						break;
+					}
+					if (mapping != DirectCpuStatus::Ready) {
+						LOGF("VIDEO_OUT_CHANGE_MAPPING_UNPROVEN set=%d stage=%s\n", set_index, stage);
+						return VIDEO_OUT_ERROR_INVALID_ADDRESS;
+					}
+#else
+					(void)replacement.ImageInfo(buffer);
+#endif
+				}
+			}
+			if (!busy) {
+				ctx->groups[set_index] = replacement;
+				return OK;
+			}
 		}
+		if (std::chrono::steady_clock::now() >= deadline) {
+			EXIT("VIDEO_OUT_CHANGE_MAPPING_BUSY set=%d stage=%s\n", set_index, stage);
+		}
+		std::this_thread::sleep_for(std::chrono::microseconds(100));
 	}
-	ctx->groups[set_index] = replacement;
-
-	return OK;
 }
 
 KYTY_SYSV_ABI int VideoOutUnregisterBuffers(int handle, int set_index) {
@@ -1693,7 +1739,7 @@ KYTY_SYSV_ABI int VideoOutGetVblankStatus(int handle, VideoOutVblankStatus* stat
 		return VIDEO_OUT_ERROR_INVALID_ADDRESS;
 	}
 
-	auto* ctx = DriverState().Get(handle);
+	auto* ctx = g_video_out_driver ? DriverState().Get(handle) : nullptr;
 	if (ctx == nullptr) {
 		return VIDEO_OUT_ERROR_INVALID_HANDLE;
 	}
@@ -1856,15 +1902,15 @@ KYTY_SYSV_ABI int VideoOutVrrUnpegFromFixedRate(int handle) {
 	return OK;
 }
 
+int ValidateOutputConfigHeader(int handle, const void* reserved_ptr, uint64_t reserved) {
+ if(DriverState().Get(handle)==nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+ if(reserved_ptr || reserved) return VIDEO_OUT_ERROR_INVALID_VALUE;
+ return OK;
+}
+
 static int ValidateOutputConfig(int handle, uint64_t mode, const VideoOutOutputOptions* options,
                                 void* reserved_ptr, uint64_t reserved) {
-	if (DriverState().Get(handle) == nullptr) {
-		return VIDEO_OUT_ERROR_INVALID_HANDLE;
-	}
-
-	if (reserved_ptr != nullptr || reserved != 0) {
-		return VIDEO_OUT_ERROR_INVALID_VALUE;
-	}
+ if(const int result=ValidateOutputConfigHeader(handle,reserved_ptr,reserved); result!=OK) return result;
 
 	if (options != nullptr) {
 		for (auto v: options->internalData) {

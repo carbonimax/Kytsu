@@ -3,6 +3,7 @@
 #include "graphics/shader/recompiler/Tessellation.h"
 
 #include "common/assert.h"
+#include "common/guestMemory.h"
 #include "common/logging/log.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
@@ -706,7 +707,13 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 			     MakeIrDump(cfg_dump, ir).c_str());
 		}
 	}
+	LOGF("%s phase begin: stage=%s hash=0x%016" PRIx64 " TrackResources\n",
+	     GetDumpLabel(options), StageName(options.stage), options.shader_hash);
+	const auto tracking_begin = phase_ms();
 	IR::TrackResources(ir, decoded, native_cfg, options.input_info);
+	const auto tracking_end = phase_ms();
+	LOGF("%s phase end: stage=%s hash=0x%016" PRIx64 " TrackResources duration_ms=%" PRIu64 " elapsed_ms=%" PRIu64 "\n",
+	     GetDumpLabel(options), StageName(options.stage), options.shader_hash, tracking_end - tracking_begin, tracking_end);
 	TranslateResult result;
 	result.program = std::move(ir);
 	if (options.dump_ir) {
@@ -787,7 +794,7 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	ir.value_storage.clear();
 	IR::RemoveIdentities(ir);
 	IR::EliminateDeadCode(ir.blocks);
-	if (options.profile->ray_query) {
+	if (options.profile->ray_query && Common::GuestMemory::base == 0) {
 		if (const auto traced = IR::TraceTraversalsWithRayQueries(ir); traced != 0) {
 			LOGF("ShaderRecompiler %s ray query traversals: hash=0x%016" PRIx64 " loops=%u\n",
 			     StageName(ir.stage), ir.shader_hash, traced);

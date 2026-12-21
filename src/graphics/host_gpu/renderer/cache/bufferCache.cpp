@@ -1,3 +1,4 @@
+#include <stdexcept>
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/memTrackProf.h"
 
@@ -5,6 +6,7 @@
 #include "graphics/guest_gpu/gpuCapture.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/guestMemory.h"
 #include "common/logging/log.h"
 #include "common/onceValue.h"
 #include "common/profiler.h"
@@ -271,16 +273,23 @@ public:
 		return tick;
 	}
 	void Wait(uint64_t tick) {
-		if (tick == 0) {
-			return;
-		}
+		EXIT_IF(!WaitFor(tick,UINT64_MAX));
+	}
+	bool WaitUntil(uint64_t tick,std::chrono::steady_clock::time_point deadline) {
+		const auto remaining=std::max(deadline-std::chrono::steady_clock::now(),std::chrono::steady_clock::duration::zero());
+		return WaitFor(tick,uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count()));
+	}
+	bool WaitFor(uint64_t tick,uint64_t timeout) {
+		if (tick == 0) return true;
 		vk::SemaphoreWaitInfo wait {};
 		wait.semaphoreCount = 1;
 		wait.pSemaphores    = &m_semaphore;
 		wait.pValues        = &tick;
-		const auto result = m_graphics.device.waitSemaphores(&wait, UINT64_MAX);
+		const auto result = m_graphics.device.waitSemaphores(&wait, timeout);
+		if (result == vk::Result::eTimeout) return false;
 		m_graphics.ReportDeviceLost(result, "readback vkWaitSemaphores");
 		EXIT_IF(result != vk::Result::eSuccess);
+		return true;
 	}
 
 private:
@@ -393,9 +402,9 @@ public:
 	static constexpr uint64_t ChunkSize   = 2 * ChunkStride;
 	static constexpr uint64_t ImportSlack = 64ull * 1024; // > one caching page (16 KiB)
 
-	explicit HostImport(GraphicContext& graphics)
+	explicit HostImport(GraphicContext& graphics, bool coherent_only = false)
 	    : m_graphics(graphics), m_base(LibKernel::Memory::BackingAliasBase()),
-	      m_size(LibKernel::Memory::BackingAliasSize()) {}
+	      m_size(LibKernel::Memory::BackingAliasSize()), m_coherent_only(coherent_only) {}
 	~HostImport() {
 		for (auto& [index, memory]: m_chunks) {
 			(void)index;
@@ -430,7 +439,8 @@ public:
 		const auto chunk_begin = index * ChunkStride;
 		const auto chunk_size  = std::min(ChunkSize, m_size - chunk_begin);
 		const auto in_chunk    = offset - chunk_begin;
-		if (needed <= chunk_size && in_chunk <= chunk_size - needed &&
+		const auto alignment = std::max<uint64_t>(m_graphics.host_import_alignment, 1);
+		if (needed <= chunk_size && in_chunk <= chunk_size - needed && (m_base + chunk_begin) % alignment == 0 &&
 		    in_chunk % std::max<uint64_t>(requirements.alignment, 1) == 0) {
 			auto [it, inserted] = m_chunks.try_emplace(index, nullptr);
 			if (inserted) {
@@ -445,7 +455,6 @@ public:
 			return ImportedMemory {it->second, in_chunk, false};
 		}
 		// Larger than a chunk stride (or past the last chunk): import exactly this range.
-		const auto alignment = std::max<uint64_t>(m_graphics.host_import_alignment, 1);
 		const auto bytes     = Common::AlignUp(needed, alignment);
 		if (host % alignment != 0 || bytes > m_size - offset) {
 			return std::nullopt;
@@ -479,7 +488,7 @@ private:
 			}
 			any = std::min(any, i);
 		}
-		return any;
+		return m_coherent_only ? UINT32_MAX : any;
 	}
 
 	[[nodiscard]] vk::DeviceMemory Import(uint64_t host, uint64_t size) {
@@ -509,6 +518,7 @@ private:
 	uint64_t                                       m_base = 0;
 	uint64_t                                       m_size = 0;
 	uint32_t                                       m_type = UINT32_MAX;
+	bool                                           m_coherent_only;
 	std::mutex                                     m_mutex;
 	std::unordered_map<uint64_t, vk::DeviceMemory> m_chunks;
 };
@@ -628,7 +638,7 @@ bool BufferCache::PublishImported(uint64_t vaddr, uint64_t size, bool may_wait, 
 			    std::lock_guard ranges_lock(m_gpu_ranges_mutex);
 			    m_gpu_modified_ranges.Subtract(address, bytes);
 		    }
-		    ForgetColorMetadataChecks(address, bytes);
+		    ForgetColorMetadataChecks(address, bytes, false);
 	    });
 	m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, size);
 	return true;
@@ -726,25 +736,33 @@ void BufferCache::ChangeRegister(BufferId id) {
 	}
 	const auto size_pages = pages.last_exclusive - pages.first;
 	const auto table_offset = PageIndex(buffer.CpuAddress()) * sizeof(vk::DeviceAddress);
+	// Under the biased DMA probe no page holds a GPU_READ lease for DMA: the table stays empty.
+	const bool writes_guest_addresses = Common::GuestMemory::base == 0 || !GuestDmaProbe();
 	m_buffer_set_epoch++;
 	if constexpr (insert) {
 		m_buffers.emplace(buffer.CpuAddress(), id);
 		m_total_used_memory += buffer.Size();
 		buffer.lru_id = m_lru_cache.Insert(id, m_gc_tick);
-		std::vector<vk::DeviceAddress> addresses;
-		addresses.reserve(size_pages);
-		for (uint64_t i = 0; i < size_pages; ++i) {
-			addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
+		if (writes_guest_addresses) {
+			std::vector<vk::DeviceAddress> addresses;
+			addresses.reserve(size_pages);
+			for (uint64_t i = 0; i < size_pages; ++i) {
+				addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
+			}
+			WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
+			                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
 		}
-		WriteDataBuffer(m_bda_pagetable_buffer, table_offset,
-		                addresses.data(), addresses.size() * sizeof(vk::DeviceAddress));
 		QueueBdaSync(buffer.CpuAddress(), buffer.Size());
 	} else {
 		m_buffers.erase(m_buffers.find(buffer.CpuAddress()));
 		m_total_used_memory -= buffer.Size();
 		m_lru_cache.Free(buffer.lru_id);
-		m_bda_pagetable_buffer.Fill(table_offset,
-		                            size_pages * sizeof(vk::DeviceAddress), 0);
+		if (writes_guest_addresses) {
+			m_bda_pagetable_buffer.Fill(table_offset, size_pages * sizeof(vk::DeviceAddress), 0);
+		} else {
+			// Keep the command-buffer lifetime check even without a table update.
+			(void)m_scheduler.Current();
+		}
 		buffer.is_deleted = true;
 	}
 }
@@ -753,8 +771,15 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 	m_lru_cache.Touch(buffer.lru_id, m_gc_tick);
 }
 
-void BufferCache::DeleteBuffer(BufferId id) {
+void BufferCache::DeleteBuffer(BufferId id, bool retired) {
+	// Only the biased probe leaves the BDA table untouched during Unregister().
+	const bool release_now = retired && Common::GuestMemory::base && GuestDmaProbe() &&
+	                         !m_readback_queue && !m_slot_buffers[id].IsImported();
 	Unregister(id);
+	if (release_now) {
+		m_slot_buffers.erase(id);
+		return;
+	}
 	// Readback-queue copies may still read the buffer.
 	const auto side_tick = m_readback_queue != nullptr ? m_readback_queue->LastTick() : 0;
 	if (m_scheduler.Active()) {
@@ -1296,6 +1321,14 @@ static void WriteDownloadBacking(uint64_t guest, const uint8_t* host, uint64_t s
 		EagerReadback::Verify(guest, host, size);
 	}
 	const auto writable = Libs::LibKernel::Memory::TryClampRangeSize(guest, size);
+	// KYTY_FEX_FIXTURE_ALIAS_READ: a missing, truncated or refused prefix loses GPU bytes; refuse before the tracker is cleaned or
+	// the publication acknowledged.
+	if (Common::GuestMemory::AliasReadFixture()) {
+		if (writable != size || !Libs::LibKernel::Memory::TryWriteBacking(guest, host, size)) {
+			Libs::LibKernel::Memory::AliasReadRefuseTerminal(Libs::LibKernel::Memory::AliasReadRefusal::PublishLost, "buffer_publish", guest, size);
+		}
+		return;
+	}
 	if (writable == 0) {
 		LOGF("BufferCache: skipped GPU download into unmapped guest addr=0x%016" PRIx64
 		     " size=0x%016" PRIx64 "\n",
@@ -1441,7 +1474,7 @@ void BufferCache::CollectDownload(Buffer& buffer, uint64_t vaddr, uint64_t size,
 			    total_size += Common::AlignUp(end - start, 64);
 		    });
 		    m_gpu_modified_ranges.Subtract(address, bytes);
-		    ForgetColorMetadataChecks(address, bytes);
+		    ForgetColorMetadataChecks(address, bytes, false);
 	    });
 	if (!copies.empty()) {
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
@@ -1640,11 +1673,27 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	if (m_import && LateRead::WatchMode() != 0) {
 		g_cpu_dirty_hook = LateRead::BeforeCpuDirty;
 	}
+	if (graphics.guest_compute_read_import && graphics.host_import_alignment) {
+		vk::PhysicalDeviceExternalBufferInfo info {};
+		info.usage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc;
+		info.handleType = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+		const auto features = graphics.physical_device.getExternalBufferProperties(info).externalMemoryProperties.externalMemoryFeatures;
+		auto importer = std::make_unique<HostImport>(graphics, true);
+		if (importer->Valid() && (features & vk::ExternalMemoryFeatureFlagBits::eImportable) &&
+		    !(features & vk::ExternalMemoryFeatureFlagBits::eDedicatedOnly)) {
+			m_guest_compute_read_import = std::move(importer);
+		}
+	}
+	// KYTY_FEX_FIXTURE_ALIAS_READ: side readbacks and host imports publish outside the alias admission and are not covered.
+	if (Common::GuestMemory::AliasReadFixture() && (m_readback_queue || m_import || m_guest_compute_read_import)) {
+		LibKernel::Memory::PrintAliasReadCounters();
+		EXIT("ALIAS_READ refuse=config: needs KYTY_READBACK_QUEUE=0, no KYTY_MEM_IMPORT, no guest compute read import\n");
+	}
 	if (m_import) {
 		g_import_cache.store(this, std::memory_order_release);
 	}
 	if (EagerReadback::Mode() != 0) {
-		m_eager = AsyncFaultReadbacks() && !m_import;
+		m_eager = Common::GuestMemory::base == 0 && AsyncFaultReadbacks() && !m_import;
 		if (m_eager) {
 			m_scheduler.SetLatePreSubmit([](void* context) { static_cast<BufferCache*>(context)->EagerRecord(); },
 			                             this);
@@ -1681,6 +1730,18 @@ BufferCache::~BufferCache() {
 			EXIT("BufferCache: destroyed with GPU-modified buffer\n");
 		}
 	}
+}
+
+void BufferCache::RetireGuestDrawBacking(uint64_t address,uint64_t size,bool retired) {
+    if (!GuestGpu::IsGpuThread() || !GuestRange{address,size}.Valid()) EXIT("GUEST_DRAW_REFUSED phase=buffer_retirement\n");
+    std::vector<BufferId> owners;
+    for (const auto& [base,id]:m_buffers) {
+        const auto& buffer=m_slot_buffers[id];
+        if (base<address+size && address<base+buffer.Size()) owners.push_back(id);
+    }
+    for (auto id:owners) DeleteBuffer(id,retired);
+    m_memory_tracker.ReleaseUnownedRegion(address,size);
+ if(m_scheduler.Context().GuestComputeOwner()) { std::lock_guard ranges(m_gpu_ranges_mutex);m_gpu_modified_ranges.Subtract(address,size); }
 }
 
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
@@ -1725,7 +1786,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		if (is_write) {
 			take_for_cpu();
 		}
-	});
+	},LibKernel::Memory::CommandOriginGuest::ReadMemory,Common::AlignDown(vaddr, TRACKER_PAGE_SIZE),
+	   Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - Common::AlignDown(vaddr, TRACKER_PAGE_SIZE));
 }
 
 bool BufferCache::AsyncFaultReadbacks() {
@@ -2236,9 +2298,10 @@ void DelayWriteFault() {
 
 } // namespace
 
-// As the import safety net only (KYTY_LATE_READ_PROF unset): while the import is really on.
+// As the import safety net only (KYTY_LATE_READ_PROF unset): while the import is really on. Off under
+// KYTY_FEX_FIXTURE_ALIAS_READ: its backing reads have no freshness proof.
 bool Enabled() noexcept {
-	return SamplePeriod() != 0 && (!NetOnly() || g_import_cache.load(std::memory_order_relaxed) != nullptr);
+	return !Common::GuestMemory::AliasReadFixture() && SamplePeriod() != 0 && (!NetOnly() || g_import_cache.load(std::memory_order_relaxed) != nullptr);
 }
 
 int WatchMode() noexcept {
@@ -2616,7 +2679,7 @@ void BufferCache::PublishFaultWindow(uint64_t vaddr, bool is_write) {
 				// No GPU-written byte left in the window: nothing to publish.
 				m_memory_tracker.UnmarkRegionAsGpuModified(begin, last - begin);
 			}
-		});
+		},LibKernel::Memory::CommandOriginGuest::FaultWindowAsync);
 		};
 		publish();
 		while (import_wait != 0) {
@@ -2677,7 +2740,7 @@ void BufferCache::PublishFaultWindow(uint64_t vaddr, bool is_write) {
 			m_memory_tracker.MarkRegionAsCpuModified(vaddr, 1);
 			QueueBdaSync(vaddr, 1);
 		}
-	});
+	},LibKernel::Memory::CommandOriginGuest::FaultWindowSync);
 	if (send_start != 0) {
 		MemTrackProf::Add(MemTrackProf::Counter::FaultSendNs, MemTrackProf::NowNs() - send_start);
 	}
@@ -2772,6 +2835,8 @@ bool BufferCache::WriteGpuOwned(uint64_t vaddr, const void* data, uint64_t size)
 	return true;
 }
 
+
+
 bool BufferCache::InvalidateCompletedWrite(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
 		return false;
@@ -2808,6 +2873,96 @@ void BufferCache::ReadMemoryWindow(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+void BufferCache::RecordGuestComputeDownload(uint64_t address,uint64_t size,Buffer& result,const char* cpu_access) {
+ const auto* id=m_page_table.Find(address>>PageTable::kPageBits);
+ if(!id || !*id || !m_slot_buffers[*id].IsInBounds(address,size)) throw std::runtime_error("GUEST_COMPUTE_REFUSED buffer_readback_missing");
+ auto& source=m_slot_buffers[*id];
+ result.CopyFrom(m_scheduler.Current(),source,source.Offset(address),0,size);
+ vk::BufferMemoryBarrier barrier{};barrier.srcAccessMask=vk::AccessFlagBits::eTransferWrite;barrier.dstAccessMask=vk::AccessFlagBits::eHostRead;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=result.Handle();barrier.size=size;
+ m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,vk::PipelineStageFlagBits::eHost,{},0,nullptr,1,&barrier,0,nullptr);
+}
+void BufferCache::DownloadGuestCompute(uint64_t address,uint64_t size,uint64_t publish_address,LibKernel::Memory::DirectGpuResourceBatch& owner) {
+ using namespace LibKernel::Memory;
+ Buffer result(m_graphics,m_scheduler,MemoryUsage::Download,0,vk::BufferUsageFlagBits::eTransferDst,size);
+ const auto retire=[&](void*) { if(owner.WaitGpuRetired()!=DirectCpuStatus::Ready) EXIT("GUEST_COMPUTE_REFUSED phase=local_buffer_readback_fence\n"); };
+ std::unique_ptr<void,decltype(retire)> completion(&owner,retire);
+ RecordGuestComputeDownload(address,size,result,owner.ReadbackCpuAccess(publish_address,size));
+ completion.reset();
+ result.Invalidate(0,size);
+ if(owner.PublishRetiredBacking(publish_address,result.Mapped().first(size))!=DirectCpuStatus::Ready) throw std::runtime_error("GUEST_COMPUTE_REFUSED buffer_publication");
+}
+GuestRange BufferCache::PlanGuestComputeFootprint(uint64_t address,uint64_t size) {
+ if(!GuestRange{address,size}.Valid()) return {};
+ const auto begin=Common::AlignDown(address,CACHING_PAGESIZE),end=Common::AlignUp(address+size,CACHING_PAGESIZE);
+ const auto overlap=ResolveOverlaps(begin,end-begin,true);return {overlap.begin,overlap.end-overlap.begin};
+}
+bool BufferCache::GuestComputeClean(uint64_t address,uint64_t size,const LibKernel::Memory::DirectGpuResourceBatch& owner) {
+ using namespace LibKernel::Memory;
+ const auto refuse=[&](const char* site,uint64_t conflict=0,uint64_t conflict_size=0) {
+  GpuCodeRefuse(site,"address,size,conflict,conflict_size",{address,size,conflict,conflict_size},nullptr,nullptr,DirectCpuStatus::CoherenceUnavailable);
+  return false;
+ };
+ if(HasGpuDirtyBytes(address,size) || IsRegionGpuModified(address,size)) return refuse("compute.scope.buffer_dirty");
+ const bool pm4_write=owner.Requests().size()==1 && owner.Requests().front().pm4_write.size;
+ for(const auto& [base,id]:m_buffers) {
+  const auto& buffer=m_slot_buffers[id];
+  if(base>=address+size || address>=base+buffer.Size()) continue;
+  const bool covered=pm4_write ? base>=address && base+buffer.Size()<=address+size : owner.CanonicalAddress(base,buffer.Size())!=0;
+  if(!covered) return refuse("compute.scope.buffer_outside_owner",base,buffer.Size());
+ }
+ std::unique_lock pending(m_pending_mutex,std::try_to_lock);
+ if(!pending.owns_lock()) return refuse("compute.scope.buffer_publish_lock");
+ for(const auto& publish:m_pending_publishes) {
+  if(publish.begin<address+size && address<publish.end) return refuse("compute.scope.buffer_publish_pending",publish.begin,publish.end-publish.begin);
+ }
+ return true;
+}
+Buffer* BufferCache::StageGuestPm4Read(uint64_t address,uint64_t size,uint64_t offset) {
+ const auto owner=m_scheduler.Context().GuestComputeOwner();
+ if(!owner || !owner->StagesPm4Read(address,size) || !owner->ContainsReadOnlyBacking(address,size) || offset>UINT64_MAX-size) return nullptr;
+ auto buffer=std::make_unique<Buffer>(m_graphics,m_scheduler,MemoryUsage::Upload,0,AllFlags,size+offset);
+ if(buffer->Mapped().size()<size+offset ||
+    owner->CopyBacking(address,buffer->Mapped().subspan(offset,size))!=LibKernel::Memory::DirectCpuStatus::Ready) return nullptr;
+ buffer->Flush(offset,size);
+ m_guest_compute_read_buffers.push_back(std::move(buffer));
+ return m_guest_compute_read_buffers.back().get();
+}
+Buffer* BufferCache::ImportGuestComputeRead(uint64_t address,uint64_t size,bool draw_image_source) {
+ if(!m_guest_compute_read_import || !GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation() ||
+    PageManager::DeferringProtect() || EopAtGpu::Enabled() || LateRead::Enabled() || GpuCapture::Enabled() ||
+    (m_scheduler.Context().HasGuestDrawTargets() && !draw_image_source)) return nullptr;
+ // Canonical publications bypass guest watches. CP image downloads run at a frame boundary
+ // or a writeback packet, so exclude older callbacks and the independent readback queue.
+ if(m_readback_queue || m_eager || !CpPipeline::BackIdle() || !m_scheduler.NoPrivateCallbacksGuest()) return nullptr;
+ const auto owner=m_scheduler.Context().GuestComputeOwner();
+ const auto base=Common::AlignDown(address,uint64_t{TRACKER_PAGE_SIZE});
+ const auto prefix=address-base;
+ if(!size || size>UINT64_MAX-prefix) return nullptr;
+ const auto bytes=prefix+size;
+ const auto host=owner ? owner->ReadOnlyHostBacking(base,bytes) : 0;
+ if(!host) return nullptr;
+ const auto flags=vk::BufferUsageFlagBits::eStorageBuffer|vk::BufferUsageFlagBits::eTransferSrc;
+ const auto imported=m_guest_compute_read_import->Acquire(host,bytes,flags);
+ if(!imported) return nullptr;
+ auto buffer=std::make_unique<Buffer>(m_graphics,m_scheduler,base,flags,bytes,*imported,false);
+ if(!buffer->IsImported()) return nullptr;
+ // Binding can submit unrelated uploads before the dispatch records its use of this handle.
+ // Retain it until the scope's fence, not the tick on which the descriptor was prepared.
+ m_guest_compute_read_buffers.push_back(std::move(buffer));
+ return m_guest_compute_read_buffers.back().get();
+}
+bool BufferCache::InPlaceReadsOverlap(uint64_t address,uint64_t size) {
+ const auto overlaps=[&](const Buffer& buffer) { return buffer.CpuAddress()<address+size && address<buffer.CpuAddress()+buffer.Size(); };
+ return std::ranges::any_of(m_guest_compute_read_buffers,[&](const auto& buffer) { return overlaps(*buffer); });
+}
+void BufferCache::NoteGpuWriteRefusal(uint32_t gate,uint64_t vaddr,uint64_t size) {
+ static constexpr const char* names[]={"writer","late_read","capture","readback","importer","page_word","publish","shape","backing","import","write_failed"};
+ static std::atomic<uint32_t> seen{0};
+ if(gate>=std::size(names)) return;
+ PerfStats::Add(PerfStats::Counter(uint32_t(PerfStats::Counter::X86GpuWriteRefuseWriter)+gate),1);
+ if((seen.fetch_or(1u<<gate,std::memory_order_relaxed)&(1u<<gate))==0)
+  std::fprintf(stderr,"X86_GPUWRITE_REFUSED gate=%s address=%llx size=%llx\n",names[gate],static_cast<unsigned long long>(vaddr),static_cast<unsigned long long>(size));
+}
 BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 	GpuCapture::Touch(vaddr, size);
 	if (vaddr == 0) {
@@ -2952,6 +3107,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	if (!new_buffer.IsImported()) {
 		new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 		                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
+		// The copy moves the old buffer's GPU-written bytes into the new one, recorded now.
 		if (overlap.IsImported() && LateRead::Watch() != 0) {
 			// The copy reads guest memory at GPU execution, unwatched: the pages the watch cleaned
 			// upload from a snapshot again, as without the watch.
@@ -3064,6 +3220,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	if (overlap.end - overlap.begin > m_graphics.max_buffer_size) {
 		overlap = ResolveOverlaps(vaddr, size, false);
 	}
+ const auto owner=m_scheduler.Context().GuestComputeOwner();
+ if(owner && !owner->CanonicalAddress(overlap.begin,overlap.end-overlap.begin)) throw std::runtime_error("GUEST_COMPUTE_REFUSED phase=buffer_footprint_expansion");
+
 	const auto flags   = AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress;
 	const auto bytes   = overlap.end - overlap.begin;
 
@@ -3079,7 +3238,8 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 	}
 	const auto id =
 	    imported ? m_slot_buffers.insert(m_graphics, m_scheduler, overlap.begin, flags, bytes, *imported)
-	             : m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal,
+	             : m_slot_buffers.insert(m_graphics, m_scheduler,
+	                                     MemoryUsage::DeviceLocal,
 	                                     overlap.begin, flags, bytes);
 	auto& buffer = m_slot_buffers[id];
 	if (!buffer.IsImported()) {
@@ -3160,9 +3320,25 @@ void BufferCache::EndUploadBatch() {
 	}
 }
 
+static bool CopyBufferUpload(RenderContext& context, uint64_t address, uint8_t* destination,
+                             uint64_t size) noexcept {
+	// KYTY_FEX_FIXTURE_ALIAS_READ: admitted by SynchronizeBuffer; the alias only, no resolver (no DirectCpu under the selection).
+	if (Common::GuestMemory::AliasReadFixture()) {
+		LibKernel::Memory::ReadThroughAlias("upload", address, destination, size);
+	} else if (!context.CopyGuestComputeBacking(address, destination, size)) {
+		EXIT("BufferCache: failed to read sparse guest buffer memory\n");
+	}
+	return EopAtGpu::OverlayPending(address, destination, size);
+}
+
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer, ImageId image) {
 	MemTrackProf::Timer prof_timer(MemTrackProf::Counter::SyncNs, MemTrackProf::Counter::SyncCount);
+	// KYTY_FEX_FIXTURE_ALIAS_READ: the tracker clears, re-protects and emits whole pages, so their envelope is admitted first,
+	// before the imported branch, any re-protection batch and the tracker's first effect.
+	if (Common::GuestMemory::AliasReadFixture()) {
+		LibKernel::Memory::AdmitAliasPages("upload", vaddr, size, TRACKER_PAGE_SIZE);
+	}
 	if (buffer.IsImported()) {
 		m_sync_other++;
 		// The GPU reads the guest's bytes at execution: nothing to upload, no re-protection. A
@@ -3202,7 +3378,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	// A read-only synchronization of a range with no CPU-modified page makes no copy and changes no
 	// tracker bit (ForEachUploadRange would only lock each region to find that out): most calls.
 	// Written ranges must still take GPU ownership; texel buffers still check the image below.
-	if (!is_written && !is_texel_buffer && !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+	if (!is_written && !is_texel_buffer && MemoryTracker::SkipCleanReadOnly() &&
+	    !m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
 		return false;
 	}
 	// Staging more than the ring at once takes a one-time host buffer of that size, which drivers
@@ -3344,7 +3521,7 @@ static bool ProtectCoalesceEnabled() {
 }
 
 bool BufferCache::ReprotectBatchEnabled() noexcept {
-	return ReprotectBatchMode() != 0;
+	return Common::GuestMemory::base == 0 && ReprotectBatchMode() != 0;
 }
 
 void BufferCache::EnsureReprotectBatch() {
@@ -3387,6 +3564,10 @@ void BufferCache::FlushWrittenProtect() {
 }
 
 bool BufferCache::BeginDeferredUploads() {
+	// A biased upload must read through its current resource lease.
+	if (Common::GuestMemory::base != 0) {
+		return false;
+	}
 	if (m_reprotect_batch) {
 		EnsureReprotectBatch();
 		return false;
@@ -3412,7 +3593,7 @@ void BufferCache::FlushDeferredUploads() {
 	for (const auto& copy: m_deferred_copies) {
 		PerfStats::Add(PerfStats::Counter::StagingWriteBytes, copy.size);
 		PerfStats::Add(PerfStats::Counter::StagingWriteCount, 1);
-		if (!LibKernel::Memory::CopySparseMemory(copy.address, copy.destination, copy.size)) {
+		if (!m_scheduler.Context().CopyGuestComputeBacking(copy.address, copy.destination, copy.size)) {
 			EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 		}
 		(void)EopAtGpu::OverlayPending(copy.address, copy.destination, copy.size);
@@ -3445,6 +3626,7 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		return nullptr;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
+	PerfStats::Add(PerfStats::Counter::BufferSourceUploadBytes, total_size);
 	MemTrackProf::Add(MemTrackProf::Counter::UploadBytes, total_size);
 	MemTrackProf::Add(MemTrackProf::Counter::UploadCopies, copies.size());
 	// Only a thread whose re-protections were deferred defers the copy (its protections are
@@ -3471,10 +3653,7 @@ vk::Buffer BufferCache::UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> c
 		MemTrackProf::Timer timer(MemTrackProf::Counter::UploadCopyNs);
 		for (auto& copy: copies) {
 			const auto address = buffer.CpuAddress() + copy.dstOffset;
-			if (!LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset, copy.size)) {
-				EXIT("BufferCache: failed to read sparse guest buffer memory\n");
-			}
-			(void)EopAtGpu::OverlayPending(address, mapped + copy.srcOffset, copy.size);
+			(void)CopyBufferUpload(m_scheduler.Context(), address, mapped + copy.srcOffset, copy.size);
 			copy.srcOffset += base_offset;
 		}
 	});
@@ -3538,7 +3717,9 @@ void BufferCache::ReportStreamReuse(double seconds, uint64_t frames) {
 // KYTY_STREAM_REUSE=2: the earlier copy against a new one (with the pending labels).
 static bool StreamReuseMatches(const StreamBuffer& stream, uint64_t vaddr, uint64_t size, uint64_t offset) {
 	static thread_local std::array<uint8_t, BufferCache::CACHING_PAGESIZE> fresh;
-	if (!LibKernel::Memory::CopySparseMemory(vaddr, fresh.data(), size)) {
+	if (Common::GuestMemory::AliasReadFixture()) {
+		LibKernel::Memory::CopyThroughAlias("stream_reuse", vaddr, fresh.data(), size);
+	} else if (!LibKernel::Memory::CopySparseMemory(vaddr, fresh.data(), size)) {
 		EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 	}
 	(void)EopAtGpu::OverlayPending(vaddr, fresh.data(), size);
@@ -3701,6 +3882,10 @@ void NoteCpWrite(uint64_t address, uint64_t size) {
 	}
 }
 
+bool NonePending() noexcept {
+	return g_issued == g_done.load(std::memory_order_acquire);
+}
+
 void DrainPending() {
 	// g_issued and g_pending belong to the GPU thread (an unmap during shutdown runs on the caller's thread).
 	if (!PerfStats::IsGpuThread()) {
@@ -3752,6 +3937,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	if (imported_range) {
 		g_import_stats.stream_skips.fetch_add(1, std::memory_order_relaxed);
 	}
+	// KYTY_FEX_FIXTURE_ALIAS_READ: the CPU probe below may create a tracker region and a hit returns an earlier copy, so a stream
+	// candidate's exact range is admitted first. Otherwise SynchronizeBuffer admits its page envelope, a superset.
+	if (Common::GuestMemory::AliasReadFixture() && !is_written && size <= CACHING_PAGESIZE) {
+		LibKernel::Memory::AdmitAliasPages("stream", vaddr, size, 1);
+	}
 	// A formatted read of a GPU-written image reads the image, not the guest bytes: GPU image writes
 	// do not mark the tracker's pages GPU-modified, so the range can still look streamable.
 	const auto image = is_texel_buffer && !is_written ? m_texture_cache.FindImageFromRange(vaddr, size)
@@ -3771,7 +3961,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			end               = written_past_read ? end : image_end;
 		}
 	}
-	if (!is_written && size <= CACHING_PAGESIZE && !imported_range &&
+	if (!m_scheduler.Context().GuestComputeOwner() && !is_written && size <= CACHING_PAGESIZE && !imported_range &&
 	    !m_memory_tracker.IsRegionGpuModified(vaddr, size) &&
 	    m_memory_tracker.IsRegionCpuModified(vaddr, size) && (!image || written_past_read)) {
 		const auto alignment = std::max<uint64_t>(
@@ -3806,7 +3996,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			const auto arm   = timed ? H::Arm() : 0;
 			// Producer time either way: the copy, or queuing it for the recorder.
 			const auto t0 = timed ? H::NowNs() : 0;
-			if (H::Defer(stream, mapped, vaddr, size, timed, m_scheduler.Capturing())) {
+			// Biased guest memory is read at its packet, through the resource scope: never deferred. The FEX identity
+			// view never defers either: the recorder thread has no hardware TSO and must not take guest faults.
+			if (!Common::GuestMemory::FexDomain() && H::Defer(stream, mapped, vaddr, size, timed, m_scheduler.Capturing())) {
 				if (PerfStats::Enabled()) {
 					H::g_deferred[H::Arm()]++;
 					H::g_deferred_bytes[H::Arm()] += size;
@@ -3816,7 +4008,12 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 					}
 				}
 			} else {
-				if (!CopyStreamBytes(vaddr, mapped, size, &overlaid)) {
+				// KYTY_FEX_FIXTURE_ALIAS_READ: admitted above; pending labels are overlaid, so an overlaid copy is not kept for reuse.
+				if (Common::GuestMemory::AliasReadFixture()) {
+					LibKernel::Memory::ReadThroughAlias("stream", vaddr, mapped, size);
+					overlaid = EopAtGpu::OverlayPending(vaddr, mapped, size);
+				} else if (Common::GuestMemory::base != 0 ? !m_scheduler.Context().CopyGuestComputeBacking(vaddr, mapped, size)
+				                                   : !CopyStreamBytes(vaddr, mapped, size, &overlaid)) {
 					EXIT("BufferCache: failed to read sparse guest buffer memory\n");
 				}
 				if (PerfStats::Enabled()) {
@@ -3911,26 +4108,55 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 }
 
 std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
-	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
-	if (owner != nullptr && *owner) {
-		auto& buffer = m_slot_buffers[*owner];
-		if (buffer.IsInBounds(vaddr, size)) {
-			TouchBuffer(buffer);
-			NoteUse(vaddr, size);
-			(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
-			return {&buffer, buffer.Offset(vaddr)};
+	const bool uses_attachment_snapshot = !m_scheduler.Context().GuestDrawAttachmentSnapshot(vaddr,size).empty();
+	if (!uses_attachment_snapshot) {
+		// BeginGuestDrawResources checks that the input leases and draw targets are physically disjoint.
+		if (m_guest_compute_read_import && size % 4 == 0 && vaddr % m_graphics.StorageMinAlignment() == 0 &&
+		    !IsRegionGpuModified(vaddr, size) && !HasGpuDirtyBytes(vaddr, size)) {
+			if (auto* imported = ImportGuestComputeRead(vaddr, size, /*draw_image_source=*/true)) {
+				PerfStats::Add(PerfStats::Counter::GuestImportedImageReadBytes, size);
+				return {imported, imported->Offset(vaddr)};
+			}
+		}
+		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
+		if (owner != nullptr && *owner) {
+			auto& buffer = m_slot_buffers[*owner];
+			if (buffer.IsInBounds(vaddr, size)) {
+				TouchBuffer(buffer);
+				NoteUse(vaddr, size);
+				(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
+				return {&buffer, buffer.Offset(vaddr)};
+			}
+		}
+		if (IsRegionGpuModified(vaddr, size)) {
+			return ObtainBuffer(vaddr, size, false, false);
 		}
 	}
-	if (IsRegionGpuModified(vaddr, size)) {
-		return ObtainBuffer(vaddr, size, false, false);
-	}
 
+	PerfStats::Add(PerfStats::Counter::ImageSourceUploadBytes, size);
+	if (PerfStats::Enabled() && !uses_attachment_snapshot && m_scheduler.Context().GuestComputeOwner()) {
+		PerfStats::Add(PerfStats::Counter::GuestScopeImageSourceUploadBytes, size);
+	}
 	return UploadMemory(m_graphics, m_scheduler, m_staging_buffer, size, 16,
 	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer,
 	    [&](uint8_t* mapped, uint64_t) {
+		// Biased guest memory: the shared backing only, from the resource scope when one is open.
+		if (Common::GuestMemory::base != 0) {
+			if (Common::GuestMemory::AliasReadFixture()) {
+				LibKernel::Memory::CopyThroughAlias("image_source", vaddr, mapped, size);
+			} else if (!m_scheduler.Context().CopyGuestComputeBacking(vaddr, mapped, size, false)) {
+				EXIT("BufferCache: failed to read mapped guest image backing\n");
+			}
+			return;
+		}
 		// Private mappings are copied and backing holes read as zeros, like buffer uploads; a range
-		// outside the guest address space reads as zeros too.
-		if (!LibKernel::Memory::CopySparseMemory(vaddr, mapped, size)) {
+		// outside the guest address space reads as zeros too. A watched page the identity view could
+		// not serve stops here, as ObtainBuffer does: its bytes are unknown, not zeros.
+		bool refused = false;
+		if (!LibKernel::Memory::CopySparseMemory(vaddr, mapped, size, &refused)) {
+			if (refused) {
+				EXIT("BufferCache: failed to read sparse guest image memory\n");
+			}
 			std::memset(mapped, 0, static_cast<size_t>(size));
 		}
 	});
@@ -3989,6 +4215,10 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	}
 	if (src_memory && dst_memory && !IsRegionGpuModified(dst_vaddr, size) &&
 	    !IsRegionGpuModified(src_vaddr, size) && !m_texture_cache.FindImageFromRange(src_vaddr, size)) {
+		// KYTY_FEX_FIXTURE_ALIAS_READ: the copy below reads through the guest address, with no admission.
+		if (Common::GuestMemory::AliasReadFixture()) {
+			LibKernel::Memory::AliasReadRefuseTerminal(LibKernel::Memory::AliasReadRefusal::RawReadGpuDirty, "dma_copy", src_vaddr, size);
+		}
 		BeforeCpuWrite(dst_vaddr, size);
 		LateRead::NoteBackingWrite(dst_vaddr, size, true);
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
@@ -4042,7 +4272,7 @@ bool BufferCache::IsColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t
 	return true;
 }
 
-void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size) {
+void BufferCache::ForgetColorMetadataChecks(uint64_t vaddr, uint64_t size, bool binding) {
 	if (ImageHeapPolicy::DccGateEnabled()) {
 		m_watched_metadata.Touch(vaddr, size);
 	}
@@ -4069,6 +4299,10 @@ void BufferCache::ReadGpuModified() {
 
 bool BufferCache::IsRegionGpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionGpuModified(vaddr, size);
+}
+
+bool BufferCache::WaitReadbacksUntil(std::chrono::steady_clock::time_point deadline) {
+	return !m_readback_queue || m_readback_queue->WaitUntil(m_readback_queue->LastTick(),deadline);
 }
 
 bool BufferCache::HasGpuDirtyBytes(uint64_t vaddr, uint64_t size, bool wait_eager) {

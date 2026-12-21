@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/guestMemory.h"
 #include "graphics/guest_gpu/gpuCapture.h"
 #include "graphics/host_gpu/renderer/mipStats.h"
 #include "common/logging/log.h"
@@ -51,12 +52,15 @@ const std::vector<uint32_t>& ReadIndirectRegisterPairs(uint64_t address, uint32_
 	const auto bytes = pairs.size() * sizeof(uint32_t);
 	if (!Libs::LibKernel::Memory::TryReadBufferBacking(address, pairs.data(), bytes)) {
 		// Off the GPU thread the buffer cache cannot sync: keep the direct read.
+		Libs::LibKernel::Memory::GuardNativeRawRead("pm4_register_pairs", address, bytes);
 		std::memcpy(pairs.data(), reinterpret_cast<const void*>(address), bytes);
 	}
 	return pairs;
 }
 
 } // namespace
+
+#include "graphics/guest_gpu/command_processor/guestRegisterAdmission.inc.h"
 
 static HW::BlendControl DecodeBlendControl(uint32_t value) {
 	HW::BlendControl r {};
@@ -292,9 +296,7 @@ static void HwCtxSetPolyOffsetRegister(CommandProcessor& cp, uint32_t cmd_offset
 	cp.GetCtx().SetPolyOffset(offset);
 }
 
-static void HwShSetCsRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_t value) {
-	auto cs_regs = cp.GetShCtx().GetCs().cs_regs;
-
+void SetComputeShaderRegister(HW::CsStageRegisters& cs_regs, uint32_t cmd_offset, uint32_t value) {
 	switch (cmd_offset) {
 		case Pm4::COMPUTE_PGM_LO:
 			cs_regs.data_addr &= 0xFFFFFF00000000FFull;
@@ -361,7 +363,11 @@ static void HwShSetCsRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_
 			EXIT("unsupported compute SH register 0x%08" PRIx32 " = 0x%08" PRIx32 "\n", cmd_offset,
 			     value);
 	}
+}
 
+static void HwShSetCsRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_t value) {
+	auto cs_regs = cp.GetShCtx().GetCs().cs_regs;
+	SetComputeShaderRegister(cs_regs,cmd_offset,value);
 	cp.GetShCtx().SetCsShader(cs_regs);
 }
 
@@ -730,6 +736,7 @@ KYTY_CP_OP_PARSER(CpOpDmaData) {
 }
 
 KYTY_CP_OP_PARSER(CpOpDrawIndex) {
+	EXIT_NOT_IMPLEMENTED(cp.GetUcfg().HasUnsupportedStereoDrawState());
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0042700);
@@ -776,6 +783,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexMultiInst) {
 }
 
 KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
+	EXIT_NOT_IMPLEMENTED(cp.GetUcfg().HasUnsupportedStereoDrawState());
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0032400 && cmd_id != 0xc0032500);
@@ -808,6 +816,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 }
 
 KYTY_CP_OP_PARSER(CpOpDrawIndirectMulti) {
+	EXIT_NOT_IMPLEMENTED(cp.GetUcfg().HasUnsupportedStereoDrawState());
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0082c00 && cmd_id != 0xc0083800);
@@ -838,6 +847,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirectMulti) {
 }
 
 KYTY_CP_OP_PARSER(CpOpDrawIndexOffset) {
+	EXIT_NOT_IMPLEMENTED(cp.GetUcfg().HasUnsupportedStereoDrawState());
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0033500);
@@ -856,6 +866,7 @@ KYTY_CP_OP_PARSER(CpOpDrawIndexOffset) {
 }
 
 KYTY_CP_OP_PARSER(CpOpDrawIndexAuto) {
+	EXIT_NOT_IMPLEMENTED(cp.GetUcfg().HasUnsupportedStereoDrawState());
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0012d00);
@@ -1353,9 +1364,7 @@ static uint32_t CpWaitFlipDone(CommandProcessor& cp, const uint32_t* block, uint
 	return Pm4::WAIT_FLIP_DONE_PACKET_DW - 1u;
 }
 
-// Fork: GPU captures taken before the native flip blocks hold the old IT_NOP flips. Only replays
-// run them, and a replay has no video out: the flip publishes the occlusion counters and the wait
-// waits for nothing.
+// The biased ABI and older GPU captures use IT_NOP flip packets. Replays lack a video output.
 KYTY_CP_OP_PARSER(CpOpLegacyFlip) {
 	KYTY_PROFILER_FUNCTION();
 	NoteGuestSync();
@@ -1372,6 +1381,8 @@ KYTY_CP_OP_PARSER(CpOpLegacyWaitFlipDone) {
 	NoteGuestSync();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0051018);
+	// The FEX guest encoder emits this legacy packet in both FEX views (biased and identity); an x86 build never does.
+	if (Common::GuestMemory::FexDomain()) cp.WaitGuestFlipDone(buffer[0], buffer[1]);
 	return 6;
 }
 
@@ -1459,7 +1470,7 @@ static uint32_t CpOpWaitRegMemSized(CommandProcessor& cp, uint32_t cmd_id, const
 
 	EXIT_NOT_IMPLEMENTED((ctrl & 0x10u) == 0);
 
-	GpuCapture::Touch(reinterpret_cast<uint64_t>(addr), sizeof(T));
+	if (Common::GuestMemory::base == 0) GpuCapture::Touch(reinterpret_cast<uint64_t>(addr), sizeof(T));
 	cp.WaitRegMem(ctrl & 0x7u, addr, ref, mask, CpOpWaitRegMemWaitOp<T>(ctrl));
 
 	return payload_dw;
@@ -2527,12 +2538,22 @@ static constexpr auto MakeUconfigIndirectTable() {
 	// The host does not read these registers.
 	for (const auto cmd_offset:
 	     {Pm4::TEXTURE_GRADIENT_FACTORS, Pm4::TEXTURE_GRADIENT_CONTROL, Pm4::IA_MULTI_VGT_PARAM,
-	      Pm4::TA_CS_BC_BASE_ADDR, Pm4::TA_CS_BC_BASE_ADDR_HI, Pm4::UC_PARAMETER_OVERSUBSCRIPTION,
-	      Pm4::GDS_OA_CNTL, Pm4::GDS_OA_COUNTER, Pm4::GDS_OA_ADDRESS, Pm4::GE_STEREO_CNTL}) {
+	      Pm4::TA_CS_BC_BASE_ADDR, Pm4::TA_CS_BC_BASE_ADDR_HI, Pm4::UC_PARAMETER_OVERSUBSCRIPTION}) {
 		table[cmd_offset] = IgnoreRegister;
 	}
 
 	table[Pm4::GE_INDX_OFFSET] = [](KYTY_HW_REG_ARGS) { cp.GetUcfg().SetIndexOffset(value); };
+
+	for (const auto offset: {Pm4::GDS_OA_CNTL, Pm4::GDS_OA_COUNTER, Pm4::GDS_OA_ADDRESS}) {
+		table[offset] = [](KYTY_HW_REG_ARGS) {
+			if (Common::GuestMemory::base != 0) cp.SetGuestGdsOaRegister(cmd_offset, value);
+		};
+	}
+	table[Pm4::GE_STEREO_CNTL] = [](KYTY_HW_REG_ARGS) {
+		if (Common::GuestMemory::base == 0) return;
+		EXIT_NOT_IMPLEMENTED(value & ~(Pm4::GE_STEREO_CNTL_RT_SLICE_MASK | Pm4::GE_STEREO_CNTL_VIEWPORT_MASK));
+		cp.GetUcfg().SetGeStereoControl(value);
+	};
 
 	return table;
 }

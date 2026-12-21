@@ -1,10 +1,12 @@
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/guestMemory.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "gpu_blit_shaders/gpu_sample_mask_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -24,6 +26,8 @@
 #include <array>
 #include <bit>
 #include <cinttypes>
+#include <chrono>
+#include <cstdio>
 #include <limits>
 #include <span>
 #include <vector>
@@ -609,8 +613,22 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
 	}
 
-	const auto result   = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
-	                                                              nullptr, &pipeline.pipeline);
+	// Bound the launch witness to the first CP pipeline calls in the biased guest.
+	static thread_local unsigned guest_pipeline_calls = 0;
+	const bool trace_creation = Common::GuestMemory::base && GuestGpu::IsGpuThread() && guest_pipeline_calls < 8;
+	const auto start = trace_creation ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+	if (trace_creation) {
+		++guest_pipeline_calls;
+		std::fprintf(stderr, "GUEST_GRAPHICS_PIPELINE_CREATE phase=begin ordinal=%u vs=%" PRIu64 " ps=%" PRIu64 "\n",
+		             guest_pipeline_calls, vertex_program.id, ps_active ? pixel_program->id : 0);
+	}
+	const auto result = graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info,
+	                                                            nullptr, &pipeline.pipeline);
+	if (trace_creation) {
+		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start);
+		std::fprintf(stderr, "GUEST_GRAPHICS_PIPELINE_CREATE phase=end ordinal=%u result=%d elapsed_ms=%lld\n",
+		             guest_pipeline_calls, int(result), static_cast<long long>(ms.count()));
+	}
 	const bool uncached = cached_only && result == vk::Result::ePipelineCompileRequired;
 	NoteCreationFeedback(result, creation_feedback, true);
 	if (tessellation && !t_quiet_creation && !uncached) {
