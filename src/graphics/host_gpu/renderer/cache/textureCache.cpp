@@ -909,9 +909,20 @@ void TextureCache::CopyStencil(ImageId destination_id, ImageId source_id) {
 		return;
 	}
 	RefreshImage(source_stencil_id);
-	auto& destination                = m_slot_images[destination_id];
-	destination.stencil_subresources = source.stencil_subresources;
-	const auto stencil_id            = AssociateStencil(destination_id, source.info.stencil);
+	auto& destination = m_slot_images[destination_id];
+	// A destination with a larger plane at the same address gets its whole own plane.
+	const bool same_plane            = destination.info.stencil == source.info.stencil;
+	destination.stencil_subresources = same_plane ? source.stencil_subresources
+	                                              : ImageSubresourceRange {0, destination.info.resources.levels, 0,
+	                                                                       destination.info.resources.layers};
+	const auto stencil_id =
+	    AssociateStencil(destination_id, same_plane ? source.info.stencil : destination.info.stencil);
+	if (!same_plane) {
+		static std::atomic<uint32_t> s_resized {0};
+		if (const auto n = s_resized.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+			std::printf("Note: stencil carried to a replacement plane of another size (%u so far)\n", n);
+		}
+	}
 	// The copy covers only the source extent; the rest comes from guest memory.
 	RefreshImage(stencil_id);
 	destination.CopyImage(source, true);
@@ -950,6 +961,20 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 			destination.level_write_seq[mip] =
 			    older != UINT64_MAX ? std::min(mip_order, source.level_write_seq[0]) : 0;
 		}
+	}
+}
+
+// The case where the old lexicographic {levels, layers} order took cached as covering requested
+// and containment does not: more levels, fewer layers.
+static bool OnlyLexicographicCover(const ImageSubresources& cached, const ImageSubresources& requested) {
+	return !cached.Contains(requested) && cached.levels > requested.levels;
+}
+
+// A cache decision that containment changed: one console line at each power of two.
+static void NoteContainmentDecision() {
+	static std::atomic<uint32_t> s_changed {0};
+	if (const auto n = s_changed.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: cached image with more levels but fewer layers no longer reused (%u so far)\n", n);
 	}
 }
 
@@ -997,7 +1022,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	const bool grown_depth_target = binding == BindingType::DepthTarget &&
 	                                (requested.extent.width > cached.info.extent.width ||
 	                                 requested.extent.height > cached.info.extent.height);
-	bool recreate = cached.info.resources < requested.resources ||
+	const bool lexicographic_cover = OnlyLexicographicCover(cached.info.resources, requested.resources);
+	bool       recreate = (!cached.info.resources.Contains(requested.resources) && !lexicographic_cover) ||
 	                requested.IsVolume() != cached.info.IsVolume();
 	switch (binding) {
 		case BindingType::Texture:
@@ -1013,6 +1039,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 			recreate |= grown_depth_target;
 			break;
 		case BindingType::VideoOut: recreate |= cached.info.IsDepth(); break;
+	}
+	if (!recreate && lexicographic_cover) {
+		NoteContainmentDecision();
+		recreate = true;
 	}
 	if (!recreate) {
 		return cached_id;
@@ -1055,6 +1085,14 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		ClearImage(m_scheduler.Current(), cached_id, cached.backing.format,
 		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
 	}
+	if (RetireThroughGuestMemory(replacement_id, cached_id)) {
+		return replacement_id;
+	}
+	// The copy below covers only the cached layers and levels; the rest start from guest memory.
+	if (info.resources.levels > cached.info.resources.levels ||
+	    info.resources.layers > cached.info.resources.layers) {
+		InitializeImage(replacement_id);
+	}
 	if (cached.backing.samples == replacement.backing.samples) {
 		const bool copy_supported =
 		    cached.backing.samples == 1 || cached.backing.format == replacement.backing.format ||
@@ -1070,7 +1108,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 			// Draws write stencil into the depth image only; it is lost when the image is freed.
 			if (binding == BindingType::DepthTarget && cached.info.IsDepth() &&
 			    cached.info.HasStencil() && requested.HasStencil() &&
-			    requested.stencil == cached.info.stencil &&
+			    requested.stencil.address == cached.info.stencil.address &&
 			    cached.backing.format == replacement.backing.format) {
 				CopyStencil(replacement_id, cached_id);
 			}
@@ -1283,12 +1321,16 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		                              requested.resources.levels == cached.info.resources.levels;
 		// PS5 mip tails can expose more levels without increasing the guest allocation.
 		if ((requested.pixel_format == cached.info.pixel_format || compatible_array) &&
-		    requested.type == cached.info.type && requested.resources > cached.info.resources &&
+		    requested.type == cached.info.type &&
+		    !cached.info.resources.Contains(requested.resources) &&
 		    (requested.data.size > cached.info.data.size ||
 		     (requested.data.size == cached.info.data.size &&
 		      requested.extent == cached.info.extent &&
 		      cached.info.resources.levels > 1 &&
 		      requested.resources.layers == cached.info.resources.layers))) {
+			if (OnlyLexicographicCover(cached.info.resources, requested.resources)) {
+				NoteContainmentDecision();
+			}
 			return {ExpandImage(requested, cached_id)};
 		}
 		if (requested.type != cached.info.type) {
@@ -1409,6 +1451,9 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	if (source.binding.is_bound || source.binding.is_target) {
 		source.binding.needs_rebind = true;
 	}
+	if (RetireThroughGuestMemory(expanded_id, source_id)) {
+		return expanded_id;
+	}
 	InitializeImage(expanded_id, CopiedLayers(source, m_slot_images[expanded_id]));
 	if (const auto view = source.info.SubresourceOf(info); view.mip >= 0) {
 		CopyImageMip(expanded_id, source_id, static_cast<uint32_t>(view.mip),
@@ -1418,6 +1463,55 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	}
 	FreeImage(source_id);
 	return expanded_id;
+}
+
+bool TextureCache::RetireThroughGuestMemory(ImageId replacement_id, ImageId retired_id) {
+	const auto& replacement = m_slot_images[replacement_id].info;
+	auto&       retired     = m_slot_images[retired_id];
+	// Whatever replaces a depth image (even a color image), its GPU-written stencil is kept.
+	PublishStencil(retired);
+	if (replacement.resources.Contains(retired.info.resources)) {
+		return false;
+	}
+	if (replacement.type != retired.info.type || replacement.IsDepth() != retired.info.IsDepth() ||
+	    replacement.samples != 1 ||
+	    replacement.metadata.compression != VideoOutCompression::Uncompressed ||
+	    (retired.IsGpuModified() && !retired.SafeToDownload()) || HasGpuModifiedStencil(retired) ||
+	    (retired.IsGpuModified() && !BcAlias::Publish(*this, retired))) {
+		return false;
+	}
+	InitializeImage(replacement_id);
+	FreeImage(retired_id);
+	static std::atomic<uint32_t> s_retired {0};
+	if (const auto n = s_retired.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: replaced image retired through guest memory (%u so far)\n", n);
+	}
+	return true;
+}
+
+void TextureCache::PublishStencil(const Image& depth) {
+	for (const auto id: depth.stencil_ids) {
+		auto& plane = m_slot_images[id];
+		if (!plane.IsGpuModified() || !CanDownloadStencil(plane)) {
+			continue;
+		}
+		RefreshImage(id);
+		auto [buffer, offset] =
+		    m_buffer_cache.ObtainBuffer(plane.info.data.address, plane.info.data.size, true);
+		DownloadStencil(plane, *buffer, offset);
+		plane.ClearGpuModified();
+		plane.MarkBufferModified();
+		static std::atomic<uint32_t> s_published {0};
+		if (const auto n = s_published.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+			std::printf("Note: GPU-written stencil written back before its depth image was replaced (%u so far)\n",
+			            n);
+		}
+	}
+}
+
+bool TextureCache::HasGpuModifiedStencil(const Image& depth) const {
+	return std::ranges::any_of(depth.stencil_ids,
+	                           [this](ImageId id) { return m_slot_images[id].IsGpuModified(); });
 }
 
 bool TextureCache::CanDownload(const Image& image, bool dcc_as_plain) const {
@@ -2213,6 +2307,10 @@ void TextureCache::WaitAliasPublishes(GuestRange range) {
 				if (image.depth_id) {
 					add(m_slot_images[image.depth_id].info.data);
 				}
+				// Replacing a depth candidate publishes its stencil planes (PublishStencil).
+				for (const auto plane: image.stencil_ids) {
+					add(m_slot_images[plane].info.data);
+				}
 			}
 			tick = m_buffer_cache.WritePublishTick(begin, end - begin);
 		}
@@ -2275,7 +2373,7 @@ ImageId TextureCache::FindImageByAddress(const ImageDesc& desc, bool exact_forma
 	const bool needs_color = resolved.info.IsDepth() &&
 	                         Prospero::RemapTextureFormat(desc.info.guest_format) != desc.info.guest_format;
 	if (!resolved.depth_id && (needs_color || (exact_format && resolved.info.pixel_format != desc.info.pixel_format) ||
-	                           resolved.info.resources < desc.info.resources)) {
+	                           !resolved.info.resources.Contains(desc.info.resources))) {
 		return {};
 	}
 	return result;
@@ -2398,7 +2496,18 @@ ImageId TextureCache::FindImageLocked(CommandBuffer& command, ImageDesc& desc, b
 			                             desc.info.guest_format;
 			if (needs_color || (exact_format && resolved.info.pixel_format != desc.info.pixel_format)) {
 				result = {};
-			} else if (resolved.info.resources < desc.info.resources) {
+			} else if (!resolved.info.resources.Contains(desc.info.resources)) {
+				if (OnlyLexicographicCover(resolved.info.resources, desc.info.resources)) {
+					NoteContainmentDecision();
+				}
+				// The insert below starts from guest memory: publish the GPU bytes first.
+				if (CanDownload(resolved)) {
+					RefreshImage(result);
+					if (resolved.SafeToDownload()) {
+						(void)BcAlias::Publish(*this, resolved);
+					}
+					PublishStencil(resolved);
+				}
 				FreeImage(result);
 				result = {};
 			}
@@ -3034,7 +3143,6 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 	const uint64_t guest_slice    = texels_per_slice * info.bytes_per_block;
 	EXIT_NOT_IMPLEMENTED(transfer_slice > UINT64_MAX / layers);
 	const uint64_t transfer_size = transfer_slice * layers;
-	EXIT_NOT_IMPLEMENTED(guest_slice > full_slice_size);
 	if (transfer_bytes == info.bytes_per_block) {
 		if (!info.IsTiled()) {
 			const auto copies = info.BufferCopies(destination_offset);
@@ -3046,8 +3154,9 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 		}
 		return;
 	}
+	// The D16 conversion below reads level 0 of each slice only.
 	EXIT_NOT_IMPLEMENTED(info.bytes_per_block != sizeof(uint16_t) ||
-	                     transfer_bytes != sizeof(uint32_t));
+	                     transfer_bytes != sizeof(uint32_t) || guest_slice > full_slice_size);
 	const std::array copies {vk::BufferImageCopy {0,
 	                                              info.pitch,
 	                                              info.extent.height,
