@@ -2289,6 +2289,73 @@ void TestMultiWaveWorkgroupHiddenBarriers() {
   }
 }
 
+// AMD's RDNA2 compiler makes an s_barrier of every fence and Acquire or Release atomic on buffer or
+// image memory. In a multi-wave workgroup the coherent pair accesses, the 64-bit LDS atomics and the
+// cache invalidations use relaxed atomics and the one fence that compiler keeps apart from it.
+void TestMultiWaveWorkgroupWideAtomicBarriers() {
+  using namespace ShaderRecompiler;
+  const std::array code = {
+      EncodeMubuf0(0x0d, 0, false, true) | (1u << 15u), EncodeMubuf1(4, 0, 0), // BUFFER_LOAD_DWORDX2 DLC
+      EncodeMubuf0(0x1d, 8, false, true) | (1u << 15u), EncodeMubuf1(4, 0, 0), // BUFFER_STORE_DWORDX2 DLC
+      EncodeDs0(0x40), EncodeDs1(0, 4, 1),                                     // DS_ADD_U64
+      EncodeDs0(0x70), EncodeDs1Ex(6, 4, 4, 1),                                // DS_CMPST_RTN_B64
+      0xe1c40000u, 0u, 0xe1c80000u, 0u,                                        // BUFFER_GL0_INV, GL1_INV
+      EncodeSopp(0x01),
+  };
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.host_features.buffer_int64_atomics = true;
+  ShaderComputeInputInfo compute{};
+  compute.threads_num[1] = compute.threads_num[2] = compute.thread_ids_num = 1;
+  compute.lds_size_dwords = 16;
+  options.input_info.compute = &compute;
+  const uint32_t invalidate = spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask |
+                              spv::MemorySemanticsImageMemoryMask;
+  const uint32_t lone_wave = spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask;
+  for (const uint32_t wave_size : {32u, 64u}) {
+    for (const uint32_t threads : {wave_size, 256u}) {
+      for (const bool joins : {false, true}) {
+        const bool wave_fence = joins && threads != wave_size;
+        const Spirv::Profile profile{.fence_joins_workgroup = joins};
+        options.profile = &profile;
+        compute.threads_num[0] = threads;
+        compute.wave_size = options.wave_size = wave_size;
+        const auto spirv = RecompileForTest(code, options).spirv;
+        CheckSpirvBinaryValidates(spirv);
+        std::unordered_map<uint32_t, uint32_t> constants;
+        uint32_t atomics = 0, fences = 0, u64 = 0;
+        for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16u) {
+          const auto *inst = &spirv[i];
+          const auto check_atomic = [&](uint32_t operand) {
+            ++atomics;
+            Check((constants.at(inst[operand]) == spv::MemorySemanticsMaskNone) == wave_fence,
+                  "a 64-bit atomic joins the workgroup or lost its ordering");
+          };
+          switch (inst[0] & 0xffffu) {
+            case spv::OpTypeInt:
+              if (inst[2] == 64u) u64 = inst[1];
+              break;
+            case spv::OpConstant: constants[inst[2]] = inst[3]; break;
+            case spv::OpAtomicStore: check_atomic(3); break;
+            case spv::OpAtomicCompareExchange: check_atomic(6); [[fallthrough]];
+            case spv::OpAtomicLoad: // The DWORD loads of a misaligned pair are always relaxed.
+            case spv::OpAtomicIAdd:
+              if (inst[1] == u64) check_atomic(5);
+              break;
+            case spv::OpMemoryBarrier:
+              ++fences;
+              Check(constants.at(inst[1]) == spv::ScopeDevice &&
+                        constants.at(inst[2]) == (wave_fence ? lone_wave : invalidate),
+                    "a fence joins the workgroup or lost its memory");
+              break;
+            default: break;
+          }
+        }
+        Check(atomics == 5u && fences == (wave_fence ? 4u : 2u), "the 64-bit program lost an atomic or a fence");
+      }
+    }
+  }
+}
+
 void TestSopkCompareImmediateExtension() {
   using namespace ShaderRecompiler;
   for (uint32_t opcode = 0x03; opcode <= 0x0e; opcode++) {
@@ -20106,6 +20173,7 @@ int main(int argc, char **argv) {
   TestNativeStoreCompletion();
   TestVop1SwapB32();
   TestMultiWaveWorkgroupHiddenBarriers();
+  TestMultiWaveWorkgroupWideAtomicBarriers();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxClass();
   TestVopcCmpxClassF16Decoder();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxLtU16();

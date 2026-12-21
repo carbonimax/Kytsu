@@ -2516,6 +2516,7 @@ const bool g_host_single_wave_atomic_barrier = [] {
 // Profile::const_read_alias of every compiled case: on unless KYTY_CONST_READ_ALIAS=0.
 bool g_host_const_read_alias = false;
 bool g_host_bary_interp_once = false;
+bool g_host_fence_joins_workgroup = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
 ShaderRecompiler::IR::ResourcePlan LoadedResourcePlan(const char *name,
@@ -2556,6 +2557,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   profile.exec_branches = g_host_exec_branches;
   profile.single_wave_atomic_barrier = g_host_single_wave_atomic_barrier;
   profile.const_read_alias = g_host_const_read_alias;
+  profile.fence_joins_workgroup = g_host_fence_joins_workgroup;
   options.profile = &profile;
   options.dump_ir = true;
   options.emit_debug_info = true; // Checks find variables and functions by OpName.
@@ -32508,9 +32510,12 @@ private:
     bool f16_native_controls = false;
     {
       vk::PhysicalDeviceFloatControlsProperties float_controls{};
+      vk::PhysicalDeviceDriverProperties driver{};
+      float_controls.pNext = &driver;
       vk::PhysicalDeviceProperties2 properties{};
       properties.pNext = &float_controls;
       m_physical_device.getProperties2(&properties);
+      g_host_fence_joins_workgroup = FenceJoinsWorkgroup(driver);
       g_host_denorm_preserve_f32 =
           float_controls.shaderDenormPreserveFloat32 == VK_TRUE &&
           float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
@@ -61632,6 +61637,64 @@ TestCase DispatcherIrreducibleControlFlow() {
   return test;
 }
 
+// The first of four waves takes a ticket, reads and writes back a coherent pair, adds to LDS and
+// waits for its stores twice between two workgroup barriers. Every thread must then read the value
+// that wave left in LDS: a barrier hidden in one of those accesses pairs with the other waves' S_BARRIER.
+TestCase FencesInOneWaveKeepWorkgroupBarriersPaired(u32 wave_size, bool lds_storage) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = wave_size == 64 ? (lds_storage ? "OneWaveFencesStorageWave64" : "OneWaveFencesWave64")
+                              : (lds_storage ? "OneWaveFencesStorageWave32" : "OneWaveFencesWave32");
+  const u32 threads = wave_size * 4u;
+  auto &code = test.code;
+  AppendVMovU32(&code, 1, 0);
+  AppendVMovLiteral(&code, 2, 0xdeadbeefu);
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 2, 1), EncodeSopp(0x0c, 0),
+                           EncodeSopp(0x0a)});
+  const u32 keep_first_thread = EncodeVopc(0xd2, InlineU32(0), 0);
+  code.push_back(keep_first_thread);
+  const auto skip = code.size();
+  code.push_back(0);
+  AppendVMovLiteral(&code, 20, threads * 4u);
+  constexpr u32 wait_for_stores = 0xbbfd0000u;
+  constexpr std::array invalidate_gl0_gl1 = {0xe1c40000u, 0u, 0xe1c80000u, 0u};
+  constexpr u32 dlc = 1u << 15u;
+  constexpr u32 rounds = 2;
+  for (u32 round = 0; round < rounds; ++round) {
+    AppendVMovU32(&code, 3, 1);
+    AppendBufferStoreOpcode(&code, 0x32, 3, 20, true); // BUFFER_ATOMIC_ADD
+    code.insert(code.end(), {EncodeMubuf0(0x0d, 0, false, true, true) | dlc, EncodeMubuf1(4, 0, 20),
+                             EncodeSopp(0x0c, 0),
+                             EncodeMubuf0(0x1d, 8, false, true, true), EncodeMubuf1(4, 12, 20),
+                             EncodeDs0(0x00, 4), EncodeDs1(0, 3, 1),
+                             EncodeDs0(0x40, 8), EncodeDs1(0, 4, 1), wait_for_stores});
+    code.insert(code.end(), invalidate_gl0_gl1.begin(), invalidate_gl0_gl1.end());
+  }
+  AppendVMovU32(&code, 5, 7);
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 5, 1)});
+  code[skip] = EncodeSopp(0x08, static_cast<u32>(code.size() - skip - 1));
+  code.insert(code.end(), {EncodeSop1(0x04, 126, 193u), EncodeSopp(0x0c, 0), EncodeSopp(0x0a),
+                           EncodeDs0(0x36), EncodeDs1(6, 0, 1), EncodeSopp(0x0c, 0)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 6, 0, 0);
+  AppendEnd(&code);
+  test.initial.assign(threads + 4u, 0);
+  test.expected.assign(threads, 7);
+  test.expected.insert(test.expected.end(), {rounds, 0, rounds, 0});
+  test.opcodes = {O::V_MOV_B32, O::DS_WRITE_B32, O::S_WAITCNT, O::S_BARRIER, O::V_CMPX_EQ_U32,
+                  O::S_CBRANCH_EXECZ, O::BUFFER_ATOMIC_ADD, O::BUFFER_LOAD_DWORDX2,
+                  O::BUFFER_STORE_DWORDX2, O::DS_ADD_U32, O::DS_ADD_U64, O::S_WAITCNT_VSCNT,
+                  O::BUFFER_GL0_INV, O::BUFFER_GL1_INV, O::S_MOV_B64, O::DS_READ_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = wave_size;
+  test.compute_info.lds_size_dwords = 16;
+  test.compute_info.lds_storage = lds_storage;
+  test.has_compute_info = true;
+  return test;
+}
+
 #include "ShaderRayTracingGpuTests.inc"
 
 std::vector<TestCase> MakeCases() {
@@ -61640,6 +61703,10 @@ std::vector<TestCase> MakeCases() {
   auto AddCase = [&cases](TestCase (*factory)()) {
     cases.push_back(factory());
   };
+  for (const bool lds_storage : {false, true}) {
+    cases.push_back(FencesInOneWaveKeepWorkgroupBarriersPaired(32, lds_storage));
+    cases.push_back(FencesInOneWaveKeepWorkgroupBarriersPaired(64, lds_storage));
+  }
   cases.push_back(BufferWorkgroupPublication(32));
   cases.push_back(BufferWorkgroupPublication(64));
   cases.push_back(BufferWorkgroupPublication(32, true));

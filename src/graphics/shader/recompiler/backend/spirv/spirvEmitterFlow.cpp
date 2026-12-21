@@ -882,6 +882,10 @@ void EmitStoreCompletion(EmitterState& state) {
 
 void EmitDataCacheInvalidate(EmitterState& state) {
 	// RDNA2 GL0/GL1 invalidation makes vector memory visible without a workgroup rendezvous.
+	if (FenceJoinsWorkgroup(state)) {
+		EmitWaveFence(state);
+		return;
+	}
 	state.builder.AddFunction(
 	    spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice),
 	    ConstantU32(state, spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask |
