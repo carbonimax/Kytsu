@@ -72,6 +72,19 @@ void InitializeThreads() {
 	g_main_thread = std::this_thread::get_id();
 }
 
+bool DisablePowerThrottling() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// Left alone, Windows 11 lowers the quality of service of a process whose window is behind others.
+	PROCESS_POWER_THROTTLING_STATE state {};
+	state.Version     = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+	state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+	return SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state,
+	                             sizeof(state)) != 0;
+#else
+	return true;
+#endif
+}
+
 void Thread::SleepMicro(uint32_t micros) {
 	SleepNano(uint64_t {micros} * 1000);
 }
