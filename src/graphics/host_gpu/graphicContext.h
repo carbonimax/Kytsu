@@ -53,6 +53,7 @@ struct GraphicContext {
 	bool                               dpp_quad_ops                          = false;
 	bool                               exec_branches                         = false;
 	bool                               bary_interp_once                      = false;
+	bool                               fence_joins_workgroup                 = false;
 	// Stencil image -> image copies into attachment images are lost (ResolveStencilCopyViaBuffer).
 	bool                               stencil_copy_via_buffer               = false;
 	bool                               stencil_export_enabled                = false;
