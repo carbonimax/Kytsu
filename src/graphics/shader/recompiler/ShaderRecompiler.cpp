@@ -655,12 +655,26 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		ir = Frontend::TranslateProgram(decoded, cfg, translate_options);
 		IR::RewriteToSsa(ir.blocks);
 	}
-	const auto simplify = [&ir] {
-		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
-		IR::RemoveIdentities(ir);
-		IR::EliminateDeadCode(ir.blocks);
+	const auto simplify = [](IR::Program& program) {
+		IR::ConstantPropagationPass(program.blocks, program.wave_size);
+		IR::RemoveIdentities(program);
+		IR::EliminateDeadCode(program.blocks);
 	};
-	simplify();
+	// The array keeps every register of its window alive. When bounds of M0 leave each MOVREL a few
+	// candidates (the array starts at a window of 16), selects between those are cheaper.
+	if (ir.vgpr_array_count != 0 && IR::MovRelCountedLoops()) {
+		translate_options.vgpr_array = false;
+		auto selects = Frontend::TranslateProgram(decoded, cfg, translate_options);
+		IR::RewriteToSsa(selects.blocks);
+		simplify(selects);
+		static_cast<void>(IR::EliminateReadLane(selects, selects.wave_size));
+		const auto candidates = IR::PruneMovRelCandidates(selects.blocks);
+		LOGF("%s MOVREL array: stage=%s hash=0x%016" PRIx64 " %s, %" PRIu32 " tests left without it\n",
+		     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
+		     candidates < 16u ? "dropped" : "kept", candidates);
+		if (candidates < 16u) ir = std::move(selects);
+	}
+	simplify(ir);
 	const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
 	if (read_lane_stats.rewritten_reads != 0 || read_lane_stats.rewritten_reductions != 0) {
 		LOGF("%s read-lane elimination: reads=%" PRIu32 " reductions=%" PRIu32 "\n",
@@ -676,7 +690,7 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	}
 	IR::PruneMovRelCandidates(ir.blocks);
 	// Cleanup also exposes profitable folds by removing dead predicate consumers.
-	simplify();
+	simplify(ir);
 	if (decoded.has_swap_pc) {
 		// Leaf returns are resolved CFG edges; native PC values must not escape into GPU data.
 		for (const auto* block: ir.blocks)

@@ -2,9 +2,12 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -40,6 +43,13 @@ Range Join(Range a, Range b) { return {std::max(a.maximum, b.maximum), a.bits | 
 
 // Every bit from bit `count` up.
 uint32_t BitsFrom(uint32_t count) { return count < 32u ? UINT32_MAX << count : 0u; }
+
+Range Add(Range a, Range b) {
+	const auto low = BitsFrom(std::countr_zero(a.bits | b.bits));
+	const auto sum = uint64_t {a.maximum} + b.maximum;
+	if (sum > UINT32_MAX) return {UINT32_MAX, low};
+	return {static_cast<uint32_t>(sum), low & ~BitsFrom(std::bit_width(static_cast<uint32_t>(sum)))};
+}
 
 // Bounds of the operations whose bound follows from their operands' bounds.
 template <typename Bound>
@@ -82,7 +92,7 @@ std::optional<Range> Combine(const Inst& inst, Bound&& bound) {
 // and its growth re-evaluates the locations that read it.
 class Pruning {
 public:
-	void Run(const BlockList& blocks) {
+	uint32_t Run(const BlockList& blocks) {
 		std::vector<Inst*> compares;
 		for (auto* block: blocks)
 			for (auto& inst: *block)
@@ -110,10 +120,18 @@ public:
 			location->range = {widen ? UINT32_MAX : next.maximum, next.bits};
 			for (auto* reader: location->readers) Queue(*reader);
 		}
+		uint32_t                                  most = 0;
+		std::unordered_map<const Inst*, uint32_t> left;
 		for (auto* compare: compares) {
 			compare->SetFlags(IntegerCompareFlags {});
-			if (m_locations.at({compare, false}).range.maximum == 0) compare->ReplaceUsesWith(Value(false));
+			if (m_locations.at({compare, false}).range.maximum == 0) {
+				compare->ReplaceUsesWith(Value(false));
+			} else {
+				const auto* m0 = compare->Arg(IndexOperand(*compare)).Resolve().TryInstruction();
+				most           = std::max(most, ++left[m0]);
+			}
 		}
+		return most;
 	}
 
 private:
@@ -205,6 +223,9 @@ private:
 		// A Phi arm that is the Phi itself adds no value; another cycle takes the global bound.
 		const auto* innermost = m_phis.empty() ? nullptr : m_phis.back();
 		if (whole && inst == innermost) return {};
+		if (exec != nullptr && inst->GetOpcode() == ValueOpcode::Phi && MovRelCountedLoops()) {
+			if (const auto counted = Counted(*inst, Value(exec))) return *counted;
+		}
 		if (std::ranges::find(m_phis, inst) != m_phis.end()) return Bound(value);
 		// Cutting the innermost Phi's own arm makes a result hold only under that Phi; an outer Phi
 		// gives its global bound, which holds anywhere.
@@ -230,6 +251,13 @@ private:
 				}
 				m_phis.pop_back();
 				break;
+			case ValueOpcode::IAdd32:
+				if (MovRelCountedLoops()) {
+					result = Add(Active(inst->Arg(0), exec, false), Active(inst->Arg(1), exec, false));
+				} else {
+					result = Bound(value);
+				}
+				break;
 			default: {
 				const auto combined = Combine(
 				    *inst, [&](size_t index) { return Active(inst->Arg(index), exec, false); });
@@ -237,6 +265,98 @@ private:
 			}
 		}
 		return m_memo[key] = result;
+	}
+
+	// The bound, on the lanes `exec` enables, of a loop Phi that a counted loop increments. The loop
+	// header also has a Phi `live` (the guest's EXEC) and a counter from 0, and a lane stays live
+	// only while it was live and the counter was below `turns`. So a live lane has finished at most
+	// `turns` iterations, each of them live, and gained at most `step` in each. Lanes that are not
+	// live can hold anything.
+	std::optional<Range> Counted(const Inst& phi, Value exec) {
+		constexpr uint32_t max_turns = 256;
+		const auto*        header    = phi.Parent();
+		if (phi.NumArgs() != 2 || phi.GetType() != Type::U32) return std::nullopt;
+		const bool back_first = Dominates(header, phi.PhiBlock(0));
+		if (back_first == Dominates(header, phi.PhiBlock(1))) return std::nullopt;
+		const auto* back = phi.PhiBlock(back_first ? 0 : 1);
+		const auto  arm  = [&](const Inst& other, bool carried) {
+			return other.Arg((other.PhiBlock(0) == back) == carried ? 0 : 1).Resolve();
+		};
+		for (const auto& live: *header) {
+			if (live.GetOpcode() != ValueOpcode::Phi) break;
+			const Value now(const_cast<Inst*>(&live));
+			if (live.GetType() != Type::U1 || !Implies(exec, now)) continue;
+			const auto next = arm(live, true);
+			if (!Implies(next, now)) continue;
+			for (const auto& counter: *header) {
+				if (counter.GetOpcode() != ValueOpcode::Phi) break;
+				if (counter.GetType() != Type::U32 || arm(counter, false) != Value(0u)) continue;
+				const Value count(const_cast<Inst*>(&counter));
+				const auto* increment = arm(counter, true).TryInstruction();
+				if (increment == nullptr || increment->GetOpcode() != ValueOpcode::IAdd32 ||
+				    !((increment->Arg(0).Resolve() == count && increment->Arg(1).Resolve() == Value(1u)) ||
+				      (increment->Arg(1).Resolve() == count && increment->Arg(0).Resolve() == Value(1u))))
+					continue;
+				for (const auto& use: counter.Uses()) {
+					const auto& test = *use.user;
+					if ((test.GetOpcode() != ValueOpcode::SLessThan32 &&
+					     test.GetOpcode() != ValueOpcode::ULessThan32) ||
+					    use.operand != 0u)
+						continue;
+					const auto turns = test.Arg(1).Resolve();
+					if (!turns.IsImmediate() || turns.U32() == 0u || turns.U32() > max_turns) continue;
+					const Value below(use.user);
+					if (!Implies(next, below)) continue;
+					uint32_t   budget = 64;
+					const auto step   = Growth(arm(phi, true), phi, next, budget);
+					if (!step) return std::nullopt;
+					const auto  first   = arm(live, false);
+					const Range start   = Active(arm(phi, false), first.TryInstruction(), false);
+					const auto  done    = turns.U32() - (Implies(exec, below) ? 1u : 0u);
+					const auto  maximum = start.maximum + uint64_t {*step} * done;
+					if (maximum > UINT32_MAX) return std::nullopt;
+					return Range {static_cast<uint32_t>(maximum),
+					              ~BitsFrom(std::bit_width(static_cast<uint32_t>(maximum)))};
+				}
+			}
+		}
+		return std::nullopt;
+	}
+
+	// The most `value` exceeds `phi`, computed in the same iteration, on the lanes `exec` enables.
+	// Nothing inside an inner loop counts: it could add once per inner iteration.
+	std::optional<uint32_t> Growth(Value value, const Inst& phi, Value exec, uint32_t& budget) {
+		const auto* inst = value.Resolve().TryInstruction();
+		if (inst == &phi) return 0u;
+		if (inst == nullptr || budget == 0u) return std::nullopt;
+		budget--;
+		const auto most = [&](size_t first, size_t end) -> std::optional<uint32_t> {
+			uint32_t result = 0;
+			for (size_t index = first; index < end; index++) {
+				const auto growth = Growth(inst->Arg(index), phi, exec, budget);
+				if (!growth) return std::nullopt;
+				result = std::max(result, *growth);
+			}
+			return result;
+		};
+		switch (inst->GetOpcode()) {
+			case ValueOpcode::SelectU32: return most(1, Implies(exec, inst->Arg(0)) ? 2 : 3);
+			case ValueOpcode::Phi:
+				for (size_t index = 0; index < inst->NumArgs(); index++)
+					if (Dominates(inst->Parent(), inst->PhiBlock(index))) return std::nullopt;
+				return most(0, inst->NumArgs());
+			case ValueOpcode::IAdd32:
+				for (size_t index = 0; index < 2; index++) {
+					const auto growth = Growth(inst->Arg(index), phi, exec, budget);
+					if (!growth) continue;
+					const auto sum = uint64_t {*growth} + Bound(inst->Arg(index ^ 1u)).maximum;
+					// A sum past 32 bits would wrap.
+					if (sum > UINT16_MAX) return std::nullopt;
+					return static_cast<uint32_t>(sum);
+				}
+				return std::nullopt;
+			default: return std::nullopt;
+		}
 	}
 
 	// Whether every lane `predicate` enables has `condition`. A loop Phi does when every arm does
@@ -309,8 +429,14 @@ private:
 
 } // namespace
 
-void PruneMovRelCandidates(const BlockList& blocks) {
-	Pruning().Run(blocks);
+bool MovRelCountedLoops() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_MOVREL_COUNTED");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
 }
+
+uint32_t PruneMovRelCandidates(const BlockList& blocks) { return Pruning().Run(blocks); }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

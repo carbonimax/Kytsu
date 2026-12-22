@@ -83,6 +83,83 @@ TEST(MovRelPruning, StrideFoldsTestsInsideAVector) {
 	EXPECT_NE(unknown->Arg(0), Value(false));
 }
 
+enum class CountedLoop { Bounded, NotLive, NoCounter, InnerLoop };
+
+// The guest loop `for (t = 0; exec &= t < 5, exec != 0; t++) { v[index]; index += carry; }`, whose
+// index starts at 0 on the lanes of the first EXEC and anywhere on the others. Returns whether the
+// comparison of the index with register 9 folds; 4 is the last index of a live lane.
+bool CountedLoopFolds(CountedLoop variant) {
+	std::vector<std::unique_ptr<Block>> storage;
+	BlockList                           blocks;
+	const auto                          add = [&] {
+		blocks.push_back(storage.emplace_back(std::make_unique<Block>()).get());
+		return blocks.back();
+	};
+	auto *entry = add(), *header = add(), *inner = add(), *latch = add();
+	entry->AddBranch(header);
+	header->AddBranch(inner);
+	if (variant == CountedLoop::InnerLoop) inner->AddBranch(inner);
+	inner->AddBranch(latch);
+	latch->AddBranch(header);
+	const auto emit = [](Block* block, ValueOpcode op, std::initializer_list<Value> args) {
+		return Value(&block->AppendNewInst(op, args));
+	};
+	const auto unknown = [&](Block* block) {
+		return emit(block, ValueOpcode::IEqual32, {emit(block, ValueOpcode::LaneId, {}), Value(3u)});
+	};
+	const auto phi = [](Block* block, Type type) {
+		auto* result = &block->AppendNewInst(ValueOpcode::Phi);
+		result->SetFlags(type);
+		return result;
+	};
+	const auto first = unknown(entry);
+	const auto stale = emit(entry, ValueOpcode::LaneId, {});
+	const auto start = emit(entry, ValueOpcode::SelectU32, {first, Value(0u), stale});
+	auto *live = phi(header, Type::U1), *turn = phi(header, Type::U32), *index = phi(header, Type::U32);
+	const auto below = emit(header, ValueOpcode::SLessThan32,
+	                        {variant == CountedLoop::NoCounter ? stale : Value(turn), Value(5u)});
+	const auto exec  = variant == CountedLoop::NotLive
+	                       ? below
+	                       : emit(header, ValueOpcode::LogicalAnd, {Value(live), below});
+	const auto lane  = emit(header, ValueOpcode::ReadFirstLane, {Value(index), exec});
+	auto&      test  = header->AppendNewInst(ValueOpcode::IEqual32, {lane, Value(9u)});
+	test.SetFlags(IntegerCompareFlags {.register_index = true});
+	auto& use = header->AppendNewInst(ValueOpcode::LogicalAnd, {exec, Value(&test)});
+
+	auto* base = index;
+	if (variant == CountedLoop::InnerLoop) base = phi(inner, Type::U32);
+	const auto carry = emit(inner, ValueOpcode::SelectU32, {unknown(inner), Value(1u), Value(0u)});
+	const auto more  = emit(inner, ValueOpcode::IAdd32, {Value(base), carry});
+	const auto next  = emit(inner, ValueOpcode::SelectU32, {exec, more, Value(base)});
+	if (variant == CountedLoop::InnerLoop) {
+		base->AddPhiOperand(header, Value(index));
+		base->AddPhiOperand(inner, next);
+	}
+	const auto turned = emit(latch, ValueOpcode::IAdd32, {Value(turn), Value(1u)});
+	live->AddPhiOperand(entry, first);
+	live->AddPhiOperand(latch, exec);
+	turn->AddPhiOperand(entry, Value(0u));
+	turn->AddPhiOperand(latch, turned);
+	index->AddPhiOperand(entry, start);
+	index->AddPhiOperand(latch, next);
+
+	PruneMovRelCandidates(blocks);
+
+	const bool folded = use.Arg(1) == Value(false);
+	for (auto* block: blocks)
+		for (auto& inst: *block) inst.DropArgs();
+	return folded;
+}
+
+TEST(MovRelPruning, LoopCounterBoundsIncrementedIndex) {
+	EXPECT_TRUE(CountedLoopFolds(CountedLoop::Bounded));
+	// A lane that can come back from the dead brings its stale index.
+	EXPECT_FALSE(CountedLoopFolds(CountedLoop::NotLive));
+	EXPECT_FALSE(CountedLoopFolds(CountedLoop::NoCounter));
+	// An inner loop can increment more than once per turn.
+	EXPECT_FALSE(CountedLoopFolds(CountedLoop::InnerLoop));
+}
+
 // A walk over a Select tree reads one location per leaf and condition, and each of them grows
 // once. Rerunning the walk on every growth would cost the tree size squared.
 TEST(MovRelPruning, SelectTreeWalkWaitsForItsReads) {
