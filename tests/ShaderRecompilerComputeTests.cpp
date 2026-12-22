@@ -42325,6 +42325,21 @@ TestCase Vop1MoveRelSourceRuntimeIndex(const char *name, u32 m0, u32 expected) {
   return test;
 }
 
+// The same read of element M0 = (lane 0's thread id + element) * 4 of an array of vectors. Only
+// every fourth register can be read, so the others leave the selection (max_spirv_words), with v0
+// for an M0 past the window.
+TestCase Vop1MoveRelSourceVectorArray(const char *name, u32 element, u32 expected) {
+  using O = ShaderOpcode;
+
+  auto test = Vop1MoveRelSourceRuntimeIndex(name, element, expected);
+  const auto add = std::ranges::find(test.code, EncodeSop2(0x00, 124, 124, 255));
+  Require(name, "test setup", add != test.code.end(), "no S_ADD_U32 to M0");
+  test.code.insert(add + 2, EncodeSop2(0x1e, 124, 124, InlineU32(2)));
+  test.opcodes.push_back(O::S_LSHL_B32);
+  test.max_spirv_words = 900;
+  return test;
+}
+
 // A buffer fill with a four-dword pattern, as games compile it: a waterfall loop takes each
 // lane's pattern index (lane & 3) into M0 with V_READFIRSTLANE_B32, narrows EXEC to the lanes
 // with that index and reads v[0 + M0]. The window is v0-v6 (seven candidates).
@@ -42385,6 +42400,16 @@ constexpr MoveRelRuntimeCase MoveRelRuntimeCases[] = {
     {"Vop1MoveRelSourceRuntimeIndex50", 50, 0x50000000u},
     {"Vop1MoveRelSourceRuntimeIndex255", 255, 0x50000000u},
     {"Vop1MoveRelSourceRuntimeIndex261", 261, 0x50000000u},
+};
+
+// Window v12-v55: element 10 is its last whole vector, 11 lies past it.
+constexpr MoveRelRuntimeCase MoveRelVectorArrayCases[] = {
+    {"Vop1MoveRelSourceVectorArray0", 0, 0x5100000cu},
+    {"Vop1MoveRelSourceVectorArray1", 1, 0x51000010u},
+    {"Vop1MoveRelSourceVectorArray7", 7, 0x51000028u},
+    {"Vop1MoveRelSourceVectorArray10", 10, 0x51000034u},
+    {"Vop1MoveRelSourceVectorArray11", 11, 0x50000000u},
+    {"Vop1MoveRelSourceVectorArray64", 64, 0x50000000u},
 };
 
 enum class FirstLaneIndex { Bounded, MaskedBounded, RetainsOld, Escapes };
@@ -62841,6 +62866,8 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(Vop1MoveRelSourceIndex("Vop1MoveRelSourceIndex40", 40));
   for (const auto &c : MoveRelRuntimeCases)
     cases.push_back(Vop1MoveRelSourceRuntimeIndex(c.name, c.m0, c.expected));
+  for (const auto &c : MoveRelVectorArrayCases)
+    cases.push_back(Vop1MoveRelSourceVectorArray(c.name, c.m0, c.expected));
   AddCase(Vop1MoveRelSourceWaterfall);
   for (const auto variant : first_lane_indexes) cases.push_back(Vop1MoveRelFirstLaneIndex(variant));
   AddCase(Vop1MoveRelDestination);
@@ -71539,6 +71566,8 @@ int main(int argc, char **argv) {
       RunCase(&vulkan, Vop1MoveRelSourceIndex(name, m0));
     for (const auto &c : MoveRelRuntimeCases)
       RunCase(&vulkan, Vop1MoveRelSourceRuntimeIndex(c.name, c.m0, c.expected));
+    for (const auto &c : MoveRelVectorArrayCases)
+      RunCase(&vulkan, Vop1MoveRelSourceVectorArray(c.name, c.m0, c.expected));
     RunCase(&vulkan, Vop1MoveRelSourceWaterfall());
     CheckMoveRelWaterfallFill();
     RunCase(&vulkan, Vop1MoveRelDestination());

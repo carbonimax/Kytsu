@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/MovRelPruning.h"
 
 #include <algorithm>
+#include <bit>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -23,22 +24,55 @@ size_t IndexOperand(const Inst& compare) {
 	return compare.GetOpcode() == ValueOpcode::IEqual32 ? 0u : 1u;
 }
 
+// What a value can be: at most `maximum`, with no bit outside `bits` set.
+struct Range {
+	uint32_t maximum = 0;
+	uint32_t bits    = 0;
+
+	bool operator==(const Range&) const = default;
+};
+
+constexpr Range AnyU32 {UINT32_MAX, UINT32_MAX};
+
+Range Exactly(uint32_t value) { return {value, value}; }
+
+Range Join(Range a, Range b) { return {std::max(a.maximum, b.maximum), a.bits | b.bits}; }
+
+// Every bit from bit `count` up.
+uint32_t BitsFrom(uint32_t count) { return count < 32u ? UINT32_MAX << count : 0u; }
+
 // Bounds of the operations whose bound follows from their operands' bounds.
 template <typename Bound>
-std::optional<uint32_t> Combine(const Inst& inst, Bound&& bound) {
+std::optional<Range> Combine(const Inst& inst, Bound&& bound) {
 	switch (inst.GetOpcode()) {
 		case ValueOpcode::LogicalAnd:
-		case ValueOpcode::BitwiseAnd32: return std::min(bound(0), bound(1));
-		case ValueOpcode::IMul32:
-			return static_cast<uint32_t>(
-			    std::min<uint64_t>(uint64_t {bound(0)} * bound(1), UINT32_MAX));
+		case ValueOpcode::BitwiseAnd32: {
+			const Range a = bound(0), b = bound(1);
+			return Range {std::min(a.maximum, b.maximum), a.bits & b.bits};
+		}
+		case ValueOpcode::IMul32: {
+			const Range a = bound(0), b = bound(1);
+			return Range {static_cast<uint32_t>(
+			                  std::min<uint64_t>(uint64_t {a.maximum} * b.maximum, UINT32_MAX)),
+			              BitsFrom(std::countr_zero(a.bits) + std::countr_zero(b.bits))};
+		}
+		case ValueOpcode::ShiftLeftLogical32: {
+			const auto shift = inst.Arg(1).Resolve();
+			if (!shift.IsImmediate() || shift.U32() >= 32u) return AnyU32;
+			const Range value = bound(0);
+			return Range {static_cast<uint32_t>(std::min<uint64_t>(
+			                  uint64_t {value.maximum} << shift.U32(), UINT32_MAX)),
+			              value.bits << shift.U32()};
+		}
 		case ValueOpcode::BitFieldUExtract: {
 			const auto offset = inst.Arg(1).Resolve(), width = inst.Arg(2).Resolve();
 			if (!offset.IsImmediate() || !width.IsImmediate() || offset.U32() >= 32u ||
 			    width.U32() > 32u - offset.U32())
-				return UINT32_MAX;
-			const auto mask = width.U32() == 32u ? UINT32_MAX : (1u << width.U32()) - 1u;
-			return std::min(bound(0) >> offset.U32(), mask);
+				return AnyU32;
+			const auto  mask  = width.U32() == 32u ? UINT32_MAX : (1u << width.U32()) - 1u;
+			const Range value = bound(0);
+			return Range {std::min(value.maximum >> offset.U32(), mask),
+			              (value.bits >> offset.U32()) & mask};
 		}
 		default: return std::nullopt;
 	}
@@ -67,17 +101,18 @@ public:
 			queue.pop_back();
 			location->queued = false;
 			m_reader         = location;
-			const auto next  = Evaluate(*location);
-			if (next <= location->maximum) continue;
+			const auto next  = Join(location->range, Evaluate(*location));
+			if (next == location->range) continue;
 			// Widen a growing loop-carried bound; only stable finite bounds can prune registers.
-			const bool widen =
-			    location->inst->GetOpcode() == ValueOpcode::Phi && location->maximum != 0;
-			location->maximum = widen ? UINT32_MAX : next;
+			// The possible bits need none: they can grow 32 times at most.
+			const bool widen = location->inst->GetOpcode() == ValueOpcode::Phi &&
+			                   location->range.maximum != 0 && next.maximum != location->range.maximum;
+			location->range = {widen ? UINT32_MAX : next.maximum, next.bits};
 			for (auto* reader: location->readers) Queue(*reader);
 		}
 		for (auto* compare: compares) {
 			compare->SetFlags(IntegerCompareFlags {});
-			if (m_locations.at({compare, false}).maximum == 0) compare->ReplaceUsesWith(Value(false));
+			if (m_locations.at({compare, false}).range.maximum == 0) compare->ReplaceUsesWith(Value(false));
 		}
 	}
 
@@ -85,9 +120,9 @@ private:
 	struct Location {
 		const Inst* inst = nullptr;
 		// The bound of a ReadFirstLane source over the lanes its EXEC enables.
-		bool                          active  = false;
-		uint32_t                      maximum = 0;
-		bool                          queued  = false;
+		bool                          active = false;
+		Range                         range;
+		bool                          queued = false;
 		std::unordered_set<Location*> readers;
 	};
 
@@ -103,91 +138,102 @@ private:
 			(location.active ? m_walks : m_pending).push_back(&location);
 	}
 
-	uint32_t Read(const Inst* inst, bool active) {
+	Range Read(const Inst* inst, bool active) {
 		auto& location = Locate(inst, active);
 		location.readers.insert(m_reader);
-		return location.maximum;
+		return location.range;
 	}
 
-	uint32_t Maximum(Value value) {
+	Range Bound(Value value) {
 		value = value.Resolve();
 		if (!value.IsImmediate()) return Read(value.TryInstruction(), false);
-		return value.GetType() == Type::U1 ? value.U1() : value.U32();
+		return Exactly(value.GetType() == Type::U1 ? value.U1() : value.U32());
 	}
 
-	uint32_t Evaluate(const Location& location) {
+	Range Evaluate(const Location& location) {
 		const auto& inst = *location.inst;
 		if (location.active) {
 			m_memo.clear();
 			return Active(inst.Arg(0), inst.Arg(1).Resolve().TryInstruction(), true);
 		}
-		const auto bound = [&](size_t arg) {
+		const auto bound = [&](size_t arg) -> Range {
 			if (arg == IndexOperand(inst) && m_confined.contains(&inst))
 				return Read(inst.Arg(arg).Resolve().TryInstruction(), true);
-			return Maximum(inst.Arg(arg));
+			return Bound(inst.Arg(arg));
 		};
 		switch (inst.GetOpcode()) {
 			case ValueOpcode::Phi: {
-				uint32_t result = 0;
-				for (size_t arg = 0; arg < inst.NumArgs(); ++arg) result = std::max(result, bound(arg));
+				Range result;
+				for (size_t arg = 0; arg < inst.NumArgs(); ++arg) result = Join(result, bound(arg));
 				return result;
 			}
-			case ValueOpcode::SelectU32: return bound(0) == 0 ? bound(2) : std::max(bound(1), bound(2));
+			case ValueOpcode::SelectU32:
+				return bound(0).maximum == 0 ? bound(2) : Join(bound(1), bound(2));
 			// ReadFirstLane takes lane zero for empty EXEC, so the source bound covers every lane.
 			case ValueOpcode::ReadFirstLane: return bound(0);
 			case ValueOpcode::IEqual32:
 				for (size_t arg = 0; arg < 2; ++arg) {
 					const auto value = inst.Arg(arg).Resolve();
-					if (value.IsImmediate() && value.U32() > bound(arg ^ 1u)) return 0;
+					if (!value.IsImmediate()) continue;
+					const auto other = bound(arg ^ 1u);
+					if (value.U32() > other.maximum || (value.U32() & ~other.bits) != 0u)
+						return Exactly(0);
 				}
-				return 1;
+				return Exactly(1);
 			case ValueOpcode::ULessThan32: {
-				const auto left = inst.Arg(0).Resolve();
-				return !left.IsImmediate() || left.U32() < bound(1);
+				const auto left  = inst.Arg(0).Resolve();
+				const auto right = bound(1);
+				// The halves of a V_MOVRELS test start at a multiple of its span: one smaller than
+				// the step of M0 has no multiple of the step above its lower half, so the lower
+				// half is right wherever the test decides, whatever it compares to elsewhere.
+				const auto span = IsRegisterIndex(&inst) ? inst.Flags<IntegerCompareFlags>().register_span : 0u;
+				if (span != 0u && (right.bits & (2u * span - 1u)) == 0u) return Exactly(0);
+				return Exactly(!left.IsImmediate() || left.U32() < right.maximum);
 			}
-			default: return Combine(inst, bound).value_or(inst.GetType() == Type::U1 ? 1u : UINT32_MAX);
+			default:
+				return Combine(inst, bound).value_or(inst.GetType() == Type::U1 ? Exactly(1) : AnyU32);
 		}
 	}
 
 	// The bound of `value` on the lanes `exec` enables (any lane when null), where a predicated
 	// VGPR write whose predicate `exec` implies holds its new value. A back edge carries a value
 	// from an earlier iteration, whose predicates `exec` does not describe.
-	uint32_t Active(Value value, Inst* exec, bool whole) {
+	Range Active(Value value, Inst* exec, bool whole) {
 		value      = value.Resolve();
 		auto* inst = value.TryInstruction();
-		if (inst == nullptr) return Maximum(value);
+		if (inst == nullptr) return Bound(value);
 		// A Phi arm that is the Phi itself adds no value; another cycle takes the global bound.
 		const auto* innermost = m_phis.empty() ? nullptr : m_phis.back();
-		if (whole && inst == innermost) return 0;
-		if (std::ranges::find(m_phis, inst) != m_phis.end()) return Maximum(value);
+		if (whole && inst == innermost) return {};
+		if (std::ranges::find(m_phis, inst) != m_phis.end()) return Bound(value);
 		// Cutting the innermost Phi's own arm makes a result hold only under that Phi; an outer Phi
 		// gives its global bound, which holds anywhere.
 		const auto key = std::tuple {inst, exec, whole, innermost};
 		if (const auto found = m_memo.find(key); found != m_memo.end()) return found->second;
-		const auto arm    = [&](size_t index) { return Active(inst->Arg(index), exec, whole); };
-		uint32_t   result = 0;
+		const auto arm = [&](size_t index) { return Active(inst->Arg(index), exec, whole); };
+		Range      result;
 		switch (inst->GetOpcode()) {
 			case ValueOpcode::SelectU32:
 				if (exec != nullptr && Implies(Value(exec), inst->Arg(0))) {
 					result = arm(1);
-				} else if (Maximum(inst->Arg(0)) == 0) {
+				} else if (Bound(inst->Arg(0)).maximum == 0) {
 					result = arm(2);
 				} else {
-					result = std::max(arm(1), arm(2));
+					result = Join(arm(1), arm(2));
 				}
 				break;
 			case ValueOpcode::Phi:
 				m_phis.push_back(inst);
 				for (size_t index = 0; index < inst->NumArgs(); ++index) {
 					const bool carried = Dominates(inst->Parent(), inst->PhiBlock(index));
-					result = std::max(result, Active(inst->Arg(index), carried ? nullptr : exec, true));
+					result = Join(result, Active(inst->Arg(index), carried ? nullptr : exec, true));
 				}
 				m_phis.pop_back();
 				break;
 			default: {
 				const auto combined = Combine(
 				    *inst, [&](size_t index) { return Active(inst->Arg(index), exec, false); });
-				result = combined ? *combined : Maximum(value);
+				result = combined ? *combined : Bound(value);
 			}
 		}
 		return m_memo[key] = result;
@@ -256,7 +302,7 @@ private:
 	std::vector<Location*>                                                      m_walks;
 	Location*                                                                   m_reader = nullptr;
 	std::vector<const Inst*>                                                    m_phis;
-	std::map<std::tuple<const Inst*, const Inst*, bool, const Inst*>, uint32_t> m_memo;
+	std::map<std::tuple<const Inst*, const Inst*, bool, const Inst*>, Range> m_memo;
 	std::vector<const Inst*>                                                    m_assumed;
 	std::map<std::pair<const Block*, const Block*>, bool>                       m_dominance;
 };

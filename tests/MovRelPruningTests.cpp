@@ -57,6 +57,32 @@ TEST(MovRelPruning, DiamondChainBoundsFirstLaneIndex) {
 		for (auto& inst: *block) inst.DropArgs();
 }
 
+// M0 = value << 2 reaches only every fourth register: the tests that pick between registers of one
+// vector fold, those between vectors and the one that can hold the v0 of an M0 past the window stay.
+TEST(MovRelPruning, StrideFoldsTestsInsideAVector) {
+	Block       block;
+	const Value index(&block.AppendNewInst(ValueOpcode::IAdd32, {Value(1u), Value(2u)}));
+	const auto  test = [&](Value m0, uint32_t first, uint32_t span) {
+		auto& compare = block.AppendNewInst(ValueOpcode::ULessThan32, {Value(first - 1u), m0});
+		compare.SetFlags(IntegerCompareFlags {.register_index = true, .register_span = span});
+		return &block.AppendNewInst(ValueOpcode::SelectU32, {Value(&compare), Value(7u), Value(8u)});
+	};
+	const Value m0(&block.AppendNewInst(ValueOpcode::ShiftLeftLogical32, {index, Value(2u)}));
+	const auto* inside_1 = test(m0, 5, 1);
+	const auto* inside_2 = test(m0, 6, 2);
+	const auto* between  = test(m0, 4, 4);
+	const auto* past_end = test(m0, 9, 0);
+	const auto* unknown  = test(index, 5, 1);
+
+	PruneMovRelCandidates({&block});
+
+	EXPECT_EQ(inside_1->Arg(0), Value(false));
+	EXPECT_EQ(inside_2->Arg(0), Value(false));
+	EXPECT_NE(between->Arg(0), Value(false));
+	EXPECT_NE(past_end->Arg(0), Value(false));
+	EXPECT_NE(unknown->Arg(0), Value(false));
+}
+
 // A walk over a Select tree reads one location per leaf and condition, and each of them grows
 // once. Rerunning the walk on every growth would cost the tree size squared.
 TEST(MovRelPruning, SelectTreeWalkWaitsForItsReads) {
