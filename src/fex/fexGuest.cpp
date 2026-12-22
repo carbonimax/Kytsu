@@ -8368,8 +8368,8 @@ public:
    if(!error) {
 #if defined(KYTY_FEX_GUEST)
     const auto active=fibers_guest.find(s.gregs[REG_RDI]);
+    // An idle fiber belongs to no thread: any thread may run it (FiberTransfer), finalize it or initialize it again.
     if(active!=fibers_guest.end() && active->second.runner) error="FIBER_RUNNING_LIFECYCLE_REFUSED";
-    else if(child_lifecycle && active!=fibers_guest.end() && active->second.owner!=PthreadCurrentToken()) error="FIBER_OWNER_REFUSED";
     if(!error) FiberLifecycleRanges(&fiber_child_ranges,s.gregs[REG_RDI]);
 #endif
     if(!fiber_memory_lock) fiber_memory_lock.emplace();
