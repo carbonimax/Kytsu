@@ -65,6 +65,8 @@ struct GraphicContext {
 	bool                               sampler_filter_minmax_enabled         = false;
 	bool                               occlusion_queries_enabled             = false;
 	bool                               occlusion_query_precise_enabled       = false;
+	// Host query reset and calibrated timestamps, enabled for KYTY_GPU_CLOCK=host only.
+	bool                               host_gpu_clock_enabled                = false;
 	bool                               supports_block_texel_view              = false;
 	// VK_EXT_shader_float8 shaderFloat8, enabled for FSR only (FSR 4 then runs natively).
 	bool                               shader_float8_enabled                 = false;
