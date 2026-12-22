@@ -1330,6 +1330,7 @@ if(BUILD_TESTING)
 	set_tests_properties(shader_recompiler_f16_store_rtz PROPERTIES ENVIRONMENT KYTY_F16_STORE_RTZ=1)
 	add_test(NAME shader_recompiler_hw_sincos COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --hw-table-only sincos)
 	add_test(NAME shader_recompiler_omod_negative_zero COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --fork-correctness-only omod-negative-zero)
+	add_test(NAME host_gpu_clock COMMAND ${CMAKE_COMMAND} -E env KYTY_GPU_CLOCK=host KYTY_EOP_AT_GPU=1 $<TARGET_FILE:shader_recompiler_compute_tests> --host-gpu-clock-only)
 	add_test(NAME shader_recompiler_helper_quad
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --ds-append-helper-quad-only)
 	add_test(NAME shader_recompiler_tessellation

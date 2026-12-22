@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/deviceFault.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cmdRecord.h"
+#include "graphics/host_gpu/renderer/hostGpuClock.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -924,7 +925,21 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	    Config::OcclusionQueriesEnabled() && supported_features12.hostQueryReset;
 	graphics.occlusion_query_precise_enabled =
 	    graphics.occlusion_queries_enabled && supported_features2.features.occlusionQueryPrecise;
-	features12.hostQueryReset             = graphics.occlusion_queries_enabled;
+	const auto has_extension = [&](const char* name) {
+		return std::any_of(device_extensions.begin(), device_extensions.end(),
+		                   [name](const char* extension) { return std::strcmp(extension, name) == 0; });
+	};
+	graphics.host_gpu_clock_enabled =
+	    HostGpuClockRequested() && supported_features12.hostQueryReset &&
+	    (has_extension(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ||
+	     has_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME));
+	if (HostGpuClockRequested()) {
+		Log::WriteToConsoleAndLog(graphics.host_gpu_clock_enabled
+		                              ? "GPU: KYTY_GPU_CLOCK=host: the guest reads the host GPU's time.\n"
+		                              : "GPU: KYTY_GPU_CLOCK=host unavailable: no host query reset or "
+		                                "calibrated timestamps; the guest keeps the packet clock.\n");
+	}
+	features12.hostQueryReset = graphics.occlusion_queries_enabled || graphics.host_gpu_clock_enabled;
 	device_features.occlusionQueryPrecise = graphics.occlusion_query_precise_enabled;
 	LOGF("Vulkan ray query: %s\n", ray_query_enabled ? "true" : "false");
 	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
@@ -1492,6 +1507,15 @@ void WindowContext::CreateVulkan() {
 			if (HasExtension(available_extensions,
 			                 VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME)) {
 				device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+			}
+		}
+		if (HostGpuClockRequested()) {
+			for (const auto* extension: {VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
+			                             VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME}) {
+				if (HasExtension(available_extensions, extension)) {
+					device_extensions.push_back(extension);
+					break;
+				}
 			}
 		}
 		// Ray queries take all three extensions or none.
