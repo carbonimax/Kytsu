@@ -837,9 +837,7 @@ void BufferCache::EagerNoteWrite(uint64_t vaddr, uint64_t size) {
 				}
 			}
 		}
-		m_eager_pages.ForEachInRange(first, bytes, [&](uint64_t begin, uint64_t end) {
-			m_eager_writes.push_back({begin, end, work});
-		});
+		EagerNote(m_eager_writes, m_eager_pages, first, first + bytes, work);
 	}
 	for (const auto& done: wait) {
 		EagerReadback::S().waits.fetch_add(1, std::memory_order_relaxed);
@@ -871,7 +869,7 @@ void BufferCache::EagerRecord() {
 	RangeSet ready;
 	{
 		std::lock_guard lock(m_eager_mutex);
-		ready = EagerReadyPages(m_eager_writes, work, in_flight);
+		ready = EagerReadyPages(m_eager_writes, m_eager_pages, work, in_flight);
 	}
 	if (ready.Empty()) {
 		return;

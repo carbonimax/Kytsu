@@ -91,6 +91,9 @@ struct Profile {
 	// read on its own component, the AMD driver returned I for J. On for AMD;
 	// KYTY_BARY_INTERP_ONCE=0 turns it off, any other value on.
 	bool bary_interp_once = false;
+	// The driver compiles a memory fence, or an Acquire or Release atomic, on buffer or image memory to
+	// a wait of the whole workgroup (s_barrier): FenceJoinsWorkgroup.
+	bool fence_joins_workgroup = false;
 };
 
 // Descriptor range of a storage binding of `range` bytes whose shader leaves loads and plain stores

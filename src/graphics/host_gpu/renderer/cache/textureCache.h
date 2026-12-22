@@ -9,6 +9,7 @@
 #include "graphics/guest_gpu/gpuCapture.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/renderer/cache/imagePresence.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/refreshProf.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
@@ -121,7 +122,9 @@ public:
 		TouchImage(image);
 		return image;
 	}
-	void MarkGpuWritten(ImageId id);
+	// `written`: the GPU writes only these levels and layers of a color image; the rest is brought up
+	// to date from guest memory first. Null: the whole image.
+	void MarkGpuWritten(ImageId id, const ImageSubresourceRange* written = nullptr);
 	// Caller has updated both images and validated the copy geometry/format.
 	void CopyImageThroughBuffer(ImageId destination, ImageId source);
 
@@ -361,6 +364,12 @@ private:
 	// KYTY_IMAGE_CHURN_OPT=2: compares image's native contents with its guest bytes on the GPU.
 	void                        VerifyGuestMirror(Image& image, const char* where);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
+	// A replacement that does not contain the retired image's subresources starts from guest
+	// memory after the retired image's GPU bytes are published there; false keeps the copy path.
+	[[nodiscard]] bool          RetireThroughGuestMemory(ImageId replacement, ImageId retired);
+	// Writes the GPU-written stencil planes of depth back to guest memory where possible.
+	void                        PublishStencil(const Image& depth);
+	[[nodiscard]] bool          HasGpuModifiedStencil(const Image& depth) const;
 	// `view` (texture lookups): KYTY_REFRESH_SKIP_SAME may keep the native image (DeferRefresh).
 	void                        RefreshImage(ImageId id, const ImageViewInfo* view = nullptr);
 	[[nodiscard]] bool          DeferRefresh(Image& image, const ImageViewInfo& view);
@@ -438,6 +447,7 @@ private:
 	BufferCache&                                      m_buffer_cache;
 	Common::SlotVector<Image>                         m_slot_images;
 	ImagePageTable                                    m_image_page_table;
+	ImagePresence                                     m_image_presence; // the images of m_image_page_table
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
