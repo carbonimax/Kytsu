@@ -430,6 +430,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	}
 	const BucketEntry entry {
 	    .address = data.address, .size = static_cast<uint32_t>(data.size), .id = id};
+	m_image_presence.Add(data.address, data.size);
 	ForEachPage(data.address, data.size, [this, &entry](uint64_t page) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
@@ -456,6 +457,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 		}
 		entries.erase(entry);
 	});
+	m_image_presence.Remove(image.info.data.address, image.info.data.size);
 	m_lru_cache.Free(image.lru_id);
 	m_total_used_memory -= image.AccountedSize();
 	CountAliasClass(image.info, -1);
@@ -3484,10 +3486,24 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 	return true;
 }
 
+// KYTY_TEXTURE_INVALIDATE_SKIP: 1 (default) an invalidation of memory without images returns before
+// the cache lock, which guest threads otherwise wait for; 0 always takes it.
+static bool InvalidateSkipEnabled() {
+	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
+	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
+		const char* value = std::getenv("KYTY_TEXTURE_INVALIDATE_SKIP");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}));
+	return enabled && !PerfStats::AbOff("texture_invalidate_skip");
+}
+
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size, uint8_t reason) {
+	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+	if (InvalidateSkipEnabled() && !m_image_presence.MayHold(page_begin, page_end - page_begin)) {
+		return;
+	}
 	std::scoped_lock lock {m_lock};
-	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
-	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(page_begin, page_end - page_begin,
 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });

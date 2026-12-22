@@ -105,6 +105,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -3801,7 +3802,7 @@ public:
                 released == 0,
             "a release ran while the command buffer restarted after it still recorded");
     scheduler.Flush();
-    scheduler.Wait(restarted_tick);
+    scheduler.WaitRetired(restarted_tick);
     scheduler.StartOperation();
     scheduler.StartOperation();
     Require("SchedulerTimeline", "release after the restarted tick", released == 4,
@@ -3814,7 +3815,7 @@ public:
     scheduler.Wait(attributed_tick);
     scheduler.DeferRelease([&attributed] { ++attributed; });
     scheduler.StartOperation();
-    scheduler.Wait(attributed_tick + 1);
+    scheduler.WaitRetired(attributed_tick + 1);
     scheduler.StartOperation();
     Require("SchedulerTimeline", "release attributed to the recording tick",
             attributed == 1,
@@ -3969,7 +3970,7 @@ public:
       Require(name, "sealed", TextureCacheTestAccess::Owner(cache, image) != nullptr,
               "a released texture slot was not held until the operation boundary");
       scheduler.Flush();
-      scheduler.Wait(recorded_tick + 1);
+      scheduler.WaitRetired(recorded_tick + 1);
       scheduler.StartOperation();
       Require(name, "released", TextureCacheTestAccess::Owner(cache, image) == nullptr,
               "a sealed texture release did not erase its slot");
@@ -15729,6 +15730,17 @@ public:
       scheduler.Begin(registers, user_config, shaders);
       context.MapMemory(base, allocation_size);
       auto &textures = context.GetTextureCache();
+      {
+        // No image yet: a write elsewhere does not wait for a thread working in the cache.
+        auto lock = TextureCacheTestAccess::Lock(textures);
+        auto write = std::async(std::launch::async,
+                                [&] { textures.InvalidateMemory(base + 0x10, sizeof(u32)); });
+        const bool skipped = write.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        lock.unlock();
+        write.wait();
+        Require(name, "invalidation without images", skipped,
+                "it waited for the texture cache lock");
+      }
       // 1024 texels from 0x800 on two tracker pages, which also hold bytes beside it.
       auto desc = MakeLinearDesc(base + 0x800, 0x1000, vk::Format::eR32Uint,
                                  Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,

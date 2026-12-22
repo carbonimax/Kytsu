@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <vector>
 
+using Libs::Graphics::EagerNote;
 using Libs::Graphics::EagerReadyPages;
 using Libs::Graphics::EagerWrite;
 using Libs::Graphics::RangeSet;
@@ -30,21 +31,28 @@ bool Is(const RangeSet& set, uint64_t begin, uint64_t end) {
 	return n == 1 && b == begin && e == end;
 }
 
+// Every page is a read-back page.
+RangeSet All() {
+	RangeSet pages;
+	pages.Add(P, 1000 * P);
+	return pages;
+}
+
 void TestWriteCountsAfterItsDraw() {
 	std::vector<EagerWrite> writes {{10 * P, 11 * P, 4}};
-	Check(EagerReadyPages(writes, 4, {}).Empty() && writes.size() == 1,
+	Check(EagerReadyPages(writes, All(), 4, {}).Empty() && writes.size() == 1,
 	      "a write whose draw has not started was taken (mid-draw submission)");
-	Check(Is(EagerReadyPages(writes, 5, {}), 10 * P, 11 * P) && writes.empty(),
+	Check(Is(EagerReadyPages(writes, All(), 5, {}), 10 * P, 11 * P) && writes.empty(),
 	      "a write followed by its draw was not taken");
 }
 
 // Review case (a): a page an earlier draw wrote and the draw being prepared binds again.
 void TestPageBoundByPendingDrawWaits() {
 	std::vector<EagerWrite> writes {{10 * P, 12 * P, 3}, {11 * P, 12 * P, 5}};
-	Check(Is(EagerReadyPages(writes, 5, {}), 10 * P, 11 * P),
+	Check(Is(EagerReadyPages(writes, All(), 5, {}), 10 * P, 11 * P),
 	      "a page the draw being prepared binds was downloaded before that draw wrote it");
 	Check(writes.size() == 1 && writes[0].begin == 11 * P, "the pending binding was not kept noted");
-	Check(Is(EagerReadyPages(writes, 6, {}), 11 * P, 12 * P), "the page was not downloaded after its draw");
+	Check(Is(EagerReadyPages(writes, All(), 6, {}), 11 * P, 12 * P), "the page was not downloaded after its draw");
 }
 
 // Review case (b): a page whose bytes a readback in flight took out of the dirty set.
@@ -52,10 +60,41 @@ void TestPageOfReadbackInFlightIsLeft() {
 	std::vector<EagerWrite> writes {{10 * P, 13 * P, 1}};
 	RangeSet               in_flight;
 	in_flight.Add(11 * P, P);
-	const auto ready = EagerReadyPages(writes, 2, in_flight);
+	const auto ready = EagerReadyPages(writes, All(), 2, in_flight);
 	Check(!ready.Intersects(11 * P, P), "a page with a readback in flight was downloaded");
 	Check(ready.Contains(10 * P, P) && ready.Contains(12 * P, P), "the other pages were not downloaded");
 	Check(writes.empty(), "the readback's page stayed noted (that readback publishes it)");
+}
+
+// Stores without a known end, each over all the read-back pages behind its start.
+void TestLongWritesAreNotedOnce() {
+	RangeSet pages;
+	for (uint64_t i = 0; i < 500; i++) {
+		pages.Add((100 + 2 * i) * P, P);
+	}
+	std::vector<EagerWrite> writes;
+	for (uint64_t i = 0; i < 100; i++) {
+		EagerNote(writes, pages, (200 + i) * P, 5000 * P, i);
+	}
+	Check(writes.size() == 100, "a write binding was noted once per run of read-back pages");
+	uint64_t count = 0, first = 0;
+	EagerReadyPages(writes, pages, 100, {}).ForEach([&](uint64_t begin, uint64_t end) {
+		first = count++ == 0 ? begin : first;
+		Check(end - begin == P && pages.Contains(begin, P), "a page that was never read back was downloaded");
+	});
+	Check(count == 450 && first == 200 * P, "the read-back pages behind the stores were not downloaded once each");
+}
+
+// A page read back between the binding that writes it and its draw: an earlier write already covers it.
+void TestPageReadBackBeforeItsDrawWaits() {
+	RangeSet pages;
+	pages.Add(10 * P, P);
+	std::vector<EagerWrite> writes;
+	EagerNote(writes, pages, 10 * P, 30 * P, 1);
+	EagerNote(writes, pages, 20 * P, 21 * P, 2); // no read-back page yet
+	pages.Add(20 * P, P);
+	Check(Is(EagerReadyPages(writes, pages, 2, {}), 10 * P, 11 * P),
+	      "a page the draw being prepared writes was downloaded before that draw");
 }
 
 // Model of a window read on the readback queue (BufferCache::ReadWindowOnSideQueue, =1): the eager downloads in
@@ -137,6 +176,8 @@ int main() {
 	TestWriteCountsAfterItsDraw();
 	TestPageBoundByPendingDrawWaits();
 	TestPageOfReadbackInFlightIsLeft();
+	TestLongWritesAreNotedOnce();
+	TestPageReadBackBeforeItsDrawWaits();
 	TestRewrittenPageLandsBeforeCopy();
 	std::printf("EagerPagesTests: ok\n");
 	return 0;
