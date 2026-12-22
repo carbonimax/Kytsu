@@ -2882,7 +2882,7 @@ template <class S, class P> void IoPlan(S& io, P& plan) {
 	       call_table_reads, capture_specialization_reads,
 	       srt_plan_complete, resource_tracking_complete, info, uniform_fill,
 	       // Derived on load (the walker and its scratch), or GPU-thread walk state (KYTY_SRT_WALK_REUSE).
-	       srt_code, srt_code_check, srt_user_data, srt_captures, srt_restart, srt_scratch, srt_memo_user_data,
+	       srt_code, srt_code_check, srt_user_data, srt_outputs, srt_captures, srt_restart, srt_scratch, srt_memo_user_data,
 	       srt_memo_flat, srt_memo_shader_base, srt_memo_loads, material_keys, selector_keys,
 	       scan_cache] = plan;
 	IoValues(io, values, control_phis);
