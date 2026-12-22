@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <semaphore>
 #include <string>
 #include <thread>
@@ -211,7 +212,7 @@ void InitSubsystems() {
 
 	const auto param_json = std::filesystem::temp_directory_path() /
 	                        ("kyty_virtual_memory_" +
-	                         std::to_string(reinterpret_cast<uintptr_t>(&initialized)) + ".json");
+	                         std::to_string(std::random_device {}()) + ".json");
 	constexpr char json[] =
 	    R"({"kernel":{"flexibleMemorySize":3221225472,"cpuPageTableSize":134217728,)"
 	    R"("gpuPageTableSize":0},"amm":{"pagetableMemorySizeInMib":96}})";
