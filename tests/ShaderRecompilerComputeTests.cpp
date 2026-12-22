@@ -18127,6 +18127,126 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // A V# whose address word is a header load at offset 0, in a shader that also stores that word.
+  // variant 0: the store runs before the load, so the V# must take the stored address.
+  // variant 1: the store runs after the load, so the V# must take the address the dispatch found.
+  // variant 2: as 0, but only the GPU knows the stored address and the V# is loaded from.
+  void CheckHostHeaderOverwrite(int variant) {
+    constexpr std::array names {"HostHeaderStoredThenLoaded", "HostHeaderLoadedThenStored",
+                                "HostHeaderStoredThenLoadedFrom"};
+    const char *name = names[variant];
+    constexpr uintptr_t base = 0x0000000205b00000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr u32 found = 0x1000u, stored = 0x2000u, output = 0x3000u;
+    constexpr u32 word3 = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+    const std::vector<u32> store_word = {
+        EncodeMubuf0(0x1c, 0, false, false), EncodeMubuf1(1, 2, 0), // header[0] = v1
+        EncodeSopp(0x0c, 0), 0xbbfd0000u};                          // s_waitcnt, s_waitcnt_vscnt
+    std::vector<u32> code = {
+        EncodeSop1(0x03, 8, 0),                   // header V# s[8:11] = s[0:1]
+        EncodeSop2(0x10, 9, 1, 255), 0x01000000u, // stride 256
+        EncodeSop1(0x03, 10, InlineU32(1)),       // one record
+        EncodeSop1(0x03, 11, 255), word3,
+        EncodeVop1(0x01, 1, 2)};             // v1 = s2, the new address
+    if (variant == 2)
+      code.insert(code.end(), {EncodeMubuf0(0x0c, 200, false, false), EncodeMubuf1(1, 2, 0), // v1 = header[200]
+                               EncodeSopp(0x0c, 0)});
+    if (variant != 1) code.insert(code.end(), store_word.begin(), store_word.end());
+    code.insert(code.end(), {
+        EncodeMubuf0(0x0c, 0, false, false), EncodeMubuf1(2, 2, 0), // v2 = header[0]
+        EncodeSopp(0x0c, 0),
+        EncodeVop1(0x02, 4, Vgpr(2)),        // s4 = readfirstlane(v2)
+        EncodeSop2(0x10, 5, 1, 255), 0x40000u, // stride 4
+        EncodeSop1(0x03, 6, 255), 64u,
+        EncodeSop1(0x03, 7, 255), word3});
+    if (variant == 1) code.insert(code.end(), store_word.begin(), store_word.end());
+    if (variant == 2) {
+      code.insert(code.end(), {
+          EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(3, 1, 0), // v3 = table[lane]
+          EncodeSopp(0x0c, 0),
+          EncodeSop2(0x00, 4, 0, 255), output, // s4 = the output's address
+          EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(3, 1, 0)}); // output[lane] = v3
+    } else {
+      code.insert(code.end(), {
+          EncodeVop2(0x25, 3, 255, 0), 1000u,  // v3 = 1000 + lane
+          EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(3, 1, 0)}); // table[lane] = v3
+    }
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 &&
+            mapped == reinterpret_cast<void *>(base), "mapping failed");
+    std::vector<u32> memory(size / sizeof(u32), 0u);
+    memory[0] = static_cast<u32>(base) + found;
+    if (variant == 2) {
+      memory[200 / 4] = static_cast<u32>(base) + stored;
+      for (u32 i = 0; i < 64u; ++i) {
+        memory[found / 4u + i] = 3000u + i;
+        memory[stored / 4u + i] = 1000u + i;
+      }
+    }
+    Require(name, "backing", LibKernel::Memory::TryWriteBacking(base, memory.data(), size),
+            "guest memory could not be written");
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &shaders = processor.GetShCtx();
+      const auto word = [&](u32 offset) {
+        u32 value = 0;
+        cache.ReadMemory(base + offset, sizeof(value));
+        Require(name, "readback", LibKernel::Memory::TryReadBacking(base + offset, &value, sizeof(value)),
+                "output was unreadable");
+        return value;
+      };
+      const auto dispatch = [&] {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 3});
+        shaders.SetCsUserSgpr(0, static_cast<u32>(base));
+        shaders.SetCsUserSgpr(1, static_cast<u32>(base >> 32u));
+        shaders.SetCsUserSgpr(2, static_cast<u32>(base) + stored);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+      };
+      dispatch();
+      if (variant == 2) {
+        const u32 loaded = word(output + 20u);
+        Require(name, "load address", loaded == 1005u,
+                "the load did not use the header word the shader stored: got " + std::to_string(loaded));
+        context.UnmapMemory(base, size);
+        context.GetCommandScheduler().Finish();
+        return;
+      }
+      const u32 want = variant == 0 ? stored : found, other = variant == 0 ? found : stored;
+      std::printf("%s: header=%s found[5]=%u stored[5]=%u\n", name, Hex(word(0)).c_str(),
+                  word(found + 20u), word(stored + 20u));
+      Require(name, "store address", word(want + 20u) == 1005u && word(other + 20u) == 0u,
+              "the store did not use the header word its load read");
+      dispatch();
+      Require(name, "second dispatch", word(stored + 20u) == 1005u,
+              "the second dispatch did not use the header the first one wrote");
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // The same store-only record count, but the V# address comes from a header read by
   // BUFFER_LOAD_DWORD at offsets 24 and 108 (vector loads at a uniform address), added in VGPRs
   // with a carry chain and read back by V_READFIRSTLANE under a narrowed EXEC. Each active lane
@@ -73121,6 +73241,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckRuntimeRecordsStore();
     vulkan.CheckRuntimeRecordsHostLoads();
+    for (const int variant : {1, 0, 2}) vulkan.CheckHostHeaderOverwrite(variant);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--layered-image-only") == 0) {
@@ -73475,6 +73596,7 @@ int main(int argc, char **argv) {
   vulkan.CheckZeroStrideBufferBinding();
   vulkan.CheckRuntimeRecordsStore();
   vulkan.CheckRuntimeRecordsHostLoads();
+  for (const int variant : {1, 0, 2}) vulkan.CheckHostHeaderOverwrite(variant);
   RunStorageBoundsTests(vulkan);
   CheckCoherentPairStoreUnalignedBase(vulkan);
   vulkan.CheckNullTextureDescriptors();
