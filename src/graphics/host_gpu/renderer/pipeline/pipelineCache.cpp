@@ -2111,6 +2111,7 @@ void PipelineCache::Save() {
 		std::unique_lock lock(m_pool->mutex);
 		m_pool->probes.clear();
 		m_pool->done.wait(lock, [this] { return m_pool->probing == 0; }); // a miss joins `skipped`
+		m_pool->blocking.clear();
 		m_pool->queue.clear();
 		m_pool->skipped.clear();
 		m_pool->done.wait(lock, [this] { return m_pool->running == 0; });
