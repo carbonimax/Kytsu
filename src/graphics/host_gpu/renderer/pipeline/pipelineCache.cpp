@@ -1471,6 +1471,7 @@ struct PipelineCache::PendingPipeline {
 	uint64_t                           first_skip = ASYNC_PIPELINE_NOT_SKIPPED;
 	// KYTY_COMPILE_LOG: handed out by a skip miss (set before it is queued), last skip log frame (CP).
 	bool                               skip_miss = false;
+	bool                               blocking  = false; // in ParallelPool::blocking (the thread that owns m_pending)
 	uint64_t                           log_frame = ASYNC_PIPELINE_NOT_SKIPPED;
 };
 
@@ -1479,8 +1480,10 @@ struct PipelineCache::ParallelPool {
 	std::condition_variable                      work;
 	std::condition_variable                      done;
 	std::deque<std::shared_ptr<PendingPipeline>> queue;
+	// Keys a draw waits for, or is predicted to wait for (AsyncPipelinePop).
+	std::deque<std::shared_ptr<PendingPipeline>> blocking;
 	// KYTY_ASYNC_PIPELINE: keys whose draws are skipped, in first-skip order (AsyncPipelinePop). A
-	// job may sit in both queues; the second pop finds it taken.
+	// job may sit in several queues; the later pops find it taken.
 	std::deque<std::shared_ptr<PendingPipeline>> skipped;
 	// KYTY_PIPELINE_PROBE_THREADS: skipped keys the probe threads ask the driver cache for; a missing one
 	// moves to `skipped`.
@@ -1553,10 +1556,10 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 				std::unique_lock lock(pool.mutex);
 				for (;;) {
 					pool.work.wait(lock, [&pool] {
-						return pool.stop || !pool.skipped.empty() || !pool.queue.empty();
+						return pool.stop || !pool.blocking.empty() || !pool.skipped.empty() || !pool.queue.empty();
 					});
 					if (pool.stop) return;
-					auto job = AsyncPipelinePop(pool.skipped, pool.queue,
+					auto job = AsyncPipelinePop(pool.blocking, pool.skipped, pool.queue,
 					                            [this](const auto& queued) { return AsyncUncapped(*queued); });
 					uint32_t queued = 0;
 					if (!job->state.compare_exchange_strong(queued, 1)) continue; // taken inline
@@ -1578,6 +1581,12 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			for (uint32_t i = 0; i < probes; i++) m_pool->probe_threads.emplace_back([this] { ProbeSkipped(); });
 			PipelineCacheLog("Pipeline probe: {} threads create the skipped draws' pipelines the driver cache holds "
 			                 "(KYTY_PIPELINE_PROBE_THREADS)", probes);
+		}
+		const char* blocking_first = std::getenv("KYTY_PIPELINE_BLOCKING_FIRST");
+		m_blocking_first = m_async && (blocking_first == nullptr || std::strcmp(blocking_first, "0") != 0);
+		if (m_blocking_first) {
+			PipelineCacheLog("Pipeline blocking first: the pipelines draws will wait for go ahead of the skipped draws' "
+			                 "(KYTY_PIPELINE_BLOCKING_FIRST)");
 		}
 		const char* async_tess = std::getenv("KYTY_ASYNC_TESS");
 		m_async_tess           = m_async && (async_tess == nullptr || std::strcmp(async_tess, "0") != 0);
@@ -3067,7 +3076,7 @@ std::string PipelineCache::KeyText(const GraphicsPipelineKey& key) {
 
 void PipelineCache::Prefetch(const HW::Context& ctx, const HW::UserConfig& ucfg,
                              const DrawRenderState& state, std::span<const RenderColorInfo> colors,
-                             uint64_t record) {
+                             bool blocking, uint64_t record) {
 	GraphicsPipelineKey key;
 	if (m_pool == nullptr || !MakeGraphicsKey(ctx, ucfg, state, colors, false, true, key)) {
 		PerfStats::Add(PerfStats::Counter::PrefetchNoKey, 1);
@@ -3076,18 +3085,30 @@ void PipelineCache::Prefetch(const HW::Context& ctx, const HW::UserConfig& ucfg,
 		}
 		return;
 	}
-	const bool known = m_graphics_pipelines.contains(key) || m_pending.contains(key);
+	blocking           = blocking && m_blocking_first;
+	const auto pending = m_pending.find(key);
+	const bool known   = pending != m_pending.end() || m_graphics_pipelines.contains(key);
 	if (PerfStats::CompileLogEnabled()) [[unlikely]] {
-		// F time record known(1/0) <KeyText>: the key predicted for a queued draw (K lines: the real one).
-		PerfStats::CompileLogLine("F %" PRIu64 " %" PRIu64 " %d %s", PerfStats::SteadyUs(), record, known ? 1 : 0,
+		// F time record known(1/0, 2: new and blocking) <KeyText>: the key predicted for a queued draw (K lines:
+		//   the real one).
+		PerfStats::CompileLogLine("F %" PRIu64 " %" PRIu64 " %d %s", PerfStats::SteadyUs(), record,
+		                          known ? 1 : blocking ? 2 : 0,
 		                          KeyText(key).c_str());
 	}
 	if (known) {
 		PerfStats::Add(PerfStats::Counter::PrefetchKnown, 1);
+		if (blocking && pending != m_pending.end() && !pending->second->blocking &&
+		    pending->second->state.load(std::memory_order_acquire) == 0) {
+			// Queued for a draw that could be skipped; this one will wait for it.
+			pending->second->blocking = true;
+			std::scoped_lock lock(m_pool->mutex);
+			m_pool->blocking.push_back(pending->second);
+			m_pool->work.notify_one();
+		}
 		return;
 	}
 	PerfStats::Add(PerfStats::Counter::PrefetchStarted, 1);
-	StartPending(key, state, false);
+	StartPending(key, state, false, blocking);
 }
 
 PipelineCache::Pipeline* PipelineCache::FindGraphicsPipeline(const CommandBuffer&   command,
@@ -3143,7 +3164,8 @@ bool PipelineCache::SkipMissing(const CommandBuffer& command, const DrawRenderSt
 	if (PerfStats::CompileLogEnabled()) [[unlikely]] {
 		LogSkip(*job, may_skip);
 	}
-	if (!may_skip && job->state.load(std::memory_order_acquire) == 0) {
+	if (!may_skip && job->state.load(std::memory_order_acquire) == 0 &&
+	    (!m_blocking_first || AsyncPipelineWaitAtCap(m_cap_wait_frame, Frame()))) {
 		PerfStats::Add(PerfStats::Counter::AsyncBlockCap, 1);
 		return false;
 	}
@@ -3152,7 +3174,7 @@ bool PipelineCache::SkipMissing(const CommandBuffer& command, const DrawRenderSt
 
 PipelineCache::PendingPipeline* PipelineCache::StartPending(const GraphicsPipelineKey& key,
                                                             const DrawRenderState&     state,
-                                                            bool                       first) {
+                                                            bool first, bool blocking) {
 	auto       job         = std::make_shared<PendingPipeline>();
 	const auto vertex_info = state.VertexStages();
 	job->key               = key;
@@ -3165,13 +3187,14 @@ PipelineCache::PendingPipeline* PipelineCache::StartPending(const GraphicsPipeli
 	if (state.ps_active && job->pixel == nullptr) return nullptr;
 	auto* started = job.get();
 	job->skip_miss = first;
+	job->blocking  = blocking;
 	m_pending.emplace(key, job);
 	{
 		std::scoped_lock lock(m_pool->mutex);
 		if (first) {
 			m_pool->AddSkipped(std::move(job));
 		} else {
-			m_pool->queue.push_back(std::move(job));
+			(blocking ? m_pool->blocking : m_pool->queue).push_back(std::move(job));
 			m_pool->prefetched++;
 			m_pool->work.notify_one();
 		}
@@ -3189,12 +3212,12 @@ void PipelineCache::LogSkip(PendingPipeline& job, bool may_skip) {
 	size_t  len   = 0;
 	{
 		std::scoped_lock lock(m_pool->mutex);
-		// Position in the workers' order (AsyncPipelinePop): the capped skipped keys, the uncapped
-		// ones, then the predicted queue.
+		// Position in the workers' order (AsyncPipelinePop): the blocking keys (a skipped one is not looked for
+		// there), the capped skipped keys, the uncapped ones, then the predicted queue.
 		const auto& skipped = m_pool->skipped;
 		const auto& queue   = m_pool->queue;
-		len                 = skipped.size() + queue.size();
-		int64_t ahead       = 0;
+		int64_t ahead       = static_cast<int64_t>(m_pool->blocking.size());
+		len                 = m_pool->blocking.size() + skipped.size() + queue.size();
 		for (int pass = 0; pass < 3 && pos < 0; pass++) {
 			for (const auto& queued: pass < 2 ? skipped : queue) {
 				if (pass < 2 && AsyncUncapped(*queued) != (pass == 1)) continue;
@@ -3314,7 +3337,7 @@ std::shared_ptr<PipelineCache::PendingPipeline> PipelineCache::CreateWhileScanni
 			// Every worker busy (with queued draws' pipelines): no wait, no scan; create it here.
 			job->state.store(1, std::memory_order_relaxed);
 		} else {
-			m_pool->skipped.push_front(job);
+			m_pool->blocking.push_front(job);
 		}
 	}
 	if (job->state.load(std::memory_order_relaxed) == 1) {

@@ -2042,6 +2042,22 @@ bool RenderExecutor::AsyncTargetsDrawnBefore(const DrawRenderState& state, uint6
 	return drawn;
 }
 
+// KYTY_ASYNC_PIPELINE: only a draw whose effects are this frame's colors may be skipped while its pipeline is
+// created; any other miss waits, counted by reason.
+// KYTY_ASYNC_TESS: a depth-only tessellation draw is skipped too (its creation froze the draw thread); later
+// passes then miss its depth for the frames it waits.
+PerfStats::Counter RenderExecutor::AsyncBlockReason(const DrawRenderState& state, bool passes) {
+	using PerfStats::Counter;
+	const auto& pipeline_cache = m_context.GetPipelineCache();
+	const bool  tess_skip      = pipeline_cache.AsyncTess() && state.VertexStages().size() == 3;
+	return passes                                                    ? Counter::AsyncBlockPasses
+	       : DrawWritesAnything(state)                               ? Counter::AsyncBlockWrites
+	       : state.color_count == 0 && !tess_skip                    ? Counter::AsyncBlockDepthOnly
+	       : m_context.GetOcclusionQueries().Counting()              ? Counter::AsyncBlockQuery
+	       : !AsyncTargetsDrawnBefore(state, pipeline_cache.Frame()) ? Counter::AsyncBlockNotRedrawn
+	                                                                 : Counter::Count;
+}
+
 void RenderExecutor::NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame) {
 	if (AsyncAnyTarget()) return;
 	// shortcut: one entry per target subresource the session ever drew, never pruned (a few thousand).
@@ -2229,18 +2245,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			pipelines[0] = pipeline_cache.FindGraphicsPipeline(buffer, state, colors, depth_feedback);
 		}
 		if (pipelines[0] == nullptr) {
-			// KYTY_ASYNC_PIPELINE: only a draw whose effects are this frame's colors may be skipped while
-			// its pipeline is created; any other miss waits (below), counted by reason.
-			// KYTY_ASYNC_TESS: a depth-only tessellation draw is skipped too (its creation froze the draw
-			// thread); later passes then miss its depth for the frames it waits.
 			using PerfStats::Counter;
-			const bool tess_skip = pipeline_cache.AsyncTess() && state.VertexStages().size() == 3;
-			const auto block = passes                                       ? Counter::AsyncBlockPasses
-			                   : DrawWritesAnything(state)                  ? Counter::AsyncBlockWrites
-			                   : state.color_count == 0 && !tess_skip       ? Counter::AsyncBlockDepthOnly
-			                   : m_context.GetOcclusionQueries().Counting() ? Counter::AsyncBlockQuery
-			                   : !AsyncTargetsDrawnBefore(state, pipeline_cache.Frame()) ? Counter::AsyncBlockNotRedrawn
-			                                                                : Counter::Count;
+			const auto block = AsyncBlockReason(state, passes);
 			if (block != Counter::Count) {
 				PerfStats::Add(block, 1);
 				if (block == Counter::AsyncBlockNotRedrawn && PerfStats::CompileLogEnabled()) [[unlikely]] {
@@ -3192,7 +3198,8 @@ void RenderExecutor::PipelineFeedback(void* /*context*/, const CpPipeline::DrawR
 }
 
 void RenderExecutor::PipelinePrefetch(void* context) {
-	auto& cache = static_cast<RenderExecutor*>(context)->m_context.GetPipelineCache();
+	auto* self  = static_cast<RenderExecutor*>(context);
+	auto& cache = self->m_context.GetPipelineCache();
 	// Back thread only: each queued record is looked at once.
 	static uint64_t        scanned = 0;
 	static DrawRenderState state;
@@ -3204,7 +3211,8 @@ void RenderExecutor::PipelinePrefetch(void* context) {
 		PerfStats::Add(PerfStats::Counter::PrefetchRecords, 1);
 		if (state.vertex_info[0].stage && PredictTargets(record, state)) {
 			cache.Prefetch(record.registers, record.user_config, state,
-			               {state.color_info, state.color_count}, index);
+			               {state.color_info, state.color_count},
+			               self->AsyncBlockReason(state, false) != PerfStats::Counter::Count, index);
 		} else {
 			PerfStats::Add(PerfStats::Counter::PrefetchNoTargets, 1);
 			if (PerfStats::CompileLogEnabled()) [[unlikely]] {
