@@ -2463,7 +2463,7 @@ bool HlePointer(uint64_t address, uint64_t size, bool write, uint64_t* host) {
 
 // A GPU write can watch a page again between MemoryInterval and a Mach copy into it. The copy does not
 // fault (KERN_PROTECTION_FAILURE), so the HLE watch bridge never sees it: serve the range again (MemoryInterval) and retry,
-// 3 times, then refuse. A refused copy fails its HLE call; it never reads or writes the watched (stale) bytes.
+// 16 times, then refuse. A refused copy fails its HLE call; it never reads or writes the watched (stale) bytes.
 template <typename Copy>
 static kern_return_t ResidentMachCopy(mach_vm_address_t host, uint64_t size, bool write, Copy untimed_copy, [[maybe_unused]] RetainedOutput owner=RetainedOutput::Foreign) {
 	const auto copy = [&] { return untimed_copy(); };
@@ -2473,9 +2473,12 @@ static kern_return_t ResidentMachCopy(mach_vm_address_t host, uint64_t size, boo
 	// X86Path: a Mach copy into an x86-watched page does not fault either; MemoryInterval serves it (base 0).
 	if (result == KERN_SUCCESS || !Common::GuestMemory::X86Path() || host < base || !Common::GuestMemory::Valid(host - base, size)) return result;
 	using C = Libs::Graphics::PerfStats::Counter;
-	for (int attempt = 0; attempt < 3; ++attempt) {
+	int attempt = 0;
+	const char* refusal = "attempts";
+	for (; attempt < 16; ++attempt) {
 		uint64_t served = 0;
-		if (!MemoryInterval(host - base, size, write, &served, true,owner) || served != host) break;
+		if (!MemoryInterval(host - base, size, write, &served, true,owner)) { refusal = hle_pointer_refusal; break; }
+		if (served != host) { refusal = "host_moved"; break; }
 		Libs::Graphics::PerfStats::Add(C::ResidentKernelCopyRetried, 1);
 		if ((result = copy()) == KERN_SUCCESS) {
 			Libs::Graphics::PerfStats::Add(C::ResidentKernelCopyServed, 1);
@@ -2483,6 +2486,9 @@ static kern_return_t ResidentMachCopy(mach_vm_address_t host, uint64_t size, boo
 		}
 	}
 	Libs::Graphics::PerfStats::Add(C::ResidentKernelCopyRefused, 1);
+	static std::atomic<uint32_t> refused {0};
+	if (refused.fetch_add(1, std::memory_order_relaxed) < 16)
+		Trace("RESIDENT_COPY_REFUSED host=%llx size=%llx write=%d kern=%d attempt=%d reason=%s", (unsigned long long)host, (unsigned long long)size, int(write), int(result), attempt, refusal ? refusal : "unknown");
 #endif
 	return result;
 }
@@ -2513,8 +2519,15 @@ static kern_return_t GuestMachWrite(mach_vm_address_t host, vm_offset_t data, ma
  if(boot_callback_frame && boot_callback_frame->module_init && host>=Common::GuestMemory::base &&
     Common::GuestMemory::Valid(host-Common::GuestMemory::base,size) && BootCallbackOutputRefused(host-Common::GuestMemory::base,size,owner)) return KERN_PROTECTION_FAILURE;
 #endif
-	const auto result = ResidentMachCopy(host, size, true, [&] { return mach_vm_write(mach_task_self(), host, data, size); },owner);
-	return result;
+	// Host page by host page: a page the GPU watches again only fails its own copy, not the pages already written.
+	for (uint64_t done = 0; done < size;) {
+		const auto at    = host + done;
+		const auto bytes = std::min<uint64_t>(size - done, 0x4000 - (at & 0x3fff));
+		const auto result = ResidentMachCopy(at, bytes, true, [&] { return mach_vm_write(mach_task_self(), at, data + done, mach_msg_type_number_t(bytes)); },owner);
+		if (result != KERN_SUCCESS) return result;
+		done += bytes;
+	}
+	return KERN_SUCCESS;
 }
 // DCB stub mode 2: a call the stub encoded (rax = DcbStubMagic<<32 | dwords at the HLE entry) keeps the stub's
 // packet, read at cursor_up after E is taken; the exit compares it, the returned packet and the new cursor with what the
