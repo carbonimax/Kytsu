@@ -138,9 +138,13 @@ static const char* FiberDestination(uint64_t p,uint64_t n,bool object,int cpu_ri
     if((alias.protection & PROT_CPU_EXEC)!=0 || is_code(alias.start,alias.size)) return "CODE_ALIAS_REFUSED";
    }
   }
-  if(g_gpu_resources!=nullptr) (void)g_gpu_resources->InvalidateMemory(p,n);
-  if(!FiberHostRights(p,n,VM_PROT_READ | VM_PROT_WRITE)) return object ? "OBJECT_PROTECTION" : "STACK_PROTECTION";
-  return nullptr;
+  // The GPU thread can watch the page again between the two: 16 tries, then refuse.
+  int attempt=0;
+  do {
+   if(g_gpu_resources!=nullptr) (void)g_gpu_resources->InvalidateMemory(p,n);
+   if(FiberHostRights(p,n,VM_PROT_READ | VM_PROT_WRITE)) return nullptr;
+  } while(g_gpu_resources!=nullptr && ++attempt<16);
+  return object ? "OBJECT_PROTECTION" : "STACK_PROTECTION";
 }
 const char* CheckFiberData(uint64_t address,uint64_t size,bool (*is_code)(uint64_t,uint64_t),const FiberProtectedRange* ranges,size_t count) {
  std::lock_guard<OperationMutex> lock(g_memory_operation_mutex);
