@@ -961,6 +961,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	features13.robustImageAccess   = supported_features13.robustImageAccess;
 	features13.subgroupSizeControl =
 	    graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
+	features13.pipelineCreationCacheControl = supported_features13.pipelineCreationCacheControl;
+	graphics.pipeline_cache_control_enabled = supported_features13.pipelineCreationCacheControl == VK_TRUE;
 	if (fsr) {
 		device_features.shaderInt16            = supported_features2.features.shaderInt16;
 		features12.shaderFloat16               = supported_features12.shaderFloat16;

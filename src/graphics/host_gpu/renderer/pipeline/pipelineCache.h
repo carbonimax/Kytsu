@@ -252,7 +252,9 @@ public:
 	// A missing pipeline: hands it to the workers (ahead of the predicted ones, in first-skip order;
 	// a predicted key moves there at its first skip) and returns true while the draw
 	// may still be skipped; false once it is created, or once its skip cap is reached while it is
-	// still queued (the draw waits and creates it).
+	// still queued (the draw waits and creates it). KYTY_PIPELINE_PROBE_THREADS=N (default 1..4, macOS 0 = off):
+	// N threads first ask the driver to create it from its cache only, so that a cached pipeline does not
+	// wait behind the workers' compiles.
 	[[nodiscard]] bool SkipMissing(const CommandBuffer& command, const DrawRenderState& state,
 	                               std::span<const RenderColorInfo> colors, bool depth_feedback);
 	// Guest frames so far (the skip cap's clock).
@@ -370,7 +372,10 @@ private:
 	// The writer thread, or Save() once the writer has stopped.
 	void WriteDriverCache();
 	// Worker or the thread that needs it: creates a pending pipeline.
-	void CreatePending(PendingPipeline& job, bool worker);
+	// `cached_only`: false without a pipeline when the driver would have to compile it.
+	bool CreatePending(PendingPipeline& job, bool worker, bool cached_only = false);
+	// A probe thread (KYTY_PIPELINE_PROBE_THREADS).
+	void ProbeSkipped();
 	// Hands a missing key to the workers (`first`: a skip miss, AsyncPipelinePop); nullptr if a stage
 	// has no module.
 	PendingPipeline* StartPending(const GraphicsPipelineKey& key, const DrawRenderState& state, bool first);
@@ -401,13 +406,15 @@ void LogPipelineTrace(const char* phase, uint64_t vertex_program_id, uint64_t pi
 [[nodiscard]] PipelineCacheFeedback LastPipelineCacheFeedback() noexcept;
 // Pipelines created by this thread are left out of the performance counters (shader store warm-up).
 void SetPipelineCreationQuiet(bool quiet) noexcept;
-// `vertex_stages`: VS, mesh or LS/HS/TES; `pixel` is null without a pixel stage.
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+// `vertex_stages`: VS, mesh or LS/HS/TES; `pixel` is null without a pixel stage. `cached_only` (needs
+// pipeline_cache_control_enabled): false, with `pipeline` left empty, when the driver would have to compile.
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const PipelineRenderingState&        rendering,
                             const PipelineVertexInputState&      vertex_input,
                             const PipelineStaticParameters&      static_params,
                             std::span<const ShaderModule* const> vertex_stages,
-                            const ShaderModule* pixel, vk::PipelineCache driver_cache);
+                            const ShaderModule* pixel, vk::PipelineCache driver_cache,
+                            bool cached_only = false);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& compute, vk::PipelineCache driver_cache);
 // Appends the native descriptor bindings of `program` for `stage`, as pipeline layouts list them.
