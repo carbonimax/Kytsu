@@ -64,6 +64,18 @@ constexpr void AsyncTargetNoteDrawn(AsyncTargetHistory& history, uint64_t frame)
 	history.last_drawn = frame;
 }
 
+// KYTY_ASYNC_GEOMETRY_PASS: a draw into a new target may be skipped too when it belongs to a 3D pass that
+// already runs: at least two color targets of 256 or more on both sides, a depth write behind a depth test that
+// can fail, and the depth target and one color target drawn before (AsyncTargetDrawnBefore). The game then adds a
+// target to a pass it redraws; waiting for each pipeline of that pass in one frame froze it for seconds. A pass
+// with only new targets still waits: the game may draw it once and keep the picture.
+inline constexpr uint32_t ASYNC_GEOMETRY_PASS_MIN_SIDE = 256;
+[[nodiscard]] constexpr bool AsyncGeometryPassRuns(uint32_t colors, uint32_t colors_drawn_before, bool depth_drawn_before,
+                                                   uint32_t smallest_side, bool depth_tested_and_written) {
+	return depth_tested_and_written && colors >= 2 && smallest_side >= ASYNC_GEOMETRY_PASS_MIN_SIDE &&
+	       depth_drawn_before && colors_drawn_before != 0;
+}
+
 // KYTY_PS_EMIT_ASYNC: what a draw does with the pixel permutation a worker is emitting for it.
 //   Finish: emitted; the draw thread makes its module and draws.
 //   Skip:   not emitted yet, the draw may be skipped (async rules) and its cap is not reached.
