@@ -146,6 +146,9 @@ struct BufferResource {
 	// A runtime-records store V# whose address words come from host buffer loads (ResourceTracking
 	// RuntimeRecordsStoreSource): its sentinel write range may not start on a table the host read.
 	bool                   host_load_words    = false;
+	// A runtime-records store V# bound at the user-data base of its address (ResourceTracking
+	// PlanUserBase): the shader adds the rest, so no table read ends the range before it.
+	bool                   user_base          = false;
 
 	bool operator==(const BufferResource& other) const = default;
 };
