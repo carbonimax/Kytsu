@@ -3800,7 +3800,7 @@ public:
                 released == 0,
             "a release ran while the command buffer restarted after it still recorded");
     scheduler.Flush();
-    scheduler.Wait(restarted_tick);
+    scheduler.WaitRetired(restarted_tick);
     scheduler.StartOperation();
     scheduler.StartOperation();
     Require("SchedulerTimeline", "release after the restarted tick", released == 4,
@@ -3813,7 +3813,7 @@ public:
     scheduler.Wait(attributed_tick);
     scheduler.DeferRelease([&attributed] { ++attributed; });
     scheduler.StartOperation();
-    scheduler.Wait(attributed_tick + 1);
+    scheduler.WaitRetired(attributed_tick + 1);
     scheduler.StartOperation();
     Require("SchedulerTimeline", "release attributed to the recording tick",
             attributed == 1,
@@ -3968,7 +3968,7 @@ public:
       Require(name, "sealed", TextureCacheTestAccess::Owner(cache, image) != nullptr,
               "a released texture slot was not held until the operation boundary");
       scheduler.Flush();
-      scheduler.Wait(recorded_tick + 1);
+      scheduler.WaitRetired(recorded_tick + 1);
       scheduler.StartOperation();
       Require(name, "released", TextureCacheTestAccess::Owner(cache, image) == nullptr,
               "a sealed texture release did not erase its slot");
