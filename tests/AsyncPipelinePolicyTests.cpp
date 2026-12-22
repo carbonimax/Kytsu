@@ -137,6 +137,10 @@ int main() {
 	static_assert(EngagedFor(16'000, 150'000, 25'000, 100'000), "a stalled frame did not engage");
 	static_assert(!EngagedFor(16'000, 99'000, 25'000, 100'000), "a frame shorter than the stall engaged");
 	static_assert(!EngagedFor(16'000, 0, 25'000, 100'000), "engaged before the first present");
+	// Default line: an 18 ms average (60 Hz with hitches) stays off, a CPU-bound scene averaging 21 ms stays on.
+	using Libs::Graphics::CpPipeline::SlowFrameUs;
+	static_assert(!EngagedFor(18'000, 0, SlowFrameUs, 0), "an 18 ms average engaged by default");
+	static_assert(EngagedFor(21'000, 0, SlowFrameUs, 0), "a slow scene dipping under 25 ms disengaged by default");
 	// CP queue full: the slot count, or the stall depth while stalled; the clock only from the slot count on.
 	using Libs::Graphics::CpPipeline::QueueFull;
 	int stall_reads = 0;

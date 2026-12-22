@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -485,7 +486,7 @@ bool MeshIndirectGpuDue() {
 	const auto min_frame_us = static_cast<uint64_t>(Common::Once(min_frame_us_once, [] {
 		const char* value = std::getenv("KYTY_MESH_INDIRECT_GPU_MIN_FRAME_MS");
 		return static_cast<int64_t>(value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull
-		                                             : 25000ull);
+		                                             : CpPipeline::SlowFrameUs);
 	}));
 	return MeshIndirect::GpuDue(MeshIndirectGpuMode(), PerfStats::RecentFrameUs(), min_frame_us) &&
 	       !PerfStats::AbOff("mesh_indirect_gpu");

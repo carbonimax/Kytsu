@@ -73,7 +73,7 @@ using RelookupFn = void (*)(void* context, DrawRecord& record);
 using FeedbackFn = void (*)(void* context, const DrawRecord& record);
 
 [[nodiscard]] int Mode() noexcept;
-// KYTY_CP_PIPELINE_MIN_FRAME_MS=M (default 25, 0 = always): mode 1 queues draws only while presented
+// KYTY_CP_PIPELINE_MIN_FRAME_MS=M (default 19, 0 = always): mode 1 queues draws only while presented
 // frames are at least M ms apart on average (PerfStats::RecentFrameUs), as the record thread does. At
 // the display rate the GPU thread has time to spare and each hand-off only delays the submission.
 [[nodiscard]] bool Engaged() noexcept;
