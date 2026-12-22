@@ -105,6 +105,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -2527,6 +2528,7 @@ const bool g_host_single_wave_atomic_barrier = [] {
 // Profile::const_read_alias of every compiled case: on unless KYTY_CONST_READ_ALIAS=0.
 bool g_host_const_read_alias = false;
 bool g_host_bary_interp_once = false;
+bool g_host_fence_joins_workgroup = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
 ShaderRecompiler::IR::ResourcePlan LoadedResourcePlan(const char *name,
@@ -2567,6 +2569,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   profile.exec_branches = g_host_exec_branches;
   profile.single_wave_atomic_barrier = g_host_single_wave_atomic_barrier;
   profile.const_read_alias = g_host_const_read_alias;
+  profile.fence_joins_workgroup = g_host_fence_joins_workgroup;
   options.profile = &profile;
   options.dump_ir = true;
   options.emit_debug_info = true; // Checks find variables and functions by OpName.
@@ -3799,7 +3802,7 @@ public:
                 released == 0,
             "a release ran while the command buffer restarted after it still recorded");
     scheduler.Flush();
-    scheduler.Wait(restarted_tick);
+    scheduler.WaitRetired(restarted_tick);
     scheduler.StartOperation();
     scheduler.StartOperation();
     Require("SchedulerTimeline", "release after the restarted tick", released == 4,
@@ -3812,7 +3815,7 @@ public:
     scheduler.Wait(attributed_tick);
     scheduler.DeferRelease([&attributed] { ++attributed; });
     scheduler.StartOperation();
-    scheduler.Wait(attributed_tick + 1);
+    scheduler.WaitRetired(attributed_tick + 1);
     scheduler.StartOperation();
     Require("SchedulerTimeline", "release attributed to the recording tick",
             attributed == 1,
@@ -3967,7 +3970,7 @@ public:
       Require(name, "sealed", TextureCacheTestAccess::Owner(cache, image) != nullptr,
               "a released texture slot was not held until the operation boundary");
       scheduler.Flush();
-      scheduler.Wait(recorded_tick + 1);
+      scheduler.WaitRetired(recorded_tick + 1);
       scheduler.StartOperation();
       Require(name, "released", TextureCacheTestAccess::Owner(cache, image) == nullptr,
               "a sealed texture release did not erase its slot");
@@ -15727,6 +15730,17 @@ public:
       scheduler.Begin(registers, user_config, shaders);
       context.MapMemory(base, allocation_size);
       auto &textures = context.GetTextureCache();
+      {
+        // No image yet: a write elsewhere does not wait for a thread working in the cache.
+        auto lock = TextureCacheTestAccess::Lock(textures);
+        auto write = std::async(std::launch::async,
+                                [&] { textures.InvalidateMemory(base + 0x10, sizeof(u32)); });
+        const bool skipped = write.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        lock.unlock();
+        write.wait();
+        Require(name, "invalidation without images", skipped,
+                "it waited for the texture cache lock");
+      }
       // 1024 texels from 0x800 on two tracker pages, which also hold bytes beside it.
       auto desc = MakeLinearDesc(base + 0x800, 0x1000, vk::Format::eR32Uint,
                                  Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
@@ -28978,6 +28992,51 @@ public:
           scheduler.Current(), state, {state.color_info, state.color_count}, baked_feedback);
     };
     auto &filled = pipeline(true, 2, 2);
+    if (!depth_feedback && !packed_vertex_color && m_pipeline_cache_control) {
+      // KYTY_PIPELINE_PROBE_THREADS: a cached-only creation leaves nothing behind, or gives a pipeline.
+      vk::PipelineCache driver_cache;
+      const vk::PipelineCacheCreateInfo cache_info{};
+      Require(name, "probe cache",
+              m_device.createPipelineCache(&cache_info, nullptr, &driver_cache) == vk::Result::eSuccess,
+              "vkCreatePipelineCache failed");
+      PipelineRenderingState rendering{.color_count = 1};
+      rendering.color_formats[0] = color.desc.view_info.format;
+      PipelineVertexInputState vertex_input{};
+      vertex_input.binding_count = 1;
+      // A new stride each run: the driver's own disk cache does not hold it, so the first probe misses.
+      vertex_input.bindings[0].stride =
+          vertex.buffers[0].stride + 4 * static_cast<uint32_t>(std::chrono::system_clock::now().time_since_epoch().count() / 1000 % 500);
+      vertex_input.attribute_count = 2;
+      vertex_input.attributes[1].offset = 2 * sizeof(float);
+      PipelineStaticParameters params{.topology = vk::PrimitiveTopology::eTriangleList};
+      params.color_mask[0] = 0xf;
+      const std::array<const ShaderModule *, 1> stages{&vertex_shader};
+      const auto create = [&](PipelineCache::Pipeline &out, bool cached_only) {
+        return CreatePipelineInternal(m_runtime_context, out, rendering, vertex_input, params, stages,
+                                      &pixel_shader, driver_cache, cached_only);
+      };
+      const auto check = [&](const char *step, bool created, PipelineCache::Pipeline &out) {
+        Require(name, step,
+                created == static_cast<bool>(out.pipeline) && created == static_cast<bool>(out.pipeline_layout) &&
+                    created == static_cast<bool>(out.descriptor_set_layout),
+                "the result does not match the objects left in the pipeline");
+        m_device.destroyPipeline(out.pipeline, nullptr);
+        m_device.destroyPipelineLayout(out.pipeline_layout, nullptr);
+        m_device.destroyDescriptorSetLayout(out.descriptor_set_layout, nullptr);
+      };
+      PipelineCache::Pipeline probed{}, compiled{}, cached{};
+      // Not required to miss: another driver may still find it.
+      const bool early = create(probed, true);
+      std::printf("%s: probe with an empty cache: %s\n", name, early ? "created" : "compile required");
+      check("probe, empty cache", early, probed);
+      const bool full = create(compiled, false);
+      Require(name, "full creation", full, "a creation that may compile reported a cache miss");
+      check("full creation", full, compiled);
+      const bool hit = create(cached, true);
+      Require(name, "probe, filled cache", hit, "a pipeline of the cache was not created without compiling");
+      check("probe, filled cache", hit, cached);
+      m_device.destroyPipelineCache(driver_cache, nullptr);
+    }
     if (!depth_feedback && !packed_vertex_color) {
       auto msaa = color;
       auto &info = msaa.desc.info;
@@ -33122,6 +33181,7 @@ private:
   bool m_barycentric_supported = false;
   bool m_resource_min_lod_enabled = false;
   bool m_maintenance8_enabled = false; // Only the full mode enables the extension.
+  bool m_pipeline_cache_control = false;
   // Full mode feature switches; all true there unless KYTY_HARNESS_RELAXED_FULL=1 and the device lacks them.
   bool m_null_descriptor_enabled = false;
   bool m_image_int64_atomics_enabled = false;
@@ -33190,6 +33250,7 @@ private:
     context.shader_image_int64_atomics_enabled = m_image_int64_atomics_enabled;
     context.null_descriptor_enabled = m_null_descriptor_enabled;
     context.maintenance8_enabled = m_maintenance8_enabled;
+    context.pipeline_cache_control_enabled = m_pipeline_cache_control;
     context.r8_srgb_views = context.SamplesFiltered(vk::Format::eR8Srgb);
     context.r8g8_srgb_views = context.SamplesFiltered(vk::Format::eR8G8Srgb);
     context.stencil_copy_via_buffer =
@@ -33402,9 +33463,12 @@ private:
     bool f16_native_controls = false;
     {
       vk::PhysicalDeviceFloatControlsProperties float_controls{};
+      vk::PhysicalDeviceDriverProperties driver{};
+      float_controls.pNext = &driver;
       vk::PhysicalDeviceProperties2 properties{};
       properties.pNext = &float_controls;
       m_physical_device.getProperties2(&properties);
+      g_host_fence_joins_workgroup = FenceJoinsWorkgroup(driver);
       g_host_denorm_preserve_f32 =
           float_controls.shaderDenormPreserveFloat32 == VK_TRUE &&
           float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
@@ -33718,6 +33782,8 @@ private:
              : static_cast<void *>(&device_features12);
     device_features13.dynamicRendering = full || portable_graphics || min_lod_fallback;
     device_features13.synchronization2 = full || portable_graphics || min_lod_fallback;
+    m_pipeline_cache_control = full && available_features13.pipelineCreationCacheControl == VK_TRUE;
+    device_features13.pipelineCreationCacheControl = m_pipeline_cache_control;
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{};
     derivatives.pNext = &device_features13;
     derivatives.computeDerivativeGroupQuads = full && want_derivative_quads;
@@ -62526,6 +62592,64 @@ TestCase DispatcherIrreducibleControlFlow() {
   return test;
 }
 
+// The first of four waves takes a ticket, reads and writes back a coherent pair, adds to LDS and
+// waits for its stores twice between two workgroup barriers. Every thread must then read the value
+// that wave left in LDS: a barrier hidden in one of those accesses pairs with the other waves' S_BARRIER.
+TestCase FencesInOneWaveKeepWorkgroupBarriersPaired(u32 wave_size, bool lds_storage) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = wave_size == 64 ? (lds_storage ? "OneWaveFencesStorageWave64" : "OneWaveFencesWave64")
+                              : (lds_storage ? "OneWaveFencesStorageWave32" : "OneWaveFencesWave32");
+  const u32 threads = wave_size * 4u;
+  auto &code = test.code;
+  AppendVMovU32(&code, 1, 0);
+  AppendVMovLiteral(&code, 2, 0xdeadbeefu);
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 2, 1), EncodeSopp(0x0c, 0),
+                           EncodeSopp(0x0a)});
+  const u32 keep_first_thread = EncodeVopc(0xd2, InlineU32(0), 0);
+  code.push_back(keep_first_thread);
+  const auto skip = code.size();
+  code.push_back(0);
+  AppendVMovLiteral(&code, 20, threads * 4u);
+  constexpr u32 wait_for_stores = 0xbbfd0000u;
+  constexpr std::array invalidate_gl0_gl1 = {0xe1c40000u, 0u, 0xe1c80000u, 0u};
+  constexpr u32 dlc = 1u << 15u;
+  constexpr u32 rounds = 2;
+  for (u32 round = 0; round < rounds; ++round) {
+    AppendVMovU32(&code, 3, 1);
+    AppendBufferStoreOpcode(&code, 0x32, 3, 20, true); // BUFFER_ATOMIC_ADD
+    code.insert(code.end(), {EncodeMubuf0(0x0d, 0, false, true, true) | dlc, EncodeMubuf1(4, 0, 20),
+                             EncodeSopp(0x0c, 0),
+                             EncodeMubuf0(0x1d, 8, false, true, true), EncodeMubuf1(4, 12, 20),
+                             EncodeDs0(0x00, 4), EncodeDs1(0, 3, 1),
+                             EncodeDs0(0x40, 8), EncodeDs1(0, 4, 1), wait_for_stores});
+    code.insert(code.end(), invalidate_gl0_gl1.begin(), invalidate_gl0_gl1.end());
+  }
+  AppendVMovU32(&code, 5, 7);
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 5, 1)});
+  code[skip] = EncodeSopp(0x08, static_cast<u32>(code.size() - skip - 1));
+  code.insert(code.end(), {EncodeSop1(0x04, 126, 193u), EncodeSopp(0x0c, 0), EncodeSopp(0x0a),
+                           EncodeDs0(0x36), EncodeDs1(6, 0, 1), EncodeSopp(0x0c, 0)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 6, 0, 0);
+  AppendEnd(&code);
+  test.initial.assign(threads + 4u, 0);
+  test.expected.assign(threads, 7);
+  test.expected.insert(test.expected.end(), {rounds, 0, rounds, 0});
+  test.opcodes = {O::V_MOV_B32, O::DS_WRITE_B32, O::S_WAITCNT, O::S_BARRIER, O::V_CMPX_EQ_U32,
+                  O::S_CBRANCH_EXECZ, O::BUFFER_ATOMIC_ADD, O::BUFFER_LOAD_DWORDX2,
+                  O::BUFFER_STORE_DWORDX2, O::DS_ADD_U32, O::DS_ADD_U64, O::S_WAITCNT_VSCNT,
+                  O::BUFFER_GL0_INV, O::BUFFER_GL1_INV, O::S_MOV_B64, O::DS_READ_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = wave_size;
+  test.compute_info.lds_size_dwords = 16;
+  test.compute_info.lds_storage = lds_storage;
+  test.has_compute_info = true;
+  return test;
+}
+
 #include "ShaderRayTracingGpuTests.inc"
 
 std::vector<TestCase> MakeCases() {
@@ -62534,6 +62658,10 @@ std::vector<TestCase> MakeCases() {
   auto AddCase = [&cases](TestCase (*factory)()) {
     cases.push_back(factory());
   };
+  for (const bool lds_storage : {false, true}) {
+    cases.push_back(FencesInOneWaveKeepWorkgroupBarriersPaired(32, lds_storage));
+    cases.push_back(FencesInOneWaveKeepWorkgroupBarriersPaired(64, lds_storage));
+  }
   cases.push_back(BufferWorkgroupPublication(32));
   cases.push_back(BufferWorkgroupPublication(64));
   cases.push_back(BufferWorkgroupPublication(32, true));
@@ -69806,6 +69934,86 @@ void CheckWaitUntilSafeForRendering() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// KYTY_GPU_CLOCK=host: a guest timestamp holds the time the host GPU reached the packet, not the
+// time the packet was read, and later packets never get an earlier time.
+void CheckHostGpuClock() {
+  constexpr const char *name = "HostGpuClock";
+  // 100 MHz, 1 GHz and a 36-bit counter that wraps between the calibration and the sample.
+  constexpr uint64_t mask36 = (uint64_t{1} << 36u) - 1;
+  Require(name, "conversion",
+          DeviceToReferenceClock(150, 100, 1000, UINT64_MAX, 1.0) == 1050 &&
+              DeviceToReferenceClock(1100, 100, 1000, UINT64_MAX, 0.1) == 1100 &&
+              DeviceToReferenceClock(40, mask36 - 59, 1000, mask36, 1.0) == 1100,
+          "a device time after the calibration was converted wrongly");
+  Require(name, "older sample",
+          DeviceToReferenceClock(50, 100, 1000, UINT64_MAX, 1.0) == 950 &&
+              DeviceToReferenceClock(mask36 - 59, 40, 1000, mask36, 1.0) == 900,
+          "a device time before the calibration was converted wrongly");
+
+  Config::Load({.printf_direction = Config::LogDirection::Silent});
+  Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO), "SDL video init failed");
+  WindowContext window;
+  window.graphic_ctx.screen_width = 64;
+  window.graphic_ctx.screen_height = 64;
+  window.window = SDL_CreateWindow(name, 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+  Require(name, "window", window.window != nullptr, "hidden Vulkan window failed");
+  window.CreateVulkan();
+  auto &context = *window.render_context;
+  if (!context.GetHostGpuClock().Enabled()) {
+    std::printf("[host]    %-32s skipped: no host GPU clock\n", name);
+    return;
+  }
+  context.InitializeGpu(nullptr);
+  auto &gpu = context.GetGpu();
+  auto &scheduler = context.GetCommandScheduler();
+
+  vk::SemaphoreTypeCreateInfo type{};
+  type.semaphoreType = vk::SemaphoreType::eTimeline;
+  vk::SemaphoreCreateInfo create{};
+  create.pNext = &type;
+  vk::Semaphore gate = nullptr;
+  const auto device = window.graphic_ctx.device;
+  Require(name, "gate", device.createSemaphore(&create, nullptr, &gate) == vk::Result::eSuccess,
+          "failed to create the blocked GPU timeline");
+
+  // Two RELEASE_MEM clocks around a COPY_DATA one, read while the GPU is held.
+  alignas(uint64_t) std::array<uint64_t, 3> clocks{};
+  auto processor = std::make_unique<CommandProcessor>(context, 0);
+  gpu.SendCommandSync([&] {
+    processor->BufferInit();
+    SubmitInfo blocked;
+    blocked.AddWait(gate, 1);
+    scheduler.Flush(blocked);
+    processor->ReleaseMem(3, 0, &clocks[0], 0, 0, false);
+    processor->WriteReferenceClock(reinterpret_cast<uint64_t>(&clocks[1]), sizeof(uint64_t));
+    processor->ReleaseMem(3, 0, &clocks[2], 0, 0, false);
+    scheduler.Flush();
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  Require(name, "delivery", clocks == std::array<uint64_t, 3>{},
+          "a timestamp was written before the host GPU reached it");
+  const auto released = Sync::ReadReferenceClock();
+  vk::SemaphoreSignalInfo signal{};
+  signal.semaphore = gate;
+  signal.value = 1;
+  Require(name, "release", device.signalSemaphore(&signal) == vk::Result::eSuccess,
+          "failed to release the blocked GPU timeline");
+  gpu.SendCommandSync([&] {
+    scheduler.Finish();
+    scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
+  });
+  // The two clocks are read a few microseconds apart (100 ticks = 1 us).
+  constexpr uint64_t tolerance = 10'000;
+  Require(name, "host time",
+          clocks[0] + tolerance >= released && clocks[0] <= clocks[1] && clocks[1] <= clocks[2] &&
+              clocks[2] <= Sync::ReadReferenceClock(),
+          "a timestamp does not hold the host GPU's time, or runs backwards");
+  processor.reset();
+  context.ShutdownGpu();
+  device.destroySemaphore(gate, nullptr);
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 // A flip block copies GPU-written storage images back, publishes the dumped
 // occlusion counters, then flips; a wait for a shown buffer names it by its
 // label and returns once its flip is presented, and a blank one waits for
@@ -71568,6 +71776,10 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     for (const auto &test : ConstReadAliasCases()) RunCase(&vulkan, test);
     CheckConstReadAliasGate();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--host-gpu-clock-only") == 0) {
+    CheckHostGpuClock();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-branches-only") == 0) {

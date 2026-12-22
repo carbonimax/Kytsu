@@ -25,6 +25,17 @@ inline constexpr uint64_t ASYNC_PIPELINE_NOT_SKIPPED = UINT64_MAX;
 	return uncapped || frame - first_skip < ASYNC_PIPELINE_SKIP_FRAMES;
 }
 
+// Past the cap, whether the draw of a still queued key waits now: one key per guest frame does, the others stay
+// skipped until a later frame or until a worker has created theirs. After a scene change dozens expire together,
+// and creating them all in one frame froze it for seconds. `last_wait`: guest frame of the last such wait.
+[[nodiscard]] constexpr bool AsyncPipelineWaitAtCap(uint64_t& last_wait, uint64_t frame) {
+	if (last_wait == frame) {
+		return false;
+	}
+	last_wait = frame;
+	return true;
+}
+
 // KYTY_ASYNC_PIPELINE: guest frames after which a target not drawn since is taken as new: its
 // memory may hold another target of the same format now (a level reusing a menu's memory).
 inline constexpr uint64_t ASYNC_TARGET_STALE_FRAMES = 60;
@@ -105,17 +116,21 @@ inline constexpr uint64_t PsPrepUntakenPlansPerTake = 10;
 	       plans < plans_taken + PsPrepUntakenPlanFloor + PsPrepUntakenPlansPerTake * programs_taken;
 }
 
-// The next job for a pipeline worker: the skipped keys first, in first-skip order (the nearest cap
-// first), then the predicted ones. LIFO among skipped keys left the oldest queued until their cap,
-// and the draw then created it inline. `uncapped(job)` (KYTY_ASYNC_TESS, tessellation): such skipped
+// The next job for a pipeline worker: the blocking keys first (predicted for a draw that may not be skipped: the
+// draw thread stops at it, and creates it itself while it is still queued), then the skipped keys, in first-skip
+// order (the nearest cap first), then the other predicted ones. LIFO among skipped keys left the oldest queued
+// until their cap, and the draw then created it inline. `uncapped(job)` (KYTY_ASYNC_TESS, tessellation): such skipped
 // keys go after the capped ones, as they have no cap to miss; ahead of them, their creations of
 // seconds held every worker while capped keys reached their cap. One of the queues is not empty.
 template <class Queue, class Uncapped>
-[[nodiscard]] constexpr typename Queue::value_type AsyncPipelinePop(Queue& skipped, Queue& predicted,
+[[nodiscard]] constexpr typename Queue::value_type AsyncPipelinePop(Queue& blocking, Queue& skipped, Queue& predicted,
                                                                     Uncapped uncapped) {
-	const auto capped = std::find_if_not(skipped.begin(), skipped.end(), uncapped);
-	auto&      from   = skipped.empty() ? predicted : skipped;
-	const auto next   = capped != skipped.end() ? capped : from.begin();
+	auto& from = !blocking.empty() ? blocking : !skipped.empty() ? skipped : predicted;
+	auto  next = from.begin();
+	if (&from == &skipped) {
+		const auto capped = std::find_if_not(skipped.begin(), skipped.end(), uncapped);
+		if (capped != skipped.end()) next = capped;
+	}
 	auto       job    = std::move(*next);
 	from.erase(next);
 	return job;

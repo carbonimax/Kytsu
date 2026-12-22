@@ -3,13 +3,17 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
+#include "common/onceValue.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/adaptiveSpin.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace Libs::Graphics {
 
@@ -25,6 +29,17 @@ void ReportSemaphoreFailure(const char* what, vk::Result result, uint64_t tick) 
 	std::printf("MasterSemaphore::%s failed: %s (%d), tick=%" PRIu64 "\n", what,
 	            vk::to_string(result).c_str(), static_cast<int>(result), tick);
 	std::fflush(stdout);
+}
+
+// KYTY_GPU_WAIT_SPIN: 1 (default) polls the semaphore for at most 96 us before the blocking wait,
+// whose wake-up alone can last longer than the rest of a short wait; 0 blocks at once.
+bool SpinEnabled() {
+	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
+	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
+		const char* value = std::getenv("KYTY_GPU_WAIT_SPIN");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}));
+	return enabled && !PerfStats::AbOff("gpu_wait_spin");
 }
 
 } // namespace
@@ -96,6 +111,15 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	PerfStats::ScopedTimer perf_timer(
 	    gpu_thread ? PerfStats::Counter::WaitGpuThreadNs : PerfStats::Counter::WaitOtherNs,
 	    gpu_thread ? PerfStats::Counter::WaitGpuThreadCount : PerfStats::Counter::WaitOtherCount);
+	if (SpinEnabled()) {
+		thread_local AdaptiveSpin spin; // each thread waits for its own kind of work
+		if (spin.Until([this, tick] {
+			    Refresh();
+			    return IsFree(tick);
+		    })) {
+			return;
+		}
+	}
 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 	m_graphics.ReportDeviceLost(result, "vkWaitSemaphores");
 	if (result != vk::Result::eSuccess) {

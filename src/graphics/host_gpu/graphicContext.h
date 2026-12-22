@@ -47,12 +47,15 @@ struct GraphicContext {
 	bool                               attachment_feedback_loop_dynamic      = false;
 	bool                               provoking_vertex_last_enabled         = false;
 	bool                               maintenance8_enabled                  = false;
+	// Pipeline creations may fail instead of compiling (KYTY_PIPELINE_PROBE_THREADS).
+	bool                               pipeline_cache_control_enabled        = false;
 	bool                               denorm_preserve_f32                   = false;
 	bool                               f16_rte_native                        = false;
 	bool                               dpp_row_xor                           = false;
 	bool                               dpp_quad_ops                          = false;
 	bool                               exec_branches                         = false;
 	bool                               bary_interp_once                      = false;
+	bool                               fence_joins_workgroup                 = false;
 	// Stencil image -> image copies into attachment images are lost (ResolveStencilCopyViaBuffer).
 	bool                               stencil_copy_via_buffer               = false;
 	bool                               stencil_export_enabled                = false;
@@ -65,6 +68,8 @@ struct GraphicContext {
 	bool                               sampler_filter_minmax_enabled         = false;
 	bool                               occlusion_queries_enabled             = false;
 	bool                               occlusion_query_precise_enabled       = false;
+	// Host query reset and calibrated timestamps, enabled for KYTY_GPU_CLOCK=host only.
+	bool                               host_gpu_clock_enabled                = false;
 	bool                               supports_block_texel_view              = false;
 	// VK_EXT_shader_float8 shaderFloat8, enabled for FSR only (FSR 4 then runs natively).
 	bool                               shader_float8_enabled                 = false;

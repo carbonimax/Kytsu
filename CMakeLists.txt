@@ -701,6 +701,16 @@ add_executable(stream_reuse_policy_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(stream_reuse_policy_tests PRIVATE ${inc_headers})
 
+add_executable(image_presence_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ImagePresenceTests.cpp"
+)
+target_include_directories(image_presence_tests PRIVATE ${inc_headers})
+
+add_executable(adaptive_spin_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/AdaptiveSpinTests.cpp"
+)
+target_include_directories(adaptive_spin_tests PRIVATE ${inc_headers})
+
 add_executable(unmap_wait_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/UnmapWaitPolicyTests.cpp"
 )
@@ -1224,11 +1234,14 @@ if(BUILD_TESTING)
 	# These count the walker's guest reads: KYTY_SRT_WALK_REUSE validation would add reads.
 	set_tests_properties(shader_cfg resource_materialization resource_tracking PROPERTIES
 	                     ENVIRONMENT "KYTY_SRT_WALK_REUSE=0")
+	add_test(NAME srt_random_walkers COMMAND ${CMAKE_COMMAND} -E env KYTY_SRT_INLINE_THUNKS=2 $<TARGET_FILE:resource_materialization_tests> --random-walkers)
 	add_test(NAME srt_walk_reuse COMMAND ${CMAKE_COMMAND} -E env KYTY_SRT_WALK_REUSE=1 $<TARGET_FILE:resource_tracking_tests> --walk-reuse-only)
 	add_test(NAME aliased_color_pass_policy COMMAND $<TARGET_FILE:aliased_color_pass_policy_tests>)
 	add_test(NAME buffer_cache_policy COMMAND $<TARGET_FILE:buffer_cache_policy_tests>)
 	add_test(NAME dispatch_chain_policy COMMAND $<TARGET_FILE:dispatch_chain_policy_tests>)
 	add_test(NAME stream_reuse_policy COMMAND $<TARGET_FILE:stream_reuse_policy_tests>)
+	add_test(NAME image_presence COMMAND $<TARGET_FILE:image_presence_tests>)
+	add_test(NAME adaptive_spin COMMAND $<TARGET_FILE:adaptive_spin_tests>)
 	add_test(NAME unmap_wait_policy COMMAND $<TARGET_FILE:unmap_wait_policy_tests>)
 	add_test(NAME mesh_indirect_policy COMMAND $<TARGET_FILE:mesh_indirect_policy_tests>)
 	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
@@ -1317,6 +1330,7 @@ if(BUILD_TESTING)
 	set_tests_properties(shader_recompiler_f16_store_rtz PROPERTIES ENVIRONMENT KYTY_F16_STORE_RTZ=1)
 	add_test(NAME shader_recompiler_hw_sincos COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --hw-table-only sincos)
 	add_test(NAME shader_recompiler_omod_negative_zero COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --fork-correctness-only omod-negative-zero)
+	add_test(NAME host_gpu_clock COMMAND ${CMAKE_COMMAND} -E env KYTY_GPU_CLOCK=host KYTY_EOP_AT_GPU=1 $<TARGET_FILE:shader_recompiler_compute_tests> --host-gpu-clock-only)
 	add_test(NAME shader_recompiler_helper_quad
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --ds-append-helper-quad-only)
 	add_test(NAME shader_recompiler_tessellation
@@ -1547,6 +1561,8 @@ if(BUILD_TESTING)
 		buffer_cache_policy_tests
 		dispatch_chain_policy_tests
 		stream_reuse_policy_tests
+		image_presence_tests
+		adaptive_spin_tests
 		unmap_wait_policy_tests
 		mesh_indirect_policy_tests
 		image_heap_policy_tests

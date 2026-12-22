@@ -1441,10 +1441,13 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	const auto pointer = EmitStorageBufferElementPointer(
 	    state, wide, index, TypeStorageBufferElementPointer(state, 64));
 	const auto snapshot = state.builder.AllocateId();
+	const bool relaxed  = FenceJoinsWorkgroup(state);
 	state.builder.AddFunction(spv::OpAtomicLoad, TypeU64(state), snapshot, pointer,
 	                          ConstantU32(state, spv::ScopeDevice),
-	                          ConstantU32(state, spv::MemorySemanticsAcquireMask |
-	                                                 spv::MemorySemanticsUniformMemoryMask));
+	                          ConstantU32(state, relaxed ? spv::MemorySemanticsMaskNone
+	                                                     : spv::MemorySemanticsAcquireMask |
+	                                                           spv::MemorySemanticsUniformMemoryMask));
+	if (relaxed) EmitWaveFence(state);
 	const std::array<uint32_t, 4> words {
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(0u)),
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(1u))};
@@ -1548,10 +1551,13 @@ void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t component
 				           Unary(state, spv::OpUConvert, u64, words[1]), ConstantU32(state, 32u)));
 				const auto pointer = EmitStorageBufferElementPointer(
 				    state, wide_resource, index, TypeStorageBufferElementPointer(state, 64));
+				const bool relaxed = FenceJoinsWorkgroup(state);
+				if (relaxed) EmitWaveFence(state);
 				state.builder.AddFunction(
 				    spv::OpAtomicStore, pointer, ConstantU32(state, spv::ScopeDevice),
-				    ConstantU32(state, spv::MemorySemanticsReleaseMask |
-				                           spv::MemorySemanticsUniformMemoryMask),
+				    ConstantU32(state, relaxed ? spv::MemorySemanticsMaskNone
+				                               : spv::MemorySemanticsReleaseMask |
+				                                     spv::MemorySemanticsUniformMemoryMask),
 				    value);
 			});
 			EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), whole),
@@ -1878,13 +1884,15 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto old = state.builder.AllocateId();
 		const auto opcode = SpirvAtomicOpcode(inst.GetOpcode());
 		const auto scope = ConstantU32(state, spv::ScopeWorkgroup);
-		const auto acquire_release =
-		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | semantics);
+		// Relaxed, as the 32-bit LDS atomics are, where the driver would add a workgroup wait.
+		const bool relaxed = FenceJoinsWorkgroup(state);
+		const auto acquire_release = ConstantU32(
+		    state, relaxed ? spv::MemorySemanticsMaskNone : spv::MemorySemanticsAcquireReleaseMask | semantics);
 		if (opcode == spv::OpAtomicCompareExchange) {
 			// RDNA2 DS compares DATA and stores DATA2, opposite to BUFFER atomics.
 			state.builder.AddFunction(
 			    opcode, TypeU64(state), old, pointer, scope, acquire_release,
-			    ConstantU32(state, spv::MemorySemanticsAcquireMask | semantics),
+			    ConstantU32(state, relaxed ? spv::MemorySemanticsMaskNone : spv::MemorySemanticsAcquireMask | semantics),
 			    ctx.Arg(inst, 2), ctx.Arg(inst, 1));
 		} else {
 			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope,

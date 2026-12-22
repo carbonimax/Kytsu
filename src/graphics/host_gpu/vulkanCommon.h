@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <vulkan/vulkan.hpp>
@@ -103,6 +104,14 @@ DeviceAddressBufferDestructionWaitsForQueue(vk::DriverId driver_id) {
 // MoltenVK resource release must follow submission completion, beyond timeline progress.
 [[nodiscard]] constexpr inline bool ReleaseWaitsForSubmissionFence(vk::DriverId driver_id) {
 	return driver_id == vk::DriverId::eMoltenvk;
+}
+
+// AMD's Windows driver compiles for RDNA1/RDNA2 with its own compiler and for later cards with LLPC,
+// which keeps memory fences apart from the workgroup barrier.
+[[nodiscard]] inline bool FenceJoinsWorkgroup(const vk::PhysicalDeviceDriverProperties& driver) {
+	return driver.driverID == vk::DriverId::eAmdProprietary &&
+	       std::string_view(driver.driverInfo.data()).find("AMD proprietary shader compiler") !=
+	           std::string_view::npos;
 }
 
 } // namespace Libs::Graphics

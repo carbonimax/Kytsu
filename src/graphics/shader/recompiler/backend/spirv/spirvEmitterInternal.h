@@ -542,6 +542,12 @@ void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
 // the wrong program points: LDS reads see stale data and spin loops never end. Such barriers are
 // only emitted where the workgroup is a single wave, which no other wave can wait for.
 bool WorkgroupIsSingleWave(const EmitterState& state);
+// Whether a fence of one wave would wait for the other waves of its workgroup
+// (Profile::fence_joins_workgroup). EmitWaveFence then stands in for it.
+bool FenceJoinsWorkgroup(const EmitterState& state);
+// A fence that AMD's RDNA2 compiler turns into the same waits and L0/L1 invalidations as one on
+// buffer and image memory, without the s_barrier. SPIR-V only orders workgroup memory by it.
+void EmitWaveFence(EmitterState& state);
 // The IR block being emitted lies on a cycle of the guest control flow.
 bool EmittingInGuestLoop(const EmitterState& state);
 
