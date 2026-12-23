@@ -674,7 +674,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		vk::ImageAspectFlags sampled_aspects;
 		for (const auto* stage: stages) {
 			for (const auto& binding: stage->images) {
-				if (binding.image_id != depth.image_id ||
+				// A first-sample binding reads a copy.
+				if (binding.image_id != depth.image_id || binding.first_sample ||
 				    binding.desc.type != TextureCache::BindingType::Texture) continue;
 				const auto native =
 				    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);

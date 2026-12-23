@@ -213,6 +213,46 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	m_scheduler.GetDynamicState().Invalidate();
 }
 
+// Every Vulkan 1.2 device resolves sample 0 of depth and stencil at the end of a pass, here an empty
+// one: a shader would need an export of stencil values the host may not have.
+void BlitHelper::ResolveDepthFirstSample(Image& source, Image& destination, uint32_t base_layer,
+                                         uint32_t layer_count) {
+	constexpr auto layout  = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+	constexpr auto access  = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+	                         vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+	const auto     aspects = ImageAspectMask(source.backing.format);
+	auto           command = m_scheduler.Current().Handle();
+	// To synchronization, a depth resolve is a color attachment access.
+	source.Transit(layout, access | vk::AccessFlagBits2::eColorAttachmentRead, {}, command);
+	destination.Transit(layout, access | vk::AccessFlagBits2::eColorAttachmentWrite, {}, command);
+	for (uint32_t layer = base_layer; layer < base_layer + layer_count; ++layer) {
+		ImageViewInfo view_info {};
+		view_info.format     = source.info.pixel_format;
+		view_info.aspect     = aspects;
+		view_info.usage      = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+		view_info.base_layer = layer;
+
+		vk::RenderingAttachmentInfo attachment {};
+		attachment.imageView          = source.FindView(view_info);
+		attachment.imageLayout        = layout;
+		attachment.resolveMode        = vk::ResolveModeFlagBits::eSampleZero;
+		attachment.resolveImageView   = destination.FindView(view_info);
+		attachment.resolveImageLayout = layout;
+		attachment.loadOp             = vk::AttachmentLoadOp::eLoad;
+		attachment.storeOp            = vk::AttachmentStoreOp::eStore;
+
+		vk::RenderingInfo rendering {};
+		rendering.renderArea.extent = {source.info.extent.width, source.info.extent.height};
+		rendering.layerCount        = 1;
+		rendering.pDepthAttachment =
+		    aspects & vk::ImageAspectFlagBits::eDepth ? &attachment : nullptr;
+		rendering.pStencilAttachment =
+		    aspects & vk::ImageAspectFlagBits::eStencil ? &attachment : nullptr;
+		command.beginRendering(&rendering);
+		command.endRendering();
+	}
+}
+
 void BlitHelper::CopyFirstSample(Image& source, Image& destination, uint32_t base_layer,
                                  uint32_t layer_count) {
 	const auto& source_info      = source.info;
@@ -225,6 +265,10 @@ void BlitHelper::CopyFirstSample(Image& source, Image& destination, uint32_t bas
 	        source_info.extent.height != destination_info.extent.height ||
 	        source.backing.image == nullptr || destination.backing.image == nullptr);
 	m_scheduler.EndRendering();
+	if (source_info.IsDepth()) {
+		ResolveDepthFirstSample(source, destination, base_layer, layer_count);
+		return;
+	}
 
 	auto command = m_scheduler.Current().Handle();
 	source.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead, {},

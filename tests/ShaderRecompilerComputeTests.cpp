@@ -22565,6 +22565,148 @@ public:
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     }
+    // A 2D sample or comparison of a 4x depth target or of its stencil plane reads sample 0, also
+    // while the target is the current attachment.
+    {
+      constexpr float stored = 0.4f;
+      constexpr uint32_t stored_stencil = 0x5a;
+      constexpr uint64_t stencil_address = base + 0x10000;
+      std::memset(mapped, 0, allocation_size);
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      context.MapMemory(base, allocation_size);
+      HW::DepthRenderTarget target{};
+      target.z_info.format = Prospero::DepthFormat::kZ32F;
+      target.z_info.num_samples = 2;
+      target.stencil_info.format = Prospero::StencilFormat::k8UInt;
+      target.stencil_info.htile_stencil_disabled = true;
+      target.z_read_base_addr = target.z_write_base_addr = base;
+      target.stencil_read_base_addr = target.stencil_write_base_addr = stencil_address;
+      target.size = {3, 3, true};
+      registers.SetDepthRenderTarget(target);
+      HW::DepthControl control{};
+      control.z_enable = control.z_write_enable = true;
+      control.zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways);
+      registers.SetDepthControl(control);
+      RenderDepthInfo depth{};
+      RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+      Require(name, "multisampled depth target",
+              depth.image_id && cache.GetImage(depth.image_id).backing.samples == 4,
+              "the depth target is not multisampled");
+      (void)cache.FindDepthTarget(depth.image_id, depth.desc);
+      vk::ClearValue clear{};
+      clear.depthStencil = vk::ClearDepthStencilValue{stored, stored_stencil};
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
+          {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1}, clear);
+
+      enum class Read { Compare, Depth, Stencil };
+      for (const auto read : {Read::Compare, Read::Depth, Read::Stencil}) {
+        const uint64_t address = read == Read::Stencil ? stencil_address : uint64_t{base};
+        ShaderTextureResource descriptor{{static_cast<uint32_t>(address >> 8u),
+            (static_cast<uint32_t>(read == Read::Stencil ? Prospero::BufferFormat::k8UInt
+                                                         : Prospero::BufferFormat::k32Float) << 20u) |
+                (3u << 30u),
+            3u << 14u,
+            DstSel(4, 0, 0, 1) | (2u << 16u) |
+                (static_cast<uint32_t>(Prospero::TileMode::kDepth) << 20u) |
+                (static_cast<uint32_t>(Prospero::ImageType::kColor2DMsaa) << 28u),
+            0, 0x00700020u, 0, 0}};
+        ShaderSamplerResource sampler_descriptor{{read == Read::Compare ? 1u << 12u : 0u, 0,
+                                                  read == Read::Compare ? 1u << 24u : 0u, 0}};
+        TestCase test;
+        test.name = name;
+        test.has_user_data = true;
+        test.image_descriptor_swizzle = descriptor.DstSelXYZW();
+        std::copy_n(descriptor.fields, 8, test.user_data.begin());
+        std::copy_n(sampler_descriptor.fields, 4, test.user_data.begin() + 8);
+        test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                        ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+        if (read == Read::Compare) {
+          for (const auto reference : references) {
+            AppendVMovLiteral(&test.code, 20, std::bit_cast<uint32_t>(reference));
+            AppendVMovLiteral(&test.code, 21, std::bit_cast<uint32_t>(0.5f));
+            AppendVMovLiteral(&test.code, 22, std::bit_cast<uint32_t>(0.5f));
+            test.code.push_back(EncodeMimg0(0x2f, 1, 0, false, 1));
+            test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+            AppendStoreVgpr(&test.code, 0, static_cast<uint32_t>(test.expected.size()));
+            test.expected.push_back(reference < stored ? 0x3f800000u : 0u);
+          }
+        } else {
+          AppendVMovLiteral(&test.code, 20, std::bit_cast<uint32_t>(0.5f));
+          AppendVMovLiteral(&test.code, 21, std::bit_cast<uint32_t>(0.5f));
+          test.code.push_back(EncodeMimg0(0x27, 1, 0, false, 1));
+          test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+          AppendStoreVgpr(&test.code, 0, 0);
+          test.expected.push_back(read == Read::Stencil ? stored_stencil
+                                                        : std::bit_cast<uint32_t>(stored));
+        }
+        test.user_data[50] = test.expected.size() * sizeof(uint32_t);
+        AppendEnd(&test.code);
+        const auto compiled = CompileCase(test, SubgroupSize());
+        const auto &resource = compiled.program.info.images.at(0);
+        Require(name, "multisampled depth sampled as 2D",
+                resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2D &&
+                    resource.depth_compare == (read == Read::Compare),
+                "a 2D sample of a multisampled depth texture was not specialized as its sample 0");
+        ShaderRecompiler::IR::ResourceSnapshot snapshot{};
+        snapshot.images.resize(1);
+        snapshot.images[0].dword_count = 8;
+        std::copy_n(descriptor.fields, 8, snapshot.images[0].dwords.begin());
+
+        // No descriptor bindings: only the image transitions of CommitBindings matter here.
+        ShaderRecompiler::IR::CompiledShaderInfo program{};
+        program.stage = ShaderType::Compute;
+        program.info.images.push_back(resource);
+        program.info.images[0].heap = true;
+        ShaderStageRuntime runtime{&program, &snapshot};
+        PreparedBindings prepared;
+        prepared.runtime = &runtime;
+        prepared.images.push_back(
+            RenderExecutorTestAccess::ResolveTexture(executor, resource, snapshot.images[0]));
+        auto &binding = prepared.images[0];
+        Require(name, "multisampled depth binding",
+                binding.image_id == depth.image_id && binding.first_sample,
+                "the depth target was not found, or its sample 0 is not read");
+        executor.RebindImages(prepared);
+        auto &source = cache.GetImage(depth.image_id);
+        const auto saved = source.binding;
+        source.binding.is_target = true;
+        source.binding.attachment_layout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+        source.binding.attachment_access = vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+        const auto pipeline = RenderExecutorTestAccess::CommitBindings(
+            executor, scheduler.Current(), prepared);
+        Require(name, "multisampled depth companion",
+                source.first_sample_id &&
+                    cache.GetImage(source.first_sample_id).backing.samples == 1 &&
+                    binding.layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal &&
+                    source.backing.state.layout == vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                "sample 0 was not read from a one-sample copy beside the attachment");
+        scheduler.Finish();
+        source.binding = saved;
+        RenderExecutorTestAccess::DestroyDescriptorPipelines(executor, std::span{&pipeline, 1});
+
+        auto output = CreateStorageBuffer(name, {}, test.expected.size());
+        const auto sampler = context.GetSamplerCache().GetSampler(
+            sampler_descriptor, compiled.program.info.samplers[0].integer_border);
+        Image sampled;
+        sampled.view = binding.image_view;
+        sampled.layout = binding.layout;
+        Dispatch(test, compiled, output, nullptr, &sampled, nullptr, nullptr, sampler);
+        Require(name, "sample 0 of a multisampled depth target",
+                ReadBuffer(name, output, test.expected.size()) == test.expected,
+                "the copy does not hold the depth or stencil values of the target");
+        DestroyBuffer(&output);
+        RenderExecutorTestAccess::ResetBindings(executor);
+      }
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
     for (const u32 wave : {32u, 64u}) {
       TestCase test;
       test.name = wave == 32u ? "ImageGatherCompareLod32" : "ImageGatherCompareLod64";
