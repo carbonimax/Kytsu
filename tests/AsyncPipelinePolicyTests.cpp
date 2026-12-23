@@ -18,17 +18,19 @@ constexpr bool Uncapped(int job) {
 	return job >= 100;
 }
 
-// Evaluated by the compiler too (clang-cl /Zs): capped skipped keys before uncapped ones, each in order.
+// Evaluated by the compiler too (clang-cl /Zs): the blocking keys, then capped skipped keys before uncapped ones,
+// each in order.
 constexpr bool CappedFirst() {
+	std::vector<int> blocking {200, 3};
 	std::vector<int> skipped {100, 1, 101, 2};
 	std::vector<int> predicted {10};
-	const int        order[] = {1, 2, 100, 101, 10};
+	const int        order[] = {200, 3, 1, 2, 100, 101, 10};
 	for (const int expected: order) {
-		if (AsyncPipelinePop(skipped, predicted, Uncapped) != expected) return false;
+		if (AsyncPipelinePop(blocking, skipped, predicted, Uncapped) != expected) return false;
 	}
-	return skipped.empty() && predicted.empty();
+	return blocking.empty() && skipped.empty() && predicted.empty();
 }
-static_assert(CappedFirst(), "capped skipped keys must go before uncapped ones");
+static_assert(CappedFirst(), "blocking keys must go first, capped skipped keys before uncapped ones");
 
 // A target may be skipped from the frame after its first real draw, while it is drawn again within
 // ASYNC_TARGET_STALE_FRAMES; after a longer gap it is new again.
@@ -97,24 +99,40 @@ int main() {
 	      "an uncapped draw was refused past the cap");
 	Check(!AsyncPipelineMaySkip(tess, 7 + ASYNC_PIPELINE_SKIP_FRAMES), "the cap was lost after uncapped skips");
 
+	std::deque<int> blocking;
 	std::deque<int> skipped {1, 2};
 	std::deque<int> predicted {10, 11};
-	Check(AsyncPipelinePop(skipped, predicted, Uncapped) == 1, "the oldest skipped key was not first");
+	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 1, "the oldest skipped key was not first");
 	skipped.push_back(3);
-	Check(AsyncPipelinePop(skipped, predicted, Uncapped) == 2, "a newer skipped key went ahead of an older one");
-	Check(AsyncPipelinePop(skipped, predicted, Uncapped) == 3, "a skipped key went after a predicted one");
-	Check(AsyncPipelinePop(skipped, predicted, Uncapped) == 10 && AsyncPipelinePop(skipped, predicted, Uncapped) == 11,
+	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 2, "a newer skipped key went ahead of an older one");
+	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 3, "a skipped key went after a predicted one");
+	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 10 && AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 11,
 	      "the predicted keys were not taken in order");
 	Check(skipped.empty() && predicted.empty(), "a pop left a job behind");
 
 	// KYTY_ASYNC_TESS: an uncapped key waits behind capped ones queued after it, not behind predictions.
 	skipped   = {100, 1};
 	predicted = {10};
-	Check(AsyncPipelinePop(skipped, predicted, Uncapped) == 1, "an uncapped key went ahead of a capped one");
+	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 1, "an uncapped key went ahead of a capped one");
 	skipped.push_back(2);
-	Check(AsyncPipelinePop(skipped, predicted, Uncapped) == 2, "a newer capped key waited behind an uncapped one");
-	Check(AsyncPipelinePop(skipped, predicted, Uncapped) == 100, "an uncapped key went after a predicted one");
-	Check(AsyncPipelinePop(skipped, predicted, [](int) { return false; }) == 10, "the predicted key was lost");
+	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 2, "a newer capped key waited behind an uncapped one");
+	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 100, "an uncapped key went after a predicted one");
+	Check(AsyncPipelinePop(blocking, skipped, predicted, [](int) { return false; }) == 10, "the predicted key was lost");
+
+	// A key a draw will wait for, queued last, goes ahead of the skipped keys; the skipped order is unchanged.
+	skipped   = {100, 1};
+	predicted = {10};
+	blocking  = {20};
+	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 20, "a blocking key waited behind a skipped one");
+	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 1, "a blocking key changed the skipped order");
+
+	// Keys that expire together: one waits per guest frame, the others stay skipped.
+	using Libs::Graphics::AsyncPipelineWaitAtCap;
+	uint64_t last_wait = ASYNC_PIPELINE_NOT_SKIPPED;
+	Check(AsyncPipelineWaitAtCap(last_wait, 0), "the first expired key did not wait");
+	Check(!AsyncPipelineWaitAtCap(last_wait, 0), "a second expired key waited in the same frame");
+	Check(AsyncPipelineWaitAtCap(last_wait, 1) && !AsyncPipelineWaitAtCap(last_wait, 1),
+	      "the next frame did not let exactly one expired key wait");
 
 	// KYTY_PS_EMIT_ASYNC: an emitted permutation is finished, a pending one skipped up to the cap, then waited.
 	using Libs::Graphics::PsEmitDecide;
@@ -137,6 +155,10 @@ int main() {
 	static_assert(EngagedFor(16'000, 150'000, 25'000, 100'000), "a stalled frame did not engage");
 	static_assert(!EngagedFor(16'000, 99'000, 25'000, 100'000), "a frame shorter than the stall engaged");
 	static_assert(!EngagedFor(16'000, 0, 25'000, 100'000), "engaged before the first present");
+	// Default line: an 18 ms average (60 Hz with hitches) stays off, a CPU-bound scene averaging 21 ms stays on.
+	using Libs::Graphics::CpPipeline::SlowFrameUs;
+	static_assert(!EngagedFor(18'000, 0, SlowFrameUs, 0), "an 18 ms average engaged by default");
+	static_assert(EngagedFor(21'000, 0, SlowFrameUs, 0), "a slow scene dipping under 25 ms disengaged by default");
 	// CP queue full: the slot count, or the stall depth while stalled; the clock only from the slot count on.
 	using Libs::Graphics::CpPipeline::QueueFull;
 	int stall_reads = 0;

@@ -11,6 +11,7 @@
 #include "common/subsystems.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/hostGpuClock.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
 #include "kernel/fileSystem.h"
@@ -137,6 +138,18 @@ static void ApplyPerTitleMemImport(const std::string& title_id) {
 	Log::WriteToConsoleAndLog(fmt::format("Title {}: KYTY_MEM_IMPORT={} from KYTY_MEM_IMPORT_TITLES\n", title_id, mode));
 }
 
+// KYTY_GPU_CLOCK=host: the host GPU's time is known at completion, so the labels are written there.
+static void ApplyHostGpuClock() {
+	if (!Libs::Graphics::HostGpuClockRequested()) {
+		return;
+	}
+	SetEnvIfUnset("KYTY_EOP_AT_GPU", "1");
+	SetEnvIfUnset("KYTY_TC_LOCK_ORDER", "1");
+	if (std::strtol(std::getenv("KYTY_EOP_AT_GPU"), nullptr, 10) != 1) {
+		Log::WriteToConsoleAndLog("KYTY_GPU_CLOCK=host has no effect: it needs KYTY_EOP_AT_GPU=1\n");
+	}
+}
+
 // TITLE_ID of param.json, else the one inside CONTENT_ID; empty when neither is there.
 static std::string TitleId() {
 	std::string title_id;
@@ -196,6 +209,7 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 		Loader::SystemContentLoadParamSfo(param_json);
 	}
 	// Before the splash screen and the graphics subsystem create the GPU device, which reads it.
+	ApplyHostGpuClock();
 	ApplyPerTitleMemImport(TitleId());
 	if (cfg.splash_enabled) {
 		Libs::Graphics::InitializeSplashScreen(param_json.parent_path());
