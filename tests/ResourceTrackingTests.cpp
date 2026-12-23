@@ -8536,6 +8536,84 @@ void TestRuntimeRecordsHostLoadStore() {
   }
 }
 
+void TestHeaderStoredBeforeLoad() {
+  // A V# address loaded from header[0] by a shader that also stores the header. The host reads that
+  // word before the dispatch, which is right only if no store may change it before the load.
+  // Forwarded: one store always precedes the load and its value is known to the host.
+  enum class Variant { Forwarded, LoadedFirst, OtherWord, LaneValue, Branch, NarrowMask, Loop, SecondStore };
+  enum class Outcome { Forwarded, Header, Overwritten };
+  for (const auto [variant, outcome] : {std::pair{Variant::Forwarded, Outcome::Forwarded},
+                                       std::pair{Variant::LoadedFirst, Outcome::Header},
+                                       std::pair{Variant::OtherWord, Outcome::Header},
+                                       std::pair{Variant::LaneValue, Outcome::Overwritten},
+                                       std::pair{Variant::Branch, Outcome::Overwritten},
+                                       std::pair{Variant::NarrowMask, Outcome::Overwritten},
+                                       std::pair{Variant::Loop, Outcome::Overwritten},
+                                       std::pair{Variant::SecondStore, Outcome::Overwritten}}) {
+    for (const bool write : {true, false}) {
+      Fixture f;
+      const auto lane = f.Emit(ValueOpcode::LaneId);
+      const auto stored = f.UserData(2);
+      const auto header = f.Buffer({f.UserData(0), f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(1), Value(0x01000000u)}),
+                                    Value(1u), Value(0x16204u)});
+      auto *side = f.block;
+      if (variant == Variant::Branch) {
+        side = f.AddBlock();
+        auto *merge = f.AddBlock();
+        f.block->AddBranch(side);
+        f.block->AddBranch(merge);
+        side->AddBranch(merge);
+        f.block = merge;
+      } else if (variant == Variant::Loop) {
+        auto *loop = f.AddBlock();
+        f.block->AddBranch(loop);
+        loop->AddBranch(loop);
+        f.block = side = loop;
+      }
+      const auto store = [&](Value value, uint32_t pc) {
+        const auto mask = variant == Variant::NarrowMask ? f.Emit(ValueOpcode::ULessThan32, {lane, Value(8u)}) : Value(true);
+        f.Emit(ValueOpcode::StoreBufferU32, {header, Value(0u), Value(0u), Value(0u), value, mask},
+               f.AddMemory({.kind = ResourceKind::Buffer, .offset = variant == Variant::OtherWord ? 4u : 0u}, pc), side);
+      };
+      const bool after = variant == Variant::LoadedFirst || variant == Variant::Loop;
+      if (!after)
+        store(variant == Variant::LaneValue ? f.Emit(ValueOpcode::IAdd32, {stored, lane}) : stored, 0x10u);
+      if (variant == Variant::SecondStore) store(f.UserData(3), 0x18u);
+      const auto loaded = f.Emit(ValueOpcode::LoadBufferU32, {header, Value(0u), Value(0u), Value(0u), Value(true)},
+                                 f.AddMemory({.kind = ResourceKind::Buffer}, 0x20u));
+      const auto low = f.Emit(ValueOpcode::ReadFirstLane, {loaded, Value(true)});
+      if (after) store(stored, 0x28u);
+      const auto table = f.Buffer({low, Value(0x40000u), Value(64u), Value(0x16204u)});
+      const auto access = f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 0x30u);
+      if (write)
+        f.Emit(ValueOpcode::StoreBufferU32, {table, lane, Value(0u), Value(0u), lane, Value(true)}, access);
+      else
+        f.Emit(ValueOpcode::LoadBufferU32, {table, lane, Value(0u), Value(0u), Value(true)}, access);
+      f.PlanAndTrack();
+      const auto &tracked = f.program.memory_info[access.index];
+      const auto name = "header store variant " + std::to_string(static_cast<int>(variant)) + (write ? " store: " : " load: ");
+      // The host binds a store, so it keeps the header's V#; a load follows the shader's own V#.
+      if (outcome == Outcome::Overwritten && !write) {
+        Check(tracked.kind == ResourceKind::IndirectBuffer, (name + "a V# the shader may overwrite was bound by the host").c_str());
+        continue;
+      }
+      Check(tracked.kind == ResourceKind::Buffer, (name + "the V# lost its host binding").c_str());
+      LinearTestMemory memory;
+      memory.words[0] = 0x5000u;
+      const std::array<uint32_t, 4> user_data{0x1000u, 0u, 0x6000u, 0x7000u};
+      const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                               .read_specialization_memory = ReadLinearTestMemory};
+      FakeGuestMemory fake(ReadLinearTestMemory, &memory);
+      const auto plan = ExtractResourcePlan(f.program);
+      DescriptorValue value;
+      Check(EvaluateSrtDescriptor(plan, runtime, f.program.info.buffers[tracked.resource].source, value) &&
+                value.dwords[0] == (outcome == Outcome::Forwarded ? 0x6000u : 0x5000u) &&
+                value.dwords[1] == 0x40000u && value.dwords[2] == 64u,
+            (name + "the host bound the wrong V#").c_str());
+    }
+  }
+}
+
 void TestGpuSelectedBufferRecords() {
   namespace Prospero = Libs::Graphics::Prospero;
   using Libs::Graphics::DstSel;
@@ -12116,6 +12194,7 @@ int main(int argc, char **argv) {
     if (argc > 1 && std::string_view(argv[1]) == "--runtime-records-only") {
       TestRuntimeRecordsBufferStore();
       TestRuntimeRecordsHostLoadStore();
+      TestHeaderStoredBeforeLoad();
       std::printf("runtime record count buffer store tests passed\n");
       return 0;
     }
@@ -12188,6 +12267,7 @@ int main(int argc, char **argv) {
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
     Run("runtime record count buffer store", TestRuntimeRecordsBufferStore);
     Run("runtime record count host-load store", TestRuntimeRecordsHostLoadStore);
+    Run("header stored before its load", TestHeaderStoredBeforeLoad);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
     Run("packed material buffer store", TestPackedMaterialBufferStore);
     Run("unbounded key buffer store table", TestUnboundedKeyBufferStoreTable);

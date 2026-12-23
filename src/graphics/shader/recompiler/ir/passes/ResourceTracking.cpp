@@ -510,6 +510,7 @@ public:
 			Fail(0, "resources already tracked");
 		}
 		ForwardPrivateLds();
+		ForwardHeaderStores();
 		FoldBoundedLoopSelectors();
 		PlanScalarReads();
 		EliminateDeadCode(m_program.blocks);
@@ -2575,6 +2576,100 @@ private:
 				load.inst->ReplaceUsesWith(Value(&forwarded));
 			}
 		}
+	}
+
+	// The host reads a descriptor word loaded from a header before the dispatch, so it misses the
+	// shader's own store to that word. Where one store always precedes the load and stores a value
+	// the host can evaluate, the load takes that value instead. Such a value is the same in every
+	// lane and workgroup, so it does not matter which of them stored last.
+	// shortcut: assumes the word is inside the header's range (else the hardware loads zero); check
+	// the range if a title stores past it.
+	void ForwardHeaderStores() {
+		m_header_loads = m_shader_writes != ShaderWrites::None &&
+		                 std::ranges::any_of(m_program.blocks, [&](const Block* block) {
+			                 return std::ranges::any_of(*block, [&](const Inst& inst) {
+				                 return inst.GetOpcode() == ValueOpcode::LoadBufferU32 && AtBufferStart(inst);
+			                 });
+		                 });
+		if (!m_header_loads) return;
+		std::vector<HostLoad> loads;
+		for (auto* block: m_program.blocks) {
+			for (const auto& inst: *block) {
+				const auto op = inst.GetOpcode();
+				if (op != ValueOpcode::GetBufferResource && op != ValueOpcode::GetImageResource &&
+				    op != ValueOpcode::GetSamplerResource && op != ValueOpcode::GetAddressResource) continue;
+				for (size_t word = 0; word < inst.NumArgs(); ++word) HostLoadsOf(inst.Arg(word), loads);
+			}
+		}
+		for (const auto& host: loads) {
+			auto& load = const_cast<Inst&>(*host.load);
+			if (!load.HasUses()) continue; // several words can share a load
+			for (auto* block: m_program.blocks) {
+				const auto store = std::ranges::find_if(*block, [&](const Inst& inst) { return StoresLoadedWord(inst, load); });
+				if (store == block->end()) continue;
+				const auto guard = load.Arg(4);
+				const auto value = ActiveValue(store->Arg(4), guard);
+				if (!ValidateRuntimeValue(m_program, value) || AnyStore([&](const Inst& other) {
+					    return &other != &*store && StoreMayOverwrite(other, load);
+				    })) break;
+				auto&      list  = load.Parent()->Instructions();
+				const auto where = std::ranges::find_if(list, [&](const Inst& at) { return &at == &load; });
+				load.ReplaceUsesWith(Value(&*load.Parent()->PrependNewInst(where, ValueOpcode::SelectU32,
+				    {guard, value, Value(0u)})));
+				NoteHeaderStore("the V# takes the stored value", load.Flags<MemoryFlags>().pc);
+				break;
+			}
+		}
+	}
+
+	// True when an access adds no index or offset operand to its immediate offset.
+	static bool AtBufferStart(const Inst& access) {
+		return std::ranges::all_of(std::array {1u, 2u, 3u},
+		                           [&](uint32_t arg) { return access.Arg(arg).Resolve() == Value(0u); });
+	}
+
+	// True when `inst` stores the very word that the raw header load `load` reads, always before it
+	// and in every lane that loads it.
+	bool StoresLoadedWord(const Inst& inst, const Inst& load) const {
+		if (inst.GetOpcode() != ValueOpcode::StoreBufferU32) return false;
+		const auto& stored = m_program.memory_info[inst.Flags<MemoryFlags>().index];
+		const auto& loaded = m_program.memory_info[load.Flags<MemoryFlags>().index];
+		const auto* handle = inst.Arg(0).ResolveInstruction();
+		return stored.kind == ResourceKind::Buffer && !stored.formatted && !stored.typed &&
+		       stored.data_bits == 32u && stored.offset == loaded.offset && handle != nullptr &&
+		       AtBufferStart(inst) && SameHandle(*handle, *load.Arg(0).ResolveInstruction()) && AvailableBefore(inst, load) &&
+		       Implies(load.Arg(4), StoreMask(inst));
+	}
+
+	// Adds the vector loads the host reads to evaluate `word`.
+	void HostLoadsOf(Value word, std::vector<HostLoad>& out) const {
+		std::vector<HostLoad> loads;
+		if (ValidateRuntimeValue(m_program, word, RuntimeValueType::Any, &loads))
+			out.insert(out.end(), loads.begin(), loads.end());
+	}
+
+	// True when a store of the shader may run before a header load that the host reads for this V#,
+	// and may change its word.
+	bool HeaderStoredBefore(const Inst& handle) const {
+		if (!m_header_loads) return false;
+		std::vector<HostLoad> loads;
+		for (size_t word = 0; word < handle.NumArgs(); ++word) HostLoadsOf(handle.Arg(word), loads);
+		return std::ranges::any_of(loads, [&](const HostLoad& host) {
+			const auto* target = host.load->Parent();
+			return AnyStore([&](const Inst& inst) {
+				return StoreMayOverwrite(inst, *host.load) &&
+				       (inst.Parent() == target ? BeforeInBlock(inst, *host.load) || InCycle(target)
+				                                : Reaches(inst.Parent(), target));
+			});
+		});
+	}
+
+	// One console line at each power of two.
+	static void NoteHeaderStore(const char* outcome, uint32_t pc) {
+		static std::atomic<uint32_t> s_count {0};
+		if (const auto n = s_count.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n))
+			std::printf("Note: shader may store a header word before it loads a V# from it: %s (pc 0x%x, %u so far)\n",
+			            outcome, pc, n);
 	}
 
 	bool LocalZeroWitness(Value guard) const {
@@ -5342,43 +5437,49 @@ private:
 		return true;
 	}
 
-	// `bound`: stores through an equivalent V# are skipped (RuntimeRecordsStoreSource: they bind its
-	// sentinel range, which ends before the tables the host read).
-	bool MayOverwrite(const Inst& load, const Inst* bound = nullptr) const {
-		if (m_shader_writes == ShaderWrites::Address) return true;
-		const auto&  source = *load.Arg(0).ResolveInstruction();
-		AffineOffset table;
-		if (!MatchAffineOffset(source.Arg(0), {}, table)) return true;
-		const int64_t begin = m_program.memory_info[load.Flags<MemoryFlags>().index].offset;
+	bool AnyStore(const auto& accepts) const {
 		return std::ranges::any_of(m_program.blocks, [&](const Block* block) {
 			return std::ranges::any_of(*block, [&](const Inst& inst) {
 				const auto access = BufferAccessOf(inst.GetOpcode());
-				if (access != BufferAccess::Write && access != BufferAccess::Atomic) return false;
-				const auto* handle = inst.Arg(0).ResolveInstruction();
-				if (handle == nullptr) return true;
-				if (bound != nullptr && SameHandle(*handle, *bound)) return false;
-				auto        address = handle->Arg(0);
-				const auto* lane    = address.Resolve().TryInstruction();
-				if (lane != nullptr && lane->GetOpcode() == ValueOpcode::ReadFirstLane &&
-				    Implies(inst.Arg(inst.NumArgs() - 1u), lane->Arg(1)))
-					address = ActiveValue(lane->Arg(0), lane->Arg(1));
-				AffineOffset base;
-				if (!MatchAffineOffset(address, {}, base)) return true;
-				if (!EquivalentValue(m_program, base.index, table.index))
-					return ShareAddressTerm(base.index, table.index);
-				const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
-				const auto  zero   = [&](uint32_t arg) {
-					return inst.Arg(arg).Resolve() == Value(0u);
-				};
-				const bool same_layout =
-				    EquivalentValue(m_program, handle->Arg(1), source.Arg(1)) &&
-				    EquivalentValue(m_program, handle->Arg(3), source.Arg(3));
-				const int64_t shift = static_cast<int32_t>(base.offset - table.offset);
-				return base.stride != table.stride || !zero(2u) || !zero(3u) ||
-				       (shift + memory.offset < begin + 4 &&
-				        (!zero(1u) || !same_layout || begin < shift + ByteExtent(memory)));
+				return (access == BufferAccess::Write || access == BufferAccess::Atomic) && accepts(inst);
 			});
 		});
+	}
+
+	// `bound`: stores through an equivalent V# are skipped (RuntimeRecordsStoreSource: they bind its
+	// sentinel range, which ends before the tables the host read).
+	bool MayOverwrite(const Inst& load, const Inst* bound = nullptr) const {
+		AffineOffset table;
+		return m_shader_writes == ShaderWrites::Address ||
+		       !MatchAffineOffset(load.Arg(0).ResolveInstruction()->Arg(0), {}, table) ||
+		       AnyStore([&](const Inst& inst) { return StoreMayOverwrite(inst, load, bound); });
+	}
+
+	bool StoreMayOverwrite(const Inst& inst, const Inst& load, const Inst* bound = nullptr) const {
+		const auto* handle = inst.Arg(0).ResolveInstruction();
+		if (handle == nullptr) return true;
+		if (bound != nullptr && SameHandle(*handle, *bound)) return false;
+		const auto&  source = *load.Arg(0).ResolveInstruction();
+		AffineOffset table;
+		if (!MatchAffineOffset(source.Arg(0), {}, table)) return true;
+		const int64_t begin   = m_program.memory_info[load.Flags<MemoryFlags>().index].offset;
+		auto          address = handle->Arg(0);
+		const auto*   lane    = address.Resolve().TryInstruction();
+		if (lane != nullptr && lane->GetOpcode() == ValueOpcode::ReadFirstLane &&
+		    Implies(inst.Arg(inst.NumArgs() - 1u), lane->Arg(1)))
+			address = ActiveValue(lane->Arg(0), lane->Arg(1));
+		AffineOffset base;
+		if (!MatchAffineOffset(address, {}, base)) return true;
+		if (!EquivalentValue(m_program, base.index, table.index))
+			return ShareAddressTerm(base.index, table.index);
+		const auto& memory = m_program.memory_info[inst.Flags<MemoryFlags>().index];
+		const auto  zero   = [&](uint32_t arg) { return inst.Arg(arg).Resolve() == Value(0u); };
+		const bool  same_layout = EquivalentValue(m_program, handle->Arg(1), source.Arg(1)) &&
+		                          EquivalentValue(m_program, handle->Arg(3), source.Arg(3));
+		const int64_t shift = static_cast<int32_t>(base.offset - table.offset);
+		return base.stride != table.stride || !zero(2u) || !zero(3u) ||
+		       (shift + memory.offset < begin + 4 &&
+		        (!zero(1u) || !same_layout || begin < shift + ByteExtent(memory)));
 	}
 
 	// A host load's value is the guest's only on lanes where `mask` implies its EXEC and every lane
@@ -5603,18 +5704,24 @@ private:
 		if (buffer != BufferAccess::None) {
 			handle = inst.Arg(0).Resolve().TryInstruction();
 			const auto* indirect = handle == nullptr ? nullptr : FindIndirectDescriptor(*handle);
+			const bool gpu_load = memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
+			                                                                          : ResourceKind::Buffer) &&
+			                      memory.SupportsIndirectBufferLoad(op);
 			if (indirect != nullptr) {
 				source = indirect->source;
+			} else if (buffer == BufferAccess::Read && gpu_load && handle != nullptr &&
+			           handle->GetOpcode() == ValueOpcode::GetBufferResource && HeaderStoredBefore(*handle)) {
+				// The host would bind the V# from before the dispatch.
+				NoteHeaderStore("the load uses its GPU address", flags.pc);
+				m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
+				return;
 			} else if (!GetHandle(inst.Arg(0), ValueOpcode::GetBufferResource, 4, flags.pc,
 			               memory.resource * 4u, handle, source)) {
 				// A write first takes the one bound buffer its V# Phi web carries. Without one, only an
 				// atomic on one V# that a loop steps goes through BDA like the indirect loads; any
 				// other write stays fatal (its address is ambiguous).
 				source = buffer != BufferAccess::Read ? CarriedBufferSource(*handle) : UINT32_MAX;
-				if (source == UINT32_MAX &&
-				    memory.kind == (op == ValueOpcode::ReadConstBuffer ? ResourceKind::ScalarBuffer
-				                                                       : ResourceKind::Buffer) &&
-				    memory.SupportsIndirectBufferLoad(op) &&
+				if (source == UINT32_MAX && gpu_load &&
 				    (buffer == BufferAccess::Read || IsLoopSteppedDescriptor(*handle))) {
 					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
 					return;
@@ -5633,6 +5740,10 @@ private:
 					     "buffer descriptor is not a valid runtime value; GPU-selected access "
 					     "requires a scalar, raw 8/16-bit, raw DWORD x1/x2/x3/x4, or formatted DWORD load");
 				}
+			} else if (HeaderStoredBefore(*handle)) {
+				// shortcut: a store or atomic keeps the V# from before the dispatch, as the host must know the
+				// range it writes; plan a range that covers the stored address if a title needs it.
+				NoteHeaderStore("the access keeps the V# from before the dispatch", flags.pc);
 			}
 			resource = AddBuffer(source, memory, op, flags.pc);
 			if (resource == UINT32_MAX) {
@@ -5763,6 +5874,7 @@ private:
 	mutable std::unordered_map<const Inst*, bool>   m_loop_proofs; // By loop-bound comparison.
 	mutable std::vector<std::pair<Value, Value>>    m_open_implications;
 	ShaderWrites                               m_shader_writes = ShaderWrites::None;
+	bool                                       m_header_loads  = false; // the shader writes and may load a header word
 };
 
 UniformFillPlan RecognizePatternFill(Program& program, const Decoder::Program& decoded,
