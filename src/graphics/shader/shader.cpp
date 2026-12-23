@@ -880,6 +880,11 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 		mesh.scratch_size_dwords = std::max(mesh.scratch_size_dwords, back.scratch_size_dwords);
 	}
 	const auto& group = user_config.GetGeControl();
+	// A geometry shader allowed no output vertex draws nothing: primitives_per_group stays 0 and the
+	// caller drops the draw. A native NGG shader leaves the register at 0 and still draws.
+	if (!native_ngg && sh.m_vgtGsMaxVertOut == 0u) {
+		return params;
+	}
 	if (mesh.fast_launch) {
 		const auto& user_vgpr = user_config.GetGeUserVgprEn();
 		EXIT_NOT_IMPLEMENTED(data.type != Prospero::ShaderBinaryType::kGs ||

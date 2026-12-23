@@ -4860,6 +4860,7 @@ void TestSampledMsaaImageReadsFirstSample() {
     user_data[1] = static_cast<uint32_t>(
         Libs::Graphics::Prospero::BufferFormat::k32_32_32_32Float) << 20u;
     user_data[3] = Libs::Graphics::DstSel(4, 5, 6, 7) | (FourSamples << 16u) |
+        (static_cast<uint32_t>(Libs::Graphics::Prospero::TileMode::kRenderTarget) << 20u) |
         (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2DMsaa) << 28u);
     user_data[5] = FourSamples << 4u;
     const SrtRuntime runtime{.user_data = user_data};
@@ -5012,13 +5013,19 @@ void TestImageDescriptorFields() {
     }
     for (uint32_t fragments = 0u; fragments <= 4u; ++fragments) {
       user_data = valid_descriptor;
-      user_data[3] = (user_data[3] & 0xfffu) | (fragments << 16u) |
-          (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2DMsaa) << 28u);
-      user_data[5] = fragments << 4u;
-      Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
-                (fragments >= 1u && fragments <= 3u
-                    ? snapshot.images[0].dwords == user_data : is_null()),
-            "MSAA fragment encoding was confused with a mip range");
+      using Libs::Graphics::Prospero::TileMode;
+      for (const auto tile : {TileMode::kLinear, TileMode::kStandard64KB, TileMode::kRenderTarget,
+                              TileMode::kDepth}) {
+        user_data[3] = (user_data[3] & 0xfffu) | (fragments << 16u) |
+            (static_cast<uint32_t>(tile) << 20u) |
+            (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2DMsaa) << 28u);
+        user_data[5] = fragments << 4u;
+        const bool stores_samples = tile == TileMode::kRenderTarget || tile == TileMode::kDepth;
+        Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                  (fragments >= 1u && fragments <= 3u && stores_samples
+                      ? snapshot.images[0].dwords == user_data : is_null()),
+              "MSAA fragment encoding was confused with a mip range, or its tiling stores no samples");
+      }
       user_data[3] |= 1u << 12u;
       Check(MaterializeResources(plan, runtime, snapshot, specialization) && is_null(),
             "MSAA view accepted a nonzero base mip");

@@ -34,6 +34,8 @@ struct RenderDepthInfo {
 	vk::StencilOpState          stencil_front;
 	vk::StencilOpState          stencil_back;
 	ImageId                     image_id;
+	// The host cannot express the depth state: the draw is left out.
+	bool                        left_out                 = false;
 
 	[[nodiscard]] vk::ImageAspectFlags AttachmentWriteAspects() const;
 };

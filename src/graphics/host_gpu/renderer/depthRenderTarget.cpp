@@ -22,8 +22,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdarg>
 #include <cstdio>
+#include <fmt/format.h>
+#include <optional>
 
 namespace Libs::Graphics {
 
@@ -36,6 +39,12 @@ namespace Libs::Graphics {
 	std::fputc('\n', stderr);
 	std::fflush(stderr);
 	EXIT("unsupported render state; details were printed above\n");
+}
+
+// Counts a draw that takes one of the paths below; the count at each power of two, 0 between them.
+static uint32_t CountDraw(std::atomic<uint32_t>& draws) {
+	const auto count = draws.fetch_add(1, std::memory_order_relaxed) + 1;
+	return std::has_single_bit(count) ? count : 0;
 }
 
 static bool ComparesStencil(uint8_t compare, uint8_t compare_mask) {
@@ -116,8 +125,10 @@ ShaderStencilExport ResolveStencilExport(const HW::Context& registers, bool supp
 	return ShaderStencilExport::None;
 }
 
-static vk::StencilOp ConvertStencilOp(uint8_t value, uint8_t write_mask, uint8_t op_value,
-                                      ShaderStencilExport stencil_export) {
+// The host operation for every written bit, or nothing when the guest one treats them differently.
+static std::optional<vk::StencilOp> ConvertStencilOp(uint8_t value, uint8_t write_mask,
+                                                     uint8_t             op_value,
+                                                     ShaderStencilExport stencil_export) {
 	if (write_mask == 0) {
 		return vk::StencilOp::eKeep;
 	}
@@ -140,18 +151,117 @@ static vk::StencilOp ConvertStencilOp(uint8_t value, uint8_t write_mask, uint8_t
 				return vk::StencilOp::eKeep;
 			}
 			if ((write_mask & ~op_value) != 0) {
-				DepthFatal("unsupported stencil XOR operands: write mask=0x%02" PRIx8
-				           ", operation value=0x%02" PRIx8,
-				           write_mask, op_value);
+				return std::nullopt;
 			}
 			return vk::StencilOp::eInvert;
-		default: DepthFatal("unsupported stencil operation: 0x%02" PRIx8, value);
+		default: return std::nullopt;
 	}
+}
+
+static uint8_t StencilResult(Prospero::StencilOp operation, uint8_t stencil, uint8_t test_value,
+                             uint8_t op_value) {
+	switch (operation) {
+		case Prospero::StencilOp::kZero: return 0;
+		case Prospero::StencilOp::kOnes: return 0xff;
+		case Prospero::StencilOp::kReplaceTest: return test_value;
+		case Prospero::StencilOp::kReplaceOp: return op_value;
+		case Prospero::StencilOp::kInvert: return ~stencil;
+		case Prospero::StencilOp::kAnd: return stencil & op_value;
+		case Prospero::StencilOp::kOr: return stencil | op_value;
+		case Prospero::StencilOp::kXor: return stencil ^ op_value;
+		case Prospero::StencilOp::kNand: return ~(stencil & op_value);
+		case Prospero::StencilOp::kNor: return ~(stencil | op_value);
+		case Prospero::StencilOp::kXnor: return ~(stencil ^ op_value);
+		default: return stencil;
+	}
+}
+
+// Vulkan has no operation on a second value and one reference per face, but a guest operation treats
+// each bit on its own: it keeps, clears, sets or inverts it. A write mask cut to the bits that can
+// change often leaves one host operation per outcome with the same result. Nothing when none does.
+static std::optional<vk::StencilOpState>
+SolveStencilState(vk::CompareOp compare, const std::array<uint8_t, 3>& operations,
+                  const std::array<bool, 3>& reachable, uint8_t op_value,
+                  const vk::StencilOpState& state) {
+	const auto test_value   = static_cast<uint8_t>(state.reference);
+	const auto compare_mask = static_cast<uint8_t>(state.compareMask);
+	const auto write_mask   = static_cast<uint8_t>(state.writeMask);
+	// Per outcome, the bits each host operation gives the guest result for.
+	struct Outcome {
+		std::optional<vk::StencilOp> count;
+		uint8_t                      keep = 0xff, zero = 0xff, one = 0xff, invert = 0xff;
+	};
+	std::array<Outcome, 3> outcomes {};
+	uint8_t                written = 0;
+	for (size_t i = 0; i < outcomes.size(); i++) {
+		if (!reachable[i]) {
+			continue;
+		}
+		const auto operation = static_cast<Prospero::StencilOp>(operations[i]);
+		auto&      outcome   = outcomes[i];
+		switch (operation) {
+			case Prospero::StencilOp::kAddClamp:
+				outcome.count = vk::StencilOp::eIncrementAndClamp;
+				break;
+			case Prospero::StencilOp::kSubClamp:
+				outcome.count = vk::StencilOp::eDecrementAndClamp;
+				break;
+			case Prospero::StencilOp::kAddWrap:
+				outcome.count = vk::StencilOp::eIncrementAndWrap;
+				break;
+			case Prospero::StencilOp::kSubWrap:
+				outcome.count = vk::StencilOp::eDecrementAndWrap;
+				break;
+			default: break;
+		}
+		if (outcome.count) {
+			written = write_mask;
+			continue;
+		}
+		// Where the comparison leaves one possible stencil value, the compared bits are known.
+		const bool    equal = compare == (i == 0 ? vk::CompareOp::eNotEqual : vk::CompareOp::eEqual);
+		const uint8_t known = equal ? compare_mask : 0;
+		const uint8_t clear_possible = ~(known & test_value);
+		const uint8_t set_possible   = ~(known & ~test_value);
+		const uint8_t from_clear     = StencilResult(operation, 0x00, test_value, op_value);
+		const uint8_t from_set       = StencilResult(operation, 0xff, test_value, op_value);
+		outcome.keep   = ~((clear_possible & from_clear) | (set_possible & ~from_set));
+		outcome.zero   = ~((clear_possible & from_clear) | (set_possible & from_set));
+		outcome.one    = ~((clear_possible & ~from_clear) | (set_possible & ~from_set));
+		outcome.invert = ~((clear_possible & ~from_clear) | (set_possible & from_set));
+		written |= write_mask & ~outcome.keep;
+	}
+	const bool compares  = compare != vk::CompareOp::eAlways && compare != vk::CompareOp::eNever;
+	uint8_t    fixed     = compares ? compare_mask : 0;
+	uint8_t    reference = test_value;
+	std::array<vk::StencilOp, 3> converted {};
+	for (size_t i = 0; i < outcomes.size(); i++) {
+		const auto& outcome = outcomes[i];
+		if (outcome.count) {
+			converted[i] = *outcome.count;
+		} else if ((write_mask & ~outcome.keep) == 0) {
+			converted[i] = vk::StencilOp::eKeep;
+		} else if ((written & ~outcome.zero) == 0) {
+			converted[i] = vk::StencilOp::eZero;
+		} else if ((written & ~outcome.invert) == 0) {
+			converted[i] = vk::StencilOp::eInvert;
+		} else if ((written & ~(outcome.zero | outcome.one)) == 0 &&
+		           ((reference ^ outcome.one) & written & fixed) == 0) {
+			converted[i] = vk::StencilOp::eReplace;
+			reference    = (reference & ~written) | (outcome.one & written);
+			fixed |= written;
+		} else {
+			return std::nullopt;
+		}
+	}
+	return vk::StencilOpState {converted[0], converted[1], converted[2], compare, compare_mask,
+	                           written, reference};
 }
 
 static vk::StencilOpState ConvertStencilState(uint8_t                       compare,
                                               const std::array<uint8_t, 3>& operations,
                                               uint8_t op_value, ShaderStencilExport stencil_export,
+                                              bool depth_can_pass, bool depth_can_fail,
                                               const vk::StencilOpState& state) {
 	const auto test_value = state.reference;
 	auto reference       = test_value;
@@ -160,15 +270,22 @@ static vk::StencilOpState ConvertStencilState(uint8_t                       comp
 	    compare == static_cast<uint8_t>(vk::CompareOp::eNever)) {
 		required_bits = 0;
 	}
+	const bool stencil_can_pass = compare != static_cast<uint8_t>(vk::CompareOp::eNever);
+	const std::array<bool, 3> reachable {compare != static_cast<uint8_t>(vk::CompareOp::eAlways),
+	                                     stencil_can_pass && depth_can_pass,
+	                                     stencil_can_pass && depth_can_fail};
+	bool                      exact = true;
 	std::array<vk::StencilOp, 3> converted {};
 	for (size_t i = 0; i < operations.size(); i++) {
 		// An unreachable stencil outcome imposes no replacement-reference constraint.
-		if ((i == 0 && compare == static_cast<uint8_t>(vk::CompareOp::eAlways)) ||
-		    (i != 0 && compare == static_cast<uint8_t>(vk::CompareOp::eNever))) {
+		if (!reachable[i]) {
 			converted[i] = vk::StencilOp::eKeep;
 			continue;
 		}
-		converted[i] = ConvertStencilOp(operations[i], state.writeMask, op_value, stencil_export);
+		const auto operation =
+		    ConvertStencilOp(operations[i], state.writeMask, op_value, stencil_export);
+		exact &= operation.has_value();
+		converted[i] = operation.value_or(vk::StencilOp::eKeep);
 		if (converted[i] != vk::StencilOp::eReplace) {
 			continue;
 		}
@@ -177,14 +294,32 @@ static vk::StencilOpState ConvertStencilState(uint8_t                       comp
 			replacement = op_value;
 		}
 		if (((reference ^ replacement) & required_bits & state.writeMask) != 0) {
-			DepthFatal("unsupported stencil replacement: compare=%u, compare mask=0x%02" PRIx32
-			           ", write mask=0x%02" PRIx32 ", operation value=0x%02" PRIx8
-			           ", test value=0x%02" PRIx32,
-			           compare, state.compareMask, state.writeMask, op_value, test_value);
+			exact        = false;
+			converted[i] = vk::StencilOp::eKeep;
+			continue;
 		}
 		// Vulkan shares one reference between comparison and every replacement on this face.
 		reference = (reference & ~state.writeMask) | (replacement & state.writeMask);
 		required_bits |= state.writeMask;
+	}
+	if (!exact) {
+		// An exported value is known to the shader only.
+		if (stencil_export == ShaderStencilExport::None) {
+			if (const auto solved = SolveStencilState(static_cast<vk::CompareOp>(compare), operations,
+			                                          reachable, op_value, state)) {
+				return *solved;
+			}
+		}
+		// The stencil test stays right, so this draw covers the right pixels.
+		static std::atomic<uint32_t> draws {0};
+		if (const auto count = CountDraw(draws)) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Warning: stencil writes the host cannot express are dropped (compare {}, operations "
+			    "{}/{}/{}, compare mask 0x{:02x}, write mask 0x{:02x}, operation value 0x{:02x}, test "
+			    "value 0x{:02x}, {} times so far).\n",
+			    compare, operations[0], operations[1], operations[2], state.compareMask,
+			    state.writeMask, op_value, test_value, count));
+		}
 	}
 	return {converted[0], converted[1], converted[2], static_cast<vk::CompareOp>(compare),
 	        state.compareMask, state.writeMask, reference};
@@ -324,6 +459,7 @@ static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
 void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepthInfo& r,
                                               TextureCache::FindImageMemo* memo) {
 	KYTY_PROFILER_FUNCTION();
+	r.left_out              = false;
 	const auto& hw          = buffer.GetRegisters();
 	const auto& z           = hw.GetDepthRenderTarget();
 	const auto& rc          = hw.GetRenderControl();
@@ -344,12 +480,37 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 	if (!depth_active && !stencil_active) {
 		return;
 	}
-	if (rc.copy_stencil_to_color || dc.zfunc > static_cast<uint8_t>(vk::CompareOp::eAlways) ||
-	    (has_depth && !z.depth_view.depth_write_disable &&
-	     z.z_write_base_addr != z.z_read_base_addr) ||
-	    (has_stencil && !z.depth_view.stencil_write_disable &&
-	     z.stencil_write_base_addr != z.stencil_read_base_addr)) {
+	if (dc.zfunc > static_cast<uint8_t>(vk::CompareOp::eAlways)) {
 		DepthFatal("unsupported depth register state");
+	}
+	// The host reads and writes one attachment. Separate guest planes matter only to a draw that
+	// writes; one that reads neither plane can bind the written ones.
+	const bool expands       = rc.depth_compress_disable || rc.stencil_compress_disable;
+	const bool depth_split   = has_depth && z.z_write_base_addr != z.z_read_base_addr;
+	const bool stencil_split = has_stencil && z.stencil_write_base_addr != z.stencil_read_base_addr;
+	const bool depth_writes =
+	    has_depth && !z.depth_view.depth_write_disable &&
+	    (rc.depth_clear_enable || (dc.z_enable && dc.z_write_enable) || expands);
+	const bool stencil_writes = has_stencil && !z.depth_view.stencil_write_disable &&
+	                            (rc.stencil_clear_enable || dc.stencil_enable || expands);
+	const bool split_writes = (depth_split && depth_writes) || (stencil_split && stencil_writes);
+	const bool only_writes =
+	    !dc.stencil_enable && !dc.depth_bounds_enable && !expands &&
+	    (!dc.z_enable || dc.zfunc == static_cast<uint8_t>(vk::CompareOp::eAlways)) &&
+	    (!depth_split || depth_writes) && (!stencil_split || stencil_writes);
+	if (rc.copy_stencil_to_color || (split_writes && !only_writes)) {
+		static std::atomic<uint32_t> draws {0};
+		if (const auto count = CountDraw(draws)) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Warning: draws with a depth state the host cannot express are left out (stencil to "
+			    "color copy {}, depth read 0x{:x} write 0x{:x}, stencil read 0x{:x} write 0x{:x}, "
+			    "depth test {} function {} write {}, stencil test {}, {} draws so far).\n",
+			    rc.copy_stencil_to_color, z.z_read_base_addr, z.z_write_base_addr,
+			    z.stencil_read_base_addr, z.stencil_write_base_addr, dc.z_enable, dc.zfunc,
+			    dc.z_write_enable, dc.stencil_enable, count));
+		}
+		r.left_out = true;
+		return;
 	}
 	if (rc.copy_depth_to_color &&
 	    (z.z_info.num_samples != 0 || rc.copy_sample != 0 ||
@@ -358,7 +519,7 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 	     rc.depth_clear_enable || rc.stencil_clear_enable)) {
 		DepthFatal("unsupported depth-to-color copy state");
 	}
-	r.desc = MakeDepthTargetDesc(buffer, z);
+	r.desc = MakeDepthTargetDesc(buffer, z, split_writes);
 	r.depth_clear_enable      = has_depth && rc.depth_clear_enable;
 	r.depth_clear_value       = hw.GetDepthClearValue();
 	r.depth_test_enable       = has_depth && dc.z_enable;
@@ -384,16 +545,21 @@ void RenderExecutor::ResolveRenderDepthTarget(CommandBuffer& buffer, RenderDepth
 		}
 		const auto stencil_export =
 		    ResolveStencilExport(hw, buffer.GetGraphics().stencil_export_enabled);
+		const bool depth_can_pass =
+		    !r.depth_test_enable || r.depth_compare_op != vk::CompareOp::eNever;
+		const bool depth_can_fail =
+		    r.depth_test_enable && r.depth_compare_op != vk::CompareOp::eAlways;
 		r.stencil_front = ConvertStencilState(dc.stencilfunc,
 		                                      {sc.stencil_fail, sc.stencil_zpass, sc.stencil_zfail},
-		                                      sm.stencil_opval, stencil_export,
+		                                      sm.stencil_opval, stencil_export, depth_can_pass,
+		                                      depth_can_fail,
 		                                      {.compareMask = sm.stencil_mask,
 		                                       .writeMask   = front_write_mask,
 		                                       .reference   = sm.stencil_testval});
 		if (dc.backface_enable) {
 			r.stencil_back = ConvertStencilState(
 			    dc.stencilfunc_bf, {sc.stencil_fail_bf, sc.stencil_zpass_bf, sc.stencil_zfail_bf},
-			    sm.stencil_opval_bf, stencil_export,
+			    sm.stencil_opval_bf, stencil_export, depth_can_pass, depth_can_fail,
 			    {.compareMask = sm.stencil_mask_bf,
 			     .writeMask   = back_write_mask,
 			     .reference   = sm.stencil_testval_bf});
