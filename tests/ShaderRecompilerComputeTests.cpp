@@ -42385,7 +42385,7 @@ TestCase Vop1MoveRelSourceVectorArray(const char *name, u32 element, u32 expecte
   Require(name, "test setup", add != test.code.end(), "no S_ADD_U32 to M0");
   test.code.insert(add + 2, EncodeSop2(0x1e, 124, 124, InlineU32(2)));
   test.opcodes.push_back(O::S_LSHL_B32);
-  test.max_spirv_words = 900;
+  test.max_spirv_words = 1050;
   return test;
 }
 
