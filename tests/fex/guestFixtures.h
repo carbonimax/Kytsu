@@ -657,6 +657,26 @@ inline void CondWaitOrigins(RuntimeLinker* linker) {
   const auto result=Sync::WaitGuest64(reinterpret_cast<uint64_t>(&word),0,delay,release,read,&word,+[] { return false; });
   Check(result==0,"resumed Umtx observes the changed word before the expired deadline");
  }
+ if(const char* fast=std::getenv("KYTY_ARM_UMTX_FAST"); fast && std::strcmp(fast,"1")==0) {
+  namespace Sync=Libs::LibKernel::SyncOnAddress;
+  const auto registered=+[](void*) { return true; };
+  const auto read=+[](void* context,std::optional<uint64_t>& value) { value=*static_cast<uint64_t*>(context); };
+  uint64_t word=0;
+  static int interrupt_checks;
+  interrupt_checks=0;
+  // Expired at once; the exception is raised after the loop's check, before the exit decision.
+  const auto timed=Sync::WaitGuest64(reinterpret_cast<uint64_t>(&word),0,std::chrono::nanoseconds(0),registered,read,&word,+[] { return ++interrupt_checks>1; });
+  Check(timed==Libs::LibKernel::KERNEL_ERROR_EINTR,"fast Umtx: an interruption raised before the expiry decision wins over the timeout");
+  struct Replaced { uint64_t word=0; std::atomic<bool> replaced{false}; } replaced;
+  // The mapping is replaced, then a WAKE runs while the waiter still reads: the old waiter gets no grant and fails.
+  const auto read_replaced=+[](void* context,std::optional<uint64_t>&) {
+   auto& r=*static_cast<Replaced*>(context);
+   r.replaced.store(true,std::memory_order_release);
+   (void)Sync::WakeGuest(reinterpret_cast<uint64_t>(&r.word),1);
+  };
+  const auto stale=Sync::WaitGuest64(reinterpret_cast<uint64_t>(&replaced.word),0,std::nullopt,registered,read_replaced,&replaced,+[] { return false; },&replaced.replaced);
+  Check(stale==Libs::LibKernel::KERNEL_ERROR_EFAULT,"fast Umtx: a WAKE after the word was replaced grants no waiter of the old object");
+ }
  if(install_condwait_renderer) { install_condwait_renderer(); install_condwait_renderer={}; Check(AgcDriver::AgcDriverRendererPresent(),"real renderer installed through frontend lifecycle before CondWait"); }
  const auto renderer=AgcDriver::AgcDriverRendererPresent();
  const auto query=VM::QueryLoaderMemory8(old_data_destination);

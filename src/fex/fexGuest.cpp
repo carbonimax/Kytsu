@@ -285,6 +285,12 @@ _kyty_guest_copy_fixup:
 	sub x2, x2, #32
 	b 3b
 4:	cbz x2, 5f
+	cmp x2, #8
+	b.lo 1f
+	ldr x3, [x1], #8
+	str x3, [x0], #8
+	sub x2, x2, #8
+	b 4b
 1:	ldr w3, [x1], #4
 	str w3, [x0], #4
 	subs x2, x2, #4
@@ -6534,6 +6540,7 @@ const char* UmtxCall(SysvCall& call,bool& defer_eintr) {
   M::GuestWaitWord mapping;
   EpochBlockGuest epoch{};
   const char* refusal=nullptr;
+  bool unreadable=false; // published only when the wait ends in EFAULT: a WAKE granted meanwhile makes this read irrelevant
   void Read(std::optional<uint64_t>& value) {
    // The legacy pthread signal queue has no FEX delivery path.
    if(PthreadHasAnyPendingSignal(PthreadSelfOrNull())) refusal="UMTX_WAIT_GUEST_SIGNAL_UNQUALIFIED";
@@ -6543,14 +6550,14 @@ const char* UmtxCall(SysvCall& call,bool& defer_eintr) {
    switch(mapping.Read(&word)) {
     case M::GuestWaitWord::ReadStatus::Ready: value=word; break;
     case M::GuestWaitWord::ReadStatus::Invalid: break;
-    case M::GuestWaitWord::ReadStatus::HostUnreadable: refusal="UMTX_WAIT_HOST_READ_UNQUALIFIED"; break;
+    case M::GuestWaitWord::ReadStatus::HostUnreadable: unreadable=true; break;
    }
   }
  } word{M::GuestWaitWord(guest)};
  const auto signal_pending=[] { return PthreadHasAnyPendingSignal(PthreadSelfOrNull()); };
  std::optional<uint64_t> initial;
  word.Read(initial);
- if(!initial) return word.refusal ? word.refusal : "UMTX_WAIT_MEMORY";
+ if(!initial) return word.refusal ? word.refusal : word.unreadable ? "UMTX_WAIT_HOST_READ_UNQUALIFIED" : "UMTX_WAIT_MEMORY";
  if(*initial!=value) return signal_pending() ? "UMTX_WAIT_GUEST_SIGNAL_UNQUALIFIED" : finish(OK);
  // Its timeout already ran out in the direct wait (bit 16): the result a native timed WAIT gives now, without a second sleep.
  if(direct_timed_out && timeout) {
@@ -6569,11 +6576,12 @@ const char* UmtxCall(SysvCall& call,bool& defer_eintr) {
  // Publish the word before the wait tests the exception bit: with the raiser's fence, either it finds this word or the
  // wait sees its bit. A missed or stale word only costs a poll slice.
  if(rendezvous_current) { rendezvous_current->umtx_wait_guest.store(guest,std::memory_order_relaxed); std::atomic_thread_fence(std::memory_order_seq_cst); }
- const int result=Sync::WaitGuest64(guest,value,timeout,registered,poll,&word,GuestExceptionWaitInterruptPending);
+ const int result=Sync::WaitGuest64(guest,value,timeout,registered,poll,&word,GuestExceptionWaitInterruptPending,&word.mapping.Replaced());
  if(rendezvous_current) rendezvous_current->umtx_wait_guest.store(0,std::memory_order_relaxed);
  if(!word.epoch.Released()) return "UMTX_WAIT_EPOCH";
  word.epoch.Reacquire();
  if(word.refusal) return word.refusal;
+ if(result==KERNEL_ERROR_EFAULT && word.unreadable) return "UMTX_WAIT_HOST_READ_UNQUALIFIED";
  if(signal_pending()) return "UMTX_WAIT_GUEST_SIGNAL_UNQUALIFIED";
  // WAIT ends even with SA_RESTART, but libc publishes errno only after the handler returns.
  defer_eintr=result==KERNEL_ERROR_EINTR;

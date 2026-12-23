@@ -7,6 +7,7 @@ void FirstStopGuest(const std::string& reason) {
   first_stop_tid=PthreadCurrentToken(); first_stop_hle=g ? g->hle_calls : 0; first_stop_reason=reason;
   Trace("FIRST_STOP tid=%llx hle=%llu reason=%s",(unsigned long long)first_stop_tid,(unsigned long long)first_stop_hle,first_stop_reason.c_str());
   first_stop_state.store(2,std::memory_order_release);
+  Libs::LibKernel::SyncOnAddress::InterruptAllGuestWaiters(); // fast umtx waiters sleep up to 100 ms between their stop checks
  } else {
   while(first_stop_state.load(std::memory_order_acquire)!=2) std::this_thread::yield();
   Trace("SECONDARY_STOP tid=%llx hle=%llu reason=%s first_tid=%llx first_hle=%llu",(unsigned long long)PthreadCurrentToken(),(unsigned long long)(g ? g->hle_calls : 0),reason.c_str(),(unsigned long long)first_stop_tid,(unsigned long long)first_stop_hle);

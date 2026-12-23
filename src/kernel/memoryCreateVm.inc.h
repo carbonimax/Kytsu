@@ -63,6 +63,14 @@ GuestWaitWord::ReadStatus GuestWaitWord::Read(uint64_t* value) const {
  // The kernel copy cannot fault (a watched, protected or unmapped page refuses it). It stands for the locked read while
  // no range edit (generation) nor replacement of this word happened since the range was proven and around the copy.
  const auto copy=[&](uint64_t generation,uint64_t* word) {
+  // KYTY_ARM_UMTX_FAST=1: one 8 byte load that returns false on a fault (fexGuest.cpp), for the same answer.
+  static const bool fast=[] { const char* value=std::getenv("KYTY_ARM_UMTX_FAST"); return value!=nullptr && std::strcmp(value,"1")==0; }();
+  if(fast) {
+   if(!kyty_guest_copy_fixup(word,Common::GuestMemory::Pointer<const void>(m_guest,sizeof(*word)),sizeof(*word))) { note(WaitWordCopy); return false; }
+   std::atomic_thread_fence(std::memory_order_acquire);
+   if(VirtualRangesGeneration()!=generation || m_replaced.load(std::memory_order_acquire)) { note(WaitWordChanged); return false; }
+   return true;
+  }
   mach_vm_size_t got=0;
   const auto rc=mach_vm_read_overwrite(mach_task_self(),Common::GuestMemory::HostAddress(m_guest,sizeof(*word)),sizeof(*word),reinterpret_cast<mach_vm_address_t>(word),&got);
   if(rc!=KERN_SUCCESS || got!=sizeof(*word)) { note(WaitWordCopy); return false; }

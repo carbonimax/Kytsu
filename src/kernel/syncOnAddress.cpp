@@ -17,6 +17,9 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
 #include <thread>
 #if defined(__APPLE__)
 #include <os/os_sync_wait_on_address.h>
@@ -40,6 +43,7 @@ using Clock = std::chrono::steady_clock;
 
 #if defined(KYTY_FEX_GUEST)
 std::atomic<bool> guest_wait_word_polls_paused{false};
+std::atomic<uint32_t> portable_waiters {0}; // the other waits (Wait32, Wait64), which WakeGuest serves too
 // Thread model bit 4 (SetGuestDirectWaits): WakeGuest and InterruptGuestWaiters also wake the guest threads
 // sleeping in WaitGuestDirect64 on the host word itself.
 std::atomic<bool> guest_direct_waits{false};
@@ -210,6 +214,12 @@ void UnregisterPortableWaiter(volatile void*                               addre
 template <typename T, typename Read>
 int WaitPortable(volatile void* address, T expected, const WaitDeadline& deadline,
                  signal_poll_func_t signal_poll, Read read) {
+#if defined(KYTY_FEX_GUEST)
+	struct Counted {
+		Counted() { portable_waiters.fetch_add(1, std::memory_order_seq_cst); }
+		~Counted() { portable_waiters.fetch_sub(1, std::memory_order_seq_cst); }
+	} counted;
+#endif
 	PortableWaiter waiter;
 	auto entry = RegisterPortableWaiter(address, &waiter);
 	bool first_wait = true;
@@ -281,6 +291,172 @@ int WaitImpl(volatile T* address, T expected, const WaitDeadline& deadline,
 	return result;
 }
 
+#if defined(KYTY_FEX_GUEST)
+// KYTY_ARM_UMTX_FAST=1 (off by default): the same registration and grant rules as the portable waiters (a WAKE grants up to
+// count registered waiters under the lock, a grant is never lost and wins over interruption and timeout), at a lower cost:
+// one lock per address shard, no allocation, the guest word read outside the lock, and each waiter asleep on its own word.
+bool FastWaits() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_ARM_UMTX_FAST");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return on;
+}
+
+struct FastWaiter {
+	uint64_t                 guest    = 0;
+	const std::atomic<bool>* replaced = nullptr; // the word's replacement witness, null when the caller has none
+	std::atomic<uint32_t>    state {0};          // bit 0: granted; +2 per notification without grant. Written under the shard lock.
+	FastWaiter*              prev = nullptr;
+	FastWaiter*              next = nullptr;
+};
+
+struct alignas(128) FastShard {
+	std::mutex            mutex;
+	FastWaiter*           head = nullptr;
+	FastWaiter*           tail = nullptr;
+	std::atomic<uint32_t> reads {0}; // guest word reads in flight, drained by PauseGuestWaitWordPolls
+};
+FastShard fast_shards[64];
+
+FastShard& ShardOf(uint64_t guest) {
+	return fast_shards[((guest >> 2) * 0x9E3779B97F4A7C15ull) >> 58];
+}
+
+// Under the shard lock: a waiter unlinks under it too, so its state is alive for the host wake.
+void Notify(FastWaiter* waiter, uint32_t add) {
+	waiter->state.fetch_add(add, std::memory_order_release);
+	(void)HostWakeWord(&waiter->state, sizeof(uint32_t), true);
+}
+
+int32_t WakeFast(uint64_t guest, int32_t count) {
+	if (count == 0) {
+		return 0;
+	}
+	auto&           shard = ShardOf(guest);
+	std::lock_guard lock(shard.mutex);
+	int32_t         woken = 0;
+	for (auto* waiter = shard.head; waiter != nullptr && woken < count; waiter = waiter->next) {
+		if (waiter->guest != guest || (waiter->state.load(std::memory_order_relaxed) & 1u) != 0) {
+			continue;
+		}
+		// Its word was replaced since it was read: the grant goes to a waiter of the current object, this one rereads (EFAULT).
+		if (waiter->replaced != nullptr && waiter->replaced->load(std::memory_order_acquire)) {
+			Notify(waiter, 2);
+			continue;
+		}
+		Notify(waiter, 1);
+		++woken;
+	}
+	return woken;
+}
+
+// guest 0 (never a waited word): every waiter of the shard.
+void InterruptShard(FastShard& shard, uint64_t guest) {
+	std::lock_guard lock(shard.mutex);
+	for (auto* waiter = shard.head; waiter != nullptr; waiter = waiter->next) {
+		if (guest == 0 || waiter->guest == guest) {
+			Notify(waiter, 2);
+		}
+	}
+}
+
+int WaitFast(uint64_t guest, uint64_t expected, const WaitDeadline& deadline, bool (*registered)(void*), guest_word_reader_t read, void* context, bool (*interrupt_pending)(), const std::atomic<bool>* replaced) {
+	constexpr uint64_t SliceNs = 100000000; // bounds a word changed without a WAKE
+	FastWaiter         waiter;
+	waiter.guest    = guest;
+	waiter.replaced = replaced;
+	auto& shard     = ShardOf(guest);
+	// Unlinked by the decision below, or by unwinding: the list never keeps a dead stack entry.
+	struct Link {
+		FastShard&  shard;
+		FastWaiter& waiter;
+		bool        linked = true;
+		Link(FastShard& s, FastWaiter& w): shard(s), waiter(w) {
+			std::lock_guard lock(shard.mutex);
+			waiter.prev = shard.tail;
+			(shard.tail != nullptr ? shard.tail->next : shard.head) = &waiter;
+			shard.tail = &waiter;
+		}
+		void Unlink() {
+			(waiter.prev != nullptr ? waiter.prev->next : shard.head) = waiter.next;
+			(waiter.next != nullptr ? waiter.next->prev : shard.tail) = waiter.prev;
+			linked = false;
+		}
+		~Link() {
+			if (linked) {
+				std::lock_guard lock(shard.mutex);
+				Unlink();
+			}
+		}
+	} link(shard, waiter);
+	struct Reading {
+		std::atomic<uint32_t>& reads;
+		~Reading() { reads.fetch_sub(1, std::memory_order_release); }
+	};
+	int result = OK;
+	if (!registered(context)) {
+		result = KERNEL_ERROR_ECANCELED;
+	}
+	while (result == OK) {
+		const auto seen = waiter.state.load(std::memory_order_acquire); // before the checks: a later notification changes it
+		if ((seen & 1u) != 0) {
+			break;
+		}
+		// Count the read, then look at the pause; the pause is set, then waits for the count (both seq_cst).
+		shard.reads.fetch_add(1, std::memory_order_seq_cst);
+		bool                    paused = false;
+		std::optional<uint64_t> word;
+		{
+			const Reading reading {shard.reads};
+			paused = guest_wait_word_polls_paused.load(std::memory_order_seq_cst);
+			if (!paused) {
+				read(context, word);
+			}
+		}
+		uint64_t slice = SliceNs;
+		if (paused) {
+			slice = SIGNAL_POLL_MICROS * uint64_t {1000};
+		} else if (!word) {
+			result = KERNEL_ERROR_EFAULT;
+			break;
+		} else if (*word != expected) {
+			break;
+		} else if (interrupt_pending()) {
+			result = KERNEL_ERROR_EINTR;
+			break;
+		} else if (deadline.finite) {
+			const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.end - Clock::now()).count();
+			if (left <= 0) {
+				result = KERNEL_ERROR_ETIMEDOUT;
+				break;
+			}
+			slice = std::min<uint64_t>(slice, static_cast<uint64_t>(left));
+		}
+		if (HostWaitWord(&waiter.state, seen, sizeof(uint32_t), slice) == KERNEL_ERROR_EINVAL) {
+			std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(slice, 100000))); // no os_sync on this macOS
+		}
+	}
+	bool forward = false;
+	{
+		std::lock_guard lock(shard.mutex);
+		link.Unlink();
+		const bool granted = (waiter.state.load(std::memory_order_relaxed) & 1u) != 0;
+		if (result == KERNEL_ERROR_ECANCELED) {
+			forward = granted; // E was never released: this waiter never waited, its grant goes on
+		} else if (granted) {
+			result = OK; // a grant given before this decision wins
+		} else if (result == KERNEL_ERROR_ETIMEDOUT && interrupt_pending()) {
+			result = KERNEL_ERROR_EINTR; // raised before the expiry was decided here
+		}
+	}
+	if (forward) {
+		(void)WakeGuest(guest, 1);
+	}
+	return result;
+}
+#endif
+
 } // namespace
 
 int Wait32(volatile uint32_t* address, uint32_t expected, const uint32_t* timeout_micros,
@@ -311,10 +487,32 @@ int Wake(volatile void* address, int32_t count) {
 
 #if defined(KYTY_FEX_GUEST)
 bool PauseGuestWaitWordPolls(Clock::time_point until) {
+	if (FastWaits()) {
+		guest_wait_word_polls_paused.store(true, std::memory_order_seq_cst);
+		for (auto& shard: fast_shards) {
+			while (shard.reads.load(std::memory_order_seq_cst) != 0) {
+				if (Clock::now() >= until) {
+					guest_wait_word_polls_paused.store(false, std::memory_order_release);
+					return false;
+				}
+				std::this_thread::yield();
+			}
+		}
+		if (portable_waiters.load(std::memory_order_seq_cst) == 0 && Clock::now() < until) {
+			return true;
+		}
+	}
+	// Fast waits: the flag is already set, so every failed exit clears it.
+	const auto fail = [] {
+		if (FastWaits()) {
+			guest_wait_word_polls_paused.store(false, std::memory_order_release);
+		}
+		return false;
+	};
 	auto& registry = GetPortableRegistry();
 	std::unique_lock lock(registry.mutex, std::defer_lock);
 	while (!lock.try_lock()) {
-		if (Clock::now() >= until) return false;
+		if (Clock::now() >= until) return fail();
 		std::this_thread::yield();
 	}
 	// Drain in-flight polls before publishing the flag under all entry locks.
@@ -333,16 +531,19 @@ bool PauseGuestWaitWordPolls(Clock::time_point until) {
 	for (auto it = registry.entries.begin(); it != locked_end; ++it) {
 		it->second->mutex.Unlock();
 	}
-	return ready;
+	return ready || fail();
 }
 
 void ResumeGuestWaitWordPolls() {
 	guest_wait_word_polls_paused.store(false, std::memory_order_release);
 }
 
-int WaitGuest64(uint64_t guest, uint64_t expected, std::optional<std::chrono::nanoseconds> timeout, bool (*registered)(void*), guest_word_reader_t read, void* context, bool (*interrupt_pending)()) {
+int WaitGuest64(uint64_t guest, uint64_t expected, std::optional<std::chrono::nanoseconds> timeout, bool (*registered)(void*), guest_word_reader_t read, void* context, bool (*interrupt_pending)(), const std::atomic<bool>* replaced) {
 	void* const address = reinterpret_cast<void*>(guest);
 	const auto deadline = timeout ? MakeDeadline(*timeout) : WaitDeadline {};
+	if (FastWaits()) {
+		return WaitFast(guest, expected, deadline, registered, read, context, interrupt_pending, replaced);
+	}
 	PortableWaiter waiter;
 	const auto entry = RegisterPortableWaiter(address, &waiter);
 	// The bridge can publish its parked origin once WakeGuest can find the waiter.
@@ -458,6 +659,13 @@ int WaitGuestDirect64(uint64_t guest, uint64_t expected, uint64_t timeout_ns) {
 int WakeGuest(uint64_t guest, int32_t count) {
 	if (!guest || guest%alignof(uint32_t) || count<0) return KERNEL_ERROR_EINVAL;
 	int32_t woken = 0;
+	if (FastWaits()) {
+		woken = WakeFast(guest, count);
+		if (woken < count && portable_waiters.load(std::memory_order_seq_cst) != 0) {
+			(void)WakePortable(reinterpret_cast<void*>(guest), count == INT_MAX ? INT_MAX : count - woken);
+		}
+		return OK;
+	}
 	const int result = WakePortable(reinterpret_cast<void*>(guest), count, &woken);
 	// Both populations share the count: the portable waiters of the full path first, then the direct sleepers.
 	if (guest_direct_waits.load(std::memory_order_acquire) && count > woken) {
@@ -467,6 +675,10 @@ int WakeGuest(uint64_t guest, int32_t count) {
 }
 
 void InterruptGuestWaiters(uint64_t guest) {
+	if (FastWaits()) {
+		InterruptShard(ShardOf(guest), guest);
+		return;
+	}
 	// A direct sleeper rechecks its exception bit on any return; a wake before it sleeps is caught by its slice.
 	if (guest_direct_waits.load(std::memory_order_acquire)) {
 		WakeGuestDirect(guest, INT_MAX);
@@ -486,6 +698,15 @@ void InterruptGuestWaiters(uint64_t guest) {
 		waiter->condition.Signal();
 	}
 	entry->mutex.Unlock();
+}
+
+void InterruptAllGuestWaiters() {
+	if (!FastWaits()) {
+		return; // the portable waiters poll every 10 ms
+	}
+	for (auto& shard: fast_shards) {
+		InterruptShard(shard, 0);
+	}
 }
 #endif
 
