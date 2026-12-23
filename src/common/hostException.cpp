@@ -6,6 +6,7 @@
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
+#include <dbghelp.h>
 #else
 #include <algorithm>
 #include <csignal>
@@ -342,11 +343,10 @@ bool WriteMinidump(const ExceptionInfo& info) {
 	if (info.native_context == nullptr) {
 		return false;
 	}
-	using WriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
-	auto* dbghelp   = LoadLibraryA("dbghelp.dll");
-	auto  write     = dbghelp != nullptr ? reinterpret_cast<WriteDump>(
-                                          reinterpret_cast<void*>(GetProcAddress(dbghelp, "MiniDumpWriteDump")))
-	                                     : nullptr;
+	auto* dbghelp = LoadLibraryA("dbghelp.dll");
+	auto  write   = dbghelp != nullptr ? reinterpret_cast<decltype(&MiniDumpWriteDump)>(
+                                           reinterpret_cast<void*>(GetProcAddress(dbghelp, "MiniDumpWriteDump")))
+	                                   : nullptr;
 	if (write == nullptr) {
 		printf("minidump: dbghelp.dll unavailable\n");
 		return false;
@@ -367,15 +367,11 @@ bool WriteMinidump(const ExceptionInfo& info) {
 		record.ExceptionInformation[1] = info.access_violation_vaddr;
 	}
 	EXCEPTION_POINTERS pointers {&record, static_cast<CONTEXT*>(info.native_context)};
-	struct {
-		DWORD               thread_id;
-		EXCEPTION_POINTERS* pointers;
-		BOOL                client_pointers;
-	} exception {GetCurrentThreadId(), &pointers, FALSE};
-	// MiniDumpWithDataSegs | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory |
-	// MiniDumpWithThreadInfo
-	constexpr int type = 0x1 | 0x20 | 0x40 | 0x1000;
-	const BOOL    ok   = write(GetCurrentProcess(), GetCurrentProcessId(), file, type, &exception, nullptr, nullptr);
+	MINIDUMP_EXCEPTION_INFORMATION exception {GetCurrentThreadId(), &pointers, FALSE};
+	constexpr auto type = static_cast<MINIDUMP_TYPE>(MiniDumpWithDataSegs | MiniDumpWithUnloadedModules |
+	                                                 MiniDumpWithIndirectlyReferencedMemory |
+	                                                 MiniDumpWithThreadInfo);
+	const BOOL     ok   = write(GetCurrentProcess(), GetCurrentProcessId(), file, type, &exception, nullptr, nullptr);
 	CloseHandle(file);
 	printf("minidump: %s %s\n", path, ok ? "written" : "failed");
 	fflush(stdout);

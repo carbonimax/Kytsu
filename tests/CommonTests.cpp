@@ -126,6 +126,29 @@ TEST(HostException, LoadFromAGuardPageIsResolvedAndKeepsTheGuard) {
 	    },
 	    testing::ExitedWithCode(0), "");
 }
+
+bool DumpThenMakeBaseWritable(const Common::HostException::ExceptionInfo& info) {
+	return Common::HostException::WriteMinidump(info) && MakeBaseWritable(info);
+}
+
+TEST(HostException, AFaultWritesAMinidump) {
+	EXPECT_EXIT(
+	    {
+		    const auto path = "kyty-fault-" + std::to_string(GetCurrentProcessId()) + ".dmp";
+		    const bool ready =
+		        Common::HostException::InstallHandler(DumpThenMakeBaseWritable) &&
+		        VirtualMemory::AllocFixed(BASE, PAGE, VirtualMemory::Mode::Read);
+		    if (ready) {
+			    *reinterpret_cast<volatile uint32_t*>(BASE) = 7;
+		    }
+		    std::error_code error;
+		    const auto      size = std::filesystem::file_size(path, error);
+		    const bool      full = !error && size > 0;
+		    std::filesystem::remove(path, error);
+		    std::_Exit(ready && full ? 0 : 1);
+	    },
+	    testing::ExitedWithCode(0), "");
+}
 #endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
