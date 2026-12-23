@@ -208,7 +208,8 @@ struct VulkanImageState {
 
 struct VulkanImage {
 	VulkanImage() = default;
-	KYTY_CLASS_NO_COPY(VulkanImage);
+	VulkanImage(VulkanImage&&) noexcept            = default; // Not copyable.
+	VulkanImage& operator=(VulkanImage&&) noexcept = default;
 
 	vk::Format                    format      = vk::Format::eUndefined;
 	vk::ImageType                 image_type  = vk::ImageType::e2D;

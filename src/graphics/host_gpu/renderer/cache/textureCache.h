@@ -17,9 +17,11 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <map>
 #include <mutex>
+#include <set>
 #include <span>
 #include <type_traits>
 #include <unordered_set>
@@ -50,6 +52,9 @@ public:
 		ImageInfo     info;
 		ImageViewInfo view_info;
 		BindingType   type = BindingType::Texture;
+		// Format of the final view of a sampled texture, set by the caller after FindImage (which
+		// needs view_info.format for metadata clears); eUndefined: view_info.format.
+		vk::Format    sampled_format = vk::Format::eUndefined;
 		bool          heap = false; // PS5: resolved for a resident image heap.
 	};
 
@@ -304,6 +309,8 @@ private:
 	}
 
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
+	// InsertImage without the registration.
+	[[nodiscard]] ImageId     CreateImage(const ImageInfo& requested);
 	[[nodiscard]] bool        ReleaseIdleImages(GuestRange requested);
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
@@ -364,6 +371,11 @@ private:
 	// KYTY_IMAGE_CHURN_OPT=2: compares image's native contents with its guest bytes on the GPU.
 	void                        VerifyGuestMirror(Image& image, const char* where);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
+	// KYTY_IMAGE_OWN_FORMAT (default 1; 0 = off): color images are created for views in their own
+	// format only. FindImage replaces the native image, contents kept, when a description needs
+	// another format, and images of that kind are then created for any format.
+	void                        AllowOtherFormats(ImageId id);
+	void                        NoteOtherFormats(const ImageInfo& info);
 	// A replacement that does not contain the retired image's subresources starts from guest
 	// memory after the retired image's GPU bytes are published there; false keeps the copy path.
 	[[nodiscard]] bool          RetireThroughGuestMemory(ImageId replacement, ImageId retired);
@@ -450,6 +462,8 @@ private:
 	ImagePresence                                     m_image_presence; // the images of m_image_page_table
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
 	std::unordered_set<ImageId>                       m_download_images;
+	// FormatKind of images viewed in a format other than their own (KYTY_IMAGE_OWN_FORMAT).
+	std::set<std::array<uint32_t, 9>>                 m_other_format_kinds;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;

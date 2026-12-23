@@ -16678,6 +16678,167 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // KYTY_IMAGE_OWN_FORMAT: an image starts limited to views in its own format; a description that needs
+  // another one replaces the native image, contents kept, and later images of that kind start without the limit.
+  void CheckSecondViewFormat() {
+    constexpr const char *name = "SecondViewFormat";
+    constexpr uintptr_t base = 0x0000000209a00000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr u32 guest_texel = 0x3c5ac369u;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                allocation_size, 0, &physical) == 0,
+            "view format allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map",
+            LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x33, 0x10,
+                                                     physical, allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "view format mapping failed");
+    std::fill_n(static_cast<u32 *>(mapped), allocation_size / sizeof(u32), guest_texel);
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      using Binding = TextureCache::BindingType;
+      const auto mutable_format = [&](ImageId id) {
+        return static_cast<bool>(cache.GetImage(id).backing.flags &
+                                 vk::ImageCreateFlagBits::eMutableFormat);
+      };
+      const auto describe = [&](uint32_t slot, uint32_t side, vk::Format format,
+                                Prospero::BufferFormat guest_format, uint32_t samples = 1) {
+        return MakeLinearDesc(base + slot * 0x10000ull, uint64_t{side} * side * 4 * samples,
+                              format, guest_format, Prospero::ImageType::kColor2D,
+                              {side, side, 1}, 1, 4, samples);
+      };
+      const auto unorm = [&](uint32_t slot, uint32_t side, uint32_t samples = 1) {
+        return describe(slot, side, vk::Format::eR8G8B8A8Unorm,
+                        Prospero::BufferFormat::k8_8_8_8UNorm, samples);
+      };
+      const auto find = [&](TextureCache::ImageDesc desc) { return cache.FindImage(desc); };
+      vk::ClearValue red{};
+      red.color.float32 = std::array{1.0f, 0.0f, 0.0f, 1.0f};
+      const vk::ImageSubresourceRange whole{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+
+      // GPU-written contents, bound earlier in the same draw.
+      const auto own = find(unorm(0, 64));
+      Require(name, "own format", !mutable_format(own) && find(unorm(0, 64)) == own,
+              "an image only viewed in its own format was created for any format");
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), own, whole, red);
+      cache.GetImage(own).binding.is_bound = true;
+      auto raw = unorm(0, 64);
+      raw.view_info.format = vk::Format::eR32Uint;
+      TextureCache::FindImageMemo memo{};
+      auto memo_desc = raw;
+      const auto limited = cache.GetImage(own).backing.image;
+      const auto own_view = cache.FindTexture(own, unorm(0, 64));
+      const auto limited_serial = cache.GetImage(own).serial;
+      cache.GetImage(own).heap_refs = 1; // As if a resident heap selected it.
+      const auto other = cache.FindImage(memo_desc, false, &memo);
+      Require(name, "replaced",
+              other == own && mutable_format(own) &&
+                  cache.GetImage(own).backing.image != limited &&
+                  cache.GetImage(own).binding.is_bound &&
+                  cache.FindTexture(own, unorm(0, 64)) != own_view,
+              "a second view format kept the limited native image or lost the cached image");
+      Require(name, "resident heap",
+              cache.GetImage(own).serial != limited_serial && cache.GetImage(own).heap_refs == 0 &&
+                  std::ranges::count(Libs::Graphics::Image::heap_changes, limited_serial,
+                                     &Libs::Graphics::Image::HeapChange::serial) != 0,
+              "a resident heap would keep selecting the limited native image");
+      Require(name, "contents owner", cache.GetImage(other).IsGpuModified(),
+              "the replacement lost the GPU ownership of its contents");
+      Require(name, "second view", cache.FindTexture(other, raw) != nullptr,
+              "no view in the second format");
+      const auto replaced = cache.GetImage(own).backing.image;
+      Require(name, "one replacement",
+              find(raw) == own && find(unorm(0, 64)) == own &&
+                  cache.GetImage(own).backing.image == replaced,
+              "an image that allows every format was replaced again");
+      Require(name, "contents", ReadCachedTexel(name, context, other, {63, 63, 0}) ==
+                                    std::vector<u32>{0xff0000ffu},
+              "the replacement lost the GPU-written texels");
+
+      // The kind is remembered, and a pooled backing of the limited kind is not handed out for it.
+      scheduler.Begin(registers, user_config, shaders);
+      const auto later = find(unorm(1, 64));
+      Require(name, "remembered kind", mutable_format(later),
+              "a kind already viewed in two formats started limited again");
+
+      // Contents that only guest memory holds; the second format is the one set after FindImage.
+      const auto srgb = [&](uint32_t slot, uint32_t side) {
+        return describe(slot, side, vk::Format::eR8G8B8A8Srgb,
+                        Prospero::BufferFormat::k8_8_8_8Srgb);
+      };
+      const auto encoded = find(srgb(2, 32));
+      Require(name, "sRGB own format", !mutable_format(encoded),
+              "an sRGB image was created for any format");
+      auto linear = srgb(2, 32);
+      linear.sampled_format = vk::Format::eR8G8B8A8Unorm;
+      const auto linear_id = find(linear);
+      linear.view_info.format = linear.sampled_format;
+      Require(name, "sampled format",
+              linear_id == encoded && mutable_format(encoded) &&
+                  cache.FindTexture(linear_id, linear) != nullptr,
+              "the format of the final sampled view was not declared");
+      Require(name, "guest contents", ReadCachedTexel(name, context, linear_id) ==
+                                          std::vector<u32>{guest_texel},
+              "the replacement of a guest image lost its texels");
+
+      // A second format known at creation needs no replacement.
+      scheduler.Begin(registers, user_config, shaders);
+      auto storage = srgb(3, 16);
+      storage.type = Binding::Storage;
+      storage.view_info.format = vk::Format::eR8G8B8A8Unorm;
+      storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      const auto serials = Libs::Graphics::Image::serials.load();
+      const auto storage_id = find(storage);
+      Require(name, "known at creation",
+              mutable_format(storage_id) && Libs::Graphics::Image::serials.load() == serials + 1 &&
+                  cache.FindTexture(storage_id, storage) != nullptr,
+              "a second format known at creation cost a replacement");
+
+      // Presentation makes no view.
+      const auto shown = find(unorm(4, 48));
+      auto video_out = srgb(4, 48);
+      video_out.type = Binding::VideoOut;
+      Require(name, "presentation", find(video_out) == shown && !mutable_format(shown),
+              "presentation replaced an image it never views");
+
+      // Multisampled contents exist in the native image only.
+      const auto samples = find(unorm(5, 24, 4));
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), samples, whole, red);
+      auto raw_samples = unorm(5, 24, 4);
+      raw_samples.view_info.format = vk::Format::eR32Uint;
+      Require(name, "first sample", cache.FindFirstSampleTexture(samples, unorm(5, 24, 4)) != nullptr,
+              "no single-sample copy");
+      const auto other_samples = find(raw_samples);
+      Require(name, "first sample in the second format",
+              cache.FindFirstSampleTexture(samples, raw_samples) != nullptr,
+              "no single-sample copy in the second format");
+      Require(name, "multisampled",
+              other_samples == samples && mutable_format(samples) &&
+                  ReadCachedTexel(name, context, other_samples) ==
+                      std::vector<u32>{0xff0000ffu},
+              "a multisampled image lost its contents to a second view format");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "unmap",
+            LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(physical, allocation_size) == 0,
+            "view format unmapping failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // Upstream KytyPS5 PR #2716 (Nawid3333): a grown array uploads only its new layers.
   void CheckTextureArrayGrowth() {
     CheckArrayGrowth("TextureArrayGrowth", Prospero::TileMode::kStandard64KB,
@@ -73156,6 +73317,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorDiscovery();
     vulkan.CheckRenderExecutorColor1DArrayDiscovery();
     vulkan.CheckColorResolveKeepsGuestSubresources();
+    vulkan.CheckSecondViewFormat();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckVolumeShapeReuse();
     vulkan.CheckRenderExecutorColorMetadataClear();
@@ -73648,6 +73810,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColor1DArrayDiscovery();
     vulkan.CheckColorResolvePlacedTarget();
     vulkan.CheckColorResolveKeepsGuestSubresources();
+    vulkan.CheckSecondViewFormat();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();

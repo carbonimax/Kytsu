@@ -641,7 +641,7 @@ bool SameResolvedTextureDesc(const ResolvedTextureDesc& a, const ResolvedTexture
 	const auto& x = a.desc.info;
 	const auto& y = b.desc.info;
 	return a.pixel_format == b.pixel_format && a.view_format == b.view_format &&
-	       a.desc.type == b.desc.type &&
+	       a.desc.type == b.desc.type && a.desc.sampled_format == b.desc.sampled_format &&
 	       a.desc.heap == b.desc.heap && a.desc.view_info == b.desc.view_info &&
 	       x.data == y.data && x.stencil == y.stencil && x.metadata.range == y.metadata.range &&
 	       x.metadata.kind == y.metadata.kind && x.metadata.dcc_alpha_msb == y.metadata.dcc_alpha_msb &&
@@ -763,8 +763,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		ValidateStorageColorView(image->info.pixel_format, view_format, descriptor.DstSelXYZW());
 	} else {
 		// Set after FindImage, whose metadata clears need the attachment-capable format.
-		desc.view_info.format = SampledViewFormat(m_context.GetGraphics(), desc.info.guest_format,
-		                                          pixel_format, resource.skip_degamma);
+		desc.view_info.format = desc.sampled_format;
 		(void)SelectSampledColorView(image->info.pixel_format, desc.view_info.format,
 		                             descriptor.DstSelXYZW());
 	}
@@ -820,7 +819,8 @@ bool SameImageDescExact(const TextureCache::ImageDesc& a, const TextureCache::Im
 	const auto& y = b.info;
 	const auto& m = x.metadata;
 	const auto& n = y.metadata;
-	return a.type == b.type && a.heap == b.heap && a.view_info == b.view_info && x.data == y.data &&
+	return a.type == b.type && a.heap == b.heap && a.view_info == b.view_info &&
+	       a.sampled_format == b.sampled_format && x.data == y.data &&
 	       x.stencil == y.stencil && m.range == n.range && m.kind == n.kind && m.clear_word == n.clear_word &&
 	       m.compression == n.compression && m.stencil_compressed == n.stencil_compressed &&
 	       m.clear_register_valid == n.clear_register_valid && m.dcc_alpha_msb == n.dcc_alpha_msb &&
@@ -901,8 +901,7 @@ bool RenderExecutor::ResolveKeptTexture(const ShaderRecompiler::IR::ImageResourc
 	} else if (storage) {
 		ValidateStorageColorView(image->info.pixel_format, view_format, descriptor.DstSelXYZW());
 	} else {
-		out.desc.view_info.format = SampledViewFormat(m_context.GetGraphics(), out.desc.info.guest_format,
-		                                              pixel_format, resource.skip_degamma);
+		out.desc.view_info.format = out.desc.sampled_format;
 		(void)SelectSampledColorView(image->info.pixel_format, out.desc.view_info.format,
 		                             descriptor.DstSelXYZW());
 	}
@@ -1062,6 +1061,10 @@ static bool ResolveTextureDesc(const RenderContext& context,
 	desc.view_info.base_level = view_base + resource.view_min_level;
 	desc.type = storage ? TextureCache::BindingType::Storage : TextureCache::BindingType::Texture;
 	desc.heap = resource.heap;
+	if (!storage) {
+		desc.sampled_format = SampledViewFormat(context.GetGraphics(), format, pixel_format,
+		                                        resource.skip_degamma);
+	}
 	out.pixel_format      = pixel_format;
 	out.view_format       = view_format;
 	return true;
