@@ -406,6 +406,8 @@ private:
 	// KYTY_ASYNC_PIPELINE: true when each target of the draw was drawn in an earlier guest frame;
 	// notes the targets of a draw that is drawn (not skipped).
 	[[nodiscard]] bool AsyncTargetsDrawnBefore(const DrawRenderState& state, uint64_t frame);
+	// KYTY_ASYNC_GEOMETRY_PASS: true when the draw adds a new target to a 3D pass that already runs.
+	[[nodiscard]] bool AsyncGeometryPass(const DrawRenderState& state, uint64_t frame);
 	// Why a draw waits for its missing pipeline instead of being skipped (an AsyncBlock* counter); Count: it may
 	// be skipped. `passes`: drawn in aliased-target passes.
 	[[nodiscard]] PerfStats::Counter AsyncBlockReason(const DrawRenderState& state, bool passes);

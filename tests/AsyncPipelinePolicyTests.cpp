@@ -89,6 +89,16 @@ int main() {
 	Check(!AsyncTargetDrawnBefore(target, 3900), "a reused target may be skipped in its first frame");
 	Check(AsyncTargetDrawnBefore(target, 3901), "a reused target waits after its first frame");
 
+	// KYTY_ASYNC_GEOMETRY_PASS: one new color target in a 3D pass that already runs; anything else waits.
+	using Libs::Graphics::AsyncGeometryPassRuns;
+	Check(AsyncGeometryPassRuns(2, 1, true, 256, true), "a new target of a running 3D pass made its draw wait");
+	Check(!AsyncGeometryPassRuns(2, 0, false, 1024, true), "a 3D pass with only new targets may be skipped");
+	Check(!AsyncGeometryPassRuns(2, 0, true, 1024, true), "a 3D pass with only new color targets may be skipped");
+	Check(!AsyncGeometryPassRuns(2, 1, false, 1024, true), "a 3D pass with a new depth target may be skipped");
+	Check(!AsyncGeometryPassRuns(1, 1, true, 1024, true), "a single-target pass may be skipped");
+	Check(!AsyncGeometryPassRuns(2, 1, true, 255, true), "a pass into a small target may be skipped");
+	Check(!AsyncGeometryPassRuns(2, 1, true, 1024, false), "a full-screen pass (no depth test or write) may be skipped");
+
 	uint64_t from_zero = ASYNC_PIPELINE_NOT_SKIPPED;
 	Check(AsyncPipelineMaySkip(from_zero, 0) && from_zero == 0, "frame 0 was not a valid start");
 	Check(!AsyncPipelineMaySkip(from_zero, ASYNC_PIPELINE_SKIP_FRAMES), "the cap from frame 0 was not applied");

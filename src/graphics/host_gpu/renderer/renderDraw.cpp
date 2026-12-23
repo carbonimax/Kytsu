@@ -2047,6 +2047,34 @@ bool RenderExecutor::AsyncTargetsDrawnBefore(const DrawRenderState& state, uint6
 	return drawn;
 }
 
+// KYTY_ASYNC_GEOMETRY_PASS (default on, "0": such a draw waits, as any draw into a new target). Idea of
+// skipping multi-target depth-tested passes from their first frame: usa-ratt (a5a933c6, GPL-2.0).
+bool RenderExecutor::AsyncGeometryPass(const DrawRenderState& state, uint64_t frame) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_ASYNC_GEOMETRY_PASS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	const auto& depth = state.depth_info;
+	if (!enabled || !depth.image_id) return false;
+	uint32_t targets       = 0;
+	uint32_t colors_before = 0;
+	uint32_t smallest_side = UINT32_MAX;
+	bool     depth_before  = false;
+	ForEachAsyncTarget(state, [&](uint64_t key, const TextureCache::ImageDesc& desc, uint32_t level, uint32_t) {
+		const auto found  = m_async_targets.find(key);
+		const bool before = found != m_async_targets.end() && AsyncTargetDrawnBefore(found->second, frame);
+		if (targets++ < state.color_count) {
+			colors_before += before ? 1u : 0u;
+		} else {
+			depth_before = before;
+		}
+		smallest_side = std::min({smallest_side, desc.info.extent.width >> level, desc.info.extent.height >> level});
+	});
+	return AsyncGeometryPassRuns(state.color_count, colors_before, depth_before, smallest_side,
+	                             depth.depth_test_enable && depth.depth_write_enable &&
+	                                 depth.depth_compare_op != vk::CompareOp::eAlways);
+}
+
 // KYTY_ASYNC_PIPELINE: only a draw whose effects are this frame's colors may be skipped while its pipeline is
 // created; any other miss waits, counted by reason.
 // KYTY_ASYNC_TESS: a depth-only tessellation draw is skipped too (its creation froze the draw thread); later
@@ -2055,12 +2083,14 @@ PerfStats::Counter RenderExecutor::AsyncBlockReason(const DrawRenderState& state
 	using PerfStats::Counter;
 	const auto& pipeline_cache = m_context.GetPipelineCache();
 	const bool  tess_skip      = pipeline_cache.AsyncTess() && state.VertexStages().size() == 3;
-	return passes                                                    ? Counter::AsyncBlockPasses
-	       : DrawWritesAnything(state)                               ? Counter::AsyncBlockWrites
-	       : state.color_count == 0 && !tess_skip                    ? Counter::AsyncBlockDepthOnly
-	       : m_context.GetOcclusionQueries().Counting()              ? Counter::AsyncBlockQuery
-	       : !AsyncTargetsDrawnBefore(state, pipeline_cache.Frame()) ? Counter::AsyncBlockNotRedrawn
-	                                                                 : Counter::Count;
+	const auto  frame          = pipeline_cache.Frame();
+	return passes                                       ? Counter::AsyncBlockPasses
+	       : DrawWritesAnything(state)                  ? Counter::AsyncBlockWrites
+	       : state.color_count == 0 && !tess_skip       ? Counter::AsyncBlockDepthOnly
+	       : m_context.GetOcclusionQueries().Counting() ? Counter::AsyncBlockQuery
+	       : !AsyncTargetsDrawnBefore(state, frame) && !AsyncGeometryPass(state, frame)
+	           ? Counter::AsyncBlockNotRedrawn
+	           : Counter::Count;
 }
 
 void RenderExecutor::NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame) {
@@ -2074,7 +2104,7 @@ void RenderExecutor::NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_
 void RenderExecutor::LogAsyncTargets(char kind, const DrawRenderState& state, uint64_t frame) {
 	ForEachAsyncTarget(state, [&](uint64_t key, const TextureCache::ImageDesc& desc, uint32_t level, uint32_t layer) {
 		int64_t age = -1;
-		if (kind == 'S') {
+		if (kind == 'S' || kind == 'G') {
 			m_async_skipped_targets.try_emplace(key, frame);
 		} else if (kind == 'R') {
 			const auto skipped = m_async_skipped_targets.find(key);
@@ -2083,7 +2113,8 @@ void RenderExecutor::LogAsyncTargets(char kind, const DrawRenderState& state, ui
 			m_async_skipped_targets.erase(skipped);
 		}
 		const auto found = m_async_targets.find(key);
-		// T kind(S skipped, N waits: not drawn before, R first drawn after a skip) time frame address
+		// T kind(S skipped, G skipped with a new target: AsyncGeometryPass, N waits: not drawn before, R first drawn
+		//   after a skip) time frame address
 		//   level layer guest_format width height last_drawn_frame(-1: never) frames_since_skip(R)
 		//   color_count depth_written
 		PerfStats::CompileLogLine("T %c %" PRIu64 " %" PRIu64 " %010" PRIx64 " %u %u %u %ux%u %" PRId64 " %" PRId64 " %u %d",
@@ -2259,7 +2290,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 				}
 			} else if (pipeline_cache.SkipMissing(buffer, state, colors, depth_feedback)) {
 				if (PerfStats::CompileLogEnabled()) [[unlikely]] {
-					LogAsyncTargets('S', state, pipeline_cache.Frame());
+					const auto frame = pipeline_cache.Frame();
+					LogAsyncTargets(AsyncTargetsDrawnBefore(state, frame) ? 'S' : 'G', state, frame);
 				}
 				PerfStats::Add(Counter::AsyncSkipped, 1);
 				static uint64_t last_frame = UINT64_MAX;
