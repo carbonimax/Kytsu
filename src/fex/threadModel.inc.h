@@ -99,7 +99,7 @@ const ThreadModel thread_model_config=[] {
 #endif
  // Bit 16 sleeps timed WAITs directly too: WakeGuest must reach them even without bit 4.
  if((m.waits || m.host_waits) && !m.check) Libs::LibKernel::SyncOnAddress::SetGuestDirectWaits(true);
- if(m.host_waits && !m.check) Libs::LibKernel::EventQueue::SetExactWake(true);
+ if((m.host_waits || (bits&65)==65) && !m.check) Libs::LibKernel::EventQueue::SetExactWake(true);
  return m;
 #endif
 }();

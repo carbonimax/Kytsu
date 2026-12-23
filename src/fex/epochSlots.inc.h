@@ -23,10 +23,14 @@ struct EpochSlotStats {
  std::atomic<uint64_t> reader_waits{0},reader_wait_ns{0},writers{0},drain_ns{0},try_refused{0};
 };
 EpochSlotStats epoch_slot_stats;
-// The thread model as a bit set, 3 in this build. 1 = entry service, 2 = E reader slots (here), 4 = direct umtx waits, 8 = the neutral CP authority as a reader of E
+// The thread model as a bit set: 3, or 67 with KYTY_ARM_THREAD_MODEL=67. 1 = entry service, 2 = E reader slots (here), 4 = direct umtx waits, 8 = the neutral CP authority as a reader of E
 // (GpuCodeAuthority), 16 = host waits (timed umtx waits before E, exact equeue wakes; threadModel.inc.h),
-// 32 = reader counts on the child registry for the read-only bridge holds (registryReaders.inc.h).
-constexpr unsigned ThreadModelBits() { return 3; }
+// 32 = reader counts on the child registry for the read-only bridge holds (registryReaders.inc.h), 64 = exact equeue wakes alone.
+// Only these two values: the fast umtx waits (syncOnAddress.cpp) do not wake the direct sleepers of bits 4 and 16.
+inline unsigned ThreadModelBits() {
+ static const unsigned bits=[] { const char* value=std::getenv("KYTY_ARM_THREAD_MODEL"); return value!=nullptr && std::strcmp(value,"67")==0 ? 67u : 3u; }();
+ return bits;
+}
 // E writer census (on with any thread model bit): every exclusive episode of E
 // by class, plus the bit 8 reader authorities, in PERF thread_model e_writers=class:episodes:refused:acquire_ms:hold_ms.
 // acquire times each attempt (writer drain, rendezvous acks), refused or not; hold runs from a successful acquire to its
