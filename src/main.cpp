@@ -11,6 +11,8 @@
 #include <cctype>
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <string_view>
 #include <vector>
@@ -512,6 +514,10 @@ static bool ParseArgs(int argc, char* argv[], RunOptions& options, bool& show_he
 
 static int Main(int argc, char* argv[]) {
 	InitializeThreads();
+	if (const char* value = std::getenv("KYTY_FULL_SPEED_IN_BACKGROUND");
+	    (value == nullptr || std::strcmp(value, "0") != 0) && !DisablePowerThrottling()) {
+		std::fprintf(stderr, "Windows refused full speed in the background\n");
+	}
 
 	RunOptions options;
 	bool       show_help = false;

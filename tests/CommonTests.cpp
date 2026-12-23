@@ -390,6 +390,18 @@ TEST(StringUtils, PathRoundTripsUtf8) {
 	EXPECT_EQ(Common::PathToGenericString(Common::PathFromUtf8(Utf8)), Utf8);
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+TEST(Thread, DisablePowerThrottlingOptsTheProcessOut) {
+	ASSERT_TRUE(Common::DisablePowerThrottling());
+	PROCESS_POWER_THROTTLING_STATE state {};
+	state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+	ASSERT_TRUE(GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state,
+	                                  sizeof(state)));
+	EXPECT_NE(state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0u);
+	EXPECT_EQ(state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0u);
+}
+#endif
+
 TEST(Thread, MutexIsRecursiveAndCondVarTimesOutOrWakes) {
 	Common::Mutex   mutex;
 	Common::CondVar cond_var;
