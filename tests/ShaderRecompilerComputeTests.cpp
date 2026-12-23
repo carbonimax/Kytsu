@@ -42494,6 +42494,21 @@ TestCase Vop1MoveRelSourceRuntimeIndex(const char *name, u32 m0, u32 expected) {
   return test;
 }
 
+// The same read of element M0 = (lane 0's thread id + element) * 4 of an array of vectors. Only
+// every fourth register can be read, so the others leave the selection (max_spirv_words), with v0
+// for an M0 past the window.
+TestCase Vop1MoveRelSourceVectorArray(const char *name, u32 element, u32 expected) {
+  using O = ShaderOpcode;
+
+  auto test = Vop1MoveRelSourceRuntimeIndex(name, element, expected);
+  const auto add = std::ranges::find(test.code, EncodeSop2(0x00, 124, 124, 255));
+  Require(name, "test setup", add != test.code.end(), "no S_ADD_U32 to M0");
+  test.code.insert(add + 2, EncodeSop2(0x1e, 124, 124, InlineU32(2)));
+  test.opcodes.push_back(O::S_LSHL_B32);
+  test.max_spirv_words = 1050;
+  return test;
+}
+
 // A buffer fill with a four-dword pattern, as games compile it: a waterfall loop takes each
 // lane's pattern index (lane & 3) into M0 with V_READFIRSTLANE_B32, narrows EXEC to the lanes
 // with that index and reads v[0 + M0]. The window is v0-v6 (seven candidates).
@@ -42556,6 +42571,16 @@ constexpr MoveRelRuntimeCase MoveRelRuntimeCases[] = {
     {"Vop1MoveRelSourceRuntimeIndex261", 261, 0x50000000u},
 };
 
+// Window v12-v55: element 10 is its last whole vector, 11 lies past it.
+constexpr MoveRelRuntimeCase MoveRelVectorArrayCases[] = {
+    {"Vop1MoveRelSourceVectorArray0", 0, 0x5100000cu},
+    {"Vop1MoveRelSourceVectorArray1", 1, 0x51000010u},
+    {"Vop1MoveRelSourceVectorArray7", 7, 0x51000028u},
+    {"Vop1MoveRelSourceVectorArray10", 10, 0x51000034u},
+    {"Vop1MoveRelSourceVectorArray11", 11, 0x50000000u},
+    {"Vop1MoveRelSourceVectorArray64", 64, 0x50000000u},
+};
+
 enum class FirstLaneIndex { Bounded, MaskedBounded, RetainsOld, Escapes };
 constexpr FirstLaneIndex first_lane_indexes[] = {FirstLaneIndex::Bounded, FirstLaneIndex::MaskedBounded,
                                                  FirstLaneIndex::RetainsOld, FirstLaneIndex::Escapes};
@@ -42614,6 +42639,52 @@ TestCase Vop1MoveRelFirstLaneIndex(FirstLaneIndex variant) {
   if (!restore_lane_zero && !escapes) test.max_spirv_words = 2600;
   test.opcodes = {O::V_BFE_U32, O::V_MUL_U32_U24, O::V_READFIRSTLANE_B32,
                   O::V_MOVRELS_B32, O::V_MOVRELD_B32};
+  return test;
+}
+
+// Eight V_MOVRELS over v12-v75 in a loop of five turns, each in its own waterfall: enough for the
+// register array. M0 starts at 0 and odd lanes add one per turn, so v12-v16 are all it can reach and
+// the array goes; lanes from 48 up never enter the loop and keep an index of 40. A loop limit read
+// from memory leaves the whole window, and the array.
+TestCase Vop1MoveRelCountedLoop(bool constant_limit) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = constant_limit ? "Vop1MoveRelCountedLoop" : "Vop1MoveRelUncountedLoop";
+  test.compute_info.wave_size = test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  test.initial.assign(64, 5);
+  auto &code = test.code;
+  for (u32 reg = 12; reg < 76; ++reg) AppendVMovU32(&code, reg, reg);
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 0));
+  AppendBufferLoadDword(&code, 6, 2);
+  code.push_back(EncodeVop2(0x1b, 1, InlineU32(1), 0));
+  AppendVMovU32(&code, 3, 0);
+  AppendVMovU32(&code, 5, 40);
+  code.push_back(EncodeSop1(0x04, 14, 126));
+  AppendVop3(&code, 0xd1, 126, Vgpr(0), InlineU32(48), 0); // V_CMPX_LT_U32
+  AppendVMovU32(&code, 5, 0);
+  code.push_back(EncodeSMovB32(10, InlineU32(0)));
+  const auto turn = code.size();
+  AppendVop3(&code, 0x91, 126, 10, constant_limit ? InlineU32(5) : Vgpr(6), 0); // V_CMPX_LT_I32
+  code.insert(code.end(), {EncodeSop1(0x04, 6, 126), EncodeSop1(0x04, 12, 126)});
+  for (u32 read = 0; read < 8; ++read) {
+    const auto lane = code.size();
+    code.insert(code.end(), {EncodeVop1(0x02, 8, Vgpr(5)), EncodeVopc(0xd2, 8, 5), EncodeSMovB32(124, 8),
+                             EncodeVop1(0x43, 4, Vgpr(12)), EncodeSop2(0x15, 6, 6, 126), EncodeSop1(0x04, 126, 6)});
+    code.push_back(EncodeSopp(0x05, static_cast<int16_t>(lane - code.size() - 1u)));
+    code.insert(code.end(), {EncodeSop1(0x04, 126, 12), EncodeSop1(0x04, 6, 12), EncodeVop2(0x25, 3, Vgpr(4), 3)});
+  }
+  code.insert(code.end(), {EncodeVop2(0x25, 5, Vgpr(1), 5), EncodeSop2(0x00, 10, 10, InlineU32(1))});
+  code.push_back(EncodeSopp(0x09, static_cast<int16_t>(turn - code.size() - 1u)));
+  code.push_back(EncodeSop1(0x04, 126, 14));
+  AppendBufferStoreDword(&code, 3, 2);
+  AppendEnd(&code);
+  for (u32 id = 0; id < 64; ++id)
+    test.expected.push_back(id >= 48 ? 0u : 8 * (id % 2 == 0 ? 5 * 12u : 12u + 13 + 14 + 15 + 16));
+  (constant_limit ? test.forbidden_spirv : test.required_spirv) = {"vgpr_array"};
+  test.opcodes = {O::V_MOVRELS_B32, O::V_READFIRSTLANE_B32, O::S_CBRANCH_EXECNZ};
   return test;
 }
 
@@ -44890,14 +44961,17 @@ std::vector<TestCase> ExecBranchCases() {
   }
   {
     // The region votes on a compare of a MOVREL register array element: the only lane that sets it
-    // (20) is one the branch would not run. Eight MOVRELs take the array (KYTY_MOVREL_ARRAY).
+    // (20) is one the branch would not run. Eight MOVRELs take the array (KYTY_MOVREL_ARRAY):
+    // nothing bounds M0, and distinct registers keep every test of it.
     TestCase test;
     test.name = "ExecBranchMoveRelVoteKeepsSelects";
     auto &code = test.code;
     prologue(&code);
+    for (u32 reg = 30; reg < 48; ++reg) AppendVMovU32(&code, reg, 100 + reg);
     code.push_back(EncodeVop1(0x01, 32, Vgpr(20)));               // v32 = lane
-    AppendVMovU32(&code, 47, 0);                                  // window v30-v47
-    code.push_back(EncodeSMovB32(124, InlineU32(2)));
+    code.push_back(EncodeVop2(0x25, 21, InlineU32(2), 20));       // v21 = lane + 2
+    code.push_back(EncodeVop1(0x02, 11, Vgpr(21)));               // s11 = 2, from lane 0
+    code.push_back(EncodeSMovB32(124, 11));
     for (int read = 0; read < 8; read++)
       code.push_back(EncodeVop1(0x43, 5, Vgpr(30)));              // v5 = v[30 + 2]
     code.push_back(EncodeVopc(0xc2, InlineU32(20), 5));           // vcc = lane 20
@@ -44913,10 +44987,13 @@ std::vector<TestCase> ExecBranchCases() {
     finish(&test, 1);
     test.expected = test.initial;
     for (u32 lane = 0; lane < 32; ++lane) test.expected[lane] = lane < 3 ? 1007u : 1000u;
-    test.ir_counts = {{" = SelectU32 ", 1}};
     const char *array = std::getenv("KYTY_MOVREL_ARRAY");
-    if (array == nullptr || std::strcmp(array, "0") != 0) test.required_spirv = {"vgpr_array"};
-    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::S_MOV_B32, O::V_MOVRELS_B32,
+    if (array == nullptr || std::strcmp(array, "0") != 0) {
+      test.required_spirv = {"vgpr_array"};
+      // The region's select and the two clamps of the live array read.
+      test.ir_counts = {{" = SelectU32 ", 3}};
+    }
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::S_MOV_B32, O::V_READFIRSTLANE_B32, O::V_MOVRELS_B32,
                     O::V_CMP_EQ_U32, O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B32, O::S_CBRANCH_EXECZ,
                     O::S_CBRANCH_VCCZ, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
     cases.push_back(std::move(test));
@@ -63010,8 +63087,11 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(Vop1MoveRelSourceIndex("Vop1MoveRelSourceIndex40", 40));
   for (const auto &c : MoveRelRuntimeCases)
     cases.push_back(Vop1MoveRelSourceRuntimeIndex(c.name, c.m0, c.expected));
+  for (const auto &c : MoveRelVectorArrayCases)
+    cases.push_back(Vop1MoveRelSourceVectorArray(c.name, c.m0, c.expected));
   AddCase(Vop1MoveRelSourceWaterfall);
   for (const auto variant : first_lane_indexes) cases.push_back(Vop1MoveRelFirstLaneIndex(variant));
+  for (const bool constant : {true, false}) cases.push_back(Vop1MoveRelCountedLoop(constant));
   AddCase(Vop1MoveRelDestination);
   AddCase(Vop1SwapAllLanes);
   AddCase(Vop1SwapPartialExec);
@@ -71788,6 +71868,8 @@ int main(int argc, char **argv) {
       RunCase(&vulkan, Vop1MoveRelSourceIndex(name, m0));
     for (const auto &c : MoveRelRuntimeCases)
       RunCase(&vulkan, Vop1MoveRelSourceRuntimeIndex(c.name, c.m0, c.expected));
+    for (const auto &c : MoveRelVectorArrayCases)
+      RunCase(&vulkan, Vop1MoveRelSourceVectorArray(c.name, c.m0, c.expected));
     RunCase(&vulkan, Vop1MoveRelSourceWaterfall());
     CheckMoveRelWaterfallFill();
     RunCase(&vulkan, Vop1MoveRelDestination());
@@ -71795,6 +71877,7 @@ int main(int argc, char **argv) {
     for (bool array : {false, true}) RunCase(&vulkan, Vop1MoveRelWideWindow(array));
     RunCase(&vulkan, Vop1MoveRelWindowDescriptor());
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
+    for (const bool constant : {true, false}) RunCase(&vulkan, Vop1MoveRelCountedLoop(constant));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--flat-page-once-only") == 0) {
@@ -73507,6 +73590,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--readlane-key-guard-only") == 0) {
     VulkanHarness vulkan;
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
+    for (const bool constant : {true, false}) RunCase(&vulkan, Vop1MoveRelCountedLoop(constant));
     RunCase(&vulkan, VectorReadlaneSelectsTwoKeysWithinWave());
     return 0;
   }
