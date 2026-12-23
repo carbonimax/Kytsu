@@ -28,6 +28,9 @@ public:
 // KYTY_HOST_STALL_AS_CAPTURE=0 disables the report.
 [[nodiscard]] bool HostStallActive() noexcept;
 
+// Ticks per second of the clock the guest GPU writes in its timestamps.
+inline constexpr uint64_t REFERENCE_CLOCK_FREQUENCY = 100000000;
+
 [[nodiscard]] bool     ScaleReferenceClock(uint64_t host_ticks, uint64_t host_frequency,
                                            uint64_t& value);
 [[nodiscard]] uint64_t ReadReferenceClock();

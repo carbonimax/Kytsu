@@ -13,6 +13,7 @@
 #include <initializer_list>
 #include <limits>
 #include <memory>
+#include <random>
 #include <utility>
 #include <vector>
 
@@ -266,8 +267,12 @@ void TestNativeNestedSrtRefresh() {
   leaf->Arg(0).Instruction()->SetArg(1, pointer_high);
   leaf->SetArg(1, Value(7u));
   read(leaf->Arg(0), 11u);
+  TakeWalkStats();
   auto plan = Extract(program);
   Check(plan.srt_code != nullptr, "nested user-data tree did not compile an x86 walker");
+  const auto compiled = TakeWalkStats();
+  Check(compiled.thunks != 0u && compiled.inlined == compiled.thunks,
+        "a value with several references was not evaluated at the first one");
   ResourceSnapshot snapshot;
   ResourceSpecialization specialization;
   const SrtRuntime runtime{.user_data = user_data};
@@ -2289,6 +2294,143 @@ void TestShaderCacheRecords() {
         "damaged resource plan was accepted");
 }
 
+// Random value graphs, control flow (back edges, control Phis, unknown conditions) and gated descriptors:
+// the walker must leave the results, reachability and loads of the one that calls a function per value.
+// Run with KYTY_SRT_INLINE_THUNKS=2, where every walk runs both and counts differences.
+void TestRandomWalkersMatchReference() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  Check(InlineThunksMode() == 2u, "the random walkers need KYTY_SRT_INLINE_THUNKS=2");
+  EnableWalkStats();
+  std::mt19937 rng(1221);
+  const auto pick = [&](uint32_t count) { return static_cast<uint32_t>(rng() % count); };
+  // Small numbers, then pointers to the table itself.
+  alignas(64) static std::array<uint32_t, 1024> table;
+  const auto address = reinterpret_cast<uint64_t>(table.data());
+  for (uint32_t i = 0; i < 512u; ++i) table[i] = pick(4) == 0 ? 0u : pick(64);
+  for (uint32_t i = 514u; i < 1024u; ++i) table[i] = static_cast<uint32_t>(i % 2u == 0u ? address : address >> 32u);
+  uint64_t walked = 0, known = 0;
+  for (uint32_t round = 0; round < 3000u; ++round) {
+    ResourcePlan plan;
+    plan.user_data_count = 8;
+    plan.srt_plan_complete = plan.resource_tracking_complete = true;
+    plan.memory_info.resize(3);
+    plan.memory_info[0].kind = ResourceKind::ScalarAddress;
+    plan.memory_info[1].kind = ResourceKind::ScalarBuffer;
+    plan.memory_info[2].kind = ResourceKind::Buffer;
+    plan.memory_info[2].offset = 4;
+    Block block;
+    const auto emit = [&](ValueOpcode opcode, std::initializer_list<Value> args) {
+      return Value(&block.AppendNewInst(opcode, args));
+    };
+    std::vector<Value> words, flags, loads;
+    std::vector<Inst *> phis;
+    std::vector<std::pair<Value, Value>> pointers;
+    for (uint32_t reg = 0; reg < 6u; ++reg) words.push_back(emit(ValueOpcode::GetUserData, {Value(ScalarReg(reg))}));
+    pointers.emplace_back(words[0], words[1]);
+    words.erase(words.begin(), words.begin() + 2);
+    for (uint32_t i = 0; i < 3u; ++i) words.push_back(Value(pick(16)));
+    if (pick(2) == 0) words.push_back(emit(ValueOpcode::GetUserData, {Value(ScalarReg(20))})); // unknown
+    const auto word = [&] { return words[pick(2) == 0 ? pick(static_cast<uint32_t>(words.size())) :
+        static_cast<uint32_t>(words.size()) - 1u - pick(std::min<uint32_t>(4u, static_cast<uint32_t>(words.size())))]; };
+    flags.push_back(emit(ValueOpcode::IEqual32, {word(), word()}));
+    const auto flag = [&] { return flags[pick(static_cast<uint32_t>(flags.size()))]; };
+    const uint32_t blocks = pick(5) == 0 ? 0u : 1u + pick(7);
+    const auto load = [&](Value low, Value high, Value offset, uint32_t memory) {
+      Value value;
+      if (memory == 0u) {
+        value = emit(ValueOpcode::LoadAddressU32, {emit(ValueOpcode::GetAddressResource, {low, high}), offset, Value(0u), Value(true)});
+      } else {
+        if (pick(3) != 0) high = emit(ValueOpcode::BitwiseOr32, {high, Value(16u << 16u)}); // the stride
+        const auto handle = emit(ValueOpcode::GetBufferResource, {low, high, emit(ValueOpcode::BitwiseAnd32, {word(), Value(0xffu)}),
+                                                                 pick(3) == 0 ? word() : Value(0x4000u)});
+        value = memory == 1u ? emit(ValueOpcode::ReadConstBuffer, {handle, offset})
+                             : emit(ValueOpcode::LoadBufferU32, {handle, Value(0u), Value(0u), Value(0u), flag()});
+      }
+      value.Instruction()->SetFlags(MemoryFlags{.index = memory});
+      return value;
+    };
+    for (uint32_t i = 0, count = 5u + pick(60); i < count; ++i) {
+      switch (pick(12)) {
+        case 0: words.push_back(emit(ValueOpcode::IAdd32, {word(), word()})); break;
+        case 1: words.push_back(emit(ValueOpcode::BitwiseXor32, {word(), word()})); break;
+        case 2: words.push_back(emit(ValueOpcode::BitFieldUExtract, {word(), Value(pick(4)), Value(4u)})); break;
+        case 3: words.push_back(emit(ValueOpcode::SelectU32, {flag(), word(), word()})); break;
+        case 4: flags.push_back(emit(pick(2) == 0 ? ValueOpcode::ULessThan32 : ValueOpcode::ULessThanEqual32, {word(), word()})); break;
+        case 5: flags.push_back(emit(pick(2) == 0 ? ValueOpcode::LogicalOr : ValueOpcode::LogicalAnd, {flag(), flag()})); break;
+        case 6: flags.push_back(emit(ValueOpcode::LogicalNot, {flag()})); break;
+        case 7:
+          if (blocks != 0u) {
+            auto &phi = block.AppendNewInst(ValueOpcode::Phi);
+            phi.SetFlags(Type::U32);
+            phis.push_back(&phi);
+            words.push_back(Value(&phi));
+          }
+          break;
+        case 8: {
+          const auto slot = 2056u + 8u * pick(200);
+          const auto from = pointers[pick(static_cast<uint32_t>(pointers.size()))];
+          const auto low = load(from.first, from.second, Value(slot), 0u);
+          pointers.emplace_back(low, load(from.first, from.second, Value(slot + 4u), 0u));
+          break;
+        }
+        default: {
+          const auto from = pointers[pick(static_cast<uint32_t>(pointers.size()))];
+          const auto offset = emit(ValueOpcode::BitwiseAnd32, {word(), Value(0x7fcu)});
+          words.push_back(load(from.first, from.second, pick(3) == 0 ? Value(4u * pick(500)) : offset, pick(3)));
+          loads.push_back(words.back());
+          break;
+        }
+      }
+    }
+    plan.control_flow.resize(blocks);
+    for (auto &node : plan.control_flow) {
+      const auto target = [&] {
+        const auto index = static_cast<uint32_t>(&node - plan.control_flow.data());
+        return pick(6) == 0 || index + 1u == blocks ? pick(blocks) : index + 1u + pick(blocks - index - 1u);
+      };
+      const auto edges = pick(8) == 0 ? 0u : 1u + pick(2);
+      for (uint32_t edge = 0; edge < edges; ++edge) node.successors.push_back(target());
+      if (edges == 2u) node.condition = flag();
+    }
+    for (auto *phi : phis) {
+      auto &predecessors = plan.control_phi_predecessors[phi];
+      for (uint32_t arm = 0, arms = 1u + pick(3); arm < arms; ++arm) {
+        phi->AddPhiOperand(&block, word());
+        predecessors.push_back(pick(blocks));
+      }
+    }
+    for (uint32_t i = 0; i < loads.size(); ++i) {
+      if (pick(3) == 0) continue;
+      const auto slot = static_cast<uint32_t>(plan.srt_reads.size());
+      plan.srt_reads.push_back({loads[i], slot});
+      if (blocks != 0u) plan.control_flow[pick(blocks)].srt_reads.push_back(slot);
+    }
+    for (uint32_t i = 0, count = 1u + pick(6); i < count; ++i) {
+      DescriptorSource source;
+      source.dword_count = 4;
+      for (uint32_t dword = 0; dword < 4u; ++dword) source.dwords[dword] = word();
+      plan.descriptor_sources.push_back(source);
+      plan.info.buffers.push_back({.source = i});
+      if (blocks != 0u && pick(4) != 0) plan.control_flow[pick(blocks)].sources.push_back(i);
+    }
+    CompileSrtWalker(plan);
+    for (uint32_t walk = 0; walk < 4u; ++walk) {
+      std::array<uint32_t, 8> user_data{static_cast<uint32_t>(address), static_cast<uint32_t>(address >> 32u)};
+      for (uint32_t i = 2; i < 8u; ++i) user_data[i] = pick(3) == 0 ? 0u : pick(1u << (1u + pick(9)));
+      std::vector<uint32_t> flat;
+      known += WalkSrt(plan, {.user_data = user_data}, flat, nullptr) ? 1u : 0u;
+      ++walked;
+      if (TakeWalkStats().inline_diffs != 0u) {
+        std::fprintf(stderr, "random walker %u, walk %u differs\n", round, walk);
+        Check(false, "a random walker differs from the one with every value out of line");
+      }
+    }
+  }
+  Check(known > walked / 4u && known < walked, "the random walkers cover too few known or unknown reads");
+  std::printf("ResourceMaterializationTests: %llu random walks, %llu with every read known\n",
+              static_cast<unsigned long long>(walked), static_cast<unsigned long long>(known));
+}
+
 } // namespace
 
 namespace Common {
@@ -2299,7 +2441,11 @@ void DbgExitIfHandler(const char *, const char *, int) { std::abort(); }
 
 } // namespace Common
 
-int main() {
+int main(int argc, char **) {
+  if (argc > 1) { // --random-walkers
+    TestRandomWalkersMatchReference();
+    return 0;
+  }
   TestWalkerLoadsBypassSpecializationReader();
   TestNativeNestedSrtRefresh();
   TestIntegerRuntimeValueFollowsSrtReads();

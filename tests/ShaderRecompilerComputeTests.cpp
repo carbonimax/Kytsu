@@ -28992,6 +28992,51 @@ public:
           scheduler.Current(), state, {state.color_info, state.color_count}, baked_feedback);
     };
     auto &filled = pipeline(true, 2, 2);
+    if (!depth_feedback && !packed_vertex_color && m_pipeline_cache_control) {
+      // KYTY_PIPELINE_PROBE_THREADS: a cached-only creation leaves nothing behind, or gives a pipeline.
+      vk::PipelineCache driver_cache;
+      const vk::PipelineCacheCreateInfo cache_info{};
+      Require(name, "probe cache",
+              m_device.createPipelineCache(&cache_info, nullptr, &driver_cache) == vk::Result::eSuccess,
+              "vkCreatePipelineCache failed");
+      PipelineRenderingState rendering{.color_count = 1};
+      rendering.color_formats[0] = color.desc.view_info.format;
+      PipelineVertexInputState vertex_input{};
+      vertex_input.binding_count = 1;
+      // A new stride each run: the driver's own disk cache does not hold it, so the first probe misses.
+      vertex_input.bindings[0].stride =
+          vertex.buffers[0].stride + 4 * static_cast<uint32_t>(std::chrono::system_clock::now().time_since_epoch().count() / 1000 % 500);
+      vertex_input.attribute_count = 2;
+      vertex_input.attributes[1].offset = 2 * sizeof(float);
+      PipelineStaticParameters params{.topology = vk::PrimitiveTopology::eTriangleList};
+      params.color_mask[0] = 0xf;
+      const std::array<const ShaderModule *, 1> stages{&vertex_shader};
+      const auto create = [&](PipelineCache::Pipeline &out, bool cached_only) {
+        return CreatePipelineInternal(m_runtime_context, out, rendering, vertex_input, params, stages,
+                                      &pixel_shader, driver_cache, cached_only);
+      };
+      const auto check = [&](const char *step, bool created, PipelineCache::Pipeline &out) {
+        Require(name, step,
+                created == static_cast<bool>(out.pipeline) && created == static_cast<bool>(out.pipeline_layout) &&
+                    created == static_cast<bool>(out.descriptor_set_layout),
+                "the result does not match the objects left in the pipeline");
+        m_device.destroyPipeline(out.pipeline, nullptr);
+        m_device.destroyPipelineLayout(out.pipeline_layout, nullptr);
+        m_device.destroyDescriptorSetLayout(out.descriptor_set_layout, nullptr);
+      };
+      PipelineCache::Pipeline probed{}, compiled{}, cached{};
+      // Not required to miss: another driver may still find it.
+      const bool early = create(probed, true);
+      std::printf("%s: probe with an empty cache: %s\n", name, early ? "created" : "compile required");
+      check("probe, empty cache", early, probed);
+      const bool full = create(compiled, false);
+      Require(name, "full creation", full, "a creation that may compile reported a cache miss");
+      check("full creation", full, compiled);
+      const bool hit = create(cached, true);
+      Require(name, "probe, filled cache", hit, "a pipeline of the cache was not created without compiling");
+      check("probe, filled cache", hit, cached);
+      m_device.destroyPipelineCache(driver_cache, nullptr);
+    }
     if (!depth_feedback && !packed_vertex_color) {
       auto msaa = color;
       auto &info = msaa.desc.info;
@@ -33136,6 +33181,7 @@ private:
   bool m_barycentric_supported = false;
   bool m_resource_min_lod_enabled = false;
   bool m_maintenance8_enabled = false; // Only the full mode enables the extension.
+  bool m_pipeline_cache_control = false;
   // Full mode feature switches; all true there unless KYTY_HARNESS_RELAXED_FULL=1 and the device lacks them.
   bool m_null_descriptor_enabled = false;
   bool m_image_int64_atomics_enabled = false;
@@ -33204,6 +33250,7 @@ private:
     context.shader_image_int64_atomics_enabled = m_image_int64_atomics_enabled;
     context.null_descriptor_enabled = m_null_descriptor_enabled;
     context.maintenance8_enabled = m_maintenance8_enabled;
+    context.pipeline_cache_control_enabled = m_pipeline_cache_control;
     context.r8_srgb_views = context.SamplesFiltered(vk::Format::eR8Srgb);
     context.r8g8_srgb_views = context.SamplesFiltered(vk::Format::eR8G8Srgb);
     context.stencil_copy_via_buffer =
@@ -33735,6 +33782,8 @@ private:
              : static_cast<void *>(&device_features12);
     device_features13.dynamicRendering = full || portable_graphics || min_lod_fallback;
     device_features13.synchronization2 = full || portable_graphics || min_lod_fallback;
+    m_pipeline_cache_control = full && available_features13.pipelineCreationCacheControl == VK_TRUE;
+    device_features13.pipelineCreationCacheControl = m_pipeline_cache_control;
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{};
     derivatives.pNext = &device_features13;
     derivatives.computeDerivativeGroupQuads = full && want_derivative_quads;
@@ -69965,6 +70014,86 @@ void CheckWaitUntilSafeForRendering() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// KYTY_GPU_CLOCK=host: a guest timestamp holds the time the host GPU reached the packet, not the
+// time the packet was read, and later packets never get an earlier time.
+void CheckHostGpuClock() {
+  constexpr const char *name = "HostGpuClock";
+  // 100 MHz, 1 GHz and a 36-bit counter that wraps between the calibration and the sample.
+  constexpr uint64_t mask36 = (uint64_t{1} << 36u) - 1;
+  Require(name, "conversion",
+          DeviceToReferenceClock(150, 100, 1000, UINT64_MAX, 1.0) == 1050 &&
+              DeviceToReferenceClock(1100, 100, 1000, UINT64_MAX, 0.1) == 1100 &&
+              DeviceToReferenceClock(40, mask36 - 59, 1000, mask36, 1.0) == 1100,
+          "a device time after the calibration was converted wrongly");
+  Require(name, "older sample",
+          DeviceToReferenceClock(50, 100, 1000, UINT64_MAX, 1.0) == 950 &&
+              DeviceToReferenceClock(mask36 - 59, 40, 1000, mask36, 1.0) == 900,
+          "a device time before the calibration was converted wrongly");
+
+  Config::Load({.printf_direction = Config::LogDirection::Silent});
+  Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO), "SDL video init failed");
+  WindowContext window;
+  window.graphic_ctx.screen_width = 64;
+  window.graphic_ctx.screen_height = 64;
+  window.window = SDL_CreateWindow(name, 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+  Require(name, "window", window.window != nullptr, "hidden Vulkan window failed");
+  window.CreateVulkan();
+  auto &context = *window.render_context;
+  if (!context.GetHostGpuClock().Enabled()) {
+    std::printf("[host]    %-32s skipped: no host GPU clock\n", name);
+    return;
+  }
+  context.InitializeGpu(nullptr);
+  auto &gpu = context.GetGpu();
+  auto &scheduler = context.GetCommandScheduler();
+
+  vk::SemaphoreTypeCreateInfo type{};
+  type.semaphoreType = vk::SemaphoreType::eTimeline;
+  vk::SemaphoreCreateInfo create{};
+  create.pNext = &type;
+  vk::Semaphore gate = nullptr;
+  const auto device = window.graphic_ctx.device;
+  Require(name, "gate", device.createSemaphore(&create, nullptr, &gate) == vk::Result::eSuccess,
+          "failed to create the blocked GPU timeline");
+
+  // Two RELEASE_MEM clocks around a COPY_DATA one, read while the GPU is held.
+  alignas(uint64_t) std::array<uint64_t, 3> clocks{};
+  auto processor = std::make_unique<CommandProcessor>(context, 0);
+  gpu.SendCommandSync([&] {
+    processor->BufferInit();
+    SubmitInfo blocked;
+    blocked.AddWait(gate, 1);
+    scheduler.Flush(blocked);
+    processor->ReleaseMem(3, 0, &clocks[0], 0, 0, false);
+    processor->WriteReferenceClock(reinterpret_cast<uint64_t>(&clocks[1]), sizeof(uint64_t));
+    processor->ReleaseMem(3, 0, &clocks[2], 0, 0, false);
+    scheduler.Flush();
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  Require(name, "delivery", clocks == std::array<uint64_t, 3>{},
+          "a timestamp was written before the host GPU reached it");
+  const auto released = Sync::ReadReferenceClock();
+  vk::SemaphoreSignalInfo signal{};
+  signal.semaphore = gate;
+  signal.value = 1;
+  Require(name, "release", device.signalSemaphore(&signal) == vk::Result::eSuccess,
+          "failed to release the blocked GPU timeline");
+  gpu.SendCommandSync([&] {
+    scheduler.Finish();
+    scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
+  });
+  // The two clocks are read a few microseconds apart (100 ticks = 1 us).
+  constexpr uint64_t tolerance = 10'000;
+  Require(name, "host time",
+          clocks[0] + tolerance >= released && clocks[0] <= clocks[1] && clocks[1] <= clocks[2] &&
+              clocks[2] <= Sync::ReadReferenceClock(),
+          "a timestamp does not hold the host GPU's time, or runs backwards");
+  processor.reset();
+  context.ShutdownGpu();
+  device.destroySemaphore(gate, nullptr);
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 // A flip block copies GPU-written storage images back, publishes the dumped
 // occlusion counters, then flips; a wait for a shown buffer names it by its
 // label and returns once its flip is presented, and a blank one waits for
@@ -71730,6 +71859,10 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     for (const auto &test : ConstReadAliasCases()) RunCase(&vulkan, test);
     CheckConstReadAliasGate();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--host-gpu-clock-only") == 0) {
+    CheckHostGpuClock();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-branches-only") == 0) {

@@ -157,6 +157,9 @@ enum class Counter : uint32_t {
 	AsyncBlockQuery,     // an occlusion query counts its samples
 	AsyncBlockPasses,    // aliased-target passes
 	AsyncBlockCap,       // skipped for ASYNC_PIPELINE_SKIP_FRAMES guest frames, still queued
+	AsyncProbes,         // missing pipelines asked to the driver cache by a probe thread (KYTY_PIPELINE_PROBE_THREADS)
+	AsyncProbeHits,
+	AsyncProbeNs,
 	AsyncBlockNotRedrawn, // a target with no real draw in an earlier, recent guest frame (new, or drawn once then sampled)
 	// Pipeline prefetch of queued draws ("PERF prefetch"): hook calls, records looked at, records whose
 	// targets or key could not be predicted, keys already known, keys handed to workers; graphics
