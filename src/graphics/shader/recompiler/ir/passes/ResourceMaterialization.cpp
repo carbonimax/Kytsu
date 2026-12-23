@@ -73,10 +73,11 @@ Decoder::ImageDimension DescriptorDimension(const DescriptorValue&  descriptor,
 	}
 }
 
-bool ReadsFirstSample(const ImageResource& image) {
+bool ReadsFirstSample(const ImageResource& image, const DescriptorValue& descriptor) {
+	const auto tile = static_cast<Prospero::TileMode>((descriptor.dwords[3] >> 20u) & 0x1fu);
 	return image.resource_class == ImageResourceClass::Sampled &&
 	       image.dimension == Decoder::ImageDimension::Dim2D && image.sample_access_only &&
-	       !image.depth_compare && !image.r128;
+	       (!image.depth_compare || tile == Prospero::TileMode::kDepth) && !image.r128;
 }
 
 bool NullImageDescriptor(const DescriptorValue& descriptor) {
@@ -1287,7 +1288,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		}
 		auto descriptor_dimension = DescriptorDimension(descriptor, base.dimension);
 		if (descriptor_dimension == Decoder::ImageDimension::Dim2DMsaa &&
-		    image.indirect_root == ImageResource::NoIndirectImage && ReadsFirstSample(base)) {
+		    image.indirect_root == ImageResource::NoIndirectImage && ReadsFirstSample(base, descriptor)) {
 			descriptor_dimension = Decoder::ImageDimension::Dim2D;
 		}
 		if (descriptor_dimension == Decoder::ImageDimension::Unknown) {

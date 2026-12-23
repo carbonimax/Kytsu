@@ -4872,6 +4872,13 @@ void TestSampledMsaaImageReadsFirstSample() {
               snapshot.images[0].dwords == user_data &&
               specialization.images[0].dimension == expected,
           "a 2D MSAA T# read only by 2D samples did not specialize as its sample 0, or another access did");
+    if (access == Access::CompareSample) {
+      user_data[3] = (user_data[3] & ~(0x1fu << 20u)) |
+          (static_cast<uint32_t>(Libs::Graphics::Prospero::TileMode::kDepth) << 20u);
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                specialization.images[0].dimension == Decoder::ImageDimension::Dim2D,
+            "a comparison of a multisampled depth T# did not specialize as its sample 0");
+    }
   }
 }
 

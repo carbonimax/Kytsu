@@ -711,6 +711,23 @@ static bool ResolveTextureDesc(const RenderContext& context,
                                const ShaderRecompiler::IR::ImageResource& resource,
                                const ShaderTextureResource& descriptor, ResolvedTextureDesc& out);
 
+// The shader reads a multisampled image as 2D: it samples a single-sample copy of sample 0.
+static bool ReadsFirstSample(const ShaderRecompiler::IR::ImageResource& resource,
+                             const TextureCache::ImageDesc&             desc) {
+	return !resource.written && desc.info.samples > 1 &&
+	       resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+}
+
+static void NoteDepthFirstSample() {
+	static std::atomic<uint32_t> binds {0};
+	if (const auto count = binds.fetch_add(1, std::memory_order_relaxed) + 1;
+	    std::has_single_bit(count)) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Note: sampling sample 0 of a multisampled depth or stencil image ({} binds so far).\n",
+		    count));
+	}
+}
+
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                               const ShaderRecompiler::IR::DescriptorValue& value) {
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
@@ -816,11 +833,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		(void)SelectSampledColorView(image->info.pixel_format, desc.view_info.format,
 		                             descriptor.DstSelXYZW());
 	}
-	// The shader reads a multisampled image as 2D: it samples a single-sample copy of sample 0.
-	const bool first_sample = !storage && desc.info.samples > 1 &&
-	                          resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2D;
-	if (first_sample && (stencil_association || image->info.IsDepth())) {
-		EXIT("sample 0 of a multisampled depth or stencil texture is not supported\n");
+	const bool first_sample = ReadsFirstSample(resource, desc);
+	if (first_sample && image->info.IsDepth()) {
+		NoteDepthFirstSample();
 	}
 	TextureBinding binding {id, nullptr, std::move(desc)};
 	binding.first_sample = first_sample;
@@ -957,6 +972,11 @@ bool RenderExecutor::ResolveKeptTexture(const ShaderRecompiler::IR::ImageResourc
 		                                              pixel_format, resource.skip_degamma);
 		(void)SelectSampledColorView(image->info.pixel_format, out.desc.view_info.format,
 		                             descriptor.DstSelXYZW());
+	}
+	// The slot keeps the value of the texture it held before.
+	out.first_sample = ReadsFirstSample(resource, out.desc);
+	if (out.first_sample && image->info.IsDepth()) {
+		NoteDepthFirstSample();
 	}
 	out.image_id = id;
 	return true;
@@ -1227,7 +1247,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				if (inplace == 2) {
 					const auto check = ResolveTexture(program.info.images[i], snapshot.images[i]);
 					const bool same_rest = check.image_view == out.image_view && check.layout == out.layout &&
-					                       check.mip_views.empty() && SameImageDescExact(check.desc, out.desc);
+					                       check.mip_views.empty() && check.first_sample == out.first_sample &&
+					                       SameImageDescExact(check.desc, out.desc);
 					PerfStats::Add(PerfStats::Counter::RiChecked, 1);
 					if (!same_rest || check.image_id != out.image_id) {
 						const bool raced = same_rest &&
@@ -1860,7 +1881,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			if (image.binding.is_target) {
 				const auto layout = image.binding.attachment_layout;
 				EXIT_IF(layout == vk::ImageLayout::eUndefined);
-				if (image.info.IsDepth()) {
+				if (image.info.IsDepth() && !binding.first_sample) {
 					const auto host_view =
 					    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
 					EXIT_IF(storage || host_view == image.views.end());
@@ -1914,8 +1935,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			binding.layout = image.backing.state.layout;
 			if (binding.first_sample) {
 				auto& companion = m_context.GetTextureCache().GetImage(image.first_sample_id);
-				companion.Transit(vk::ImageLayout::eShaderReadOnlyOptimal,
-				                  vk::AccessFlagBits2::eShaderRead, {}, vk_buffer);
+				companion.Transit(companion.ReadLayout(), vk::AccessFlagBits2::eShaderRead, {},
+				                  vk_buffer);
 				binding.layout = companion.backing.state.layout;
 			}
 		}
