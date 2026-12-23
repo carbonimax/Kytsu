@@ -13308,6 +13308,13 @@ void TestMergedShaderUserDataSnapshot() {
             first_input.mesh.primitives_per_group == 10 &&
             first_input.mesh.max_primitives == 160 && first_input.mesh.threads_num[0] == 192,
         "merged shader lost its identity, scratch size or amplified subgroup bounds");
+  context.SetGsMaxVertOut(0);
+  ShaderVertexInputInfo silent_input{};
+  const auto silent = PrepareProgram(regs, context, user_config, silent_input);
+  Check(silent.hash == second.hash && silent_input.logical_stage == ShaderType::Mesh &&
+            silent_input.mesh.primitives_per_group == 0,
+        "geometry shader that emits no vertex was not reported as drawing nothing");
+  context.SetGsMaxVertOut(18);
   CompileOptions options{};
   options.stage = ShaderType::Mesh;
   options.user_data_base = 0;

@@ -674,7 +674,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		vk::ImageAspectFlags sampled_aspects;
 		for (const auto* stage: stages) {
 			for (const auto& binding: stage->images) {
-				if (binding.image_id != depth.image_id ||
+				// A first-sample binding reads a copy.
+				if (binding.image_id != depth.image_id || binding.first_sample ||
 				    binding.desc.type != TextureCache::BindingType::Texture) continue;
 				const auto native =
 				    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
@@ -1437,7 +1438,7 @@ static bool PredictTargets(const CpPipeline::DrawRecord& record, DrawRenderState
 		if (found->second.image_id) state.color_info[state.color_count++] = found->second;
 	}
 	const auto depth = g_depth_targets.find(DepthTargetKey(hw));
-	if (depth == g_depth_targets.end()) return false;
+	if (depth == g_depth_targets.end() || depth->second.left_out) return false;
 	state.depth_info = depth->second;
 	const auto colors       = std::span {state.color_info, state.color_count};
 	const auto pass_samples = state.depth_info.image_id ? state.depth_info.desc.info.samples
@@ -1726,6 +1727,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	}
 	if (prepared != DrawPrepared::No && DrawStateInPlaceMode() == 2) {
 		CheckResolvedDrawState(state);
+	}
+	if (state.depth_info.left_out) {
+		return false;
 	}
 	// TODO(PPSA09243): Vulkan passes take one sample count. Where PS5 attachments mix counts,
 	// keep those matching the raster count instead of resolving multisampled shadows.

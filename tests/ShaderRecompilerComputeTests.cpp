@@ -1557,8 +1557,7 @@ constexpr std::array min_lod_refusals{
     MinLodRefusalCase{"anisotropy-ratio-two", "minimum LOD has unsupported sampler"},
     MinLodRefusalCase{"unnormalized-sampler", "minimum LOD has unsupported sampler"},
     MinLodRefusalCase{"invalid-interval", "minimum LOD has unsupported sampler"},
-    MinLodRefusalCase{"invalid-mip-filter", "minimum LOD has unsupported sampler"},
-    MinLodRefusalCase{"minimum-beyond-view", "cannot emulate its minimum LOD"}};
+    MinLodRefusalCase{"invalid-mip-filter", "minimum LOD has unsupported sampler"}};
 
 void CheckImageMinLodRefusals(const char *executable) {
   auto cases = std::vector(min_lod_refusals.begin(), min_lod_refusals.end());
@@ -17497,7 +17496,6 @@ public:
         else if (refusal == "unnormalized-sampler") common.fields[0] = 1u << 15u;
         else if (refusal == "invalid-interval") common.fields[1] = 512u | (256u << 12u);
         else if (refusal == "invalid-mip-filter") common.fields[2] = 3u << 26u;
-        else if (refusal == "minimum-beyond-view") texture.fields[1] = (texture.fields[1] & ~0xfff00u) | (1792u << 8u);
         else Require(name, "fatal selector", false, "unknown minLod refusal case");
       }
       for (u32 i = 0; i < 8; ++i) shaders.SetCsUserSgpr(i, texture.fields[i]);
@@ -22685,6 +22683,148 @@ public:
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     }
+    // A 2D sample or comparison of a 4x depth target or of its stencil plane reads sample 0, also
+    // while the target is the current attachment.
+    {
+      constexpr float stored = 0.4f;
+      constexpr uint32_t stored_stencil = 0x5a;
+      constexpr uint64_t stencil_address = base + 0x10000;
+      std::memset(mapped, 0, allocation_size);
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      context.MapMemory(base, allocation_size);
+      HW::DepthRenderTarget target{};
+      target.z_info.format = Prospero::DepthFormat::kZ32F;
+      target.z_info.num_samples = 2;
+      target.stencil_info.format = Prospero::StencilFormat::k8UInt;
+      target.stencil_info.htile_stencil_disabled = true;
+      target.z_read_base_addr = target.z_write_base_addr = base;
+      target.stencil_read_base_addr = target.stencil_write_base_addr = stencil_address;
+      target.size = {3, 3, true};
+      registers.SetDepthRenderTarget(target);
+      HW::DepthControl control{};
+      control.z_enable = control.z_write_enable = true;
+      control.zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways);
+      registers.SetDepthControl(control);
+      RenderDepthInfo depth{};
+      RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+      Require(name, "multisampled depth target",
+              depth.image_id && cache.GetImage(depth.image_id).backing.samples == 4,
+              "the depth target is not multisampled");
+      (void)cache.FindDepthTarget(depth.image_id, depth.desc);
+      vk::ClearValue clear{};
+      clear.depthStencil = vk::ClearDepthStencilValue{stored, stored_stencil};
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
+          {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1}, clear);
+
+      enum class Read { Compare, Depth, Stencil };
+      for (const auto read : {Read::Compare, Read::Depth, Read::Stencil}) {
+        const uint64_t address = read == Read::Stencil ? stencil_address : uint64_t{base};
+        ShaderTextureResource descriptor{{static_cast<uint32_t>(address >> 8u),
+            (static_cast<uint32_t>(read == Read::Stencil ? Prospero::BufferFormat::k8UInt
+                                                         : Prospero::BufferFormat::k32Float) << 20u) |
+                (3u << 30u),
+            3u << 14u,
+            DstSel(4, 0, 0, 1) | (2u << 16u) |
+                (static_cast<uint32_t>(Prospero::TileMode::kDepth) << 20u) |
+                (static_cast<uint32_t>(Prospero::ImageType::kColor2DMsaa) << 28u),
+            0, 0x00700020u, 0, 0}};
+        ShaderSamplerResource sampler_descriptor{{read == Read::Compare ? 1u << 12u : 0u, 0,
+                                                  read == Read::Compare ? 1u << 24u : 0u, 0}};
+        TestCase test;
+        test.name = name;
+        test.has_user_data = true;
+        test.image_descriptor_swizzle = descriptor.DstSelXYZW();
+        std::copy_n(descriptor.fields, 8, test.user_data.begin());
+        std::copy_n(sampler_descriptor.fields, 4, test.user_data.begin() + 8);
+        test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                        ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+        if (read == Read::Compare) {
+          for (const auto reference : references) {
+            AppendVMovLiteral(&test.code, 20, std::bit_cast<uint32_t>(reference));
+            AppendVMovLiteral(&test.code, 21, std::bit_cast<uint32_t>(0.5f));
+            AppendVMovLiteral(&test.code, 22, std::bit_cast<uint32_t>(0.5f));
+            test.code.push_back(EncodeMimg0(0x2f, 1, 0, false, 1));
+            test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+            AppendStoreVgpr(&test.code, 0, static_cast<uint32_t>(test.expected.size()));
+            test.expected.push_back(reference < stored ? 0x3f800000u : 0u);
+          }
+        } else {
+          AppendVMovLiteral(&test.code, 20, std::bit_cast<uint32_t>(0.5f));
+          AppendVMovLiteral(&test.code, 21, std::bit_cast<uint32_t>(0.5f));
+          test.code.push_back(EncodeMimg0(0x27, 1, 0, false, 1));
+          test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+          AppendStoreVgpr(&test.code, 0, 0);
+          test.expected.push_back(read == Read::Stencil ? stored_stencil
+                                                        : std::bit_cast<uint32_t>(stored));
+        }
+        test.user_data[50] = test.expected.size() * sizeof(uint32_t);
+        AppendEnd(&test.code);
+        const auto compiled = CompileCase(test, SubgroupSize());
+        const auto &resource = compiled.program.info.images.at(0);
+        Require(name, "multisampled depth sampled as 2D",
+                resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2D &&
+                    resource.depth_compare == (read == Read::Compare),
+                "a 2D sample of a multisampled depth texture was not specialized as its sample 0");
+        ShaderRecompiler::IR::ResourceSnapshot snapshot{};
+        snapshot.images.resize(1);
+        snapshot.images[0].dword_count = 8;
+        std::copy_n(descriptor.fields, 8, snapshot.images[0].dwords.begin());
+
+        // No descriptor bindings: only the image transitions of CommitBindings matter here.
+        ShaderRecompiler::IR::CompiledShaderInfo program{};
+        program.stage = ShaderType::Compute;
+        program.info.images.push_back(resource);
+        program.info.images[0].heap = true;
+        ShaderStageRuntime runtime{&program, &snapshot};
+        PreparedBindings prepared;
+        prepared.runtime = &runtime;
+        prepared.images.push_back(
+            RenderExecutorTestAccess::ResolveTexture(executor, resource, snapshot.images[0]));
+        auto &binding = prepared.images[0];
+        Require(name, "multisampled depth binding",
+                binding.image_id == depth.image_id && binding.first_sample,
+                "the depth target was not found, or its sample 0 is not read");
+        executor.RebindImages(prepared);
+        auto &source = cache.GetImage(depth.image_id);
+        const auto saved = source.binding;
+        source.binding.is_target = true;
+        source.binding.attachment_layout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+        source.binding.attachment_access = vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+        const auto pipeline = RenderExecutorTestAccess::CommitBindings(
+            executor, scheduler.Current(), prepared);
+        Require(name, "multisampled depth companion",
+                source.first_sample_id &&
+                    cache.GetImage(source.first_sample_id).backing.samples == 1 &&
+                    binding.layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal &&
+                    source.backing.state.layout == vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                "sample 0 was not read from a one-sample copy beside the attachment");
+        scheduler.Finish();
+        source.binding = saved;
+        RenderExecutorTestAccess::DestroyDescriptorPipelines(executor, std::span{&pipeline, 1});
+
+        auto output = CreateStorageBuffer(name, {}, test.expected.size());
+        const auto sampler = context.GetSamplerCache().GetSampler(
+            sampler_descriptor, compiled.program.info.samplers[0].integer_border);
+        Image sampled;
+        sampled.view = binding.image_view;
+        sampled.layout = binding.layout;
+        Dispatch(test, compiled, output, nullptr, &sampled, nullptr, nullptr, sampler);
+        Require(name, "sample 0 of a multisampled depth target",
+                ReadBuffer(name, output, test.expected.size()) == test.expected,
+                "the copy does not hold the depth or stencil values of the target");
+        DestroyBuffer(&output);
+        RenderExecutorTestAccess::ResetBindings(executor);
+      }
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
     for (const u32 wave : {32u, 64u}) {
       TestCase test;
       test.name = wave == 32u ? "ImageGatherCompareLod32" : "ImageGatherCompareLod64";
@@ -24994,14 +25134,31 @@ public:
       mipped_storage_resource.mip_mode =
           ShaderRecompiler::IR::ImageMipMode::Dynamic;
       mipped_storage_resource.mip_count = 3;
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-      ExpectFatal("MipViewPhysicalLayoutChange", [&] {
+      if (context.GetGraphics().null_descriptor_enabled) {
+        // Mips 1 to 4 of a linear chain that stores mips 0 to 3.
         auto linear_view = overwide_mipped_storage_descriptor;
+        linear_view.dwords[0] = static_cast<uint32_t>((base + 0x1c0000) >> 8u);
         linear_view.dwords[3] &= ~(0x1fu << 20u);
-        (void)RenderExecutorTestAccess::ResolveTexture(executor, mipped_storage_resource,
-                                                       linear_view);
-      });
-#endif
+        auto linear_resource = mipped_storage_resource;
+        linear_resource.mip_count = 4;
+        PreparedBindings prepared{};
+        ShaderRecompiler::IR::CompiledShaderInfo program{};
+        program.info.images.push_back(linear_resource);
+        ShaderRecompiler::IR::ResourceSnapshot snapshot{};
+        snapshot.images = {linear_view};
+        ShaderStageRuntime runtime{&program, &snapshot};
+        prepared.runtime = &runtime;
+        prepared.images.push_back(
+            RenderExecutorTestAccess::ResolveTexture(executor, linear_resource, linear_view));
+        executor.RebindImages(prepared);
+        auto &binding = prepared.images[0];
+        binding.layout = vk::ImageLayout::eGeneral;
+        Require(name, "dynamic mip view past the stored chain",
+                binding.desc.view_info.level_count == 3 && binding.mip_views.size() == 4 &&
+                    MakeImageInfo(binding, 0).imageView && MakeImageInfo(binding, 2).imageView &&
+                    !MakeImageInfo(binding, 3).imageView,
+                "stored mips were not bound, or the missing one was");
+      }
       auto sampled_overwide_resource = storage_resource;
       sampled_overwide_resource.resource_class =
           ShaderRecompiler::IR::ImageResourceClass::Sampled;
@@ -25079,13 +25236,38 @@ public:
                     store.desc.info.data.size == 0x20000 &&
                     store.desc.view_info.base_level == 0,
                 "a view past MAX_MIP did not rebase to its own 128x128 chain");
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-        ExpectFatal("TailMipViewPastMaxMip", [&] {
+        if (context.GetGraphics().null_descriptor_enabled) {
+          const auto binds_nothing = [&](const ShaderRecompiler::IR::DescriptorValue &value) {
+            const auto binding =
+                RenderExecutorTestAccess::ResolveTexture(executor, storage_resource, value);
+            return !binding.image_id && binding.layout == vk::ImageLayout::eGeneral;
+          };
           auto tail = descriptor;
           tail.dwords[3] = 0xd054402cu;
-          (void)RenderExecutorTestAccess::ResolveTexture(executor, storage_resource, tail);
-        });
-#endif
+          Require(name, "mip view with no storage", binds_nothing(tail),
+                  "a view of mips the texture does not store was bound");
+          auto misaligned = descriptor;
+          misaligned.dwords[0] += 1;
+          Require(name, "misaligned texture", binds_nothing(misaligned),
+                  "a texture was bound at an address its tiling cannot start at");
+          auto unknown = descriptor;
+          unknown.dwords[2] |= 1u << 12u;
+          Require(name, "storage texture with reserved fields", binds_nothing(unknown),
+                  "a storage T# with reserved fields was bound");
+          auto metadata = descriptor;
+          metadata.dwords[6] = 1u << 21u;
+          metadata.dwords[7] = 0xffffffffu;
+          Require(name, "metadata outside guest memory", binds_nothing(metadata),
+                  "a texture was bound with metadata outside guest memory");
+        }
+        // Fields that act on no 2D storage texture change nothing.
+        auto ignored = descriptor;
+        ignored.dwords[2] |= 1u << 31u;
+        ignored.dwords[5] |= 0x12305u | 1u << 23u | 1u << 26u;
+        Require(name, "storage texture with fields without effect",
+                RenderExecutorTestAccess::ResolveTexture(executor, storage_resource, ignored).image_id ==
+                    store.image_id,
+                "a T# was refused for fields its texture does not use");
       }
       {
         // A game samples a 512x32 R32 Standard256B chain, which ends at 1x1
@@ -25261,14 +25443,6 @@ public:
         AppendStoreVgpr(&lod_test.code, 0, 0);
         AppendEnd(&lod_test.code);
         const auto lod_program = CompileCase(lod_test, SubgroupSize());
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-        ExpectFatal("TextureMinLodBeyondView", [&] {
-          auto invalid_lod = lod_descriptor;
-          invalid_lod.dwords[1] |= 1024u << 8u;
-          (void)RenderExecutorTestAccess::ResolveTexture(
-              executor, lod_program.program.info.images[0], invalid_lod);
-        });
-#endif
         const auto lod_binding = RenderExecutorTestAccess::ResolveTexture(
             executor, lod_program.program.info.images[0], lod_descriptor);
         for (uint32_t mip = 0; mip < 4; ++mip) {
@@ -25291,6 +25465,8 @@ public:
             LodCase{0, 0, 1.0f, 1.0f},   LodCase{0, 256, 2.0f, 2.0f},
             LodCase{0, 384, 3.0f, 2.0f}, LodCase{1, 384, 3.0f, 2.0f},
             LodCase{1, 512, 4.0f, 4.0f}, LodCase{1, 0, 2.0f, 2.0f},
+            // Past the last level, the minimum LOD selects it.
+            LodCase{0, 1024, 8.0f, 8.0f}, LodCase{1, 4095, 8.0f, 8.0f},
             LodCase{0, 256, 2.0f, 2.0f}};
         std::array<vk::ImageView, lod_cases.size()> views{};
         for (size_t index = 0; index < lod_cases.size(); ++index) {
@@ -25963,6 +26139,14 @@ public:
         Require(name, "sampled standalone stencil",
                 sampled.image_id == stencil.image_id && texture_cache.FindTexture(sampled.image_id, sampled.desc),
                 "sampling a stencil target created a separate color image");
+        if (context.GetGraphics().null_descriptor_enabled) {
+          auto impossible = sampled_stencil;
+          impossible.dwords[6] = 1u << 21u; // compressed, with HTILE at address 0
+          const auto nothing = RenderExecutorTestAccess::ResolveTexture(executor, sampled_resource, impossible);
+          Require(name, "impossible depth texture",
+                  !nothing.image_id && nothing.layout == vk::ImageLayout::eGeneral,
+                  "a T# that encodes no depth texture was bound");
+        }
 
         auto combined_target = stencil_target;
         combined_target.z_info.format = Prospero::DepthFormat::kZ32F;
@@ -25985,6 +26169,50 @@ public:
         Require(name, "preserved standalone stencil writes", ReadBuffer(name, readback, 1)[0] == 0x5a5a5a5au,
                 "stencil rebinding replaced GPU-written texels with stale guest memory");
         DestroyBuffer(&readback);
+        RenderExecutorTestAccess::ResetBindings(executor);
+        registers.SetDepthControl(phased_depth_control);
+        registers.SetRenderControl(phased_render_control);
+      }
+
+      // The host reads and writes one depth image, the guest may name two.
+      {
+        auto split = phased_depth_target;
+        split.z_info.htile_acceleration = false;
+        split.stencil_info.format = Prospero::StencilFormat::kInvalid;
+        split.htile_data_base_addr = 0;
+        split.z_read_base_addr = base + 0xfa0000;
+        split.z_write_base_addr = base + 0xfb0000;
+        split.size = {3, 3, true};
+        registers.SetDepthRenderTarget(split);
+        registers.SetRenderControl({});
+        const auto resolve = [&](HW::DepthControl control) {
+          registers.SetDepthControl(control);
+          RenderDepthInfo target{};
+          RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), target);
+          return target;
+        };
+        constexpr auto always = static_cast<uint8_t>(vk::CompareOp::eAlways);
+        constexpr auto less = static_cast<uint8_t>(vk::CompareOp::eLess);
+        const auto reads = resolve({.z_enable = true, .zfunc = less});
+        const auto writes = resolve({.z_enable = true, .z_write_enable = true, .zfunc = always});
+        const auto both = resolve({.z_enable = true, .z_write_enable = true, .zfunc = less});
+        Require(name, "separate depth read and write planes",
+                reads.image_id && !reads.left_out &&
+                    reads.desc.info.data.address == split.z_read_base_addr &&
+                    writes.image_id && !writes.left_out &&
+                    writes.desc.info.data.address == split.z_write_base_addr &&
+                    !both.image_id && both.left_out,
+                "a draw bound the plane it does not use, or one that needs both was not left out");
+        split.z_write_base_addr = split.z_read_base_addr;
+        registers.SetDepthRenderTarget(split);
+        registers.SetRenderControl({.copy_stencil_to_color = true});
+        const auto copies = resolve({.z_enable = true, .zfunc = less});
+        registers.SetRenderControl({});
+        auto again = both;
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), again);
+        Require(name, "stencil to color copy",
+                !copies.image_id && copies.left_out && again.image_id && !again.left_out,
+                "a stencil to color copy was not left out, or the next draw was");
         RenderExecutorTestAccess::ResetBindings(executor);
         registers.SetDepthControl(phased_depth_control);
         registers.SetRenderControl(phased_render_control);
@@ -29514,6 +29742,122 @@ public:
       check_stencil("masked compare passes", false, 0xb8, 0xb9);
       check_stencil("masked compare fails", false, 0xb0, 0xb0);
 
+      {
+        using Prospero::StencilOp;
+        const auto resolve_stencil = [&](vk::CompareOp compare, std::array<StencilOp, 3> ops,
+                                         HW::StencilMask mask) {
+          stencil_control.stencilfunc = stencil_control.stencilfunc_bf =
+              static_cast<uint8_t>(compare);
+          registers.SetDepthControl(stencil_control);
+          const auto [fail, pass, depth_fail] = std::array{static_cast<uint8_t>(ops[0]),
+              static_cast<uint8_t>(ops[1]), static_cast<uint8_t>(ops[2])};
+          registers.SetStencilControl({fail, pass, depth_fail, fail, pass, depth_fail});
+          registers.SetStencilMask({mask.stencil_testval, mask.stencil_mask, mask.stencil_writemask,
+              mask.stencil_opval, mask.stencil_testval, mask.stencil_mask, mask.stencil_writemask,
+              mask.stencil_opval});
+          RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+        };
+        constexpr auto keep = StencilOp::kKeep;
+        // {test, compare mask, write mask, operation value}: Vulkan has none of these operations.
+        resolve_stencil(vk::CompareOp::eAlways, {keep, StencilOp::kXor, keep}, {0, 0, 0xff, 0x0f});
+        check_stencil("partial XOR", false, 0x35, 0x3a);
+        resolve_stencil(vk::CompareOp::eAlways, {keep, StencilOp::kAnd, keep}, {0, 0, 0xff, 0xf0});
+        check_stencil("AND", false, 0x35, 0x30);
+        resolve_stencil(vk::CompareOp::eEqual, {keep, StencilOp::kOr, keep}, {0x08, 0x08, 0xff, 0x0f});
+        check_stencil("OR where the comparison passes", false, 0xb8, 0xbf);
+        check_stencil("OR where the comparison fails", false, 0xb0, 0xb0);
+        resolve_stencil(vk::CompareOp::eAlways, {keep, StencilOp::kOnes, keep}, {0x12, 0xff, 0x3f, 0});
+        check_stencil("ones", false, 0x80, 0xbf);
+        // The compared value is known to be 1 here, so writing 3 only flips bit 1.
+        resolve_stencil(vk::CompareOp::eEqual, {keep, StencilOp::kReplaceOp, keep},
+                        {0x01, 0xff, 0xff, 0x03});
+        check_stencil("replacement of the compared value", false, 0x01, 0x03);
+        check_stencil("replacement where the comparison fails", false, 0x02, 0x02);
+
+        // Whatever the registers hold, the stencil test covers the guest's pixels, and a write is
+        // the guest's or none at all.
+        const auto guest_result = [](StencilOp op, uint8_t s, uint8_t test, uint8_t value) -> uint8_t {
+          switch (op) {
+            case StencilOp::kZero: return 0;
+            case StencilOp::kOnes: return 0xff;
+            case StencilOp::kReplaceTest: return test;
+            case StencilOp::kReplaceOp: return value;
+            case StencilOp::kInvert: return static_cast<uint8_t>(~s);
+            case StencilOp::kAnd: return s & value;
+            case StencilOp::kOr: return s | value;
+            case StencilOp::kXor: return s ^ value;
+            case StencilOp::kNand: return static_cast<uint8_t>(~(s & value));
+            case StencilOp::kNor: return static_cast<uint8_t>(~(s | value));
+            case StencilOp::kXnor: return static_cast<uint8_t>(~(s ^ value));
+            default: return s;
+          }
+        };
+        const auto compares = [](vk::CompareOp op, uint32_t reference, uint32_t s) {
+          switch (op) {
+            case vk::CompareOp::eNever: return false;
+            case vk::CompareOp::eLess: return reference < s;
+            case vk::CompareOp::eEqual: return reference == s;
+            case vk::CompareOp::eLessOrEqual: return reference <= s;
+            case vk::CompareOp::eGreater: return reference > s;
+            case vk::CompareOp::eNotEqual: return reference != s;
+            case vk::CompareOp::eGreaterOrEqual: return reference >= s;
+            default: return true;
+          }
+        };
+        constexpr std::array bitwise{StencilOp::kKeep, StencilOp::kZero, StencilOp::kOnes,
+            StencilOp::kReplaceTest, StencilOp::kReplaceOp, StencilOp::kInvert, StencilOp::kAnd,
+            StencilOp::kOr, StencilOp::kXor, StencilOp::kNand, StencilOp::kNor, StencilOp::kXnor};
+        constexpr std::array<uint8_t, 6> masks{0x00, 0x01, 0x0f, 0x80, 0xf0, 0xff};
+        uint32_t random = 1;
+        const auto next = [&](uint32_t bound) {
+          random = random * 1664525u + 1013904223u;
+          return (random >> 16u) % bound;
+        };
+        uint32_t dropped = 0;
+        constexpr uint32_t states = 4000;
+        for (uint32_t state = 0; state < states; ++state) {
+          const auto compare = static_cast<vk::CompareOp>(next(8));
+          // Half of the states use one operation, as games do.
+          std::array ops{keep, bitwise[next(bitwise.size())], keep};
+          if ((state & 1u) != 0) ops[0] = bitwise[next(bitwise.size())];
+          const HW::StencilMask mask{static_cast<uint8_t>(next(256)), masks[next(masks.size())],
+              masks[next(masks.size())], static_cast<uint8_t>(next(256))};
+          resolve_stencil(compare, ops, mask);
+          const auto &host = depth.stencil_front;
+          bool exact = true;
+          for (uint32_t value = 0; value < 256; ++value) {
+            const auto s = static_cast<uint8_t>(value);
+            const bool pass = compares(compare, mask.stencil_testval & mask.stencil_mask,
+                                       s & mask.stencil_mask);
+            Require(name, "converted stencil comparison",
+                    pass == compares(host.compareOp, host.reference & host.compareMask,
+                                     s & host.compareMask),
+                    "a converted stencil state covers other pixels");
+            const auto guest = guest_result(ops[pass ? 1 : 0], s, mask.stencil_testval,
+                                            mask.stencil_opval);
+            const auto wanted = static_cast<uint8_t>((s & ~mask.stencil_writemask) |
+                                                     (guest & mask.stencil_writemask));
+            uint8_t result = s;
+            switch (pass ? host.passOp : host.failOp) {
+              case vk::StencilOp::eKeep: break;
+              case vk::StencilOp::eZero: result = 0; break;
+              case vk::StencilOp::eReplace: result = static_cast<uint8_t>(host.reference); break;
+              case vk::StencilOp::eInvert: result = static_cast<uint8_t>(~s); break;
+              default: Require(name, "converted stencil operation", false, "unexpected operation");
+            }
+            result = static_cast<uint8_t>((s & ~host.writeMask) | (result & host.writeMask));
+            exact &= result == wanted;
+            Require(name, "converted stencil write",
+                    result == wanted || (pass ? host.passOp : host.failOp) == vk::StencilOp::eKeep,
+                    "a converted stencil state writes a value the guest does not");
+          }
+          dropped += exact ? 0u : 1u;
+        }
+        std::printf("[gpu] stencil states with dropped writes: %u of %u\n", dropped, states);
+        stencil_control.stencilfunc = stencil_control.stencilfunc_bf =
+            static_cast<uint8_t>(vk::CompareOp::eEqual);
+      }
+
       // SPI_PS_IN_CONTROL must select the native wave width through the actual
       // program cache. In wave32 a low-word compare preserves scalar VCC_HI.
       static const auto native_vertex = [] {
@@ -29601,6 +29945,15 @@ public:
                   writing.VertexStages().size() == 1 &&
                   writing.vertex_info[0].stage.handle != nullptr,
               "pixel activity or its MRT mask ignored the color outputs or depth side effects");
+      const auto shader_stages = registers.GetShaderStages();
+      registers.SetShaderStages(0x20);
+      registers.SetGsMaxVertOut(0);
+      const auto silent_geometry = refresh();
+      registers.SetShaderStages(shader_stages);
+      Require(name, "geometry shader without output vertices",
+              silent_geometry.vertex_info[0].logical_stage == ShaderType::Mesh &&
+                  !silent_geometry.vertex_info[0].stage,
+              "a geometry shader that emits no vertex compiled a program to draw with");
       std::array<uint64_t, 2> wave_ids{};
       std::array<std::vector<u32>, 2> wave_keys;
       struct PixelWaveCase { uint32_t control, width, color; };
@@ -65926,6 +66279,14 @@ void CheckDepthTextureEncoding() {
               IsSupportedDepthTextureEncoding(all_dcc_settings) &&
               IsSupportedDepthTextureEncoding(msaa_depth_flag),
           "uncompressed depth rejected inactive metadata settings");
+  auto unused_fields = compressed_descriptor;
+  unused_fields.fields[5] |= 0x12305u; // array pitch, minimum LOD warning
+  auto single_sample_msaa_depth = disabled_metadata;
+  single_sample_msaa_depth.fields[6] |= 1u << 10u;
+  Require("DepthTextureEncoding", "fields without effect",
+          IsSupportedDepthTextureEncoding(unused_fields) &&
+              IsSupportedDepthTextureEncoding(single_sample_msaa_depth),
+          "a depth descriptor was refused for fields its texture does not use");
 
   const ShaderTextureResource first_use_depth{{
       0x0225fc00u, 0x01600000u, 0x00000000u, 0x91800924u,

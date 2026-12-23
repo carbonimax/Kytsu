@@ -2273,6 +2273,18 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0]);
 	}
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
+	if (mesh_active && vertex_info[0].mesh.primitives_per_group == 0) {
+		// shortcut: the shader does not run, so its buffer writes are lost too; run it with the
+		// rasterizer off if a title needs them.
+		static std::atomic<uint32_t> s_dropped {0};
+		if (const auto n = s_dropped.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Warning: dropping draws of a geometry shader that emits no vertex, with any buffer "
+			    "writes it makes (shader 0x{:016x}, {} draws so far).\n",
+			    vertex_params[0].hash, n));
+		}
+		return;
+	}
 	if (object_primitive_id) {
 		// PA_CL_OBJPRIM_ID_CNTL = 2: VGT_OBJECT_ID plus the pipelined 32-bit primitive ID.
 		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || !pixel_active ||

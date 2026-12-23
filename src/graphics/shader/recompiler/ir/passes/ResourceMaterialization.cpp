@@ -73,10 +73,11 @@ Decoder::ImageDimension DescriptorDimension(const DescriptorValue&  descriptor,
 	}
 }
 
-bool ReadsFirstSample(const ImageResource& image) {
+bool ReadsFirstSample(const ImageResource& image, const DescriptorValue& descriptor) {
+	const auto tile = static_cast<Prospero::TileMode>((descriptor.dwords[3] >> 20u) & 0x1fu);
 	return image.resource_class == ImageResourceClass::Sampled &&
 	       image.dimension == Decoder::ImageDimension::Dim2D && image.sample_access_only &&
-	       !image.depth_compare && !image.r128;
+	       (!image.depth_compare || tile == Prospero::TileMode::kDepth) && !image.r128;
 }
 
 bool NullImageDescriptor(const DescriptorValue& descriptor) {
@@ -138,8 +139,26 @@ bool ValidImageDescriptor(const DescriptorValue& descriptor, bool r128 = false) 
 	if (type == Prospero::ImageType::kColor2DMsaa ||
 	    type == Prospero::ImageType::kColor2DMsaaArray) {
 		const auto max_mip    = (descriptor.dwords[5] >> 4u) & 0xfu;
-		return base_level == 0 && last_level >= 1 && last_level <= 3 &&
-		       (r128 || max_mip == last_level);
+		const auto tile       = static_cast<Prospero::TileMode>((words[3] >> 20u) & 0x1fu);
+		const bool msaa_depth = !r128 && (words[6] & (1u << 10u)) != 0u;
+		if (base_level != 0 || last_level < 1 || last_level > 3 || (!r128 && max_mip != last_level)) {
+			return false;
+		}
+		// Only the render-target and depth tilings store samples.
+		if (tile == Prospero::TileMode::kDepth ||
+		    (tile == Prospero::TileMode::kRenderTarget && !msaa_depth)) {
+			return true;
+		}
+		static std::atomic<uint32_t> binds {0};
+		if (const auto count = binds.fetch_add(1, std::memory_order_relaxed) + 1;
+		    std::has_single_bit(count)) {
+			std::fprintf(stderr,
+			             "Warning: binding nothing for a multisampled texture whose tiling stores no "
+			             "samples (%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x, %u binds so far)\n",
+			             words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7],
+			             count);
+		}
+		return false;
 	}
 	return base_level <= last_level;
 }
@@ -1269,7 +1288,7 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 		}
 		auto descriptor_dimension = DescriptorDimension(descriptor, base.dimension);
 		if (descriptor_dimension == Decoder::ImageDimension::Dim2DMsaa &&
-		    image.indirect_root == ImageResource::NoIndirectImage && ReadsFirstSample(base)) {
+		    image.indirect_root == ImageResource::NoIndirectImage && ReadsFirstSample(base, descriptor)) {
 			descriptor_dimension = Decoder::ImageDimension::Dim2D;
 		}
 		if (descriptor_dimension == Decoder::ImageDimension::Unknown) {
@@ -1503,7 +1522,9 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			ShaderTextureResource texture {};
 			std::copy_n(value.dwords.begin(), 8, texture.fields);
 			const auto base_lod = texture.BaseLevel() * 256u;
-			if (texture.MinLod() <= base_lod) continue;
+			// Past the last level, the minimum LOD selects the last level.
+			const auto min_lod = std::min<uint32_t>(texture.MinLod(), texture.LastLevel() * 256u);
+			if (min_lod <= base_lod) continue;
 			auto& image = specialization.images[i];
 			const auto base_index = i < program.info.images.size() ? i : image.indirect_root;
 			// Dynamic per-mip views already apply the descriptor minimum in the existing shader path.
@@ -1512,12 +1533,11 @@ static bool BuildResourceSpecialization(const ResourcePlan& program, ResourceSna
 			    i >= program.info.images.size() ||
 			    program.info.images[i].resource_class != ImageResourceClass::Sampled ||
 			    image.conversion_format != Prospero::BufferFormat::kInvalid || image.fmask ||
-			    !program.info.images[i].min_lod_sampler_exact || texture.CornerSample() ||
-			    texture.MinLod() > texture.LastLevel() * 256u) {
+			    !program.info.images[i].min_lod_sampler_exact || texture.CornerSample()) {
 				return SpecializationFail(
 				    fmt::format("image {} cannot emulate its minimum LOD", i));
 			}
-			const auto relative_lod = texture.MinLod() - base_lod;
+			const auto relative_lod = min_lod - base_lod;
 			// Shift the view base to preserve the historical biased minimum-LOD path.
 			const auto level = relative_lod / 256u;
 			bool biased_aniso = false;
