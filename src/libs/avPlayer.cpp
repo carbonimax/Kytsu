@@ -981,6 +981,7 @@ public:
 			pause_time    = clock_start;
 			seek_video_frame_pending =
 			    paused_after_start && show_seek_frame && video_id.has_value();
+			first_video_poll = true;
 		}
 
 		if (!StartWorkers()) {
@@ -1138,6 +1139,11 @@ public:
 		}
 		const bool deliver_seek_frame = paused && seek_video_frame_pending;
 		if (paused && !deliver_seek_frame) {
+			return false;
+		}
+		// Some games rely on the first poll after Start getting no frame, as when decoding has only begun.
+		// Our decoder can be ready before that poll: the frame then goes to the next one.
+		if (std::exchange(first_video_poll, false) && !deliver_seek_frame) {
 			return false;
 		}
 		auto frame = video_frames.TryPopIf([&](const ReadyFrame& candidate) {
@@ -1877,6 +1883,7 @@ private:
 	State                                    state                    = State::Ready;
 	bool                                     paused                   = false;
 	bool                                     seek_video_frame_pending = false;
+	bool                                     first_video_poll         = false;
 	bool                                     end_reported             = false;
 	std::atomic_bool                         loop {false};
 	int32_t                                  trick_speed   = AVPLAYER_TRICK_SPEED_NORMAL;
