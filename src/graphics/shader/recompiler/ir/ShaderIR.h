@@ -260,6 +260,8 @@ struct SamplerResource {
 	bool     depth_compare         = false;
 	bool     integer_border        = false;
 	bool     gather_lod            = false;
+	// Every image it samples is a cube, bound as a 2D array of faces.
+	bool     cube_faces            = false;
 
 	bool operator==(const SamplerResource& other) const = default;
 };

@@ -1517,6 +1517,56 @@ void TestMixedSamplerVariantsShareRuntimeDescriptor() {
         "sampler variants retained stale or duplicated descriptors after refresh");
 }
 
+void TestCubeSamplerVariant() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::Prospero::TextureNumericClass;
+  // {cube, numeric class, table root} of each image; every image is paired with sampler 0.
+  struct Image {
+    bool cube;
+    TextureNumericClass type = TextureNumericClass::Float;
+    uint32_t root = ImageResource::NoIndirectImage;
+  };
+  const auto samplers = [](std::vector<Image> images) {
+    Program program;
+    program.stage = Libs::Graphics::ShaderType::Compute;
+    program.srt_plan_complete = program.resource_tracking_complete = true;
+    AddValueBlock(program);
+    ResourceSpecialization specialization;
+    for (const auto &image : images) {
+      if (image.root == ImageResource::NoIndirectImage || image.root == specialization.images.size()) {
+        program.info.sampled_pairs.push_back({.image = static_cast<uint32_t>(program.info.images.size())});
+      }
+      program.info.images.push_back({.resource_class = ImageResourceClass::Sampled});
+      auto &spec = specialization.images.emplace_back();
+      spec.numeric_class = image.type;
+      spec.dimension = image.cube ? Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2DArray
+                                  : Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      spec.cube = image.cube;
+      spec.indirect_root = image.root;
+    }
+    program.info.samplers.resize(1);
+    specialization.samplers.resize(1);
+    ApplyResourceSpecialization(program, specialization);
+    std::vector<bool> cube_faces;
+    for (const auto &pair : program.info.sampled_pairs)
+      cube_faces.push_back(program.info.samplers[pair.sampler].cube_faces);
+    return std::pair{cube_faces, program.info.samplers.size()};
+  };
+  using Result = std::pair<std::vector<bool>, size_t>;
+  Check(samplers({{true}, {true}}) == Result{{true, true}, 1u},
+        "a sampler used by cubes only was not marked for cube faces");
+  Check(samplers({{false}, {true}, {false}}) == Result{{false, true, false}, 2u},
+        "a sampler shared by a cube and 2D images was not split");
+  Check(samplers({{false}}) == Result{{false}, 1u} &&
+            samplers({{true, TextureNumericClass::Uint}}) == Result{{false}, 1u},
+        "a sampler without a filtered cube was marked for cube faces");
+  Check(samplers({{true, TextureNumericClass::Float, 0u}, {true, TextureNumericClass::Float, 0u}}) ==
+                Result{{true}, 1u} &&
+            samplers({{true, TextureNumericClass::Float, 0u}, {false, TextureNumericClass::Float, 0u}}) ==
+                Result{{false}, 1u},
+        "an image table was marked for cube faces while it holds a 2D image, or was not without one");
+}
+
 void TestImageMinimumLodSpecialization() {
   using namespace Libs::Graphics;
   using namespace Libs::Graphics::ShaderRecompiler::IR;
@@ -2473,6 +2523,7 @@ int main(int argc, char **) {
   for (const bool vector_table : {false, true})
     for (const uint32_t raw_index : {0u, 2u}) TestPlanningReadsSkipBufferFolds(vector_table, raw_index);
   TestMixedSamplerVariantsShareRuntimeDescriptor();
+  TestCubeSamplerVariant();
   TestImageMinimumLodSpecialization();
   TestSharedSamplerCandidateProvenance();
   for (const bool compact : {false, true}) TestSamplerVariantRemaps(compact);

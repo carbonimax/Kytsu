@@ -22363,6 +22363,73 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // One repeating sampler on a 2D image and on a cube, each sampled on its left edge: the 2D
+  // image blends its opposite edge in, a cube face does not unless the sampler asks for it.
+  void CheckCubeEdgeSampler() {
+    constexpr const char *name = "CubeEdgeSampler";
+    auto &context = RuntimeRenderer();
+    std::vector<u32> face{0u, 0x3f800000u}, faces;
+    for (u32 layer = 0; layer < 6; ++layer) faces.insert(faces.end(), face.begin(), face.end());
+    const auto usage = vk::ImageUsageFlagBits::eSampled;
+    const auto layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    std::array images{
+        CreateImage2D(name, 2, 1, vk::Format::eR32Sfloat, usage, face, 1, layout),
+        CreateImageMips(name, 2, 1, vk::Format::eR32Sfloat, usage, {faces}, 1, layout,
+                        vk::ImageType::e2D, vk::ImageViewType::e2DArray, 6)};
+    for (const bool disable_cube_wrap : {false, true}) {
+      ShaderSamplerResource descriptor{}; // repeats on every axis
+      descriptor.fields[0] = disable_cube_wrap ? 1u << 28u : 0u;
+      descriptor.fields[2] = (1u << 20u) | (1u << 22u);
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32Float);
+      std::copy_n(descriptor.fields, 4, test.user_data.begin() + 8);
+      std::copy_n(test.user_data.begin(), 8, test.user_data.begin() + 12);
+      test.user_data[12] = 0x2000u;
+      test.user_data[15] = (static_cast<u32>(Prospero::ImageType::kCube) << 28u) | DstSel(4, 5, 6, 7);
+      test.user_data[16] = 5u;
+      test.user_data[50] = 2u * sizeof(u32);
+      test.user_data[51] = 3u << 28u;
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      for (const u32 cube : {0u, 1u}) {
+        // Cube face coordinates run from 1 to 2.
+        AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(cube ? 1.0f : 0.0f));
+        AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(cube ? 1.5f : 0.5f));
+        AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(3.0f));
+        test.code.push_back(EncodeMimg0(0x27, 0x1, 0, false, cube ? 3 : 1));
+        test.code.push_back(EncodeMimg1(0, 20, cube ? 3 : 0, 2));
+        AppendStoreVgpr(&test.code, 0, cube);
+      }
+      AppendEnd(&test.code);
+      test.expected = {0x3f000000u, disable_cube_wrap ? 0x3f000000u : 0u};
+      const auto compiled = CompileCase(test, SubgroupSize());
+
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      program.stage = ShaderType::Compute;
+      program.info.samplers = compiled.program.info.samplers;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot{};
+      snapshot.samplers = compiled.resources.samplers;
+      ShaderStageRuntime runtime{&program, &snapshot};
+      PreparedBindings prepared;
+      context.GetRenderExecutor().PrepareBindings(runtime, prepared);
+
+      auto output = CreateStorageBuffer(name, {}, test.expected.size());
+      Dispatch(test, compiled, output, nullptr, nullptr, nullptr, nullptr, nullptr, images,
+               prepared.samplers);
+      const auto actual = ReadBuffer(name, output, test.expected.size());
+      Require(name, "2D edge", actual[0] == test.expected[0],
+              "a 2D image lost the repeating address mode it shares with a cube");
+      Require(name, disable_cube_wrap ? "face-local edge" : "cube edge",
+              actual[1] == test.expected[1],
+              "a cube face edge took the wrong address mode");
+      DestroyBuffer(&output);
+    }
+    for (auto &image : images) DestroyImage(&image);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckSamplerFilterMode() {
     constexpr const char *name = "SamplerFilterMode";
     if (!m_sampler_filter_minmax) {
@@ -73905,6 +73972,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckSamplerBorderColors();
     vulkan.CheckSamplerFilterMode();
+    vulkan.CheckCubeEdgeSampler();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--depth-compare-color-only") == 0) {
