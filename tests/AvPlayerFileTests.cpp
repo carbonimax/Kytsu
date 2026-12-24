@@ -252,6 +252,7 @@ uint64_t FirstFrameAfterLatePoll(const char* skip) {
 	Check(source.Start() == 0, "start late-poll fixture");
 	std::this_thread::sleep_for(std::chrono::milliseconds(300));
 	AvPlayerFrameInfoEx info {};
+	Check(!source.Video(&info), "the first poll after Start gets no frame, even a late one");
 	Check(source.Video(&info), "a late poll gets a frame");
 	Check(source.Stop() == 0 && memory.allocations == memory.deallocations, "stop releases skipped buffers");
 	SetEnv("KYTY_AVPLAYER_SKIP_LATE", "");
