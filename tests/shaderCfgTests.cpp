@@ -7962,6 +7962,57 @@ void TestPixelPosFixedPtInput() {
         "ENA 0xc080 did not report SAMPLE_COVERAGE and POS_FIXED_PT");
 }
 
+void TestPixelSampleMask() {
+  using namespace ShaderRecompiler::IR;
+  using Excluded = std::array<uint32_t, 2>;
+  HW::Context registers{};
+  Check(registers.GetExcludedSamples() == Excluded{}, "a reset context masks samples out");
+  registers.SetAaMask(0, 0xfff1fff0u);
+  Check(registers.GetExcludedSamples() == Excluded{0x00000001u, 0u},
+        "the mask of a single-sample draw was not reduced to its sample");
+  registers.SetAaMask(1, 0x000f0003u);
+  registers.SetAaConfig({.msaa_num_samples = 2});
+  Check(registers.GetExcludedSamples() == Excluded{0x000e000fu, 0x0000000cu},
+        "the mask of a four-sample draw was not reduced to its samples");
+  registers.SetAaConfig({.msaa_num_samples = 4});
+  registers.SetAaMask(0, UINT32_MAX);
+  registers.SetAaMask(1, 0x7fffffffu);
+  Check(registers.GetExcludedSamples() == Excluded{0u, 0x80000000u},
+        "the last of sixteen samples was lost");
+
+  const std::vector<uint32_t> color = {EncodeExp0(0x00, 0xf), EncodeExp1(0, 0, 0, 0), EncodeSopp(0x01)};
+  const std::vector<uint32_t> coverage = {EncodeExp0(0x08, 0x4, false), EncodeExp1(0, 0, 0, 0),
+                                          EncodeExp0(0x00, 0xf), EncodeExp1(0, 0, 0, 0), EncodeSopp(0x01)};
+  for (const bool exported : {false, true}) {
+    const auto &shader = exported ? coverage : color;
+    auto pixel = PreparePixelInputForEna(shader, 0x0002u);
+    pixel.ps_sample_mask_export_enable = exported;
+    auto options = MakeCompileOptions(ShaderType::Pixel);
+    options.input_info.pixel = &pixel;
+    const auto key = MakeStageStaticKey(pixel);
+    const auto plain = RecompileForTest(shader, options);
+    pixel.ps_pixel_sample_mask = true;
+    Check(MakeStageStaticKey(pixel) != key, "the pixel sample mask is missing from the shader cache key");
+    const auto masked = RecompileForTest(shader, options);
+    CheckSpirvBinaryValidates(masked.spirv);
+    Check(!ProgramHasInput(plain.program, StageInputKind::FragCoord) &&
+              ProgramHasInput(masked.program, StageInputKind::FragCoord) &&
+              SpirvDecorationValueCount(plain.spirv, spv::DecorationBuiltIn, spv::BuiltInSampleMask) ==
+                  (exported ? 1u : 0u) &&
+              SpirvDecorationValueCount(masked.spirv, spv::DecorationBuiltIn, spv::BuiltInSampleMask) == 1u,
+          "only a masked draw or a coverage export may write the sample mask");
+    for (const auto id : ExcludedSamplesSpecId) {
+      Check(SpirvDecorationValueCount(plain.spirv, spv::DecorationSpecId, id) == 0u &&
+                SpirvDecorationValueCount(masked.spirv, spv::DecorationSpecId, id) == 1u,
+            "the excluded samples are not one specialization constant per row");
+    }
+    // One mask at entry, and one more joined to the exported coverage.
+    Check(SpirvInstructionOpcodeCount(masked.spirv, spv::OpNot) ==
+              SpirvInstructionOpcodeCount(plain.spirv, spv::OpNot) + (exported ? 2u : 1u),
+          "the exported coverage replaced the pixel sample mask");
+  }
+}
+
 void TestGraphicsCreateInterpolantMapping() {
   ShaderRegister regs[32] = {};
 
@@ -20225,6 +20276,7 @@ int main(int argc, char **argv) {
   TestFloatComparisonInputModes();
   TestPsInputCountRegisterDecode();
   TestPixelAncillaryLayerInput();
+  TestPixelSampleMask();
   TestPixelPosFixedPtInput();
   TestNewShaderRecompilerUnbasedFlatUsesBda();
   TestNewShaderRecompilerFlatCachePolicyAndScalarSext();

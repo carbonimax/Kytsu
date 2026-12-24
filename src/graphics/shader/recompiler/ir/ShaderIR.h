@@ -268,6 +268,8 @@ struct SamplerResource {
 
 // Specialization constant holding the layer count of the pass (BoundLayerBits).
 inline constexpr uint32_t LayerLimitSpecId = 0;
+// Specialization constants of a fragment shader: HW::Context::GetExcludedSamples, even and odd rows.
+inline constexpr std::array<uint32_t, 2> ExcludedSamplesSpecId {0, 1};
 
 struct SampledResourcePair {
 	uint32_t image        = 0;

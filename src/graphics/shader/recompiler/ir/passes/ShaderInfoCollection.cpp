@@ -657,6 +657,10 @@ void CollectShaderInfo(Program& program, ShaderStageInputInfo input_info,
 		case ShaderType::Mesh: break;
 		case ShaderType::Pixel:
 			CollectPixelInputs(input_info.pixel, info, inputs.per_vertex, inputs.components);
+			if (input_info.pixel->ps_pixel_sample_mask) {
+				AddBuiltinInput(info, StageInputKind::FragCoord);
+				AddOutput(info, StageOutputKind::SampleMask, 0, 0, "gl_SampleMask");
+			}
 			if (input_info.pixel->object_primitive_id) {
 				if (std::ranges::any_of(info.outputs, [](const StageOutput& output) {
 					    return output.kind == StageOutputKind::Mrt && output.location == 7u;

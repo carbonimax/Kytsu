@@ -30545,6 +30545,34 @@ public:
       Require(name, "disabled stale PS preserves fixed-function depth",
               std::ranges::all_of(depth_only_pixels, [](u32 v) { return v == 0; }),
               "disabled color exports invoked the stale PS or clipped fixed-function depth");
+      // PA_SC_AA_MASK holds 16 samples for each pixel of a quad: here a checkerboard.
+      const auto in_checkerboard = [&](size_t pixel) { return (pixel % extent + pixel / extent) % 2 == 0; };
+      const auto set_checkerboard = [&](bool enabled) {
+        registers.SetAaMask(0, enabled ? 0x0000ffffu : UINT32_MAX);
+        registers.SetAaMask(1, enabled ? 0xffff0000u : UINT32_MAX);
+      };
+      const auto clear_depth_to_one = [&] {
+        vk::ClearValue one{};
+        one.depthStencil.depth = 1.0f;
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
+            {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1}, one);
+      };
+      const auto depth_follows = [&](bool masked) {
+        const auto pixels = ReadCachedTexel(name, context, depth.image_id, {}, {extent, extent, 1});
+        for (size_t pixel = 0; pixel < pixels.size(); pixel++) {
+          if (pixels[pixel] != (masked && !in_checkerboard(pixel) ? 0x3f800000u : 0u)) return false;
+        }
+        return true;
+      };
+      for (const bool masked : {true, false}) {
+        set_checkerboard(masked);
+        clear_depth_to_one();
+        RenderExecutorTestAccess::DrawAuto(
+            executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+        Require("PixelSampleMask", masked ? "depth-only draw" : "depth-only draw after a masked one",
+                depth_follows(masked),
+                "a draw without a pixel shader did not follow PA_SC_AA_MASK");
+      }
       registers.SetPsInControl(0x8000);
       registers.SetTargetOutputMode(0, 4);
 
@@ -30586,6 +30614,31 @@ public:
                   "shader output routing used the write mask or clipped MRT3 with stale MRT0");
         }
       }
+      // The same shader with and without the mask, in the early-Z state: depth follows the mask too.
+      registers.SetDepthControl({.z_enable = true, .z_write_enable = true,
+                                .zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
+      registers.SetDepthShaderControl({.shader_z_behavior = 1});
+      for (const bool masked : {false, true, false}) {
+        set_checkerboard(masked);
+        clear_depth_to_one();
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+        RenderExecutorTestAccess::DrawAuto(
+            executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+        const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                            {}, {extent, extent, 1});
+        for (size_t component = 0; component < pixels.size(); component++) {
+          const bool covered = !masked || in_checkerboard(component / 4);
+          const auto expected = !covered ? 0u : component % 4 == 3 ? 0x3f800000u : 0x3e800000u;
+          Require("PixelSampleMask", masked ? "color" : "color without a mask",
+                  pixels[component] == expected, "color coverage did not follow PA_SC_AA_MASK");
+        }
+        Require("PixelSampleMask", masked ? "depth" : "depth without a mask", depth_follows(masked),
+                "depth coverage did not follow PA_SC_AA_MASK");
+      }
+      std::printf("[gpu]     %-32s ok\n", "PixelSampleMask");
+      registers.SetDepthControl({});
+      registers.SetDepthShaderControl({});
 
       static const auto snorm_pixel = [] {
         std::vector<u32> code;
@@ -69026,8 +69079,6 @@ void CheckPm4IgnoredContextRegisters(RenderContext &renderer) {
                                 Pm4::FSR_RECURSIONS0,
                                 Pm4::FSR_RECURSIONS1,
                                 Pm4::PA_SC_MODE_CNTL_1,
-                                Pm4::PA_SC_AA_MASK_X0Y0_X1Y0,
-                                Pm4::PA_SC_AA_MASK_X0Y1_X1Y1,
                                 Pm4::PA_SU_VTX_CNTL,
                                 Pm4::PS_SHADER_SAMPLE_EXCLUSION_MASK,
                                 Pm4::PA_SC_BINNER_CNTL_0,
@@ -69046,6 +69097,13 @@ void CheckPm4IgnoredContextRegisters(RenderContext &renderer) {
                  g_hw_ctx_indirect_func[offset] != nullptr),
             "an ignored context register write did not complete");
   }
+  std::array<uint32_t, 4> masks{KYTY_PM4(4, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO),
+                                Pm4::PA_SC_AA_MASK_X0Y0_X1Y0, 0xfffffffeu, 0xfffeffffu};
+  Pm4Execution execution;
+  Require("Pm4IgnoredContextRegisters", "sample masks",
+          processor.Process(execution, masks) == Pm4ProcessResult::Complete &&
+              processor.GetCtx().GetExcludedSamples() == std::array<uint32_t, 2>{1u, 0x10000u},
+          "the sample masks of the two rows were dropped or swapped");
   std::printf("[host]    %-32s ok\n", "Pm4IgnoredContextRegisters");
 }
 
