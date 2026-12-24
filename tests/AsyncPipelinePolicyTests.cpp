@@ -136,6 +136,32 @@ int main() {
 	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 20, "a blocking key waited behind a skipped one");
 	Check(AsyncPipelinePop(blocking, skipped, predicted, Uncapped) == 1, "a blocking key changed the skipped order");
 
+	// KYTY_ASYNC_SHOWN_FIRST: keys still shown (tessellation ones once overdue) in first-skip order, then the
+	// tessellation keys not overdue, then the keys no longer shown.
+	using Libs::Graphics::ASYNC_PIPELINE_SHOWN_FRAMES;
+	using Libs::Graphics::AsyncPipelineTurn;
+	struct Key {
+		int      id;
+		bool     uncapped;
+		bool     overdue;
+		uint64_t last_skip;
+	};
+	constexpr uint64_t now = 1000;
+	const auto         turn = [](const Key& key) { return AsyncPipelineTurn(key.uncapped, key.overdue, key.last_skip, now); };
+	const uint64_t     gone = now - ASYNC_PIPELINE_SHOWN_FRAMES - 1;
+	std::deque<Key>    none;
+	std::deque<Key>    predicted_keys;
+	std::deque<Key>    keys {{7, true, true, gone},  {5, false, true, gone},
+	                         {4, true, false, now},  {1, false, false, gone + 1},
+	                         {2, true, true, now},   {6, false, false, gone},
+	                         {3, false, false, ASYNC_PIPELINE_NOT_SKIPPED}};
+	for (const int expected: {1, 2, 3, 4, 5, 6, 7}) {
+		Check(AsyncPipelinePop(none, keys, predicted_keys, turn).id == expected, "the skipped keys were not taken by turn");
+	}
+	Check(AsyncPipelineTurn(false, false, now + 1, now) == 0, "a key skipped in a frame the worker does not see yet waited");
+	Check(AsyncPipelineTurn(true, true, gone, now) == 3 && AsyncPipelineTurn(true, true, now, now) == 0,
+	      "a key shown again did not get its turn back");
+
 	// Keys that expire together: one waits per guest frame, the others stay skipped.
 	using Libs::Graphics::AsyncPipelineWaitAtCap;
 	uint64_t last_wait = ASYNC_PIPELINE_NOT_SKIPPED;

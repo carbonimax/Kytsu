@@ -1470,6 +1470,9 @@ struct PipelineCache::PendingPipeline {
 	std::atomic<uint32_t>              state {0};
 	// KYTY_ASYNC_PIPELINE: guest frame of the first skipped draw (the thread that owns m_pending).
 	uint64_t                           first_skip = ASYNC_PIPELINE_NOT_SKIPPED;
+	// For the workers (AsyncPipelineTurn): guest frame of the last skipped draw, and whether it came past the cap.
+	std::atomic<uint64_t>              last_skip {ASYNC_PIPELINE_NOT_SKIPPED};
+	std::atomic<bool>                  overdue {false};
 	// KYTY_COMPILE_LOG: handed out by a skip miss (set before it is queued), last skip log frame (CP).
 	bool                               skip_miss = false;
 	bool                               blocking  = false; // in ParallelPool::blocking (the thread that owns m_pending)
@@ -1561,7 +1564,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 					});
 					if (pool.stop) return;
 					auto job = AsyncPipelinePop(pool.blocking, pool.skipped, pool.queue,
-					                            [this](const auto& queued) { return AsyncUncapped(*queued); });
+					                            [this](const auto& queued) { return AsyncTurn(*queued); });
 					uint32_t queued = 0;
 					if (!job->state.compare_exchange_strong(queued, 1)) continue; // taken inline
 					pool.running++;
@@ -1592,6 +1595,12 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		const char* async_tess = std::getenv("KYTY_ASYNC_TESS");
 		m_async_tess           = m_async && (async_tess == nullptr || std::strcmp(async_tess, "0") != 0);
 		if (m_async_tess) PipelineCacheLog("Pipeline async: tessellation draws skipped until created, no cap, depth-only too (KYTY_ASYNC_TESS)");
+		const char* shown_first = std::getenv("KYTY_ASYNC_SHOWN_FIRST");
+		m_shown_first           = m_async && (shown_first == nullptr || std::strcmp(shown_first, "0") != 0);
+		if (m_shown_first) {
+			PipelineCacheLog("Pipeline async: the skipped draws still shown get their pipelines first "
+			                 "(KYTY_ASYNC_SHOWN_FIRST)");
+		}
 		const char* ps_emit = std::getenv("KYTY_PS_EMIT_ASYNC");
 		m_ps_emit_async = m_async && ShaderPretranslate::Enabled() && (ps_emit == nullptr || std::strcmp(ps_emit, "0") != 0);
 		if (m_ps_emit_async) {
@@ -3175,6 +3184,8 @@ bool PipelineCache::SkipMissing(const CommandBuffer& command, const DrawRenderSt
 	// and the hole lasts at most one creation longer.
 	const bool may_skip =
 	    AsyncPipelineMaySkip(job->first_skip, Frame(), AsyncUncapped(*job));
+	job->last_skip.store(Frame(), std::memory_order_relaxed);
+	job->overdue.store(Frame() - job->first_skip >= ASYNC_PIPELINE_SKIP_FRAMES, std::memory_order_relaxed);
 	if (PerfStats::CompileLogEnabled()) [[unlikely]] {
 		LogSkip(*job, may_skip);
 	}
@@ -3227,14 +3238,14 @@ void PipelineCache::LogSkip(PendingPipeline& job, bool may_skip) {
 	{
 		std::scoped_lock lock(m_pool->mutex);
 		// Position in the workers' order (AsyncPipelinePop): the blocking keys (a skipped one is not looked for
-		// there), the capped skipped keys, the uncapped ones, then the predicted queue.
+		// there), the skipped keys by turn, then the predicted queue.
 		const auto& skipped = m_pool->skipped;
 		const auto& queue   = m_pool->queue;
 		int64_t ahead       = static_cast<int64_t>(m_pool->blocking.size());
 		len                 = m_pool->blocking.size() + skipped.size() + queue.size();
-		for (int pass = 0; pass < 3 && pos < 0; pass++) {
-			for (const auto& queued: pass < 2 ? skipped : queue) {
-				if (pass < 2 && AsyncUncapped(*queued) != (pass == 1)) continue;
+		for (uint32_t pass = 0; pass < 5 && pos < 0; pass++) {
+			for (const auto& queued: pass < 4 ? skipped : queue) {
+				if (pass < 4 && AsyncTurn(*queued) != pass) continue;
 				if (queued.get() == &job) {
 					pos = ahead;
 					break;
@@ -3253,6 +3264,13 @@ void PipelineCache::LogSkip(PendingPipeline& job, bool may_skip) {
 
 bool PipelineCache::AsyncUncapped(const PendingPipeline& job) const {
 	return m_async_tess && job.stage_count == 3;
+}
+
+uint32_t PipelineCache::AsyncTurn(const PendingPipeline& job) const {
+	const bool uncapped = AsyncUncapped(job);
+	if (!m_shown_first) return uncapped ? 1 : 0;
+	return AsyncPipelineTurn(uncapped, job.overdue.load(std::memory_order_relaxed),
+	                         job.last_skip.load(std::memory_order_relaxed), Frame());
 }
 
 void PipelineCache::ProbeSkipped() {

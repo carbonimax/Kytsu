@@ -1,8 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_ASYNCPIPELINEPOLICY_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_ASYNCPIPELINEPOLICY_H_
 
-#include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <utility>
 
 namespace Libs::Graphics {
@@ -128,22 +128,43 @@ inline constexpr uint64_t PsPrepUntakenPlansPerTake = 10;
 	       plans < plans_taken + PsPrepUntakenPlanFloor + PsPrepUntakenPlansPerTake * programs_taken;
 }
 
+// KYTY_ASYNC_SHOWN_FIRST: guest frames without a skipped draw after which a key counts as no longer shown (the view
+// moved on): nothing on screen misses its pipeline, so the others go first.
+inline constexpr uint64_t ASYNC_PIPELINE_SHOWN_FRAMES = 10;
+
+// Turn of a skipped key among the skipped ones (lowest first; the first skip decides within a turn). `uncapped`
+// (KYTY_ASYNC_TESS, tessellation): no cap to miss, so it goes after the capped keys still shown; ahead of them, its
+// creations of seconds held every worker while capped keys reached their cap. `overdue`: its draw was still skipped
+// ASYNC_PIPELINE_SKIP_FRAMES after the first skip; it then waits no longer than they do (it stayed missing for up to
+// 47 s while hundreds of keys went ahead, many no longer shown). `last_skip`: guest frame of the last skipped draw
+// (ASYNC_PIPELINE_NOT_SKIPPED: just handed out, shown).
+[[nodiscard]] constexpr uint32_t AsyncPipelineTurn(bool uncapped, bool overdue, uint64_t last_skip, uint64_t frame) {
+	const bool shown =
+	    last_skip == ASYNC_PIPELINE_NOT_SKIPPED || frame <= last_skip + ASYNC_PIPELINE_SHOWN_FRAMES;
+	if (shown) return uncapped && !overdue ? 1 : 0;
+	return uncapped ? 3 : 2;
+}
+
 // The next job for a pipeline worker: the blocking keys first (predicted for a draw that may not be skipped: the
-// draw thread stops at it, and creates it itself while it is still queued), then the skipped keys, in first-skip
-// order (the nearest cap first), then the other predicted ones. LIFO among skipped keys left the oldest queued
-// until their cap, and the draw then created it inline. `uncapped(job)` (KYTY_ASYNC_TESS, tessellation): such skipped
-// keys go after the capped ones, as they have no cap to miss; ahead of them, their creations of
-// seconds held every worker while capped keys reached their cap. One of the queues is not empty.
-template <class Queue, class Uncapped>
+// draw thread stops at it, and creates it itself while it is still queued), then the skipped keys, by `turn(job)`
+// (AsyncPipelineTurn, 0 first) and in first-skip order within a turn (the nearest cap first), then the other
+// predicted ones. LIFO among skipped keys left the oldest queued until their cap, and the draw then created it
+// inline. One of the queues is not empty.
+template <class Queue, class Turn>
 [[nodiscard]] constexpr typename Queue::value_type AsyncPipelinePop(Queue& blocking, Queue& skipped, Queue& predicted,
-                                                                    Uncapped uncapped) {
+                                                                    Turn turn) {
 	auto& from = !blocking.empty() ? blocking : !skipped.empty() ? skipped : predicted;
 	auto  next = from.begin();
 	if (&from == &skipped) {
-		const auto capped = std::find_if_not(skipped.begin(), skipped.end(), uncapped);
-		if (capped != skipped.end()) next = capped;
+		uint32_t first = turn(*next);
+		for (auto it = std::next(next); first != 0 && it != skipped.end(); ++it) {
+			if (const uint32_t value = turn(*it); value < first) {
+				first = value;
+				next  = it;
+			}
+		}
 	}
-	auto       job    = std::move(*next);
+	auto job = std::move(*next);
 	from.erase(next);
 	return job;
 }
