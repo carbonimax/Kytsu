@@ -356,6 +356,7 @@ private:
 	bool                          m_blocking_first = false; // KYTY_PIPELINE_BLOCKING_FIRST (Prefetch, SkipMissing)
 	uint64_t                      m_cap_wait_frame = ASYNC_PIPELINE_NOT_SKIPPED; // AsyncPipelineWaitAtCap
 	bool                          m_async_tess = false; // KYTY_ASYNC_TESS (default on, =0 off): no skip cap for tessellation
+	bool                          m_shown_first = false; // KYTY_ASYNC_SHOWN_FIRST (default on, =0 off): AsyncPipelineTurn
 	// KYTY_PS_EMIT_ASYNC (default on, "0" turns it off; needs async pipelines and pixel pretranslation): new pre-translated
 	// pixel permutations are emitted by pretranslation workers while their draws are skipped.
 	bool                          m_ps_emit_async = false;
@@ -392,6 +393,8 @@ private:
 	void LogSkip(PendingPipeline& job, bool may_skip);
 	// KYTY_ASYNC_TESS: a tessellation key, skipped without cap and queued after the capped ones.
 	[[nodiscard]] bool AsyncUncapped(const PendingPipeline& job) const;
+	// Its turn among the skipped keys (AsyncPipelineTurn). Called by the workers too.
+	[[nodiscard]] uint32_t AsyncTurn(const PendingPipeline& job) const;
 	// The pipeline of a pending key: created inline if no worker took it yet, else waited for.
 	void TakePending(PendingPipeline& job);
 	// KYTY_PIPELINE_WAIT_SCAN: hands `key` to a worker and prefetches the queued draws until it is
