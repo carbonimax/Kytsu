@@ -183,6 +183,7 @@ struct EmitterState {
 	uint32_t                   user_clip_planes                      = 0;
 	uint32_t                   cull_distance_variable                = 0;
 	uint32_t                   layer_variable                        = 0;
+	uint32_t                   layer_limit                           = 0;
 	uint32_t                   viewport_index_variable               = 0;
 	uint32_t                   depth_variable                        = 0;
 	uint32_t                   object_primitive_id_variable          = 0;

@@ -381,12 +381,17 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
 	}
 
+	const uint32_t                   layer_limit = static_params.layer_limit;
+	const vk::SpecializationMapEntry layer_entry {ShaderRecompiler::IR::LayerLimitSpecId, 0, sizeof(layer_limit)};
+	const vk::SpecializationInfo     layer_info {1, &layer_entry, sizeof(layer_limit), &layer_limit};
+
 	vk::PipelineShaderStageCreateInfo shader_stages[4] {};
 	uint32_t                          shader_stage_count = 0;
 	for (const auto* stage: vertex_stages) {
 		shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->program.stage),
 		                                       .module = stage->handle.module,
-		                                       .pName  = "main"};
+		                                       .pName  = "main",
+		                                       .pSpecializationInfo = layer_limit != 0 ? &layer_info : nullptr};
 	}
 	if (task_module) {
 		shader_stages[shader_stage_count++] = {.stage  = vk::ShaderStageFlagBits::eTaskEXT,

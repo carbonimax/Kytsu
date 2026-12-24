@@ -491,6 +491,19 @@ void EmitUserClipDistances(EmitterState& state, uint32_t position) {
 	}
 }
 
+// A layer past the bound target's last one goes to layer 0, the rule Direct3D states; Vulkan leaves
+// it undefined. The pipeline supplies the layer count, so the shader is not translated again.
+uint32_t BoundLayerBits(EmitterState& state, uint32_t raw) {
+	if (state.layer_limit == 0) {
+		state.layer_limit = state.builder.Constant(spv::OpSpecConstant, TypeU32(state), UINT32_MAX);
+		state.builder.AddAnnotation(spv::OpDecorate, state.layer_limit, spv::DecorationSpecId,
+		                            IR::LayerLimitSpecId);
+	}
+	const auto layer = Binary(state, spv::OpBitwiseAnd, TypeU32(state), raw, ConstantU32(state, 0x7ffu));
+	const auto bound = Binary(state, spv::OpULessThan, TypeBool(state), layer, state.layer_limit);
+	return Select(state, TypeU32(state), bound, layer, ConstantU32(state, 0));
+}
+
 void EmitAuxPositionExport(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo& exp) {
 	auto& state = ctx.state;
 	for (uint32_t component = 0; component < 4; component++) {
@@ -502,9 +515,7 @@ void EmitAuxPositionExport(ValueEmitContext& ctx, uint32_t data, const IR::Expor
 		if (output.layer || output.viewport) {
 			const auto raw = ExportRawComponent(ctx, data, component);
 			if (output.layer) {
-				const auto layer = state.builder.AllocateId();
-				state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), layer, raw,
-				                          ConstantU32(state, 0x7ffu));
+				const auto layer = BoundLayerBits(state, raw);
 				const auto pointer = state.program.stage == ShaderType::Mesh
 				                         ? MeshOutputPointer(state, IR::StageOutputKind::Layer)
 				                         : state.layer_variable;

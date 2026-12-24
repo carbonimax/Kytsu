@@ -998,6 +998,41 @@ bool SpirvBuiltInStoreUsesOperation(const std::vector<uint32_t> &binary,
   return false;
 }
 
+// The stored Layer is `l < limit ? l : 0`, with l = raw & 0x7ff and limit the specialization constant.
+bool SpirvStoredLayerIsBounded(const std::vector<uint32_t> &binary) {
+  std::unordered_map<uint32_t, std::vector<uint32_t>> ids; // result -> {opcode, operands...}
+  std::unordered_map<uint32_t, uint32_t> stores;
+  uint32_t layer = 0, limit = 0;
+  for (size_t i = 5; i < binary.size(); i += binary[i] >> 16u) {
+    const uint32_t opcode = binary[i] & 0xffffu;
+    const uint32_t count = binary[i] >> 16u;
+    if (count == 0 || i + count > binary.size()) return false;
+    if (opcode == spv::OpDecorate && count == 4u) {
+      if (binary[i + 2] == spv::DecorationBuiltIn && binary[i + 3] == spv::BuiltInLayer)
+        layer = binary[i + 1];
+      if (binary[i + 2] == spv::DecorationSpecId &&
+          binary[i + 3] == ShaderRecompiler::IR::LayerLimitSpecId)
+        limit = binary[i + 1];
+    } else if (opcode == spv::OpStore) {
+      stores[binary[i + 1]] = binary[i + 2];
+    } else if (opcode == spv::OpConstant || opcode == spv::OpSpecConstant ||
+               opcode == spv::OpBitwiseAnd || opcode == spv::OpULessThan || opcode == spv::OpSelect) {
+      auto &operation = ids[binary[i + 2]];
+      operation = {opcode};
+      operation.insert(operation.end(), binary.begin() + i + 3, binary.begin() + i + count);
+    }
+  }
+  const auto is_constant = [&](uint32_t id, uint32_t value) {
+    return ids[id] == std::vector<uint32_t>{spv::OpConstant, value};
+  };
+  const auto select = ids[stores[layer]];
+  if (select.size() != 4u || select[0] != spv::OpSelect || !is_constant(select[3], 0u)) return false;
+  const auto masked = ids[select[2]];
+  return ids[select[1]] == std::vector<uint32_t>{spv::OpULessThan, select[2], limit} &&
+         ids[limit] == std::vector<uint32_t>{spv::OpSpecConstant, UINT32_MAX} &&
+         masked.size() == 3u && masked[0] == spv::OpBitwiseAnd && is_constant(masked[2], 0x7ffu);
+}
+
 bool SpirvTargetHasDecoration(const std::vector<uint32_t> &binary,
                               uint32_t target, uint32_t decoration) {
   for (size_t i = 5; i < binary.size();) {
@@ -14276,8 +14311,8 @@ void TestNewShaderRecompilerAuxPositionExports() {
   const auto all_source = DisassembleSpirvBinary(all.spirv);
   Check(all.spirv[1] == 0x00010500u &&
             (all_source.find("SPV_EXT_shader_viewport_index_layer") == std::string::npos) &&
-            SpirvBuiltInStoreUsesOperation(all.spirv, 9u, 199u, {0x7ffu}),
-        "layer export module version or GFX10 layer mask is incorrect");
+            SpirvStoredLayerIsBounded(all.spirv),
+        "layer export module version, GFX10 layer mask or bound on the pass's layers is incorrect");
   const auto positions = std::count_if(
       all.program.info.outputs.begin(), all.program.info.outputs.end(),
       [](const auto &output) {
@@ -14353,7 +14388,7 @@ void TestNewShaderRecompilerAuxPositionExports() {
               SpirvBuiltInStoreUsesOperation(indexed.spirv, 10u, 203u, {16u, 4u}),
           "viewport export did not store the GFX10 four-bit index");
     const bool layered = (control & (1u << 18u)) != 0;
-    Check(SpirvBuiltInStoreUsesOperation(indexed.spirv, 9u, 199u, {0x7ffu}) == layered,
+    Check(SpirvStoredLayerIsBounded(indexed.spirv) == layered,
           "packed layer/viewport export dropped or invented a layer store");
     Check(std::ranges::any_of(indexed.program.info.outputs, [](const auto &output) {
             return output.kind == ShaderRecompiler::IR::StageOutputKind::ViewportIndex;

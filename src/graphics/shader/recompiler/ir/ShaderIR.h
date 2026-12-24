@@ -266,6 +266,9 @@ struct SamplerResource {
 	bool operator==(const SamplerResource& other) const = default;
 };
 
+// Specialization constant holding the layer count of the pass (BoundLayerBits).
+inline constexpr uint32_t LayerLimitSpecId = 0;
+
 struct SampledResourcePair {
 	uint32_t image        = 0;
 	uint32_t sampler      = 0;
