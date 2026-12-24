@@ -2012,13 +2012,18 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	return true;
 }
 
-static void ColorAttachmentPassBarrier(vk::CommandBuffer vk_buffer) {
+static void AttachmentPassBarrier(vk::CommandBuffer vk_buffer) {
 	vk::MemoryBarrier2 barrier {};
-	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
-	barrier.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite;
-	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
-	barrier.dstAccessMask =
-	    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+	                        vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+	                        vk::PipelineStageFlagBits2::eLateFragmentTests;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+	                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+	// A feedback draw also samples its attachments.
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllGraphics;
+	barrier.dstAccessMask = barrier.srcAccessMask | vk::AccessFlagBits2::eColorAttachmentRead |
+	                        vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+	                        vk::AccessFlagBits2::eShaderRead;
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &barrier;
@@ -2445,9 +2450,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 		}
 
-		if (pass != 0) {
+		// The windows of a split draw are renderings of their own, on attachments whose layout and access
+		// stay the same: nothing else orders them with the draws before and after, or with each other
+		// when they sample an attachment.
+		const bool split_layers = !layer_windows[pass].empty();
+		if (pass != 0 || split_layers) {
 			m_context.GetCommandScheduler().EndRendering();
-			ColorAttachmentPassBarrier(vk_buffer);
+			AttachmentPassBarrier(vk_buffer);
 		}
 		if (shader_write_stages && !chained) {
 			// As for dispatches, buffer writes wait for earlier accesses to the memory. Each
@@ -2460,7 +2469,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			ShaderWriteHazardBarrier(vk_buffer, hazard_stages);
 		}
 		// A layered mesh draw above maxMeshOutputLayers runs once per window of layers.
-		const std::span<const RenderState> targets = !layer_windows[pass].empty()
+		const std::span<const RenderState> targets = split_layers
 		                                                 ? std::span<const RenderState> {layer_windows[pass]}
 		                                                 : std::span<const RenderState> {&renderings[pass], 1};
 		auto&   occlusion_queries = m_context.GetOcclusionQueries();
@@ -2509,6 +2518,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 				                       emit.indirect.count, emit.indirect.stride);
 			}
 			occlusion_queries.End(vk_buffer, occlusion_query);
+			if (split_layers) {
+				m_context.GetCommandScheduler().EndRendering();
+				AttachmentPassBarrier(vk_buffer);
+			}
 		}
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
