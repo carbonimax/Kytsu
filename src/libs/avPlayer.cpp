@@ -20,6 +20,7 @@
 #include <deque>
 #include <limits>
 #include <magic_enum.hpp>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -74,6 +75,8 @@ constexpr uint32_t AVPLAYER_DEMUX_BUFFER_DEFAULT   = 4 * 1024 * 1024;
 constexpr uint32_t AVPLAYER_DEMUX_BUFFER_MIN       = 128 * 1024;
 constexpr uint32_t AVPLAYER_DEMUX_BUFFER_MAX       = 32 * 1024 * 1024;
 constexpr int      AVPLAYER_AUDIO_BUFFERS          = 8;
+// Longest wait for a thread that stopped polling IsActive before the end; only then does time decide.
+constexpr auto AVPLAYER_END_EVENT_LIMIT = std::chrono::milliseconds(500);
 
 enum AvPlayerUriType : uint32_t { AvPlayerUriTypeSource = 0 };
 enum AvPlayerSourceType : uint32_t {
@@ -179,6 +182,25 @@ public:
 		m_state->events.insert(m_state->events.end(), events.begin(), events.end());
 		m_state->condition.notify_one();
 	}
+	// Holds a STATE_STOP until ReleaseStop, at the latest until AVPLAYER_END_EVENT_LIMIT.
+	void HoldStop() {
+		std::lock_guard lock(m_state->mutex);
+		if (!m_state->started || m_state->quit) {
+			return;
+		}
+		m_state->held_stop = std::chrono::steady_clock::now() + AVPLAYER_END_EVENT_LIMIT;
+		m_state->condition.notify_one();
+	}
+	void ReleaseStop() {
+		if (DropStop()) {
+			Post(AVPLAYER_EVENT_STATE_STOP);
+		}
+	}
+	// False when no STATE_STOP is held (any more).
+	bool DropStop() {
+		std::lock_guard lock(m_state->mutex);
+		return std::exchange(m_state->held_stop, std::nullopt).has_value();
+	}
 
 private:
 	struct State {
@@ -190,6 +212,7 @@ private:
 		std::atomic<std::thread::id> thread;
 		bool                         started = false;
 		bool                         quit    = false;
+		std::optional<std::chrono::steady_clock::time_point> held_stop;
 	};
 	static KYTY_SYSV_ABI void* Run(void* arg) {
 		const auto state = std::move(*static_cast<std::shared_ptr<State>*>(arg));
@@ -197,9 +220,23 @@ private:
 		state->thread = std::this_thread::get_id();
 		std::unique_lock lock(state->mutex);
 		while (true) {
-			state->condition.wait(lock, [&] { return state->quit || !state->events.empty(); });
+			const auto ready = [&] { return state->quit || !state->events.empty(); };
+			if (!ready() && state->held_stop) {
+				const auto limit = *state->held_stop;
+				state->condition.wait_until(lock, limit);
+				if (!ready() && state->held_stop && *state->held_stop <= std::chrono::steady_clock::now()) {
+					state->held_stop.reset();
+					state->events.emplace_back(AVPLAYER_EVENT_STATE_STOP, std::nullopt);
+					LOGF("\t AvPlayer: a thread stopped polling, STATE_STOP is no longer held\n");
+				}
+			} else {
+				state->condition.wait(lock, [&] { return ready() || state->held_stop; });
+			}
 			if (state->quit) {
 				return nullptr;
+			}
+			if (state->events.empty()) {
+				continue;
 			}
 			auto [id, data] = state->events.front();
 			state->events.pop_front();
@@ -948,6 +985,10 @@ public:
 		{
 			std::lock_guard lock(mutex);
 			state = State::Ready;
+			active_polls.clear();
+			if (events != nullptr) {
+				events->DropStop();
+			}
 		}
 		StopWorkers();
 		interrupt_io = false;
@@ -981,6 +1022,7 @@ public:
 			pause_time    = clock_start;
 			seek_video_frame_pending =
 			    paused_after_start && show_seek_frame && video_id.has_value();
+			first_video_poll = true;
 		}
 
 		if (!StartWorkers()) {
@@ -1003,8 +1045,8 @@ public:
 				std::lock_guard lock(mutex);
 				if (state == State::Playing) {
 					was_playing_video = video_id.has_value();
-					// A stream that ended on its own already reported STATE_STOP.
-					report_stop = !end_reported;
+					// A stream that ended on its own reports STATE_STOP here only if it is still held.
+					report_stop = !end_reported || (events != nullptr && events->DropStop());
 				}
 				state = State::Stopped;
 			}
@@ -1060,24 +1102,19 @@ public:
 		std::lock_guard lock(mutex);
 		trick_speed = v;
 	}
-	bool Active() const {
+	bool Active() {
 		std::lock_guard lock(mutex);
-		return state == State::Ready ||
-		       (state == State::Playing && !pipeline_failed && !DrainedNoLock());
+		const bool active = state == State::Ready ||
+		                    (state == State::Playing && !pipeline_failed && !DrainedNoLock());
+		active_polls[std::this_thread::get_id()] = active;
+		if (!active) {
+			ReportNaturalEndNoLock();
+		}
+		return active;
 	}
-	// True once per playback when a non-looping stream has been played to its end; the caller
-	// then reports STATE_STOP. Start, Jump and stream changes restart playback and re-arm it.
-	bool TakeNaturalEnd() {
+	void ReportNaturalEnd() {
 		std::lock_guard lock(mutex);
-		if (state != State::Playing || end_reported || loop || pipeline_failed ||
-		    !DrainedNoLock()) {
-			return false;
-		}
-		end_reported = true;
-		if (video_id) {
-			::printf("AvPlayer video reached the end\n");
-		}
-		return true;
+		ReportNaturalEndNoLock();
 	}
 	uint64_t CurrentTime() const {
 		std::lock_guard lock(mutex);
@@ -1138,6 +1175,11 @@ public:
 		}
 		const bool deliver_seek_frame = paused && seek_video_frame_pending;
 		if (paused && !deliver_seek_frame) {
+			return false;
+		}
+		// Some games rely on the first poll after Start getting no frame, as when decoding has only begun.
+		// Our decoder can be ready before that poll: the frame then goes to the next one.
+		if (std::exchange(first_video_poll, false) && !deliver_seek_frame) {
 			return false;
 		}
 		auto frame = video_frames.TryPopIf([&](const ReadyFrame& candidate) {
@@ -1218,6 +1260,28 @@ public:
 private:
 	enum class State { Ready, Playing, Stopped };
 
+	// Reports STATE_STOP once per playback when a non-looping stream has been played to its end.
+	// A game may react both to an inactive player, on the thread that polls it, and to the event,
+	// on the event thread. The event waits until every thread that polls IsActive has seen the end,
+	// so it never overtakes such a thread. Start, Jump and stream changes drop it and re-arm it.
+	void ReportNaturalEndNoLock() {
+		if (state != State::Playing || loop || pipeline_failed || !DrainedNoLock()) {
+			return;
+		}
+		if (!end_reported) {
+			end_reported = true;
+			if (video_id) {
+				::printf("AvPlayer video reached the end\n");
+			}
+			if (events != nullptr) {
+				events->HoldStop();
+			}
+		}
+		if (events != nullptr &&
+		    std::ranges::none_of(active_polls, [](const auto& poll) { return poll.second; })) {
+			events->ReleaseStop();
+		}
+	}
 	bool DrainedNoLock() const {
 		return demux_eof && video_done && audio_done && video_frames.Empty() &&
 		       audio_frames.Empty();
@@ -1877,7 +1941,10 @@ private:
 	State                                    state                    = State::Ready;
 	bool                                     paused                   = false;
 	bool                                     seek_video_frame_pending = false;
+	bool                                     first_video_poll         = false;
 	bool                                     end_reported             = false;
+	// Threads that called IsActive in this playback, and the answer each one got last.
+	std::map<std::thread::id, bool>          active_polls;
 	std::atomic_bool                         loop {false};
 	int32_t                                  trick_speed   = AVPLAYER_TRICK_SPEED_NORMAL;
 	uint32_t                                 sync_mode     = 0;
@@ -1915,11 +1982,6 @@ static void pump_warnings(AvPlayerInternal* h) {
 		warnings.emplace_back(AVPLAYER_EVENT_WARNING_ID, *w);
 	}
 	h->events->Post(warnings);
-}
-static void report_natural_end(AvPlayerInternal* h) {
-	if (h->source->TakeNaturalEnd()) {
-		h->events->Post(AVPLAYER_EVENT_STATE_STOP);
-	}
 }
 static AvPlayerInternal* create_player(const AvPlayerMemAllocator&     mem,
                                        const AvPlayerFileReplacement&  file,
@@ -2191,7 +2253,7 @@ Bool KYTY_SYSV_ABI AvPlayerGetVideoData(AvPlayerInternal* h, AvPlayerFrameInfo* 
 	AvPlayerFrameInfoEx ex {};
 	if (!h->source->Video(&ex)) {
 		pump_warnings(h);
-		report_natural_end(h);
+		h->source->ReportNaturalEnd();
 		return 0;
 	}
 	std::memset(video_info, 0, sizeof(*video_info));
@@ -2212,7 +2274,7 @@ Bool KYTY_SYSV_ABI AvPlayerGetVideoDataEx(AvPlayerInternal* h, AvPlayerFrameInfo
 	auto ok = h->source->Video(video_info) ? 1 : 0;
 	pump_warnings(h);
 	if (ok == 0) {
-		report_natural_end(h);
+		h->source->ReportNaturalEnd();
 	}
 	return ok;
 }
@@ -2224,7 +2286,7 @@ Bool KYTY_SYSV_ABI AvPlayerGetAudioData(AvPlayerInternal* h, AvPlayerFrameInfo* 
 	auto ok = h->source->Audio(audio_info) ? 1 : 0;
 	pump_warnings(h);
 	if (ok == 0) {
-		report_natural_end(h);
+		h->source->ReportNaturalEnd();
 	}
 	return ok;
 }
@@ -2236,11 +2298,7 @@ Bool KYTY_SYSV_ABI AvPlayerIsActive(AvPlayerInternal* h) {
 	if (h->source == nullptr) {
 		return 1;
 	}
-	const bool active = h->source->Active();
-	if (!active) {
-		report_natural_end(h);
-	}
-	return active ? 1 : 0;
+	return h->source->Active() ? 1 : 0;
 }
 uint64_t KYTY_SYSV_ABI AvPlayerCurrentTime(AvPlayerInternal* h) {
 	PRINT_NAME();

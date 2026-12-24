@@ -183,6 +183,8 @@ struct EmitterState {
 	uint32_t                   user_clip_planes                      = 0;
 	uint32_t                   cull_distance_variable                = 0;
 	uint32_t                   layer_variable                        = 0;
+	uint32_t                   layer_limit                           = 0;
+	std::array<uint32_t, 2>    excluded_samples                      {};
 	uint32_t                   viewport_index_variable               = 0;
 	uint32_t                   depth_variable                        = 0;
 	uint32_t                   object_primitive_id_variable          = 0;
@@ -441,6 +443,8 @@ uint32_t EmitVertexParameterComponentU32(EmitterState& state, const InputBinding
                                          uint32_t component);
 
 uint32_t EmitInputComponentU32(EmitterState& state, IR::StageInputKind kind, uint32_t component);
+uint32_t EmitPixelSampleMask(EmitterState& state);
+void     StoreSampleMask(EmitterState& state, uint32_t mask);
 
 uint32_t EmitLocalInvocationIndex(EmitterState& state);
 

@@ -1027,6 +1027,41 @@ bool SpirvBuiltInStoreUsesOperation(const std::vector<uint32_t> &binary,
   return false;
 }
 
+// The stored Layer is `l < limit ? l : 0`, with l = raw & 0x7ff and limit the specialization constant.
+bool SpirvStoredLayerIsBounded(const std::vector<uint32_t> &binary) {
+  std::unordered_map<uint32_t, std::vector<uint32_t>> ids; // result -> {opcode, operands...}
+  std::unordered_map<uint32_t, uint32_t> stores;
+  uint32_t layer = 0, limit = 0;
+  for (size_t i = 5; i < binary.size(); i += binary[i] >> 16u) {
+    const uint32_t opcode = binary[i] & 0xffffu;
+    const uint32_t count = binary[i] >> 16u;
+    if (count == 0 || i + count > binary.size()) return false;
+    if (opcode == spv::OpDecorate && count == 4u) {
+      if (binary[i + 2] == spv::DecorationBuiltIn && binary[i + 3] == spv::BuiltInLayer)
+        layer = binary[i + 1];
+      if (binary[i + 2] == spv::DecorationSpecId &&
+          binary[i + 3] == ShaderRecompiler::IR::LayerLimitSpecId)
+        limit = binary[i + 1];
+    } else if (opcode == spv::OpStore) {
+      stores[binary[i + 1]] = binary[i + 2];
+    } else if (opcode == spv::OpConstant || opcode == spv::OpSpecConstant ||
+               opcode == spv::OpBitwiseAnd || opcode == spv::OpULessThan || opcode == spv::OpSelect) {
+      auto &operation = ids[binary[i + 2]];
+      operation = {opcode};
+      operation.insert(operation.end(), binary.begin() + i + 3, binary.begin() + i + count);
+    }
+  }
+  const auto is_constant = [&](uint32_t id, uint32_t value) {
+    return ids[id] == std::vector<uint32_t>{spv::OpConstant, value};
+  };
+  const auto select = ids[stores[layer]];
+  if (select.size() != 4u || select[0] != spv::OpSelect || !is_constant(select[3], 0u)) return false;
+  const auto masked = ids[select[2]];
+  return ids[select[1]] == std::vector<uint32_t>{spv::OpULessThan, select[2], limit} &&
+         ids[limit] == std::vector<uint32_t>{spv::OpSpecConstant, UINT32_MAX} &&
+         masked.size() == 3u && masked[0] == spv::OpBitwiseAnd && is_constant(masked[2], 0x7ffu);
+}
+
 bool SpirvTargetHasDecoration(const std::vector<uint32_t> &binary,
                               uint32_t target, uint32_t decoration) {
   for (size_t i = 5; i < binary.size();) {
@@ -7981,6 +8016,57 @@ void TestPixelPosFixedPtInput() {
         "ENA 0xc080 did not report SAMPLE_COVERAGE and POS_FIXED_PT");
 }
 
+void TestPixelSampleMask() {
+  using namespace ShaderRecompiler::IR;
+  using Excluded = std::array<uint32_t, 2>;
+  HW::Context registers{};
+  Check(registers.GetExcludedSamples() == Excluded{}, "a reset context masks samples out");
+  registers.SetAaMask(0, 0xfff1fff0u);
+  Check(registers.GetExcludedSamples() == Excluded{0x00000001u, 0u},
+        "the mask of a single-sample draw was not reduced to its sample");
+  registers.SetAaMask(1, 0x000f0003u);
+  registers.SetAaConfig({.msaa_num_samples = 2});
+  Check(registers.GetExcludedSamples() == Excluded{0x000e000fu, 0x0000000cu},
+        "the mask of a four-sample draw was not reduced to its samples");
+  registers.SetAaConfig({.msaa_num_samples = 4});
+  registers.SetAaMask(0, UINT32_MAX);
+  registers.SetAaMask(1, 0x7fffffffu);
+  Check(registers.GetExcludedSamples() == Excluded{0u, 0x80000000u},
+        "the last of sixteen samples was lost");
+
+  const std::vector<uint32_t> color = {EncodeExp0(0x00, 0xf), EncodeExp1(0, 0, 0, 0), EncodeSopp(0x01)};
+  const std::vector<uint32_t> coverage = {EncodeExp0(0x08, 0x4, false), EncodeExp1(0, 0, 0, 0),
+                                          EncodeExp0(0x00, 0xf), EncodeExp1(0, 0, 0, 0), EncodeSopp(0x01)};
+  for (const bool exported : {false, true}) {
+    const auto &shader = exported ? coverage : color;
+    auto pixel = PreparePixelInputForEna(shader, 0x0002u);
+    pixel.ps_sample_mask_export_enable = exported;
+    auto options = MakeCompileOptions(ShaderType::Pixel);
+    options.input_info.pixel = &pixel;
+    const auto key = MakeStageStaticKey(pixel);
+    const auto plain = RecompileForTest(shader, options);
+    pixel.ps_pixel_sample_mask = true;
+    Check(MakeStageStaticKey(pixel) != key, "the pixel sample mask is missing from the shader cache key");
+    const auto masked = RecompileForTest(shader, options);
+    CheckSpirvBinaryValidates(masked.spirv);
+    Check(!ProgramHasInput(plain.program, StageInputKind::FragCoord) &&
+              ProgramHasInput(masked.program, StageInputKind::FragCoord) &&
+              SpirvDecorationValueCount(plain.spirv, spv::DecorationBuiltIn, spv::BuiltInSampleMask) ==
+                  (exported ? 1u : 0u) &&
+              SpirvDecorationValueCount(masked.spirv, spv::DecorationBuiltIn, spv::BuiltInSampleMask) == 1u,
+          "only a masked draw or a coverage export may write the sample mask");
+    for (const auto id : ExcludedSamplesSpecId) {
+      Check(SpirvDecorationValueCount(plain.spirv, spv::DecorationSpecId, id) == 0u &&
+                SpirvDecorationValueCount(masked.spirv, spv::DecorationSpecId, id) == 1u,
+            "the excluded samples are not one specialization constant per row");
+    }
+    // One mask at entry, and one more joined to the exported coverage.
+    Check(SpirvInstructionOpcodeCount(masked.spirv, spv::OpNot) ==
+              SpirvInstructionOpcodeCount(plain.spirv, spv::OpNot) + (exported ? 2u : 1u),
+          "the exported coverage replaced the pixel sample mask");
+  }
+}
+
 void TestGraphicsCreateInterpolantMapping() {
   ShaderRegister regs[32] = {};
 
@@ -14392,8 +14478,8 @@ void TestNewShaderRecompilerAuxPositionExports() {
   const auto all_source = DisassembleSpirvBinary(all.spirv);
   Check(all.spirv[1] == 0x00010500u &&
             (all_source.find("SPV_EXT_shader_viewport_index_layer") == std::string::npos) &&
-            SpirvBuiltInStoreUsesOperation(all.spirv, 9u, 199u, {0x7ffu}),
-        "layer export module version or GFX10 layer mask is incorrect");
+            SpirvStoredLayerIsBounded(all.spirv),
+        "layer export module version, GFX10 layer mask or bound on the pass's layers is incorrect");
   const auto positions = std::count_if(
       all.program.info.outputs.begin(), all.program.info.outputs.end(),
       [](const auto &output) {
@@ -14469,7 +14555,7 @@ void TestNewShaderRecompilerAuxPositionExports() {
               SpirvBuiltInStoreUsesOperation(indexed.spirv, 10u, 203u, {16u, 4u}),
           "viewport export did not store the GFX10 four-bit index");
     const bool layered = (control & (1u << 18u)) != 0;
-    Check(SpirvBuiltInStoreUsesOperation(indexed.spirv, 9u, 199u, {0x7ffu}) == layered,
+    Check(SpirvStoredLayerIsBounded(indexed.spirv) == layered,
           "packed layer/viewport export dropped or invented a layer store");
     Check(std::ranges::any_of(indexed.program.info.outputs, [](const auto &output) {
             return output.kind == ShaderRecompiler::IR::StageOutputKind::ViewportIndex;
@@ -20306,6 +20392,7 @@ int main(int argc, char **argv) {
   TestFloatComparisonInputModes();
   TestPsInputCountRegisterDecode();
   TestPixelAncillaryLayerInput();
+  TestPixelSampleMask();
   TestPixelPosFixedPtInput();
   TestNewShaderRecompilerUnbasedFlatUsesBda();
   TestNewShaderRecompilerFlatCachePolicyAndScalarSext();

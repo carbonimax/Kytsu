@@ -464,6 +464,7 @@ add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
 add_gpu_blit_shader(gpu_blit_first_sample_float gpu_blit_first_sample.frag)
 add_gpu_blit_shader(gpu_blit_first_sample_uint gpu_blit_first_sample.frag -DFIRST_SAMPLE_UINT)
 add_gpu_blit_shader(gpu_blit_first_sample_sint gpu_blit_first_sample.frag -DFIRST_SAMPLE_SINT)
+add_gpu_blit_shader(gpu_sample_mask gpu_sample_mask.frag)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
@@ -1366,6 +1367,8 @@ if(BUILD_TESTING)
 	add_test(NAME graphics_depth_attachment_feedback
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --sampled-depth-resource-only)
 	set_tests_properties(graphics_depth_attachment_feedback PROPERTIES SKIP_RETURN_CODE 77)
+	add_test(NAME shader_recompiler_sampler_modes
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --sampler-border-only)
 	add_test(NAME shader_recompiler_depth_compare_color
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-compare-color-only)
 	add_test(NAME shader_store

@@ -2368,6 +2368,13 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		pixel_info.ps_early_z = pixel_info.ps_early_z && stencil_export == ShaderStencilExport::None;
 		// Early and late tests only for draws that write neither depth nor stencil: killing shaders
 		// that also wrote depth left square artifacts under that mode (cause not established).
+		pixel_info.ps_pixel_sample_mask = context.GetExcludedSamples() != std::array<uint32_t, 2> {};
+		if (pixel_info.ps_pixel_sample_mask) {
+			// The rasterizer applies the mask before any test, so depth and stencil must follow it.
+			// shortcut: a shader that also kills under DEPTH_BEFORE_SHADER then keeps the depth of the
+			// pixels it kills; draw the depth apart when a title does that.
+			pixel_info.ps_early_z = pixel_info.ps_early_late_z = false;
+		}
 		const auto& depth_control = context.GetDepthControl();
 		pixel_info.ps_early_late_z = pixel_info.ps_early_late_z && m_graphics.early_and_late_fragment_tests_enabled &&
 		                             !depth_control.z_write_enable && !depth_control.stencil_enable;
@@ -2908,6 +2915,21 @@ bool PipelineCache::MakeGraphicsKey(const HW::Context& ctx, const HW::UserConfig
 	}
 	KYTY_KEY_CHECK(attachment_samples == 0 ||
 	        vulkan_sample_count(attachment_samples) == vk::SampleCountFlagBits {});
+
+	constexpr uint32_t ExportsLayer = (1u << 18u) | (1u << 21u); // the index and the vector that holds it
+	if ((vertex_info.back().pa_cl_vs_out_cntl & ExportsLayer) == ExportsLayer &&
+	    (color_count != 0 || with_depth)) {
+		// shortcut: an image with fewer layers than its view (logged by ClampLayersToBacking) keeps
+		// the view's count here; key on the pass's count if a title ever does that.
+		uint32_t layers = with_depth ? depth.desc.view_info.layer_count : UINT32_MAX;
+		for (const auto& color: colors) layers = std::min(layers, color.desc.view_info.layer_count);
+		static_params.layer_limit = static_cast<uint16_t>(layers);
+	}
+
+	if (!ps_active || ps_input_info.ps_pixel_sample_mask) {
+		const auto excluded = ctx.GetExcludedSamples();
+		for (size_t row = 0; row < excluded.size(); row++) static_params.excluded_samples[row] = excluded[row];
+	}
 
 	const auto& clip_control               = ctx.GetClipControl();
 	static_params.negative_one_to_one      = !clip_control.dx_clip_space;

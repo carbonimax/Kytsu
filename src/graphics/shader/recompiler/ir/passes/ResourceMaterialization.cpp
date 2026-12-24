@@ -218,13 +218,22 @@ bool ValidatePackedUnormSampling(const ResourcePlan& program, const ResourceSnap
 
 // Manual: the plain sample of a shader-compared image (manual_compare) needs a variant without the
 // S# comparison, which another image of the same guest sampler may still use natively.
-enum class SamplerClass : uint8_t { Float, Integer, Manual };
+// Cube: the host samples a cube as a 2D array of faces, so its address mode must differ from the one
+// a 2D image needs from the same guest sampler. shortcut: an integer cube, or a table that mixes cubes
+// with other images, keeps the guest address mode; split those when a title filters one across an edge.
+enum class SamplerClass : uint8_t { Float, Integer, Manual, Cube, Count };
 
-SamplerClass ClassifySampler(const ImageResource& image) {
+SamplerClass ClassifySampler(const std::vector<ImageResource>& images, const ImageResource& image) {
 	if (image.manual_compare != 0u) return SamplerClass::Manual;
-	return image.numeric_class == Prospero::TextureNumericClass::Uint ||
-	               image.numeric_class == Prospero::TextureNumericClass::Sint
-	           ? SamplerClass::Integer : SamplerClass::Float;
+	if (image.numeric_class == Prospero::TextureNumericClass::Uint ||
+	    image.numeric_class == Prospero::TextureNumericClass::Sint) {
+		return SamplerClass::Integer;
+	}
+	if (!image.cube) return SamplerClass::Float;
+	const auto& root = image.indirect_root < images.size() ? images[image.indirect_root] : image;
+	return std::ranges::all_of(root.indirect_resources,
+	                           [&](uint32_t candidate) { return images.at(candidate).cube; })
+	           ? SamplerClass::Cube : SamplerClass::Float;
 }
 
 bool DescriptorIsCube(const DescriptorValue& descriptor) {
@@ -1200,7 +1209,7 @@ struct SamplerPlan {
 		uint32_t     source;
 		SamplerClass type;
 	};
-	std::vector<std::array<uint32_t, 3>> mapping;
+	std::vector<std::array<uint32_t, static_cast<size_t>(SamplerClass::Count)>> mapping;
 	std::vector<Binding>                bindings;
 };
 
@@ -1636,10 +1645,10 @@ bool BuildSamplerPlan(const ShaderInfo& base, SamplerPlan& plan) {
 		if (pair.image >= base.images.size() || pair.sampler >= base.samplers.size()) {
 			return false;
 		}
-		usage[pair.sampler] |= 1u << static_cast<uint32_t>(ClassifySampler(base.images[pair.image]));
+		usage[pair.sampler] |= 1u << static_cast<uint32_t>(ClassifySampler(base.images, base.images[pair.image]));
 		for (const auto candidate: base.images[pair.image].indirect_resources) {
 			if (candidate >= base.images.size()) return false;
-			usage[pair.sampler] |= 1u << static_cast<uint32_t>(ClassifySampler(base.images[candidate]));
+			usage[pair.sampler] |= 1u << static_cast<uint32_t>(ClassifySampler(base.images, base.images[candidate]));
 		}
 		for (const auto candidate: base.samplers[pair.sampler].indirect_resources) {
 			if (candidate >= base.samplers.size()) return false;
@@ -2689,6 +2698,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		samplers[index].snapshot_index = binding.source;
 		samplers[index].force_point_filtering = binding.type == SamplerClass::Integer;
 		samplers[index].integer_border        = binding.type == SamplerClass::Integer;
+		samplers[index].cube_faces            = binding.type == SamplerClass::Cube;
 	}
 	for (uint32_t index = 0; index < sampler_plan.bindings.size(); index++) {
 		const auto& binding = sampler_plan.bindings[index];
@@ -2698,7 +2708,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 		}
 	}
 	for (auto& pair: sampled_pairs) {
-		const auto type = static_cast<uint32_t>(ClassifySampler(images[pair.image]));
+		const auto type = static_cast<uint32_t>(ClassifySampler(images, images[pair.image]));
 		pair.sampler = sampler_plan.mapping[pair.sampler][type];
 		EXIT_IF(pair.sampler == UINT32_MAX);
 		samplers[pair.sampler].depth_compare |= images[pair.image].depth_compare;
@@ -2811,7 +2821,7 @@ void ApplyResourceSpecialization(Program& program, const ResourceSpecialization&
 			}
 			if (image_opcode.needs_sampler &&
 			    memory.sampler < original_sampler_count) {
-				const auto type = static_cast<uint32_t>(ClassifySampler(image));
+				const auto type = static_cast<uint32_t>(ClassifySampler(images, image));
 				memory.sampler = sampler_plan.mapping[memory.sampler][type];
 				EXIT_IF(memory.sampler == UINT32_MAX);
 			}
