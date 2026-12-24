@@ -52,6 +52,25 @@ constexpr bool TargetDrawnBefore() {
 }
 static_assert(TargetDrawnBefore(), "only targets drawn in an earlier frame may be skipped");
 
+// The previous frame's picture is cleared only at the start of a pass that cleared its depth in this frame, and only
+// while draws into the target are being skipped.
+constexpr bool StaleColorCleared() {
+	using Libs::Graphics::AsyncColorIsStale;
+	using Libs::Graphics::AsyncTargetHistory;
+	using Libs::Graphics::AsyncTargetSkippedLately;
+	constexpr uint64_t start = 100; // the last image write of the previous frame
+	if (!AsyncColorIsStale(90, 105, start) || !AsyncColorIsStale(start, start + 1, start)) return false;
+	if (AsyncColorIsStale(101, 105, start)) return false; // written in this frame before the depth clear (a compute fill)
+	if (AsyncColorIsStale(107, 105, start)) return false; // written since the depth clear (an earlier draw)
+	if (AsyncColorIsStale(90, 95, start)) return false;   // depth kept from an earlier frame
+	if (AsyncColorIsStale(0, 105, start)) return false;   // write order not recorded
+	AsyncTargetHistory target {};
+	if (AsyncTargetSkippedLately(target, 0) || AsyncTargetSkippedLately(target, 7)) return false;
+	target.last_skipped = 7;
+	return AsyncTargetSkippedLately(target, 7) && AsyncTargetSkippedLately(target, 8) && !AsyncTargetSkippedLately(target, 9);
+}
+static_assert(StaleColorCleared(), "only a color left from the previous frame may be cleared");
+
 void Check(bool value, const char* message) {
 	if (!value) {
 		std::fprintf(stderr, "AsyncPipelinePolicyTests: failed: %s\n", message);

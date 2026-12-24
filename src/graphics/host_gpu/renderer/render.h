@@ -411,7 +411,9 @@ private:
 	// Why a draw waits for its missing pipeline instead of being skipped (an AsyncBlock* counter); Count: it may
 	// be skipped. `passes`: drawn in aliased-target passes.
 	[[nodiscard]] PerfStats::Counter AsyncBlockReason(const DrawRenderState& state, bool passes);
-	void               NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame);
+	// True when a draw into one of them was skipped lately (KYTY_ASYNC_CLEAR_STALE).
+	bool               NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame);
+	void               NoteAsyncTargetsSkipped(const DrawRenderState& state, uint64_t frame);
 	void               LogAsyncTargets(char kind, const DrawRenderState& state, uint64_t frame);
 	[[nodiscard]] RenderState AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
 	                                               uint32_t color_count, RenderDepthInfo& depth,

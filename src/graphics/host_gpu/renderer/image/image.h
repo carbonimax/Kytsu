@@ -262,6 +262,8 @@ public:
 	uint64_t         tick_accessed_last = 0;
 	// Order of the last MarkGpuModified among all images: overlapping images are written back oldest first.
 	uint64_t         gpu_write_seq      = 0;
+	// A depth target: its gpu_write_seq when a draw last cleared its depth.
+	uint64_t         depth_clear_seq    = 0;
 	// Per level: order of the last GPU write that covered every layer of it (0: none, or guest bytes).
 	// shortcut: a write over part of a level (scissor, partial dispatch) counts as all of it; track
 	// rectangles if a stale block shows again.

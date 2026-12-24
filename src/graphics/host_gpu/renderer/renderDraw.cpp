@@ -670,6 +670,9 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
 		auto& image = cache.GetImage(depth.image_id);
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
+		if (depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) {
+			image.depth_clear_seq = image.gpu_write_seq;
+		}
 		const auto draw_writes = depth.AttachmentWriteAspects();
 		vk::ImageAspectFlags sampled_aspects;
 		for (const auto* stage: stages) {
@@ -2093,11 +2096,50 @@ PerfStats::Counter RenderExecutor::AsyncBlockReason(const DrawRenderState& state
 	           : Counter::Count;
 }
 
-void RenderExecutor::NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame) {
-	if (AsyncAnyTarget()) return;
+bool RenderExecutor::NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame) {
+	if (AsyncAnyTarget()) return false;
+	bool skipped = false;
 	// shortcut: one entry per target subresource the session ever drew, never pruned (a few thousand).
 	ForEachAsyncTarget(state, [&](uint64_t key, const auto&, uint32_t, uint32_t) {
-		AsyncTargetNoteDrawn(m_async_targets[key], frame);
+		auto& history = m_async_targets[key];
+		skipped       = skipped || AsyncTargetSkippedLately(history, frame);
+		AsyncTargetNoteDrawn(history, frame);
+	});
+	return skipped;
+}
+
+void RenderExecutor::NoteAsyncTargetsSkipped(const DrawRenderState& state, uint64_t frame) {
+	if (AsyncAnyTarget()) return;
+	ForEachAsyncTarget(state, [&](uint64_t key, const auto&, uint32_t, uint32_t) {
+		m_async_targets[key].last_skipped = frame;
+	});
+}
+
+// KYTY_ASYNC_CLEAR_STALE (default on, "0": the old picture stays in the holes).
+static bool AsyncClearStale() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_ASYNC_CLEAR_STALE");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+// Whether the draw's viewport and scissor cover its whole color targets: not one tile of an atlas, whose other
+// tiles must stay.
+static bool DrawCoversTargets(const CommandBuffer& buffer, const DrawRenderState& state) {
+	const auto& ctx      = buffer.GetRegisters();
+	const auto& vp       = ctx.GetScreenViewport();
+	const auto& viewport = vp.viewports[0];
+	return std::ranges::all_of(std::span {state.color_info, state.color_count}, [&](const auto& color) {
+		const auto extent  = color.Extent();
+		const auto scissor = calc_final_scissor(vp, ctx.GetScanModeControl(), extent, 0);
+		const auto spans   = [](float offset, float scale, uint32_t size) {
+			return offset - std::abs(scale) <= 0.5f && offset + std::abs(scale) >= static_cast<float>(size) - 0.5f;
+		};
+		return scissor.left <= 0 && scissor.top <= 0 && scissor.right >= static_cast<int>(extent.width) &&
+		       scissor.bottom >= static_cast<int>(extent.height) &&
+		       (ctx.GetClipControl().clip_disable || (spans(viewport.xoffset, viewport.xscale, extent.width) &&
+		                                              spans(viewport.yoffset, viewport.yscale, extent.height)));
 	});
 }
 
@@ -2114,7 +2156,7 @@ void RenderExecutor::LogAsyncTargets(char kind, const DrawRenderState& state, ui
 		}
 		const auto found = m_async_targets.find(key);
 		// T kind(S skipped, G skipped with a new target: AsyncGeometryPass, N waits: not drawn before, R first drawn
-		//   after a skip) time frame address
+		//   after a skip, C drawn after clearing a stale color: AsyncColorIsStale) time frame address
 		//   level layer guest_format width height last_drawn_frame(-1: never) frames_since_skip(R)
 		//   color_count depth_written
 		PerfStats::CompileLogLine("T %c %" PRIu64 " %" PRIu64 " %010" PRIx64 " %u %u %u %ux%u %" PRId64 " %" PRId64 " %u %d",
@@ -2274,6 +2316,30 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 	std::array<vk::ImageAspectFlags, RENDER_COLOR_ATTACHMENTS_MAX>     feedback {};
 	auto& pipeline_cache = m_context.GetPipelineCache();
 	const bool back_prof  = PerfStats::BackProfEnabled();
+	// Orders of the last write to each color target, when one may hold a stale picture (AsyncColorIsStale).
+	std::array<uint64_t, RENDER_COLOR_ATTACHMENTS_MAX> color_writes {};
+	const bool may_clear   = pipeline_cache.AsyncEnabled() && !passes && state.color_count >= 2 &&
+	                         state.depth_info.image_id && AsyncClearStale();
+	bool       maybe_stale = false;
+	const auto note_writes = [&] {
+		for (uint32_t i = 0; i < state.color_count; i++) {
+			const auto& image = m_context.GetTextureCache().GetImage(state.color_info[i].image_id);
+			color_writes[i]   = image.IsBufferModified() ? 0 : image.gpu_write_seq;
+		}
+	};
+	const auto stale = [&](uint64_t write) {
+		auto& cache = m_context.GetTextureCache();
+		return AsyncColorIsStale(write, cache.GetImage(state.depth_info.image_id).depth_clear_seq,
+		                         cache.FrameStartWriteSeq());
+	};
+	const auto clear_stale = [&](RenderState& rendering) {
+		for (uint32_t i = 0; i < state.color_count; i++) {
+			rendering.color_attachments[state.color_info[i].target_slot].color_clear = stale(color_writes[i]);
+		}
+		if (PerfStats::CompileLogEnabled()) [[unlikely]] {
+			LogAsyncTargets('C', state, pipeline_cache.Frame());
+		}
+	};
 	if (pipeline_cache.AsyncEnabled()) {
 		const auto colors = std::span {state.color_info, passes ? 1u : state.color_count};
 		{
@@ -2293,6 +2359,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 					const auto frame = pipeline_cache.Frame();
 					LogAsyncTargets(AsyncTargetsDrawnBefore(state, frame) ? 'S' : 'G', state, frame);
 				}
+				NoteAsyncTargetsSkipped(state, pipeline_cache.Frame());
+				// Clear here, not only at the pass's first real draw: a compute pass may rewrite the target in place
+				// before that draw, old picture included.
+				if (may_clear) note_writes();
+				if (may_clear && std::ranges::any_of(color_writes, stale) && DrawCoversTargets(buffer, state)) {
+					RenderDepthInfo no_depth {};
+					auto rendering = AcquireRenderTargets(buffer, state.color_info, state.color_count, no_depth,
+					                                      feedback[0], stages);
+					clear_stale(rendering);
+					buffer.BeginRendering(rendering);
+				}
 				PerfStats::Add(Counter::AsyncSkipped, 1);
 				static uint64_t last_frame = UINT64_MAX;
 				if (const auto frame = pipeline_cache.Frame(); frame != last_frame) {
@@ -2305,7 +2382,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		if (PerfStats::CompileLogEnabled() && !m_async_skipped_targets.empty()) [[unlikely]] {
 			LogAsyncTargets('R', state, pipeline_cache.Frame());
 		}
-		NoteAsyncTargetsDrawn(state, pipeline_cache.Frame());
+		maybe_stale = NoteAsyncTargetsDrawn(state, pipeline_cache.Frame()) && may_clear;
+		if (maybe_stale) note_writes();
 	}
 	for (uint32_t pass = 0; pass < pass_count; pass++) {
 		auto* colors = passes ? state.color_info + pass : state.color_info;
@@ -2317,6 +2395,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		}
 		PerfStats::ScopedTimer back_timer(PerfStats::Counter::BackTargetsNs, back_prof);
 		renderings[pass] = AcquireRenderTargets(buffer, colors, count, state.depth_info, feedback[pass], stages);
+	}
+	if (maybe_stale && std::ranges::any_of(color_writes, stale) && DrawCoversTargets(buffer, state)) {
+		clear_stale(renderings[0]);
 	}
 	vk::DeviceAddress task_params = 0;
 	if (mesh_task) {
