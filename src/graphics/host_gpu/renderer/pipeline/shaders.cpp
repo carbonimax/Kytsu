@@ -3,6 +3,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
+#include "gpu_blit_shaders/gpu_sample_mask_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -381,12 +382,26 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
 	}
 
+	const uint32_t                   layer_limit = static_params.layer_limit;
+	const vk::SpecializationMapEntry layer_entry {ShaderRecompiler::IR::LayerLimitSpecId, 0, sizeof(layer_limit)};
+	const vk::SpecializationInfo     layer_info {1, &layer_entry, sizeof(layer_limit), &layer_limit};
+
+	const uint32_t excluded_samples[2] {static_params.excluded_samples[0], static_params.excluded_samples[1]};
+	const bool     excludes_samples = (excluded_samples[0] | excluded_samples[1]) != 0;
+	const auto sample_mask_module =
+	    excludes_samples && !ps_active ? CompileSPV(GPU_SAMPLE_MASK_SPV, graphics.device) : vk::ShaderModule {};
+	constexpr vk::SpecializationMapEntry excluded_entries[2] {
+	    {ShaderRecompiler::IR::ExcludedSamplesSpecId[0], 0, sizeof(uint32_t)},
+	    {ShaderRecompiler::IR::ExcludedSamplesSpecId[1], sizeof(uint32_t), sizeof(uint32_t)}};
+	const vk::SpecializationInfo excluded_info {2, excluded_entries, sizeof(excluded_samples), excluded_samples};
+
 	vk::PipelineShaderStageCreateInfo shader_stages[4] {};
 	uint32_t                          shader_stage_count = 0;
 	for (const auto* stage: vertex_stages) {
 		shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->program.stage),
 		                                       .module = stage->handle.module,
-		                                       .pName  = "main"};
+		                                       .pName  = "main",
+		                                       .pSpecializationInfo = layer_limit != 0 ? &layer_info : nullptr};
 	}
 	if (task_module) {
 		shader_stages[shader_stage_count++] = {.stage  = vk::ShaderStageFlagBits::eTaskEXT,
@@ -403,10 +418,11 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		                                       .module = tess_eval_shader_module,
 		                                       .pName  = "main"};
 	}
-	if (ps_active) {
+	if (ps_active || excludes_samples) {
 		shader_stages[shader_stage_count++] = {.stage  = vk::ShaderStageFlagBits::eFragment,
-		                                       .module = pixel->handle.module,
-		                                       .pName  = "main"};
+		                                       .module = ps_active ? pixel->handle.module : sample_mask_module,
+		                                       .pName  = "main",
+		                                       .pSpecializationInfo = excludes_samples ? &excluded_info : nullptr};
 	}
 
 	vk::VertexInputAttributeDescription input_attr[ShaderVertexInputInfo::RES_MAX] {};
@@ -476,7 +492,7 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	for (uint32_t i = 0; i < rendering.color_count; i++) {
 		EXIT_NOT_IMPLEMENTED((static_params.color_mask[i] & ~0x0fu) != 0);
 		color_blend_attachment[i].colorWriteMask =
-		    vk::ColorComponentFlags {static_params.color_mask[i]};
+		    vk::ColorComponentFlags {sample_mask_module ? 0u : static_params.color_mask[i]};
 		color_blend_attachment[i].blendEnable = static_params.blend_enable[i] ? VK_TRUE : VK_FALSE;
 		color_blend_attachment[i].srcColorBlendFactor =
 		    GetBlendFactor(static_params.color_srcblend[i]);
@@ -623,6 +639,9 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	if (task_module) {
 		graphics.device.destroyShaderModule(task_module, nullptr);
+	}
+	if (sample_mask_module) {
+		graphics.device.destroyShaderModule(sample_mask_module, nullptr);
 	}
 	return !uncached;
 }

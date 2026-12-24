@@ -491,6 +491,19 @@ void EmitUserClipDistances(EmitterState& state, uint32_t position) {
 	}
 }
 
+// A layer past the bound target's last one goes to layer 0, the rule Direct3D states; Vulkan leaves
+// it undefined. The pipeline supplies the layer count, so the shader is not translated again.
+uint32_t BoundLayerBits(EmitterState& state, uint32_t raw) {
+	if (state.layer_limit == 0) {
+		state.layer_limit = state.builder.Constant(spv::OpSpecConstant, TypeU32(state), UINT32_MAX);
+		state.builder.AddAnnotation(spv::OpDecorate, state.layer_limit, spv::DecorationSpecId,
+		                            IR::LayerLimitSpecId);
+	}
+	const auto layer = Binary(state, spv::OpBitwiseAnd, TypeU32(state), raw, ConstantU32(state, 0x7ffu));
+	const auto bound = Binary(state, spv::OpULessThan, TypeBool(state), layer, state.layer_limit);
+	return Select(state, TypeU32(state), bound, layer, ConstantU32(state, 0));
+}
+
 void EmitAuxPositionExport(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo& exp) {
 	auto& state = ctx.state;
 	for (uint32_t component = 0; component < 4; component++) {
@@ -502,9 +515,7 @@ void EmitAuxPositionExport(ValueEmitContext& ctx, uint32_t data, const IR::Expor
 		if (output.layer || output.viewport) {
 			const auto raw = ExportRawComponent(ctx, data, component);
 			if (output.layer) {
-				const auto layer = state.builder.AllocateId();
-				state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), layer, raw,
-				                          ConstantU32(state, 0x7ffu));
+				const auto layer = BoundLayerBits(state, raw);
 				const auto pointer = state.program.stage == ShaderType::Mesh
 				                         ? MeshOutputPointer(state, IR::StageOutputKind::Layer)
 				                         : state.layer_variable;
@@ -720,15 +731,13 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				                          ConstantU32(state, 8));
 				state.builder.AddFunction(spv::OpStore, state.stencil_ref_variable, value);
 			}
-			if ((exp.en & 4u) != 0u && state.sample_mask_variable != 0) {
-				const auto raw     = ExportRawComponent(ctx, data, 2);
-				const auto value   = state.builder.AllocateId();
-				const auto pointer = state.builder.AllocateId();
-				state.builder.AddFunction(spv::OpBitcast, TypeI32(state), value, raw);
-				state.builder.AddFunction(
-				    spv::OpAccessChain, TypePointer(state, spv::StorageClassOutput, TypeI32(state)),
-				    pointer, state.sample_mask_variable, ConstantU32(state, 0));
-				state.builder.AddFunction(spv::OpStore, pointer, value);
+			if ((exp.en & 4u) != 0u && state.sample_mask_variable != 0 &&
+			    state.input_info.pixel->ps_sample_mask_export_enable) {
+				auto raw = ExportRawComponent(ctx, data, 2);
+				if (state.input_info.pixel->ps_pixel_sample_mask) {
+					raw = Binary(state, spv::OpBitwiseAnd, TypeU32(state), raw, EmitPixelSampleMask(state));
+				}
+				StoreSampleMask(state, raw);
 			}
 			return;
 		}
@@ -1321,6 +1330,41 @@ uint32_t VectorRegArrayElement(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 } // namespace
+
+void StoreSampleMask(EmitterState& state, uint32_t mask) {
+	const auto pointer = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain,
+	                          TypePointer(state, spv::StorageClassOutput, TypeI32(state)), pointer,
+	                          state.sample_mask_variable, ConstantU32(state, 0));
+	state.builder.AddFunction(spv::OpStore, pointer,
+	                          Unary(state, spv::OpBitcast, TypeI32(state), mask));
+}
+
+// The samples PA_SC_AA_MASK keeps in this pixel, as gpu_sample_mask.frag computes them.
+// shortcut: a pixel left without samples still runs its shader, so its memory writes happen; demote
+// it when a title masks a draw that writes memory.
+uint32_t EmitPixelSampleMask(EmitterState& state) {
+	const auto u32 = TypeU32(state);
+	std::array<uint32_t, 2> odd {}, excluded {};
+	for (uint32_t axis = 0; axis < 2; axis++) {
+		const auto position = Unary(state, spv::OpBitcast, TypeF32(state),
+		                            EmitBuiltinU32(state, IR::StageInputKind::FragCoord, axis));
+		odd[axis] = Binary(state, spv::OpBitwiseAnd, u32, Unary(state, spv::OpConvertFToU, u32, position),
+		                   ConstantU32(state, 1));
+		auto& constant = state.excluded_samples[axis];
+		if (constant == 0) {
+			// The default tells the two constants apart: the builder merges equal ones.
+			constant = state.builder.Constant(spv::OpSpecConstant, u32, axis);
+			state.builder.AddAnnotation(spv::OpDecorate, constant, spv::DecorationSpecId,
+			                            IR::ExcludedSamplesSpecId[axis]);
+		}
+		excluded[axis] = constant;
+	}
+	const auto odd_row = Binary(state, spv::OpINotEqual, TypeBool(state), odd[1], ConstantU32(state, 0));
+	const auto row     = Select(state, u32, odd_row, excluded[1], excluded[0]);
+	const auto shift   = Binary(state, spv::OpShiftLeftLogical, u32, odd[0], ConstantU32(state, 4));
+	return Unary(state, spv::OpNot, u32, Binary(state, spv::OpShiftRightLogical, u32, row, shift));
+}
 
 void EmitGetVectorRegArray(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto pointer = VectorRegArrayElement(ctx, inst);

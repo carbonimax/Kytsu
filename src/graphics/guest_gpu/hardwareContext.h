@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 
+#include <algorithm>
 #include <array>
 
 namespace Libs::Graphics::HW {
@@ -817,6 +818,14 @@ public:
 	void SetAaSampleControl(const AaSampleControl& control) { m_aa_sample_control = control; }
 	[[nodiscard]] const AaConfig& GetAaConfig() const { return m_aa_config; }
 	void                          SetAaConfig(const AaConfig& config) { m_aa_config = config; }
+	void SetAaMask(uint32_t row, uint32_t value) { m_aa_mask[row] = value; }
+	// The samples of the draw that PA_SC_AA_MASK leaves out, for even and odd rows: bits 0..15 for
+	// even columns, 16..31 for odd ones. Zero for nearly every draw.
+	[[nodiscard]] std::array<uint32_t, 2> GetExcludedSamples() const {
+		const uint32_t samples = 1u << std::min<uint32_t>(m_aa_config.msaa_num_samples, 4u);
+		const uint32_t used    = ((1u << samples) - 1u) * 0x10001u;
+		return {~m_aa_mask[0] & used, ~m_aa_mask[1] & used};
+	}
 
 	[[nodiscard]] float GetDepthClearValue() const { return m_depth_clear_value; }
 	void                SetDepthClearValue(float clear_value) { m_depth_clear_value = clear_value; }
@@ -879,6 +888,7 @@ private:
 
 	AaSampleControl m_aa_sample_control;
 	AaConfig        m_aa_config;
+	uint32_t        m_aa_mask[2] = {UINT32_MAX, UINT32_MAX};
 
 	uint32_t m_shader_stages = 0;
 

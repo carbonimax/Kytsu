@@ -1165,6 +1165,13 @@ static vk::Sampler NativeSampler(RenderContext& context, const ShaderRecompiler:
 	if (sampler.force_point_filtering) {
 		descriptor.SetPointFiltering();
 	}
+	// The console never wraps within a cube face unless told to: repeating would blend in the
+	// opposite edge. shortcut: clamping does not blend in the neighbouring face either; bind native
+	// cube views when a title shows face seams.
+	if (sampler.cube_faces && !descriptor.DisableCubeWrap()) {
+		constexpr auto Clamp = static_cast<uint32_t>(Prospero::SamplerClampMode::kClampLastTexel);
+		descriptor.fields[0] = (descriptor.fields[0] & ~0x3fu) | Clamp | (Clamp << 3u);
+	}
 	return context.GetSamplerCache().GetSampler(descriptor, sampler.integer_border);
 }
 

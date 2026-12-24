@@ -1893,8 +1893,6 @@ static constexpr auto MakeContextIndirectTable() {
 	                             Pm4::FSR_RECURSIONS0,
 	                             Pm4::FSR_RECURSIONS1,
 	                             Pm4::PA_SC_MODE_CNTL_1,
-	                             Pm4::PA_SC_AA_MASK_X0Y0_X1Y0,
-	                             Pm4::PA_SC_AA_MASK_X0Y1_X1Y1,
 	                             Pm4::PA_SU_VTX_CNTL,
 	                             Pm4::PS_SHADER_SAMPLE_EXCLUSION_MASK,
 	                             Pm4::PA_SC_BINNER_CNTL_0,
@@ -1904,6 +1902,8 @@ static constexpr auto MakeContextIndirectTable() {
 	                             Pm4::PA_STEREO_CNTL}) {
 		table[cmd_offset] = IgnoreRegister;
 	}
+	table[Pm4::PA_SC_AA_MASK_X0Y0_X1Y0] = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetAaMask(0, value); };
+	table[Pm4::PA_SC_AA_MASK_X0Y1_X1Y1] = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetAaMask(1, value); };
 	table[Pm4::PA_CL_VS_OUT_CNTL]  = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetClVsOutCntl(value); };
 	table[Pm4::GE_NGG_SUBGRP_CNTL] = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetNggSubgrpCntl(value); };
 	table[Pm4::GE_MAX_OUTPUT_PER_SUBGROUP] = [](KYTY_HW_REG_ARGS) {

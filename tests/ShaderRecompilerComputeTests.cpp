@@ -22363,6 +22363,73 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // One repeating sampler on a 2D image and on a cube, each sampled on its left edge: the 2D
+  // image blends its opposite edge in, a cube face does not unless the sampler asks for it.
+  void CheckCubeEdgeSampler() {
+    constexpr const char *name = "CubeEdgeSampler";
+    auto &context = RuntimeRenderer();
+    std::vector<u32> face{0u, 0x3f800000u}, faces;
+    for (u32 layer = 0; layer < 6; ++layer) faces.insert(faces.end(), face.begin(), face.end());
+    const auto usage = vk::ImageUsageFlagBits::eSampled;
+    const auto layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    std::array images{
+        CreateImage2D(name, 2, 1, vk::Format::eR32Sfloat, usage, face, 1, layout),
+        CreateImageMips(name, 2, 1, vk::Format::eR32Sfloat, usage, {faces}, 1, layout,
+                        vk::ImageType::e2D, vk::ImageViewType::e2DArray, 6)};
+    for (const bool disable_cube_wrap : {false, true}) {
+      ShaderSamplerResource descriptor{}; // repeats on every axis
+      descriptor.fields[0] = disable_cube_wrap ? 1u << 28u : 0u;
+      descriptor.fields[2] = (1u << 20u) | (1u << 22u);
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32Float);
+      std::copy_n(descriptor.fields, 4, test.user_data.begin() + 8);
+      std::copy_n(test.user_data.begin(), 8, test.user_data.begin() + 12);
+      test.user_data[12] = 0x2000u;
+      test.user_data[15] = (static_cast<u32>(Prospero::ImageType::kCube) << 28u) | DstSel(4, 5, 6, 7);
+      test.user_data[16] = 5u;
+      test.user_data[50] = 2u * sizeof(u32);
+      test.user_data[51] = 3u << 28u;
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      for (const u32 cube : {0u, 1u}) {
+        // Cube face coordinates run from 1 to 2.
+        AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(cube ? 1.0f : 0.0f));
+        AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(cube ? 1.5f : 0.5f));
+        AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(3.0f));
+        test.code.push_back(EncodeMimg0(0x27, 0x1, 0, false, cube ? 3 : 1));
+        test.code.push_back(EncodeMimg1(0, 20, cube ? 3 : 0, 2));
+        AppendStoreVgpr(&test.code, 0, cube);
+      }
+      AppendEnd(&test.code);
+      test.expected = {0x3f000000u, disable_cube_wrap ? 0x3f000000u : 0u};
+      const auto compiled = CompileCase(test, SubgroupSize());
+
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      program.stage = ShaderType::Compute;
+      program.info.samplers = compiled.program.info.samplers;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot{};
+      snapshot.samplers = compiled.resources.samplers;
+      ShaderStageRuntime runtime{&program, &snapshot};
+      PreparedBindings prepared;
+      context.GetRenderExecutor().PrepareBindings(runtime, prepared);
+
+      auto output = CreateStorageBuffer(name, {}, test.expected.size());
+      Dispatch(test, compiled, output, nullptr, nullptr, nullptr, nullptr, nullptr, images,
+               prepared.samplers);
+      const auto actual = ReadBuffer(name, output, test.expected.size());
+      Require(name, "2D edge", actual[0] == test.expected[0],
+              "a 2D image lost the repeating address mode it shares with a cube");
+      Require(name, disable_cube_wrap ? "face-local edge" : "cube edge",
+              actual[1] == test.expected[1],
+              "a cube face edge took the wrong address mode");
+      DestroyBuffer(&output);
+    }
+    for (auto &image : images) DestroyImage(&image);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckSamplerFilterMode() {
     constexpr const char *name = "SamplerFilterMode";
     if (!m_sampler_filter_minmax) {
@@ -30478,6 +30545,34 @@ public:
       Require(name, "disabled stale PS preserves fixed-function depth",
               std::ranges::all_of(depth_only_pixels, [](u32 v) { return v == 0; }),
               "disabled color exports invoked the stale PS or clipped fixed-function depth");
+      // PA_SC_AA_MASK holds 16 samples for each pixel of a quad: here a checkerboard.
+      const auto in_checkerboard = [&](size_t pixel) { return (pixel % extent + pixel / extent) % 2 == 0; };
+      const auto set_checkerboard = [&](bool enabled) {
+        registers.SetAaMask(0, enabled ? 0x0000ffffu : UINT32_MAX);
+        registers.SetAaMask(1, enabled ? 0xffff0000u : UINT32_MAX);
+      };
+      const auto clear_depth_to_one = [&] {
+        vk::ClearValue one{};
+        one.depthStencil.depth = 1.0f;
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
+            {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1}, one);
+      };
+      const auto depth_follows = [&](bool masked) {
+        const auto pixels = ReadCachedTexel(name, context, depth.image_id, {}, {extent, extent, 1});
+        for (size_t pixel = 0; pixel < pixels.size(); pixel++) {
+          if (pixels[pixel] != (masked && !in_checkerboard(pixel) ? 0x3f800000u : 0u)) return false;
+        }
+        return true;
+      };
+      for (const bool masked : {true, false}) {
+        set_checkerboard(masked);
+        clear_depth_to_one();
+        RenderExecutorTestAccess::DrawAuto(
+            executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+        Require("PixelSampleMask", masked ? "depth-only draw" : "depth-only draw after a masked one",
+                depth_follows(masked),
+                "a draw without a pixel shader did not follow PA_SC_AA_MASK");
+      }
       registers.SetPsInControl(0x8000);
       registers.SetTargetOutputMode(0, 4);
 
@@ -30519,6 +30614,31 @@ public:
                   "shader output routing used the write mask or clipped MRT3 with stale MRT0");
         }
       }
+      // The same shader with and without the mask, in the early-Z state: depth follows the mask too.
+      registers.SetDepthControl({.z_enable = true, .z_write_enable = true,
+                                .zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
+      registers.SetDepthShaderControl({.shader_z_behavior = 1});
+      for (const bool masked : {false, true, false}) {
+        set_checkerboard(masked);
+        clear_depth_to_one();
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+        RenderExecutorTestAccess::DrawAuto(
+            executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+        const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                            {}, {extent, extent, 1});
+        for (size_t component = 0; component < pixels.size(); component++) {
+          const bool covered = !masked || in_checkerboard(component / 4);
+          const auto expected = !covered ? 0u : component % 4 == 3 ? 0x3f800000u : 0x3e800000u;
+          Require("PixelSampleMask", masked ? "color" : "color without a mask",
+                  pixels[component] == expected, "color coverage did not follow PA_SC_AA_MASK");
+        }
+        Require("PixelSampleMask", masked ? "depth" : "depth without a mask", depth_follows(masked),
+                "depth coverage did not follow PA_SC_AA_MASK");
+      }
+      std::printf("[gpu]     %-32s ok\n", "PixelSampleMask");
+      registers.SetDepthControl({});
+      registers.SetDepthShaderControl({});
 
       static const auto snorm_pixel = [] {
         std::vector<u32> code;
@@ -31011,12 +31131,14 @@ public:
         std::printf("GpuMeshIndirectDraw: skipped, no mesh and task shaders\n");
         m_skipped_cases++;
       } else {
-        static const auto mesh_code = [] {
+        static const auto mesh_program = [](std::optional<u32> layer) {
           std::vector<u32> code{
               // m0 = subgroup vertices | primitives << 12, from s2.
               EncodeSop2(0x20, 0, 2, InlineU32(12)), EncodeSop2(0x0e, 0, 0, 255), 0x3ffu,
               EncodeSop2(0x20, 1, 2, InlineU32(22)), EncodeSop2(0x1e, 1, 1, InlineU32(12)),
               EncodeSop2(0x10, 124, 0, 1), EncodeSopp(0x10, 9),
+              // As an NGG program: only the lanes of this wave's vertices run (count in s3[7:0]).
+              EncodeSop2(0x25, 126, 3, InlineU32(0)),
               // The primitive's local vertices sit in v0[10:2], v0[26:18] and v1[10:2].
               EncodeVop2(0x16, 10, InlineU32(2), 0), EncodeVop2(0x1b, 10, 255, 10), 0x1ffu,
               EncodeVop2(0x16, 11, InlineU32(18), 0), EncodeVop2(0x1a, 11, InlineU32(10), 11),
@@ -31035,12 +31157,17 @@ public:
           AppendVMovU32(&code, 0, 0);
           AppendVMovLiteral(&code, 6, 0x3f800000u);
           code.insert(code.end(), {EncodeExp0(0x0c, 0xf), EncodeExp1(3, 4, 0, 6)});
+          if (layer) {
+            AppendVMovLiteral(&code, 7, *layer);
+            code.insert(code.end(), {EncodeExp0(0x0d, 0x4), EncodeExp1(0, 0, 7, 0)});
+          }
           for (u32 parameter = 0; parameter < 8; parameter++) {
             code.insert(code.end(), {EncodeExp0(0x20 + parameter, 0xf), EncodeExp1(0, 0, 0, 0)});
           }
           AppendEnd(&code);
           return code;
-        }();
+        };
+        static const auto mesh_code = mesh_program(std::nullopt);
         const auto mesh_address = reinterpret_cast<uint64_t>(mesh_code.data());
         ShaderMapUserData(mesh_address,
             {.type = Prospero::ShaderBinaryType::kGs, .user_data = &native_user_data,
@@ -31115,6 +31242,82 @@ public:
             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
         read_covered("direct draw", RenderExecutorTestAccess::DrawAuto(
             executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1}));
+        // A layer past the last one bound goes to layer 0. The same shader then draws to a target
+        // with fewer layers, which must not take the pipeline of the first.
+        {
+          constexpr const char *layer_name = "ExportedLayerLimit";
+          const auto saved_registers = registers;
+          const auto saved_shaders = shaders;
+          constexpr uint64_t layers_address = 0x0000000208000000ull;
+          constexpr uint64_t layers_size = 0x200000;
+          int64_t layers_offset = -1;
+          void *layers_mapped = reinterpret_cast<void *>(layers_address);
+          Require(layer_name, "memory",
+                  Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                      0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), layers_size,
+                      0x10000, 0, &layers_offset) == 0 &&
+                      Libs::LibKernel::Memory::KernelMapDirectMemory(
+                          &layers_mapped, layers_size, 0x3, 0x10, layers_offset, 0x10000) == 0 &&
+                      layers_mapped == reinterpret_cast<void *>(layers_address),
+                  "layered target mapping failed");
+          std::memset(layers_mapped, 0, layers_size);
+          context.MapMemory(layers_address, layers_size);
+          registers.SetColorBase(3, {.addr = layers_address});
+          registers.SetClVsOutCntl((1u << 21u) | (1u << 18u)); // pos1.z is the layer
+          static const std::array<std::vector<u32>, 3> layer_codes{
+              mesh_program(2u), mesh_program(5u), mesh_program(0x7ffu)};
+          struct LayerCase {
+            const char *step;
+            const std::vector<u32> *code;
+            u32 layers;
+            u32 written;
+          };
+          const LayerCase cases[]{{"bound layer", &layer_codes[0], 4, 2},
+                                  {"past the last layer", &layer_codes[1], 4, 0},
+                                  {"highest layer", &layer_codes[2], 4, 0},
+                                  {"fewer layers", &layer_codes[0], 2, 0},
+                                  {"no layer export", &mesh_code, 4, 0}};
+          bool broken = false; // every case runs, so the log names all that fail
+          for (const auto &item : cases) {
+            const auto address = reinterpret_cast<uint64_t>(item.code->data());
+            ShaderMapUserData(address,
+                {.type = Prospero::ShaderBinaryType::kGs, .user_data = &native_user_data,
+                 .code_size_bytes = static_cast<uint32_t>(item.code->size() * sizeof(u32))});
+            shaders.SetEsShaderBase(address);
+            registers.SetColorView(3, {.last_array_slice_index = item.layers - 1});
+            RenderColorInfo target{};
+            RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(),
+                                                               target, 3);
+            TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), target.image_id,
+                {vk::ImageAspectFlagBits::eColor, 0, 1, 0, item.layers}, {});
+            const bool drawn = RenderExecutorTestAccess::DrawAuto(
+                executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+            for (u32 layer = 0; layer < item.layers; layer++) {
+              const auto pixels = ReadCachedTexel(name, context, target.image_id, {},
+                                                  {extent, extent, 1}, layer);
+              for (size_t component = 0; component < pixels.size(); component++) {
+                const u32 color = component % 4 == 3 ? 0x3f800000u : 0x3e800000u;
+                if (!drawn || pixels[component] != (layer == item.written ? color : 0u)) {
+                  std::printf("[gpu]     %s, %s: layer %u holds 0x%08x\n", layer_name, item.step,
+                              layer, pixels[component]);
+                  broken = true;
+                  break;
+                }
+              }
+            }
+          }
+          Require(layer_name, "layers", !broken, "an exported layer reached the wrong layer");
+          context.UnmapMemory(layers_address, layers_size);
+          scheduler.Finish();
+          Require(layer_name, "release memory",
+                  Libs::LibKernel::Memory::KernelMunmap(layers_address, layers_size) == 0 &&
+                      Libs::LibKernel::Memory::KernelReleaseDirectMemory(layers_offset,
+                                                                         layers_size) == 0,
+                  "layered target release failed");
+          registers = saved_registers;
+          shaders = saved_shaders;
+          std::printf("[gpu]     %-32s ok\n", layer_name);
+        }
         check("unpatched bases", true, 3, 1, {});
         // The patched SGPRs replace user data 0/0 with the records' bases.
         shaders.SetGsUserSgpr(0, 0);
@@ -68876,8 +69079,6 @@ void CheckPm4IgnoredContextRegisters(RenderContext &renderer) {
                                 Pm4::FSR_RECURSIONS0,
                                 Pm4::FSR_RECURSIONS1,
                                 Pm4::PA_SC_MODE_CNTL_1,
-                                Pm4::PA_SC_AA_MASK_X0Y0_X1Y0,
-                                Pm4::PA_SC_AA_MASK_X0Y1_X1Y1,
                                 Pm4::PA_SU_VTX_CNTL,
                                 Pm4::PS_SHADER_SAMPLE_EXCLUSION_MASK,
                                 Pm4::PA_SC_BINNER_CNTL_0,
@@ -68896,6 +69097,13 @@ void CheckPm4IgnoredContextRegisters(RenderContext &renderer) {
                  g_hw_ctx_indirect_func[offset] != nullptr),
             "an ignored context register write did not complete");
   }
+  std::array<uint32_t, 4> masks{KYTY_PM4(4, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO),
+                                Pm4::PA_SC_AA_MASK_X0Y0_X1Y0, 0xfffffffeu, 0xfffeffffu};
+  Pm4Execution execution;
+  Require("Pm4IgnoredContextRegisters", "sample masks",
+          processor.Process(execution, masks) == Pm4ProcessResult::Complete &&
+              processor.GetCtx().GetExcludedSamples() == std::array<uint32_t, 2>{1u, 0x10000u},
+          "the sample masks of the two rows were dropped or swapped");
   std::printf("[host]    %-32s ok\n", "Pm4IgnoredContextRegisters");
 }
 
@@ -73905,6 +74113,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckSamplerBorderColors();
     vulkan.CheckSamplerFilterMode();
+    vulkan.CheckCubeEdgeSampler();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--depth-compare-color-only") == 0) {

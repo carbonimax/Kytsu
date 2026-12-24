@@ -285,6 +285,8 @@ struct ShaderPixelInputInfo {
 	bool                                           ps_early_z                   = false;
 	// Z_ORDER EARLY_Z_THEN_RE_Z: test before the shader, write after it (EarlyAndLateFragmentTestsAMD).
 	bool                                           ps_early_late_z              = false;
+	// PA_SC_AA_MASK leaves samples out: the shader writes the coverage of its pixel.
+	bool                                           ps_pixel_sample_mask         = false;
 	ShaderStageRuntime                             stage;
 
 	bool HasPositionInput() const {
