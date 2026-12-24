@@ -11,6 +11,7 @@
 #include "common/subsystems.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/hostGpuClock.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
 #include "kernel/fileSystem.h"
@@ -38,7 +39,7 @@ extern "C" int __llvm_profile_write_file(void); // NOLINT
 
 namespace Emulator {
 
-static void PrintSystemInfo() {
+static void PrintSystemInfo(const std::vector<std::string>& arguments) {
 	const Common::SystemInfo info = Common::GetSystemInfo();
 
 #if defined(__APPLE__)
@@ -51,14 +52,25 @@ static void PrintSystemInfo() {
 	static constexpr auto platform_name = "Unknown";
 #endif
 
+	// Values naming the game, its content, the user, a host device or a host path stay out of
+	// pasted logs, and so do the guest program's own arguments after --guest-exec.
+	static const std::vector<std::string_view> HIDDEN_VALUE_OPTIONS = {
+	    "--game",       "--guest-exec",        "--game-patch",         "--addcont-dir",
+	    "--addcont",    "--user-name",         "--launch-activity",    "--dlss-folder",
+	    "--fsr-folder", "--shader-log-folder", "--printf-output-file", "--command-buffer-dump-folder",
+	    "--mic"};
+
 	LOGF("Build\n"
 	     "  version: %s\n\n"
+	     "Arguments\n"
+	     "  %s\n\n"
 	     "Host\n"
 	     "  os:      %s\n"
 	     "  cpu:     %s\n"
 	     "  threads: %u\n\n",
-	     KYTY_BUILD_LABEL, platform_name, info.ProcessorName.c_str(),
-	     std::thread::hardware_concurrency());
+	     KYTY_BUILD_LABEL,
+	     Common::JoinArguments(arguments, HIDDEN_VALUE_OPTIONS, "--guest-exec").c_str(),
+	     platform_name, info.ProcessorName.c_str(), std::thread::hardware_concurrency());
 }
 
 // KYTY_MEM_IMPORT_TITLES=ID[=MODE][,ID[=MODE]...] (local configuration, default empty): the import
@@ -126,6 +138,18 @@ static void ApplyPerTitleMemImport(const std::string& title_id) {
 	Log::WriteToConsoleAndLog(fmt::format("Title {}: KYTY_MEM_IMPORT={} from KYTY_MEM_IMPORT_TITLES\n", title_id, mode));
 }
 
+// KYTY_GPU_CLOCK=host: the host GPU's time is known at completion, so the labels are written there.
+static void ApplyHostGpuClock() {
+	if (!Libs::Graphics::HostGpuClockRequested()) {
+		return;
+	}
+	SetEnvIfUnset("KYTY_EOP_AT_GPU", "1");
+	SetEnvIfUnset("KYTY_TC_LOCK_ORDER", "1");
+	if (std::strtol(std::getenv("KYTY_EOP_AT_GPU"), nullptr, 10) != 1) {
+		Log::WriteToConsoleAndLog("KYTY_GPU_CLOCK=host has no effect: it needs KYTY_EOP_AT_GPU=1\n");
+	}
+}
+
 // TITLE_ID of param.json, else the one inside CONTENT_ID; empty when neither is there.
 static std::string TitleId() {
 	std::string title_id;
@@ -185,6 +209,7 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 		Loader::SystemContentLoadParamSfo(param_json);
 	}
 	// Before the splash screen and the graphics subsystem create the GPU device, which reads it.
+	ApplyHostGpuClock();
 	ApplyPerTitleMemImport(TitleId());
 	if (cfg.splash_enabled) {
 		Libs::Graphics::InitializeSplashScreen(param_json.parent_path());
@@ -243,7 +268,7 @@ void Run(const RunOptions& options) {
 	Common::Subsystems subsystems(true);
 	Init(options.config, param_json, subsystems);
 
-	PrintSystemInfo();
+	PrintSystemInfo(options.arguments);
 	const auto title_id = TitleId();
 	if (!title_id.empty()) {
 		Log::WriteToConsoleAndLog(fmt::format("Title ID: {}\n", title_id));

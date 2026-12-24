@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/deviceFault.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cmdRecord.h"
+#include "graphics/host_gpu/renderer/hostGpuClock.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -691,6 +692,10 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	    early_late_extension && early_late.shaderEarlyAndLateFragmentTests == VK_TRUE;
 	LOGF("Vulkan early and late fragment tests: %s\n",
 	     graphics.early_and_late_fragment_tests_enabled ? "true" : "false");
+	// No feature struct: without the extension, pixel shader stencil exports keep the register values.
+	graphics.stencil_export_enabled =
+	    HasExtension(device_extensions, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+	LOGF("Vulkan shader stencil export: %s\n", graphics.stencil_export_enabled ? "true" : "false");
 	const bool ray_query_enabled = ray_query_extensions &&
 	                               acceleration_structure.accelerationStructure && ray_query.rayQuery;
 	const bool barycentric_supported =
@@ -920,7 +925,21 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	    Config::OcclusionQueriesEnabled() && supported_features12.hostQueryReset;
 	graphics.occlusion_query_precise_enabled =
 	    graphics.occlusion_queries_enabled && supported_features2.features.occlusionQueryPrecise;
-	features12.hostQueryReset             = graphics.occlusion_queries_enabled;
+	const auto has_extension = [&](const char* name) {
+		return std::any_of(device_extensions.begin(), device_extensions.end(),
+		                   [name](const char* extension) { return std::strcmp(extension, name) == 0; });
+	};
+	graphics.host_gpu_clock_enabled =
+	    HostGpuClockRequested() && supported_features12.hostQueryReset &&
+	    (has_extension(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) ||
+	     has_extension(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME));
+	if (HostGpuClockRequested()) {
+		Log::WriteToConsoleAndLog(graphics.host_gpu_clock_enabled
+		                              ? "GPU: KYTY_GPU_CLOCK=host: the guest reads the host GPU's time.\n"
+		                              : "GPU: KYTY_GPU_CLOCK=host unavailable: no host query reset or "
+		                                "calibrated timestamps; the guest keeps the packet clock.\n");
+	}
+	features12.hostQueryReset = graphics.occlusion_queries_enabled || graphics.host_gpu_clock_enabled;
 	device_features.occlusionQueryPrecise = graphics.occlusion_query_precise_enabled;
 	LOGF("Vulkan ray query: %s\n", ray_query_enabled ? "true" : "false");
 	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
@@ -957,6 +976,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 	features13.robustImageAccess   = supported_features13.robustImageAccess;
 	features13.subgroupSizeControl =
 	    graphics.compute_subgroup_size_control_enabled ? VK_TRUE : VK_FALSE;
+	features13.pipelineCreationCacheControl = supported_features13.pipelineCreationCacheControl;
+	graphics.pipeline_cache_control_enabled = supported_features13.pipelineCreationCacheControl == VK_TRUE;
 	if (fsr) {
 		device_features.shaderInt16            = supported_features2.features.shaderInt16;
 		features12.shaderFloat16               = supported_features12.shaderFloat16;
@@ -1406,11 +1427,16 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.device_address_destruction_waits_for_queue =
 	    DeviceAddressBufferDestructionWaitsForQueue(driver_properties.driverID);
 	graphic_ctx.release_waits_for_submission_fence = ReleaseWaitsForSubmissionFence(driver_properties.driverID);
+	graphic_ctx.fence_joins_workgroup = FenceJoinsWorkgroup(driver_properties);
 	graphic_ctx.physical_device.getMemoryProperties(&graphic_ctx.physical_device_memory_properties);
 	const auto& device_properties = graphic_ctx.GetPhysicalDeviceProperties();
 
 	LOGF("Select device: %s, max push descriptors=%u\n", device_properties.deviceName.data(),
 	     graphic_ctx.max_push_descriptors);
+	const auto api = device_properties.apiVersion;
+	LOGF("Device driver: %s %s, Vulkan %u.%u.%u\n", driver_properties.driverName.data(),
+	     driver_properties.driverInfo.data(), VK_VERSION_MAJOR(api), VK_VERSION_MINOR(api),
+	     VK_VERSION_PATCH(api));
 	// The heap order is up to the driver: name the device-local heap for the VMA heap lines.
 	const auto& memory = graphic_ctx.physical_device_memory_properties;
 	for (uint32_t heap = 0; heap < memory.memoryHeapCount; heap++) {
@@ -1470,7 +1496,8 @@ void WindowContext::CreateVulkan() {
 		                             VK_EXT_CONDITIONAL_RENDERING_EXTENSION_NAME,
 		                             VK_KHR_COMPUTE_SHADER_DERIVATIVES_EXTENSION_NAME,
 		                             VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME,
-		                             VK_AMD_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXTENSION_NAME}) {
+		                             VK_AMD_SHADER_EARLY_AND_LATE_FRAGMENT_TESTS_EXTENSION_NAME,
+		                             VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME}) {
 			if (HasExtension(available_extensions, extension)) {
 				device_extensions.push_back(extension);
 			}
@@ -1480,6 +1507,15 @@ void WindowContext::CreateVulkan() {
 			if (HasExtension(available_extensions,
 			                 VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME)) {
 				device_extensions.push_back(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_DYNAMIC_STATE_EXTENSION_NAME);
+			}
+		}
+		if (HostGpuClockRequested()) {
+			for (const auto* extension: {VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME,
+			                             VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME}) {
+				if (HasExtension(available_extensions, extension)) {
+					device_extensions.push_back(extension);
+					break;
+				}
 			}
 		}
 		// Ray queries take all three extensions or none.

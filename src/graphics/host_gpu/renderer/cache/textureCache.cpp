@@ -36,6 +36,7 @@
 #include <limits>
 #include <mutex>
 #include <span>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -162,7 +163,34 @@ uint32_t ImageChurnOpt() {
 		case vk::Format::eR32Sfloat:
 		case vk::Format::eR32G32Sfloat:
 		case vk::Format::eR32G32B32A32Sfloat:
-		case vk::Format::eB10G11R11UfloatPack32: break;
+		case vk::Format::eB10G11R11UfloatPack32:
+		case vk::Format::eR8Snorm:
+		case vk::Format::eR8G8Snorm:
+		case vk::Format::eR8G8B8A8Snorm:
+		case vk::Format::eB8G8R8A8Snorm:
+		case vk::Format::eA2B10G10R10SnormPack32:
+		case vk::Format::eR16Snorm:
+		case vk::Format::eR16G16Snorm:
+		case vk::Format::eR16G16B16A16Snorm:
+		case vk::Format::eR8Uint:
+		case vk::Format::eR8G8Uint:
+		case vk::Format::eR8G8B8A8Uint:
+		case vk::Format::eA2B10G10R10UintPack32:
+		case vk::Format::eR16Uint:
+		case vk::Format::eR16G16Uint:
+		case vk::Format::eR16G16B16A16Uint:
+		case vk::Format::eR32Uint:
+		case vk::Format::eR32G32Uint:
+		case vk::Format::eR32G32B32A32Uint:
+		case vk::Format::eR8Sint:
+		case vk::Format::eR8G8Sint:
+		case vk::Format::eR8G8B8A8Sint:
+		case vk::Format::eR16Sint:
+		case vk::Format::eR16G16Sint:
+		case vk::Format::eR16G16B16A16Sint:
+		case vk::Format::eR32Sint:
+		case vk::Format::eR32G32Sint:
+		case vk::Format::eR32G32B32A32Sint: break;
 		default: return false;
 	}
 	const float          rgb   = (code & 0x80u) != 0 ? 1.0f : 0.0f;
@@ -181,6 +209,7 @@ uint32_t ImageChurnOpt() {
 	switch (format) {
 		case vk::Format::eB8G8R8A8Unorm:
 		case vk::Format::eB8G8R8A8Srgb:
+		case vk::Format::eB8G8R8A8Snorm:
 		case vk::Format::eA2R10G10B10UnormPack32:
 		case vk::Format::eA1R5G5B5UnormPack16:
 		case vk::Format::eR5G6B5UnormPack16: std::swap(channels[0], channels[2]); break;
@@ -190,6 +219,15 @@ uint32_t ImageChurnOpt() {
 		default: break;
 	}
 	clear.float32 = channels;
+	const std::string_view numeric = vk::componentNumericFormat(format, 0);
+	if (numeric == "UINT" || numeric == "SINT") {
+		for (uint8_t i = 0; i < components; i++) {
+			const auto component  = vk::packed(format) != 0 ? components - 1 - i : i;
+			const auto value_bits = vk::componentBits(format, static_cast<uint8_t>(component)) -
+			                        (numeric == "SINT" ? 1u : 0u);
+			clear.uint32[i]       = channels[i] != 0.0f ? UINT32_MAX >> (32u - value_bits) : 0u;
+		}
+	}
 	return true;
 }
 
@@ -359,7 +397,7 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 		}
 		// An edge write means the guest reused the memory: free the image without download.
 		MarkDirtyIfEdgesModified(*image);
-		if (image->SafeToDownload() && (image->info.HasStencil() || !DownloadImageMemory(id))) {
+		if (image->SafeToDownload() && (image->info.HasStencil() || !DownloadEvictedImage(id))) {
 			continue;
 		}
 		released_size += image->AccountedSize();
@@ -392,6 +430,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	}
 	const BucketEntry entry {
 	    .address = data.address, .size = static_cast<uint32_t>(data.size), .id = id};
+	m_image_presence.Add(data.address, data.size);
 	ForEachPage(data.address, data.size, [this, &entry](uint64_t page) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
@@ -418,6 +457,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 		}
 		entries.erase(entry);
 	});
+	m_image_presence.Remove(image.info.data.address, image.info.data.size);
 	m_lru_cache.Free(image.lru_id);
 	m_total_used_memory -= image.AccountedSize();
 	CountAliasClass(image.info, -1);
@@ -871,9 +911,20 @@ void TextureCache::CopyStencil(ImageId destination_id, ImageId source_id) {
 		return;
 	}
 	RefreshImage(source_stencil_id);
-	auto& destination                = m_slot_images[destination_id];
-	destination.stencil_subresources = source.stencil_subresources;
-	const auto stencil_id            = AssociateStencil(destination_id, source.info.stencil);
+	auto& destination = m_slot_images[destination_id];
+	// A destination with a larger plane at the same address gets its whole own plane.
+	const bool same_plane            = destination.info.stencil == source.info.stencil;
+	destination.stencil_subresources = same_plane ? source.stencil_subresources
+	                                              : ImageSubresourceRange {0, destination.info.resources.levels, 0,
+	                                                                       destination.info.resources.layers};
+	const auto stencil_id =
+	    AssociateStencil(destination_id, same_plane ? source.info.stencil : destination.info.stencil);
+	if (!same_plane) {
+		static std::atomic<uint32_t> s_resized {0};
+		if (const auto n = s_resized.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+			std::printf("Note: stencil carried to a replacement plane of another size (%u so far)\n", n);
+		}
+	}
 	// The copy covers only the source extent; the rest comes from guest memory.
 	RefreshImage(stencil_id);
 	destination.CopyImage(source, true);
@@ -912,6 +963,20 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 			destination.level_write_seq[mip] =
 			    older != UINT64_MAX ? std::min(mip_order, source.level_write_seq[0]) : 0;
 		}
+	}
+}
+
+// The case where the old lexicographic {levels, layers} order took cached as covering requested
+// and containment does not: more levels, fewer layers.
+static bool OnlyLexicographicCover(const ImageSubresources& cached, const ImageSubresources& requested) {
+	return !cached.Contains(requested) && cached.levels > requested.levels;
+}
+
+// A cache decision that containment changed: one console line at each power of two.
+static void NoteContainmentDecision() {
+	static std::atomic<uint32_t> s_changed {0};
+	if (const auto n = s_changed.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: cached image with more levels but fewer layers no longer reused (%u so far)\n", n);
 	}
 }
 
@@ -959,7 +1024,8 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	const bool grown_depth_target = binding == BindingType::DepthTarget &&
 	                                (requested.extent.width > cached.info.extent.width ||
 	                                 requested.extent.height > cached.info.extent.height);
-	bool recreate = cached.info.resources < requested.resources ||
+	const bool lexicographic_cover = OnlyLexicographicCover(cached.info.resources, requested.resources);
+	bool       recreate = (!cached.info.resources.Contains(requested.resources) && !lexicographic_cover) ||
 	                requested.IsVolume() != cached.info.IsVolume();
 	switch (binding) {
 		case BindingType::Texture:
@@ -975,6 +1041,10 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 			recreate |= grown_depth_target;
 			break;
 		case BindingType::VideoOut: recreate |= cached.info.IsDepth(); break;
+	}
+	if (!recreate && lexicographic_cover) {
+		NoteContainmentDecision();
+		recreate = true;
 	}
 	if (!recreate) {
 		return cached_id;
@@ -1017,6 +1087,14 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		ClearImage(m_scheduler.Current(), cached_id, cached.backing.format,
 		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
 	}
+	if (RetireThroughGuestMemory(replacement_id, cached_id)) {
+		return replacement_id;
+	}
+	// The copy below covers only the cached layers and levels; the rest start from guest memory.
+	if (info.resources.levels > cached.info.resources.levels ||
+	    info.resources.layers > cached.info.resources.layers) {
+		InitializeImage(replacement_id);
+	}
 	if (cached.backing.samples == replacement.backing.samples) {
 		const bool copy_supported =
 		    cached.backing.samples == 1 || cached.backing.format == replacement.backing.format ||
@@ -1032,7 +1110,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 			// Draws write stencil into the depth image only; it is lost when the image is freed.
 			if (binding == BindingType::DepthTarget && cached.info.IsDepth() &&
 			    cached.info.HasStencil() && requested.HasStencil() &&
-			    requested.stencil == cached.info.stencil &&
+			    requested.stencil.address == cached.info.stencil.address &&
 			    cached.backing.format == replacement.backing.format) {
 				CopyStencil(replacement_id, cached_id);
 			}
@@ -1112,6 +1190,7 @@ bool NewerOver(const Image& merged, const Image& cached) {
 void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 	auto& cached = cache.m_slot_images[cached_id];
 	auto* merged = merged_id ? &cache.m_slot_images[merged_id] : nullptr;
+	cache.MarkDirtyIfEdgesModified(cached);
 	// PS5 raw block images can span several packed BC mips. Transfer their complete
 	// guest bytes, including tail padding, before retiring the incompatible backing.
 	if (cached.SafeToDownload()) {
@@ -1152,7 +1231,8 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 
 TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& requested,
                                                          BindingType binding, ImageId cached_id,
-                                                         ImageId merged_id, bool exact_format) {
+                                                         ImageId merged_id, bool exact_format,
+                                                         bool heap) {
 	auto& cached = m_slot_images[cached_id];
 	if (!cached.registered) {
 		return {merged_id};
@@ -1243,16 +1323,47 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		                              requested.resources.levels == cached.info.resources.levels;
 		// PS5 mip tails can expose more levels without increasing the guest allocation.
 		if ((requested.pixel_format == cached.info.pixel_format || compatible_array) &&
-		    requested.type == cached.info.type && requested.resources > cached.info.resources &&
+		    requested.type == cached.info.type &&
+		    !cached.info.resources.Contains(requested.resources) &&
 		    (requested.data.size > cached.info.data.size ||
 		     (requested.data.size == cached.info.data.size &&
 		      requested.extent == cached.info.extent &&
 		      cached.info.resources.levels > 1 &&
 		      requested.resources.layers == cached.info.resources.layers))) {
+			if (OnlyLexicographicCover(cached.info.resources, requested.resources)) {
+				NoteContainmentDecision();
+			}
 			return {ExpandImage(requested, cached_id)};
 		}
 		if (requested.type != cached.info.type) {
 			return {merged_id};
+		}
+		// A raw block view of a BC image (or the reverse) has the same block extent: same image.
+		// A larger volume of the same format beside guest-only contents stays a separate image below.
+		const bool reshaped_guest_volume =
+		    requested.IsVolume() && cached.info.IsVolume() && !cached.IsGpuModified() &&
+		    requested.pixel_format == cached.info.pixel_format &&
+		    requested.data.size > cached.info.data.size;
+		const bool other_extent =
+		    requested.extent != cached.info.extent && requested.IsBlock() == cached.info.IsBlock() &&
+		    compatible_format && requested.resources == cached.info.resources &&
+		    !reshaped_guest_volume &&
+		    (requested.IsVolume() || requested.data.size == cached.info.data.size);
+		const bool shared_image = heap || cached.heap_refs.load(std::memory_order_relaxed) != 0u ||
+		                          cached.binding.is_bound || cached.binding.is_target;
+		const bool maybe_stale  = cached.IsGpuModified() && cached.IsMaybeCpuDirty();
+		if (!merged_id && other_extent && !shared_image && !maybe_stale &&
+		    (binding == BindingType::Texture || binding == BindingType::Storage) &&
+		    CanDownload(cached)) {
+			BcAlias::Resolve(*this, cached_id, {});
+			// One console line at each power of two.
+			static std::atomic<uint32_t> s_own_extent {0};
+			if (const auto n = s_own_extent.fetch_add(1, std::memory_order_relaxed) + 1;
+			    std::has_single_bit(n)) {
+				std::printf("Note: texture at a cached image of another extent got its own image (%u so far)\n",
+				            n);
+			}
+			return {};
 		}
 		if (requested.pixel_format != cached.info.pixel_format ||
 		    requested.data.size <= cached.info.data.size) {
@@ -1273,14 +1384,20 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		EXIT("TextureCache: unresolvable equal-address image overlap, address=0x%016" PRIx64
 		     " requested=%ux%u "
 		     "cached=%ux%u requested_size=0x%016" PRIx64 " cached_size=0x%016" PRIx64
-		     " type=%u/%u tile=%u/%u extent=%ux%ux%u/%ux%ux%u pitch=%u\n",
+		     " type=%u/%u tile=%u/%u extent=%ux%ux%u/%ux%ux%u pitch=%u/%u format=%u/%u"
+		     " guest_format=%u/%u samples=%u/%u\n",
 		     requested.data.address, requested.resources.levels, requested.resources.layers,
 		     cached.info.resources.levels, cached.info.resources.layers, requested.data.size,
 		     cached.info.data.size, static_cast<uint32_t>(requested.type),
 		     static_cast<uint32_t>(cached.info.type), static_cast<uint32_t>(requested.tile_mode),
 		     static_cast<uint32_t>(cached.info.tile_mode), requested.extent.width,
 		     requested.extent.height, requested.extent.depth, cached.info.extent.width,
-		     cached.info.extent.height, cached.info.extent.depth, requested.pitch);
+		     cached.info.extent.height, cached.info.extent.depth, requested.pitch,
+		     cached.info.pitch, static_cast<uint32_t>(requested.pixel_format),
+		     static_cast<uint32_t>(cached.info.pixel_format),
+		     static_cast<uint32_t>(requested.guest_format),
+		     static_cast<uint32_t>(cached.info.guest_format), requested.samples,
+		     cached.info.samples);
 	}
 
 	if (const auto view = requested.SubresourceOf(cached.info); view.mip >= 0) {
@@ -1336,6 +1453,9 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	if (source.binding.is_bound || source.binding.is_target) {
 		source.binding.needs_rebind = true;
 	}
+	if (RetireThroughGuestMemory(expanded_id, source_id)) {
+		return expanded_id;
+	}
 	InitializeImage(expanded_id, CopiedLayers(source, m_slot_images[expanded_id]));
 	if (const auto view = source.info.SubresourceOf(info); view.mip >= 0) {
 		CopyImageMip(expanded_id, source_id, static_cast<uint32_t>(view.mip),
@@ -1345,6 +1465,55 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
 	}
 	FreeImage(source_id);
 	return expanded_id;
+}
+
+bool TextureCache::RetireThroughGuestMemory(ImageId replacement_id, ImageId retired_id) {
+	const auto& replacement = m_slot_images[replacement_id].info;
+	auto&       retired     = m_slot_images[retired_id];
+	// Whatever replaces a depth image (even a color image), its GPU-written stencil is kept.
+	PublishStencil(retired);
+	if (replacement.resources.Contains(retired.info.resources)) {
+		return false;
+	}
+	if (replacement.type != retired.info.type || replacement.IsDepth() != retired.info.IsDepth() ||
+	    replacement.samples != 1 ||
+	    replacement.metadata.compression != VideoOutCompression::Uncompressed ||
+	    (retired.IsGpuModified() && !retired.SafeToDownload()) || HasGpuModifiedStencil(retired) ||
+	    (retired.IsGpuModified() && !BcAlias::Publish(*this, retired))) {
+		return false;
+	}
+	InitializeImage(replacement_id);
+	FreeImage(retired_id);
+	static std::atomic<uint32_t> s_retired {0};
+	if (const auto n = s_retired.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: replaced image retired through guest memory (%u so far)\n", n);
+	}
+	return true;
+}
+
+void TextureCache::PublishStencil(const Image& depth) {
+	for (const auto id: depth.stencil_ids) {
+		auto& plane = m_slot_images[id];
+		if (!plane.IsGpuModified() || !CanDownloadStencil(plane)) {
+			continue;
+		}
+		RefreshImage(id);
+		auto [buffer, offset] =
+		    m_buffer_cache.ObtainBuffer(plane.info.data.address, plane.info.data.size, true);
+		DownloadStencil(plane, *buffer, offset);
+		plane.ClearGpuModified();
+		plane.MarkBufferModified();
+		static std::atomic<uint32_t> s_published {0};
+		if (const auto n = s_published.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+			std::printf("Note: GPU-written stencil written back before its depth image was replaced (%u so far)\n",
+			            n);
+		}
+	}
+}
+
+bool TextureCache::HasGpuModifiedStencil(const Image& depth) const {
+	return std::ranges::any_of(depth.stencil_ids,
+	                           [this](ImageId id) { return m_slot_images[id].IsGpuModified(); });
 }
 
 bool TextureCache::CanDownload(const Image& image, bool dcc_as_plain) const {
@@ -1547,6 +1716,16 @@ static bool SameMetadata(const ImageMetadataInfo& a, const ImageMetadataInfo& b)
 	       a.clear_register_valid == b.clear_register_valid && a.dcc_alpha_msb == b.dcc_alpha_msb;
 }
 
+// A texture descriptor can still name DCC or CMASK memory the game unmapped: one console line at
+// each power of two.
+static void NoteUnbackedColorMetadata(uint64_t address) {
+	static std::atomic<uint32_t> s_skipped {0};
+	if (const auto n = s_skipped.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: color metadata at 0x%016" PRIx64 " has no backing, texture kept (%u so far)\n",
+		            address, n);
+	}
+}
+
 TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
                                                                    uint32_t metadata_base_layer) {
 	ColorClearResult result {};
@@ -1652,6 +1831,7 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 			                            !image.IsBufferModified() && !image.IsCpuDirty();
 			// 2D-array attachment views select 2D layers or, of a volume, depth slices.
 			if (m_graphics.conditional_rendering_enabled &&
+			    LibKernel::Memory::IsBacked(viewed.address, viewed.size) &&
 			    count <= m_graphics.GetPhysicalDeviceProperties().limits.maxFramebufferLayers &&
 			    (image.backing.usage & vk::ImageUsageFlagBits::eColorAttachment) &&
 			    (m_graphics.GetFormatProperties(view.format).optimalTilingFeatures &
@@ -1711,8 +1891,10 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 		const auto address = run(slice);
 		uint8_t code = 0;
 		GpuCapture::Touch(address, sizeof(code));
+		// Unmapped metadata holds no clear to apply: the texture keeps its contents.
 		if (!LibKernel::Memory::TryReadBacking(address, &code, sizeof(code))) {
-			EXIT("TextureCache: failed to read color metadata backing\n");
+			NoteUnbackedColorMetadata(address);
+			continue;
 		}
 		if (slice < 4) {
 			result.codes |= uint32_t {code} << (8u * slice);
@@ -1729,7 +1911,9 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 		for (uint64_t offset = 0; uniform && offset < mip.size; offset += block.size()) {
 			const auto size = std::min<uint64_t>(block.size(), mip.size - offset);
 			if (!LibKernel::Memory::TryReadBacking(address + offset, block.data(), size)) {
-				EXIT("TextureCache: failed to read color metadata slice\n");
+				NoteUnbackedColorMetadata(address + offset);
+				uniform = false;
+				break;
 			}
 			uniform = std::memcmp(block.data(), codes.data(), size) == 0;
 		}
@@ -1813,7 +1997,8 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 	ImageId association = FindStencilPlane(depth, stencil);
 	if (!association) {
 		ForEachImageWithAddress(stencil.address, [&](ImageId id, Image& owner) {
-			if (owner.info.data == stencil && owner.info.extent == depth.info.extent) {
+			if (owner.info.data == stencil && owner.info.extent == depth.info.extent &&
+			    DataAspect(owner.info.pixel_format) != vk::ImageAspectFlagBits::eDepth) {
 				association = id;
 			}
 		});
@@ -2124,6 +2309,10 @@ void TextureCache::WaitAliasPublishes(GuestRange range) {
 				if (image.depth_id) {
 					add(m_slot_images[image.depth_id].info.data);
 				}
+				// Replacing a depth candidate publishes its stencil planes (PublishStencil).
+				for (const auto plane: image.stencil_ids) {
+					add(m_slot_images[plane].info.data);
+				}
 			}
 			tick = m_buffer_cache.WritePublishTick(begin, end - begin);
 		}
@@ -2186,7 +2375,7 @@ ImageId TextureCache::FindImageByAddress(const ImageDesc& desc, bool exact_forma
 	const bool needs_color = resolved.info.IsDepth() &&
 	                         Prospero::RemapTextureFormat(desc.info.guest_format) != desc.info.guest_format;
 	if (!resolved.depth_id && (needs_color || (exact_format && resolved.info.pixel_format != desc.info.pixel_format) ||
-	                           resolved.info.resources < desc.info.resources)) {
+	                           !resolved.info.resources.Contains(desc.info.resources))) {
 		return {};
 	}
 	return result;
@@ -2267,7 +2456,8 @@ ImageId TextureCache::FindImageLocked(CommandBuffer& command, ImageDesc& desc, b
 			keepable = false;
 			for (const auto candidate: candidates) {
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
-				const auto overlap = ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
+				const auto  overlap     = ResolveOverlap(merged_info, desc.type, candidate, result,
+				                                         exact_format, desc.heap);
 				if (overlap.image) {
 					result = overlap.image;
 				}
@@ -2308,7 +2498,18 @@ ImageId TextureCache::FindImageLocked(CommandBuffer& command, ImageDesc& desc, b
 			                             desc.info.guest_format;
 			if (needs_color || (exact_format && resolved.info.pixel_format != desc.info.pixel_format)) {
 				result = {};
-			} else if (resolved.info.resources < desc.info.resources) {
+			} else if (!resolved.info.resources.Contains(desc.info.resources)) {
+				if (OnlyLexicographicCover(resolved.info.resources, desc.info.resources)) {
+					NoteContainmentDecision();
+				}
+				// The insert below starts from guest memory: publish the GPU bytes first.
+				if (CanDownload(resolved)) {
+					RefreshImage(result);
+					if (resolved.SafeToDownload()) {
+						(void)BcAlias::Publish(*this, resolved);
+					}
+					PublishStencil(resolved);
+				}
 				FreeImage(result);
 				result = {};
 			}
@@ -2557,11 +2758,17 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	return image.FindView(desc.view_info);
 }
 
-void TextureCache::MarkGpuWritten(ImageId id) {
+void TextureCache::MarkGpuWritten(ImageId id, const ImageSubresourceRange* written) {
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	if (!image.registered || image.depth_id) {
 		EXIT("TextureCache: cannot mark an unavailable image GPU-written\n");
+	}
+	if (written != nullptr) {
+		RefreshImage(id);
+		CommitGpuWrite(image, written->base_level, written->level_count,
+		               AllLayers(image, written->base_layer, written->layer_count));
+		return;
 	}
 	TrackImage(id);
 	CommitGpuWrite(image);
@@ -2938,7 +3145,6 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 	const uint64_t guest_slice    = texels_per_slice * info.bytes_per_block;
 	EXIT_NOT_IMPLEMENTED(transfer_slice > UINT64_MAX / layers);
 	const uint64_t transfer_size = transfer_slice * layers;
-	EXIT_NOT_IMPLEMENTED(guest_slice > full_slice_size);
 	if (transfer_bytes == info.bytes_per_block) {
 		if (!info.IsTiled()) {
 			const auto copies = info.BufferCopies(destination_offset);
@@ -2950,8 +3156,9 @@ void TextureCache::DownloadDepth(Image& image, Buffer& destination, uint64_t des
 		}
 		return;
 	}
+	// The D16 conversion below reads level 0 of each slice only.
 	EXIT_NOT_IMPLEMENTED(info.bytes_per_block != sizeof(uint16_t) ||
-	                     transfer_bytes != sizeof(uint32_t));
+	                     transfer_bytes != sizeof(uint32_t) || guest_slice > full_slice_size);
 	const std::array copies {vk::BufferImageCopy {0,
 	                                              info.pitch,
 	                                              info.extent.height,
@@ -3143,6 +3350,18 @@ bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture
 	return true;
 }
 
+bool TextureCache::DownloadEvictedImage(ImageId id) {
+	if (!DownloadImageMemory(id, nullptr, false, true)) {
+		return false;
+	}
+	// Rare (memory pressure only): one console line at each power of two.
+	static std::atomic<uint32_t> s_trapped {0};
+	if (const auto n = s_trapped.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+		std::printf("Note: evicted image write-back held guest accesses until it landed (%u so far)\n", n);
+	}
+	return true;
+}
+
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
@@ -3267,10 +3486,24 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 	return true;
 }
 
+// KYTY_TEXTURE_INVALIDATE_SKIP: 1 (default) an invalidation of memory without images returns before
+// the cache lock, which guest threads otherwise wait for; 0 always takes it.
+static bool InvalidateSkipEnabled() {
+	static std::atomic<int64_t> enabled_once {Common::OnceUnset};
+	const auto enabled = static_cast<bool>(Common::Once(enabled_once, [] {
+		const char* value = std::getenv("KYTY_TEXTURE_INVALIDATE_SKIP");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}));
+	return enabled && !PerfStats::AbOff("texture_invalidate_skip");
+}
+
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size, uint8_t reason) {
+	const auto page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+	if (InvalidateSkipEnabled() && !m_image_presence.MayHold(page_begin, page_end - page_begin)) {
+		return;
+	}
 	std::scoped_lock lock {m_lock};
-	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
-	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	Common::SmallVector<ImageId, 8> image_ids;
 	ForEachImageInRegion(page_begin, page_end - page_begin,
 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
@@ -3348,12 +3581,48 @@ bool TextureCache::ClearMetaSurfaces(std::span<const MetaClearTarget> targets) {
 	if (!any_written) {
 		return false;
 	}
+	bool whole_layers = true;
 	for (const auto& target: targets) {
 		if (target.written) {
-			m_surface_metas.find(target.address)->second.clear_mask.set();
+			auto& metadata = m_surface_metas.find(target.address)->second;
+			metadata.clear_mask.set();
+			whole_layers &= IsHtileLayerWrite(target.address, metadata.depth_address, target.size);
 		}
 	}
-	return true;
+	NoteComputeMetaClear(whole_layers, targets);
+	return whole_layers;
+}
+
+// The depth image that last bound this HTile range still owns it, and [address, address + size)
+// is a whole number of its HTile layers, at most all of them.
+bool TextureCache::IsHtileLayerWrite(uint64_t address, uint64_t depth_address, uint64_t size) {
+	bool whole = false;
+	ForEachImageInRegion(depth_address, 1, [&](ImageId, Image& image) {
+		TileSizeAlign layer {};
+		if (whole || !image.registered || image.depth_id || image.info.data.address != depth_address ||
+		    image.info.metadata.kind != ImageMetadataKind::Htile ||
+		    image.info.metadata.range.address != address ||
+		    !TileGetHtileSize(image.info.extent.width, image.info.extent.height, layer) || layer.size == 0) {
+			return;
+		}
+		whole = size != 0 && size % layer.size == 0 && size / layer.size <= image.info.resources.layers;
+	});
+	return whole;
+}
+
+// Accepted (dropped) and refused (run, clear still marked) compute HTile clears: one console line
+// at each power of two, the refusals with the sizes that decided them.
+void TextureCache::NoteComputeMetaClear(bool accepted, std::span<const MetaClearTarget> targets) {
+	static std::atomic<uint32_t> s_accepted {0};
+	static std::atomic<uint32_t> s_refused {0};
+	const auto n = (accepted ? s_accepted : s_refused).fetch_add(1, std::memory_order_relaxed) + 1;
+	if (!std::has_single_bit(n)) {
+		return;
+	}
+	const auto first = std::ranges::find_if(targets, [](const auto& target) { return target.written; });
+	std::printf("Note: compute HTile clear %s (%u so far): 0x%016" PRIx64 " size 0x%" PRIx64 "\n",
+	            accepted ? "dropped as a clear" : "runs, not whole HTile layers", n, first->address,
+	            first->size);
 }
 
 bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
@@ -3364,6 +3633,35 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	}
 	found->second.clear_mask.set(slice, is_clear);
 	return true;
+}
+
+bool TextureCache::ConsumeMetaClears(CommandBuffer& command, ImageId id, uint32_t base_layer,
+                                     uint32_t layer_count, vk::ImageAspectFlags aspects,
+                                     const vk::ClearDepthStencilValue& clear, bool load_clear) {
+	std::scoped_lock lock {m_lock};
+	const auto&      image = m_slot_images[id];
+	const auto       found = m_surface_metas.find(image.info.metadata.range.address);
+	if (image.info.metadata.kind != ImageMetadataKind::Htile || found == m_surface_metas.end()) {
+		return false;
+	}
+	auto& pending = found->second.clear_mask;
+	if (layer_count == 0 || base_layer >= pending.size() || layer_count > pending.size() - base_layer) {
+		return false;
+	}
+	bool all_pending = load_clear;
+	for (uint32_t layer = base_layer; layer < base_layer + layer_count; layer++) {
+		all_pending &= pending.test(layer);
+	}
+	vk::ClearValue value {};
+	value.depthStencil       = clear;
+	value.depthStencil.depth = HostDepthClear(image.backing.format, clear.depth);
+	for (uint32_t layer = base_layer; layer < base_layer + layer_count; layer++) {
+		if (!all_pending && aspects && pending.test(layer)) {
+			ClearImage(command, id, image.backing.format, {aspects, 0, 1, layer, 1}, value);
+		}
+		pending.reset(layer);
+	}
+	return all_pending;
 }
 
 bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
@@ -3433,7 +3731,7 @@ void TextureCache::RunGarbageCollector() {
 			// An edge write means the guest reused the memory: free the image without download.
 			MarkDirtyIfEdgesModified(*owner);
 			if (owner->SafeToDownload() &&
-			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
+			    (!pressured || owner->info.HasStencil() || !DownloadEvictedImage(id))) {
 				continue;
 			}
 			--deletions;

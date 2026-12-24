@@ -25,6 +25,17 @@ inline constexpr uint64_t ASYNC_PIPELINE_NOT_SKIPPED = UINT64_MAX;
 	return uncapped || frame - first_skip < ASYNC_PIPELINE_SKIP_FRAMES;
 }
 
+// Past the cap, whether the draw of a still queued key waits now: one key per guest frame does, the others stay
+// skipped until a later frame or until a worker has created theirs. After a scene change dozens expire together,
+// and creating them all in one frame froze it for seconds. `last_wait`: guest frame of the last such wait.
+[[nodiscard]] constexpr bool AsyncPipelineWaitAtCap(uint64_t& last_wait, uint64_t frame) {
+	if (last_wait == frame) {
+		return false;
+	}
+	last_wait = frame;
+	return true;
+}
+
 // KYTY_ASYNC_PIPELINE: guest frames after which a target not drawn since is taken as new: its
 // memory may hold another target of the same format now (a level reusing a menu's memory).
 inline constexpr uint64_t ASYNC_TARGET_STALE_FRAMES = 60;
@@ -51,6 +62,18 @@ constexpr void AsyncTargetNoteDrawn(AsyncTargetHistory& history, uint64_t frame)
 		history.first_drawn = frame;
 	}
 	history.last_drawn = frame;
+}
+
+// KYTY_ASYNC_GEOMETRY_PASS: a draw into a new target may be skipped too when it belongs to a 3D pass that
+// already runs: at least two color targets of 256 or more on both sides, a depth write behind a depth test that
+// can fail, and the depth target and one color target drawn before (AsyncTargetDrawnBefore). The game then adds a
+// target to a pass it redraws; waiting for each pipeline of that pass in one frame froze it for seconds. A pass
+// with only new targets still waits: the game may draw it once and keep the picture.
+inline constexpr uint32_t ASYNC_GEOMETRY_PASS_MIN_SIDE = 256;
+[[nodiscard]] constexpr bool AsyncGeometryPassRuns(uint32_t colors, uint32_t colors_drawn_before, bool depth_drawn_before,
+                                                   uint32_t smallest_side, bool depth_tested_and_written) {
+	return depth_tested_and_written && colors >= 2 && smallest_side >= ASYNC_GEOMETRY_PASS_MIN_SIDE &&
+	       depth_drawn_before && colors_drawn_before != 0;
 }
 
 // KYTY_PS_EMIT_ASYNC: what a draw does with the pixel permutation a worker is emitting for it.
@@ -105,17 +128,21 @@ inline constexpr uint64_t PsPrepUntakenPlansPerTake = 10;
 	       plans < plans_taken + PsPrepUntakenPlanFloor + PsPrepUntakenPlansPerTake * programs_taken;
 }
 
-// The next job for a pipeline worker: the skipped keys first, in first-skip order (the nearest cap
-// first), then the predicted ones. LIFO among skipped keys left the oldest queued until their cap,
-// and the draw then created it inline. `uncapped(job)` (KYTY_ASYNC_TESS, tessellation): such skipped
+// The next job for a pipeline worker: the blocking keys first (predicted for a draw that may not be skipped: the
+// draw thread stops at it, and creates it itself while it is still queued), then the skipped keys, in first-skip
+// order (the nearest cap first), then the other predicted ones. LIFO among skipped keys left the oldest queued
+// until their cap, and the draw then created it inline. `uncapped(job)` (KYTY_ASYNC_TESS, tessellation): such skipped
 // keys go after the capped ones, as they have no cap to miss; ahead of them, their creations of
 // seconds held every worker while capped keys reached their cap. One of the queues is not empty.
 template <class Queue, class Uncapped>
-[[nodiscard]] constexpr typename Queue::value_type AsyncPipelinePop(Queue& skipped, Queue& predicted,
+[[nodiscard]] constexpr typename Queue::value_type AsyncPipelinePop(Queue& blocking, Queue& skipped, Queue& predicted,
                                                                     Uncapped uncapped) {
-	const auto capped = std::find_if_not(skipped.begin(), skipped.end(), uncapped);
-	auto&      from   = skipped.empty() ? predicted : skipped;
-	const auto next   = capped != skipped.end() ? capped : from.begin();
+	auto& from = !blocking.empty() ? blocking : !skipped.empty() ? skipped : predicted;
+	auto  next = from.begin();
+	if (&from == &skipped) {
+		const auto capped = std::find_if_not(skipped.begin(), skipped.end(), uncapped);
+		if (capped != skipped.end()) next = capped;
+	}
 	auto       job    = std::move(*next);
 	from.erase(next);
 	return job;

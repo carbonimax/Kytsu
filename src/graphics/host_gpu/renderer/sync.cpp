@@ -15,8 +15,6 @@
 
 namespace Libs::Graphics::Sync {
 
-constexpr uint64_t GRAPHICS_REFERENCE_CLOCK_FREQUENCY = 100000000;
-
 bool HostStallActive() noexcept {
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_HOST_STALL_AS_CAPTURE");
@@ -33,13 +31,13 @@ bool ScaleReferenceClock(uint64_t host_ticks, uint64_t host_frequency, uint64_t&
 	const auto     whole_seconds = host_ticks / host_frequency;
 	const auto     remainder     = host_ticks % host_frequency;
 	constexpr auto MAX_VALUE     = std::numeric_limits<uint64_t>::max();
-	if (whole_seconds > MAX_VALUE / GRAPHICS_REFERENCE_CLOCK_FREQUENCY ||
-	    remainder > MAX_VALUE / GRAPHICS_REFERENCE_CLOCK_FREQUENCY) {
+	if (whole_seconds > MAX_VALUE / REFERENCE_CLOCK_FREQUENCY ||
+	    remainder > MAX_VALUE / REFERENCE_CLOCK_FREQUENCY) {
 		return false;
 	}
 
-	const auto whole_value      = whole_seconds * GRAPHICS_REFERENCE_CLOCK_FREQUENCY;
-	const auto fractional_value = (remainder * GRAPHICS_REFERENCE_CLOCK_FREQUENCY) / host_frequency;
+	const auto whole_value      = whole_seconds * REFERENCE_CLOCK_FREQUENCY;
+	const auto fractional_value = (remainder * REFERENCE_CLOCK_FREQUENCY) / host_frequency;
 	if (whole_value > MAX_VALUE - fractional_value) {
 		return false;
 	}

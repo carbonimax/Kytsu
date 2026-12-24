@@ -714,6 +714,16 @@ bool WorkgroupIsSingleWave(const EmitterState& state) {
 	return threads <= state.program.wave_size;
 }
 
+bool FenceJoinsWorkgroup(const EmitterState& state) {
+	return state.profile.fence_joins_workgroup && !WorkgroupIsSingleWave(state);
+}
+
+void EmitWaveFence(EmitterState& state) {
+	state.builder.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice),
+	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask |
+	                                                 spv::MemorySemanticsWorkgroupMemoryMask));
+}
+
 bool EmittingInGuestLoop(const EmitterState& state) {
 	const auto* block = state.current_block;
 	if (block == nullptr) {

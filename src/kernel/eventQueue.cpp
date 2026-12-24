@@ -92,11 +92,13 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 
 	TriggerExpiredTimers(Common::SteadyNs());
 
-	int ret = 0;
+	int                          ret = 0;
+	std::list<KernelEqueueEvent> levels;
 
 	for (auto it = m_events.begin(); it != m_events.end();) {
 		auto& event = *it;
 		bool  erase = false;
+		bool  level = false;
 		while (event.triggered) {
 			ev[ret++] = event.event;
 			if ((event.event.flags & EV_ONESHOT) != 0) {
@@ -118,6 +120,7 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 				event.triggered = true;
 			} else {
 				// A persistent level is delivered again by the next wait, not this batch.
+				level = event.triggered;
 				break;
 			}
 
@@ -125,11 +128,18 @@ int KernelEqueuePrivate::GetTriggeredEvents(KernelEvent* ev, int num) {
 				break;
 			}
 		}
-		it = (erase ? m_events.erase(it) : std::next(it));
+		const auto next = std::next(it);
+		if (erase) {
+			m_events.erase(it);
+		} else if (level) {
+			levels.splice(levels.end(), m_events, it);
+		}
+		it = next;
 		if (ret >= num) {
 			break;
 		}
 	}
+	m_events.splice(m_events.end(), levels);
 
 	return ret;
 }
@@ -243,7 +253,8 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
 		return e.event.ident == ident && e.event.filter == filter;
 	});
 	if (it != m_events.end()) {
-		auto& event = *it;
+		auto&      event = *it;
+		const bool idle  = !event.triggered;
 
 		if (event.filter.trigger_func != nullptr) {
 			event.filter.trigger_func(&event, trigger_data);
@@ -252,6 +263,9 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
 		}
 		SyncTrace::Wake(SyncTrace::Kind::Equeue, this, m_name.c_str(),
 		                (static_cast<uint64_t>(static_cast<uint16_t>(filter)) << 48u) | ident, 0);
+		if (idle) {
+			m_events.splice(m_events.end(), m_events, it);
+		}
 
 		m_cond_var.Signal();
 
@@ -443,6 +457,51 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	}
 
 	return OK;
+}
+
+static void FdEventResetFunc(KernelEqueueEvent* event) {
+	EXIT_IF(event == nullptr);
+	event->triggered = false;
+}
+
+// Based on Prosperismo (github.com/medfa12/prosperismo-public, 2f0abd4e), keeping the size in data.
+// shortcut: the descriptor is reported ready once, at registration (our file I/O is synchronous);
+// track real readiness when a title waits on a socket or pipe this way.
+static int AddFdEvent(KernelEqueue eq, int fd, size_t size, void* udata, int16_t filter) {
+	KernelEqueueEvent event {};
+	event.event.ident       = static_cast<uintptr_t>(fd);
+	event.event.filter      = filter;
+	event.event.flags       = EV_ADD;
+	event.event.data        = static_cast<intptr_t>(size);
+	event.event.udata       = udata;
+	event.filter.reset_func = FdEventResetFunc;
+	event.triggered         = true;
+
+	return KernelAddEvent(eq, event);
+}
+
+int KYTY_SYSV_ABI KernelAddReadEvent(KernelEqueue eq, int fd, size_t size, void* udata) {
+	PRINT_NAME();
+
+	return AddFdEvent(eq, fd, size, udata, KERNEL_EVFILT_READ);
+}
+
+int KYTY_SYSV_ABI KernelDeleteReadEvent(KernelEqueue eq, int fd) {
+	PRINT_NAME();
+
+	return KernelDeleteEvent(eq, static_cast<uintptr_t>(fd), KERNEL_EVFILT_READ);
+}
+
+int KYTY_SYSV_ABI KernelAddWriteEvent(KernelEqueue eq, int fd, size_t size, void* udata) {
+	PRINT_NAME();
+
+	return AddFdEvent(eq, fd, size, udata, KERNEL_EVFILT_WRITE);
+}
+
+int KYTY_SYSV_ABI KernelDeleteWriteEvent(KernelEqueue eq, int fd) {
+	PRINT_NAME();
+
+	return KernelDeleteEvent(eq, static_cast<uintptr_t>(fd), KERNEL_EVFILT_WRITE);
 }
 
 int KYTY_SYSV_ABI KernelAddUserEvent(KernelEqueue eq, int id) {

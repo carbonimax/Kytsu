@@ -80,6 +80,9 @@ struct MemoryInfo {
 	bool                    offen                                                 = false;
 	bool                    coherent                                              = false;
 	bool                    planning_only                                         = false;
+	// A store whose V# NUM_RECORDS only the shader computes: the binding takes 0xffffffff and the
+	// shader checks the store against its own count (ResourceTracking, EmitStoreMemory).
+	bool                    runtime_records                                       = false;
 
 	[[nodiscard]] bool IsCoherentBufferPairLoad(ValueOpcode opcode) const {
 		return kind == ResourceKind::Buffer && opcode == ValueOpcode::LoadBufferU32x2 && coherent &&
@@ -140,6 +143,12 @@ struct BufferResource {
 	// Accessed through an 8- or 16-bit view: the descriptor keeps the exact range
 	// (Spirv::StorageDeviceRange).
 	bool                   subword            = false;
+	// A runtime-records store V# whose address words come from host buffer loads (ResourceTracking
+	// RuntimeRecordsStoreSource): its sentinel write range may not start on a table the host read.
+	bool                   host_load_words    = false;
+	// A runtime-records store V# bound at the user-data base of its address (ResourceTracking
+	// PlanUserBase): the shader adds the rest, so no table read ends the range before it.
+	bool                   user_base          = false;
 
 	bool operator==(const BufferResource& other) const = default;
 };
@@ -307,6 +316,7 @@ enum class StageOutputKind {
 	ObjectPrimitiveId,
 	Depth,
 	SampleMask,
+	StencilRef,
 	PointSize,
 	ClipDistance,
 	CullDistance,
@@ -863,9 +873,10 @@ struct ResourcePlan {
 	UniformFillPlan                     uniform_fill;
 	// x86 walker over the retained SRT, descriptor and condition values.
 	std::unique_ptr<Xbyak::CodeGenerator> srt_code;
-	// KYTY_SRT_INLINE_THUNKS=2 (verify): the walker without inlined thunks, run after srt_code.
+	// KYTY_SRT_INLINE_THUNKS=2 (verify): the walker with every value out of line, run after srt_code.
 	std::unique_ptr<Xbyak::CodeGenerator> srt_code_check;
 	uint32_t                              srt_user_data = 0; // User-data DWORDs the walker reads.
+	uint32_t                              srt_outputs   = 0; // Scratch bytes holding the walk's results.
 	uint32_t                              srt_captures  = 0; // Scratch offset of loaded addresses.
 	uint32_t                              srt_restart   = 0; // Scratch byte set when a walk restarted.
 	// GPU-thread scratch for walker results and material keys.

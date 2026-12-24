@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/memTrackProf.h"
 #include "graphics/host_gpu/renderer/cmdRecord.h"
+#include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
@@ -486,14 +487,14 @@ CommandBuffer& CommandScheduler::Current() {
 	return m_command;
 }
 
-// KYTY_CP_RECORD_MIN_FRAME_MS=M (default 25, 0 = always): the recorder thread takes a command buffer only
+// KYTY_CP_RECORD_MIN_FRAME_MS=M (default 19, 0 = always): the recorder thread takes a command buffer only
 // while presented frames are at least M ms apart on average (PerfStats::RecentFrameUs). At the display
 // rate the GPU thread has time to spare and the hand-off only delays the submission.
 static uint64_t RecordMinFrameUs() {
 	static std::atomic<int64_t> value_once {Common::OnceUnset};
 	const auto value = static_cast<uint64_t>(Common::Once(value_once, [] {
 		const char* env = std::getenv("KYTY_CP_RECORD_MIN_FRAME_MS");
-		return env != nullptr ? std::strtoull(env, nullptr, 10) * 1000ull : 25000ull;
+		return env != nullptr ? std::strtoull(env, nullptr, 10) * 1000ull : CpPipeline::SlowFrameUs;
 	}));
 	return value;
 }
@@ -540,14 +541,14 @@ static bool IdleSubmitSplitsPasses() {
 	return value;
 }
 
-// KYTY_IDLE_SUBMIT_MIN_FRAME_MS=M (default 25, 0 = always): only while presented frames are at least M ms apart
+// KYTY_IDLE_SUBMIT_MIN_FRAME_MS=M (default 19, 0 = always): only while presented frames are at least M ms apart
 // on average: a slow game is usually held back by the command processor, while a game at the display
 // rate is held back by the GPU or the display, where splitting its passes only adds GPU work.
 static uint64_t IdleSubmitMinFrameUs() {
 	static std::atomic<int64_t> value_once {Common::OnceUnset};
 	const auto value = static_cast<uint64_t>(Common::Once(value_once, [] {
 		const char* env = std::getenv("KYTY_IDLE_SUBMIT_MIN_FRAME_MS");
-		return env != nullptr ? std::strtoull(env, nullptr, 10) * 1000ull : 25000ull;
+		return env != nullptr ? std::strtoull(env, nullptr, 10) * 1000ull : CpPipeline::SlowFrameUs;
 	}));
 	return value;
 }

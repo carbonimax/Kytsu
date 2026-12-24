@@ -203,7 +203,7 @@ bool TranslateJob(const Job& job, ShaderRecompiler::TranslateResult* out) {
 	// What PrepareShaderSource does for a pixel shader without calls. Calls are linked per draw
 	// (ShaderSource refresh) and only supported in compute shaders: leave them to the GPU thread.
 	ShaderRecompiler::Decoder::Program decoded;
-	ShaderRecompiler::Decoder::DecodeProgram(job.code, decoded);
+	ShaderRecompiler::Decoder::DecodeProgram(job.code, decoded, true);
 	if (decoded.has_swap_pc) {
 		return false;
 	}

@@ -217,6 +217,29 @@ void DumpShaderOriginal(const char* stage_name, uint64_t shader_hash,
 	file.Write(code.data(), code.size_bytes());
 }
 
+} // namespace
+
+void WriteFatalShader(const void* context) {
+	const auto& shader = *static_cast<const ShaderRecompiler::FatalShader*>(context);
+	const auto  name   = fmt::format("shader_{:016x}.txt", shader.hash);
+	const auto  path   = Config::GetShaderLogFolder() / "fatal" / name;
+	Common::File::CreateDirectories(path.parent_path());
+	Common::File file(path);
+	if (file.IsInvalid()) {
+		ShaderRecompiler::DescribeFatalShader(shader, [](std::string_view text) { Log::WriteToConsoleAndLog(text); });
+		return;
+	}
+	bool header = true;
+	ShaderRecompiler::DescribeFatalShader(shader, [&](std::string_view text) {
+		if (std::exchange(header, false)) {
+			Log::WriteToConsoleAndLog(fmt::format("{}decoded listing in <shader log folder>/fatal/{}\n", text, name));
+		}
+		file.Write(text.data(), static_cast<uint32_t>(text.size()));
+	});
+}
+
+namespace {
+
 bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
                          const std::vector<uint32_t>& spirv, bool maintenance8_enabled) {
 	if (!Config::ShaderValidationEnabled()) {
@@ -801,6 +824,10 @@ struct PipelineCache::ProgramCache {
 				return bind(*permutation);
 			}
 		}
+		// Past the hit path: a fatal stop from here on writes this shader's listing.
+		const ShaderRecompiler::FatalShader fatal_shader {
+		    .stage = options.stage, .hash = params.hash, .code = params.code, .back_code = params.back_code};
+		const Common::DbgReportContext fatal_context(WriteFatalShader, &fatal_shader);
 
 		// KYTY_PS_EMIT_ASYNC: the permutation of this draw's specialization may be on a worker already.
 		if constexpr (std::is_same_v<InputInfo, ShaderPixelInputInfo>) {
@@ -1338,7 +1365,8 @@ struct PipelineCache::ProgramCache {
 			           const char* value = std::getenv("KYTY_CONST_READ_ALIAS");
 			           return value == nullptr || value[0] != '0';
 		           }(),
-		           .bary_interp_once = graphics.bary_interp_once} {
+		           .bary_interp_once = graphics.bary_interp_once,
+		           .fence_joins_workgroup = graphics.fence_joins_workgroup} {
 		lookup_key.static_state.reserve(MaxStaticKeyWords);
 	}
 	~ProgramCache() {
@@ -1444,6 +1472,7 @@ struct PipelineCache::PendingPipeline {
 	uint64_t                           first_skip = ASYNC_PIPELINE_NOT_SKIPPED;
 	// KYTY_COMPILE_LOG: handed out by a skip miss (set before it is queued), last skip log frame (CP).
 	bool                               skip_miss = false;
+	bool                               blocking  = false; // in ParallelPool::blocking (the thread that owns m_pending)
 	uint64_t                           log_frame = ASYNC_PIPELINE_NOT_SKIPPED;
 };
 
@@ -1452,12 +1481,30 @@ struct PipelineCache::ParallelPool {
 	std::condition_variable                      work;
 	std::condition_variable                      done;
 	std::deque<std::shared_ptr<PendingPipeline>> queue;
+	// Keys a draw waits for, or is predicted to wait for (AsyncPipelinePop).
+	std::deque<std::shared_ptr<PendingPipeline>> blocking;
 	// KYTY_ASYNC_PIPELINE: keys whose draws are skipped, in first-skip order (AsyncPipelinePop). A
-	// job may sit in both queues; the second pop finds it taken.
+	// job may sit in several queues; the later pops find it taken.
 	std::deque<std::shared_ptr<PendingPipeline>> skipped;
+	// KYTY_PIPELINE_PROBE_THREADS: skipped keys the probe threads ask the driver cache for; a missing one
+	// moves to `skipped`.
+	std::deque<std::shared_ptr<PendingPipeline>> probes;
+	std::condition_variable                      probe_work;
 	uint32_t                                     running = 0;
+	uint32_t                                     probing = 0;
 	bool                                         stop    = false;
 	std::vector<std::thread>                     threads;
+	std::vector<std::thread>                     probe_threads;
+	// A key whose draw is skipped, under `mutex`.
+	void AddSkipped(std::shared_ptr<PendingPipeline> job) {
+		if (probe_threads.empty()) {
+			skipped.push_back(std::move(job));
+			work.notify_one();
+		} else {
+			probes.push_back(std::move(job));
+			probe_work.notify_one();
+		}
+	}
 	// The thread that creates pipelines: handed out, then found created / being created / still queued.
 	uint64_t prefetched = 0;
 	uint64_t ready      = 0;
@@ -1470,6 +1517,19 @@ static uint32_t ParallelWorkers() {
 	if (value != nullptr) return static_cast<uint32_t>(std::clamp(std::atoi(value), 0, 16));
 	// Default: half the hardware threads, 1..8, as the warm-up (8 from 16 threads up).
 	return std::clamp(std::thread::hardware_concurrency() / 2u, 1u, 8u);
+}
+
+// Threads that only create pipelines the driver cache holds, so that a burst of them (a view switch)
+// does not wait behind the workers' compiles.
+static uint32_t ProbeThreads() {
+	const char* value = std::getenv("KYTY_PIPELINE_PROBE_THREADS");
+	if (value != nullptr) return static_cast<uint32_t>(std::clamp(std::atoi(value), 0, 8));
+#if defined(__APPLE__)
+	return 0; // MoltenVK's cache holds the MSL only: Metal would still compile it.
+#else
+	// A quarter of the hardware threads, 1..4 (4 from 16 threads up): a miss costs about 15 ms, a hit 0.2 ms.
+	return std::clamp(std::thread::hardware_concurrency() / 4u, 1u, 4u);
+#endif
 }
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
@@ -1497,10 +1557,10 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 				std::unique_lock lock(pool.mutex);
 				for (;;) {
 					pool.work.wait(lock, [&pool] {
-						return pool.stop || !pool.skipped.empty() || !pool.queue.empty();
+						return pool.stop || !pool.blocking.empty() || !pool.skipped.empty() || !pool.queue.empty();
 					});
 					if (pool.stop) return;
-					auto job = AsyncPipelinePop(pool.skipped, pool.queue,
+					auto job = AsyncPipelinePop(pool.blocking, pool.skipped, pool.queue,
 					                            [this](const auto& queued) { return AsyncUncapped(*queued); });
 					uint32_t queued = 0;
 					if (!job->state.compare_exchange_strong(queued, 1)) continue; // taken inline
@@ -1518,6 +1578,17 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 		const char* async = std::getenv("KYTY_ASYNC_PIPELINE");
 		m_async           = async == nullptr || std::strcmp(async, "0") != 0;
 		if (m_async) PipelineCacheLog("Pipeline async: draws skipped while their pipeline is created (KYTY_ASYNC_PIPELINE)");
+		if (const auto probes = m_async && m_graphics.pipeline_cache_control_enabled ? ProbeThreads() : 0; probes != 0) {
+			for (uint32_t i = 0; i < probes; i++) m_pool->probe_threads.emplace_back([this] { ProbeSkipped(); });
+			PipelineCacheLog("Pipeline probe: {} threads create the skipped draws' pipelines the driver cache holds "
+			                 "(KYTY_PIPELINE_PROBE_THREADS)", probes);
+		}
+		const char* blocking_first = std::getenv("KYTY_PIPELINE_BLOCKING_FIRST");
+		m_blocking_first = m_async && (blocking_first == nullptr || std::strcmp(blocking_first, "0") != 0);
+		if (m_blocking_first) {
+			PipelineCacheLog("Pipeline blocking first: the pipelines draws will wait for go ahead of the skipped draws' "
+			                 "(KYTY_PIPELINE_BLOCKING_FIRST)");
+		}
 		const char* async_tess = std::getenv("KYTY_ASYNC_TESS");
 		m_async_tess           = m_async && (async_tess == nullptr || std::strcmp(async_tess, "0") != 0);
 		if (m_async_tess) PipelineCacheLog("Pipeline async: tessellation draws skipped until created, no cap, depth-only too (KYTY_ASYNC_TESS)");
@@ -1564,7 +1635,11 @@ PipelineCache::~PipelineCache() {
 			m_pool->stop = true;
 		}
 		m_pool->work.notify_all();
+		m_pool->probe_work.notify_all();
 		for (auto& thread: m_pool->threads) {
+			thread.join();
+		}
+		for (auto& thread: m_pool->probe_threads) {
 			thread.join();
 		}
 		for (const auto& [key, job]: m_pending) {
@@ -2035,6 +2110,9 @@ void PipelineCache::Save() {
 		// The window saves at close, outside the thread that creates pipelines (render mutex held):
 		// queued jobs stay pending (a lookup creates them inline) and running ones finish first.
 		std::unique_lock lock(m_pool->mutex);
+		m_pool->probes.clear();
+		m_pool->done.wait(lock, [this] { return m_pool->probing == 0; }); // a miss joins `skipped`
+		m_pool->blocking.clear();
 		m_pool->queue.clear();
 		m_pool->skipped.clear();
 		m_pool->done.wait(lock, [this] { return m_pool->running == 0; });
@@ -2159,12 +2237,24 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 	}
 	const auto& db = sh.db_shader_control;
+	const auto  stencil_export =
+	    ResolveStencilExport(context, command.GetGraphics().stencil_export_enabled);
+	if (db.shader_stencil_test_export_enable || db.shader_stencil_op_export_enable) [[unlikely]] {
+		// One console line at each power of two, per kind.
+		static std::atomic<uint32_t> s_asked {0}, s_exported {0};
+		auto& counter = stencil_export != ShaderStencilExport::None ? s_exported : s_asked;
+		if (const auto n = counter.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+			std::printf("Note: pixel shader stencil export %s (%u draws so far)\n",
+			            &counter == &s_exported ? "passed to the host" : "kept on the registers", n);
+		}
+	}
 	// Without color outputs, a pixel shader still runs for its depth or coverage side effects.
 	const bool pixel_active =
 	    pixel_regs.ps_regs.data_addr != 0 &&
 	    (color_output_mask != 0 || db.shader_kill_enable || db.shader_z_export_enable ||
 	     db.shader_mask_export_enable || db.shader_dual_export_enable ||
-	     db.shader_execute_on_noop || sh.AlphaToMask());
+	     stencil_export != ShaderStencilExport::None || db.shader_execute_on_noop ||
+	     sh.AlphaToMask());
 	state.ps_active = pixel_active;
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	std::array<ShaderParams, 3> vertex_params;
@@ -2183,6 +2273,18 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0]);
 	}
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
+	if (mesh_active && vertex_info[0].mesh.primitives_per_group == 0) {
+		// shortcut: the shader does not run, so its buffer writes are lost too; run it with the
+		// rasterizer off if a title needs them.
+		static std::atomic<uint32_t> s_dropped {0};
+		if (const auto n = s_dropped.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Warning: dropping draws of a geometry shader that emits no vertex, with any buffer "
+			    "writes it makes (shader 0x{:016x}, {} draws so far).\n",
+			    vertex_params[0].hash, n));
+		}
+		return;
+	}
 	if (object_primitive_id) {
 		// PA_CL_OBJPRIM_ID_CNTL = 2: VGT_OBJECT_ID plus the pipelined 32-bit primitive ID.
 		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || !pixel_active ||
@@ -2237,9 +2339,11 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			vertex_info[0].indirect_draw    = true;
 		}
 	} else if (vertex_info[0].logical_stage == (tess_active ? ShaderType::Local : ShaderType::Vertex) &&
-	           state.indirect_offsets != ShaderIndirectOffsets {} && m_graphics.draw_parameters_enabled) {
-		// KYTY_INDIRECT_DRAW_GPU: the vertex (or tessellation local) shader loads the patched
-		// user-data slots from Vulkan's bases (upstream a5b3673a).
+	           state.indirect_count != 0 && m_graphics.draw_parameters_enabled) {
+		// GPU-read records: the vertex (or tessellation local) shader loads the patched user-data
+		// slots from Vulkan's bases (KYTY_INDIRECT_DRAW_GPU, upstream a5b3673a), and its index
+		// VGPRs start without the bases, also when the packet patches no slot: the hardware passes
+		// the bases only through patched slots, and a fetch prolog adds the SGPRs the title set.
 		vertex_info[0].indirect_offsets = state.indirect_offsets;
 		vertex_info[0].indirect_draw    = true;
 	}
@@ -2260,6 +2364,8 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
 		pixel_info.object_primitive_id = object_primitive_id;
 		pixel_info.mesh_layer_window   = mesh_layer_window;
+		pixel_info.ps_stencil_export   = stencil_export;
+		pixel_info.ps_early_z = pixel_info.ps_early_z && stencil_export == ShaderStencilExport::None;
 		// Early and late tests only for draws that write neither depth nor stencil: killing shaders
 		// that also wrote depth left square artifacts under that mode (cause not established).
 		const auto& depth_control = context.GetDepthControl();
@@ -3037,7 +3143,7 @@ std::string PipelineCache::KeyText(const GraphicsPipelineKey& key) {
 
 void PipelineCache::Prefetch(const HW::Context& ctx, const HW::UserConfig& ucfg,
                              const DrawRenderState& state, std::span<const RenderColorInfo> colors,
-                             uint64_t record) {
+                             bool blocking, uint64_t record) {
 	GraphicsPipelineKey key;
 	if (m_pool == nullptr || !MakeGraphicsKey(ctx, ucfg, state, colors, false, true, key)) {
 		PerfStats::Add(PerfStats::Counter::PrefetchNoKey, 1);
@@ -3046,18 +3152,30 @@ void PipelineCache::Prefetch(const HW::Context& ctx, const HW::UserConfig& ucfg,
 		}
 		return;
 	}
-	const bool known = m_graphics_pipelines.contains(key) || m_pending.contains(key);
+	blocking           = blocking && m_blocking_first;
+	const auto pending = m_pending.find(key);
+	const bool known   = pending != m_pending.end() || m_graphics_pipelines.contains(key);
 	if (PerfStats::CompileLogEnabled()) [[unlikely]] {
-		// F time record known(1/0) <KeyText>: the key predicted for a queued draw (K lines: the real one).
-		PerfStats::CompileLogLine("F %" PRIu64 " %" PRIu64 " %d %s", PerfStats::SteadyUs(), record, known ? 1 : 0,
+		// F time record known(1/0, 2: new and blocking) <KeyText>: the key predicted for a queued draw (K lines:
+		//   the real one).
+		PerfStats::CompileLogLine("F %" PRIu64 " %" PRIu64 " %d %s", PerfStats::SteadyUs(), record,
+		                          known ? 1 : blocking ? 2 : 0,
 		                          KeyText(key).c_str());
 	}
 	if (known) {
 		PerfStats::Add(PerfStats::Counter::PrefetchKnown, 1);
+		if (blocking && pending != m_pending.end() && !pending->second->blocking &&
+		    pending->second->state.load(std::memory_order_acquire) == 0) {
+			// Queued for a draw that could be skipped; this one will wait for it.
+			pending->second->blocking = true;
+			std::scoped_lock lock(m_pool->mutex);
+			m_pool->blocking.push_back(pending->second);
+			m_pool->work.notify_one();
+		}
 		return;
 	}
 	PerfStats::Add(PerfStats::Counter::PrefetchStarted, 1);
-	StartPending(key, state, false);
+	StartPending(key, state, false, blocking);
 }
 
 PipelineCache::Pipeline* PipelineCache::FindGraphicsPipeline(const CommandBuffer&   command,
@@ -3093,8 +3211,7 @@ bool PipelineCache::SkipMissing(const CommandBuffer& command, const DrawRenderSt
 			// A predicted key now skipped: its turn comes in first-skip order, not after the predictions.
 			std::scoped_lock lock(m_pool->mutex);
 			if (job->state.load(std::memory_order_relaxed) == 0) {
-				m_pool->skipped.push_back(pending->second);
-				m_pool->work.notify_one();
+				m_pool->AddSkipped(pending->second);
 			}
 		}
 	} else {
@@ -3114,7 +3231,8 @@ bool PipelineCache::SkipMissing(const CommandBuffer& command, const DrawRenderSt
 	if (PerfStats::CompileLogEnabled()) [[unlikely]] {
 		LogSkip(*job, may_skip);
 	}
-	if (!may_skip && job->state.load(std::memory_order_acquire) == 0) {
+	if (!may_skip && job->state.load(std::memory_order_acquire) == 0 &&
+	    (!m_blocking_first || AsyncPipelineWaitAtCap(m_cap_wait_frame, Frame()))) {
 		PerfStats::Add(PerfStats::Counter::AsyncBlockCap, 1);
 		return false;
 	}
@@ -3123,7 +3241,7 @@ bool PipelineCache::SkipMissing(const CommandBuffer& command, const DrawRenderSt
 
 PipelineCache::PendingPipeline* PipelineCache::StartPending(const GraphicsPipelineKey& key,
                                                             const DrawRenderState&     state,
-                                                            bool                       first) {
+                                                            bool first, bool blocking) {
 	auto       job         = std::make_shared<PendingPipeline>();
 	const auto vertex_info = state.VertexStages();
 	job->key               = key;
@@ -3136,17 +3254,18 @@ PipelineCache::PendingPipeline* PipelineCache::StartPending(const GraphicsPipeli
 	if (state.ps_active && job->pixel == nullptr) return nullptr;
 	auto* started = job.get();
 	job->skip_miss = first;
+	job->blocking  = blocking;
 	m_pending.emplace(key, job);
 	{
 		std::scoped_lock lock(m_pool->mutex);
 		if (first) {
-			m_pool->skipped.push_back(std::move(job));
+			m_pool->AddSkipped(std::move(job));
 		} else {
-			m_pool->queue.push_back(std::move(job));
+			(blocking ? m_pool->blocking : m_pool->queue).push_back(std::move(job));
 			m_pool->prefetched++;
+			m_pool->work.notify_one();
 		}
 	}
-	m_pool->work.notify_one();
 	return started;
 }
 
@@ -3160,12 +3279,12 @@ void PipelineCache::LogSkip(PendingPipeline& job, bool may_skip) {
 	size_t  len   = 0;
 	{
 		std::scoped_lock lock(m_pool->mutex);
-		// Position in the workers' order (AsyncPipelinePop): the capped skipped keys, the uncapped
-		// ones, then the predicted queue.
+		// Position in the workers' order (AsyncPipelinePop): the blocking keys (a skipped one is not looked for
+		// there), the capped skipped keys, the uncapped ones, then the predicted queue.
 		const auto& skipped = m_pool->skipped;
 		const auto& queue   = m_pool->queue;
-		len                 = skipped.size() + queue.size();
-		int64_t ahead       = 0;
+		int64_t ahead       = static_cast<int64_t>(m_pool->blocking.size());
+		len                 = m_pool->blocking.size() + skipped.size() + queue.size();
 		for (int pass = 0; pass < 3 && pos < 0; pass++) {
 			for (const auto& queued: pass < 2 ? skipped : queue) {
 				if (pass < 2 && AsyncUncapped(*queued) != (pass == 1)) continue;
@@ -3189,15 +3308,48 @@ bool PipelineCache::AsyncUncapped(const PendingPipeline& job) const {
 	return m_async_tess && job.stage_count == 3;
 }
 
-void PipelineCache::CreatePending(PendingPipeline& job, bool worker) {
+void PipelineCache::ProbeSkipped() {
+	SetPipelineCreationQuiet(true);
+	auto&            pool = *m_pool;
+	std::unique_lock lock(pool.mutex);
+	for (;;) {
+		pool.probe_work.wait(lock, [&pool] { return pool.stop || !pool.probes.empty(); });
+		if (pool.stop) return;
+		auto job = std::move(pool.probes.front());
+		pool.probes.pop_front();
+		uint32_t queued = 0;
+		if (!job->state.compare_exchange_strong(queued, 1)) continue; // taken inline or by a worker
+		pool.probing++;
+		lock.unlock();
+		bool created = false;
+		{
+			PerfStats::ScopedTimer timer(PerfStats::Counter::AsyncProbeNs, PerfStats::Counter::AsyncProbes);
+			created = CreatePending(*job, true, true);
+		}
+		PerfStats::Add(PerfStats::Counter::AsyncProbeHits, created ? 1 : 0);
+		lock.lock();
+		pool.probing--;
+		job->state.store(created ? 2 : 0, std::memory_order_release);
+		if (!created) {
+			// A worker that popped a predicted key meanwhile dropped it: queued again here.
+			pool.skipped.push_back(std::move(job));
+			pool.work.notify_one();
+		}
+		pool.done.notify_all();
+	}
+}
+
+bool PipelineCache::CreatePending(PendingPipeline& job, bool worker, bool cached_only) {
 	for (uint32_t i = 0; i < job.stage_count; i++) {
 		LoadStoredModule(job.stages[i]);
 	}
 	LoadStoredModule(job.pixel);
 	const auto begin = PerfStats::CompileLogEnabled() ? PerfStats::SteadyUs() : 0;
-	CreatePipelineInternal(m_graphics, job.pipeline, job.key.rendering, job.key.vertex_input,
-	                       job.key.static_params, std::span(job.stages).first(job.stage_count),
-	                       job.pixel, m_driver_cache);
+	const bool created =
+	    CreatePipelineInternal(m_graphics, job.pipeline, job.key.rendering, job.key.vertex_input,
+	                           job.key.static_params, std::span(job.stages).first(job.stage_count),
+	                           job.pixel, m_driver_cache, cached_only);
+	if (!created) return false;
 	job.feedback = LastPipelineCacheFeedback();
 	EXIT_NOT_IMPLEMENTED(job.pipeline.pipeline == nullptr || job.pipeline.pipeline_layout == nullptr);
 	if (PerfStats::CompileLogEnabled()) {
@@ -3209,23 +3361,28 @@ void PipelineCache::CreatePending(PendingPipeline& job, bool worker) {
 		                          job.key.ps_shader_id, worker ? 1 : 0, job.skip_miss ? 1 : 0,
 		                          GraphicsPipelineKeyHash {}(job.key));
 	}
+	return true;
 }
 
 void PipelineCache::TakePending(PendingPipeline& job) {
 	uint32_t state = 0;
-	if (job.state.compare_exchange_strong(state, 1)) {
-		m_pool->taken++;
-		CreatePending(job, false);
-		job.state.store(2, std::memory_order_release);
-		return;
+	if (!job.state.compare_exchange_strong(state, 1)) {
+		if (state == 2) {
+			m_pool->ready++;
+			return;
+		}
+		std::unique_lock lock(m_pool->mutex);
+		m_pool->done.wait(lock, [&job] { return job.state.load(std::memory_order_acquire) != 1; });
+		state = 0;
+		if (!job.state.compare_exchange_strong(state, 1)) {
+			m_pool->waited++;
+			return;
+		}
+		// A probe that found nothing: created here, not behind the queue.
 	}
-	if (state == 2) {
-		m_pool->ready++;
-		return;
-	}
-	m_pool->waited++;
-	std::unique_lock lock(m_pool->mutex);
-	m_pool->done.wait(lock, [&job] { return job.state.load(std::memory_order_acquire) == 2; });
+	m_pool->taken++;
+	CreatePending(job, false);
+	job.state.store(2, std::memory_order_release);
 }
 
 std::shared_ptr<PipelineCache::PendingPipeline> PipelineCache::CreateWhileScanning(const GraphicsPipelineKey& key,
@@ -3247,7 +3404,7 @@ std::shared_ptr<PipelineCache::PendingPipeline> PipelineCache::CreateWhileScanni
 			// Every worker busy (with queued draws' pipelines): no wait, no scan; create it here.
 			job->state.store(1, std::memory_order_relaxed);
 		} else {
-			m_pool->skipped.push_front(job);
+			m_pool->blocking.push_front(job);
 		}
 	}
 	if (job->state.load(std::memory_order_relaxed) == 1) {

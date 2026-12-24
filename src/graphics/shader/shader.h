@@ -232,6 +232,7 @@ struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 
 enum class ShaderAlphaBlendSource : uint8_t { None, SourceAlpha, SourceAlphaOne, SourceAlphaZero };
 enum class ShaderPixelParameterMode : uint8_t { FirstVertex, LastVertex, Rectangle };
+enum class ShaderStencilExport : uint8_t { None, Test, Operation };
 
 struct ShaderPixelInputInfo {
 	bool ps_single_sample = false;
@@ -272,6 +273,7 @@ struct ShaderPixelInputInfo {
 	bool                                           ps_pixel_kill_enable         = false;
 	bool                                           ps_depth_export_enable       = false;
 	bool                                           ps_sample_mask_export_enable = false;
+	ShaderStencilExport                            ps_stencil_export = ShaderStencilExport::None;
 	bool                                           ps_sample_shading            = false;
 	bool                                           dual_source_blending         = false;
 	bool                                           object_primitive_id          = false;

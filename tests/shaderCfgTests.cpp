@@ -2318,6 +2318,73 @@ void TestMultiWaveWorkgroupHiddenBarriers() {
   }
 }
 
+// AMD's RDNA2 compiler makes an s_barrier of every fence and Acquire or Release atomic on buffer or
+// image memory. In a multi-wave workgroup the coherent pair accesses, the 64-bit LDS atomics and the
+// cache invalidations use relaxed atomics and the one fence that compiler keeps apart from it.
+void TestMultiWaveWorkgroupWideAtomicBarriers() {
+  using namespace ShaderRecompiler;
+  const std::array code = {
+      EncodeMubuf0(0x0d, 0, false, true) | (1u << 15u), EncodeMubuf1(4, 0, 0), // BUFFER_LOAD_DWORDX2 DLC
+      EncodeMubuf0(0x1d, 8, false, true) | (1u << 15u), EncodeMubuf1(4, 0, 0), // BUFFER_STORE_DWORDX2 DLC
+      EncodeDs0(0x40), EncodeDs1(0, 4, 1),                                     // DS_ADD_U64
+      EncodeDs0(0x70), EncodeDs1Ex(6, 4, 4, 1),                                // DS_CMPST_RTN_B64
+      0xe1c40000u, 0u, 0xe1c80000u, 0u,                                        // BUFFER_GL0_INV, GL1_INV
+      EncodeSopp(0x01),
+  };
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  options.host_features.buffer_int64_atomics = true;
+  ShaderComputeInputInfo compute{};
+  compute.threads_num[1] = compute.threads_num[2] = compute.thread_ids_num = 1;
+  compute.lds_size_dwords = 16;
+  options.input_info.compute = &compute;
+  const uint32_t invalidate = spv::MemorySemanticsAcquireMask | spv::MemorySemanticsUniformMemoryMask |
+                              spv::MemorySemanticsImageMemoryMask;
+  const uint32_t lone_wave = spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsWorkgroupMemoryMask;
+  for (const uint32_t wave_size : {32u, 64u}) {
+    for (const uint32_t threads : {wave_size, 256u}) {
+      for (const bool joins : {false, true}) {
+        const bool wave_fence = joins && threads != wave_size;
+        const Spirv::Profile profile{.fence_joins_workgroup = joins};
+        options.profile = &profile;
+        compute.threads_num[0] = threads;
+        compute.wave_size = options.wave_size = wave_size;
+        const auto spirv = RecompileForTest(code, options).spirv;
+        CheckSpirvBinaryValidates(spirv);
+        std::unordered_map<uint32_t, uint32_t> constants;
+        uint32_t atomics = 0, fences = 0, u64 = 0;
+        for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16u) {
+          const auto *inst = &spirv[i];
+          const auto check_atomic = [&](uint32_t operand) {
+            ++atomics;
+            Check((constants.at(inst[operand]) == spv::MemorySemanticsMaskNone) == wave_fence,
+                  "a 64-bit atomic joins the workgroup or lost its ordering");
+          };
+          switch (inst[0] & 0xffffu) {
+            case spv::OpTypeInt:
+              if (inst[2] == 64u) u64 = inst[1];
+              break;
+            case spv::OpConstant: constants[inst[2]] = inst[3]; break;
+            case spv::OpAtomicStore: check_atomic(3); break;
+            case spv::OpAtomicCompareExchange: check_atomic(6); [[fallthrough]];
+            case spv::OpAtomicLoad: // The DWORD loads of a misaligned pair are always relaxed.
+            case spv::OpAtomicIAdd:
+              if (inst[1] == u64) check_atomic(5);
+              break;
+            case spv::OpMemoryBarrier:
+              ++fences;
+              Check(constants.at(inst[1]) == spv::ScopeDevice &&
+                        constants.at(inst[2]) == (wave_fence ? lone_wave : invalidate),
+                    "a fence joins the workgroup or lost its memory");
+              break;
+            default: break;
+          }
+        }
+        Check(atomics == 5u && fences == (wave_fence ? 4u : 2u), "the 64-bit program lost an atomic or a fence");
+      }
+    }
+  }
+}
+
 void TestSopkCompareImmediateExtension() {
   using namespace ShaderRecompiler;
   for (uint32_t opcode = 0x03; opcode <= 0x0e; opcode++) {
@@ -4086,6 +4153,34 @@ void TestNewShaderRecompilerCapturedVop1SdwaByteConvert() {
   Check(decoded.word_count == 2u &&
             decoded.opcode == ShaderRecompiler::Decoder::Opcode::UNSUPPORTED,
         "V_CVT_F16_U16 accepted unimplemented SDWA byte sign extension");
+
+  // V_CVT_F32_UBYTE1/2/3 take the same SDWA source selectors as UBYTE0: the byte is taken
+  // from the selected field (here word 0 of v9).
+  for (uint32_t byte = 1; byte < 4; ++byte) {
+    const uint32_t ubyte[] = {
+        0x7e0822f9u + (byte << 9u), 0x00040609u, // v_cvt_f32_ubyteN v4, v9.word0
+        EncodeExp0(0x00, 0x1), EncodeExp1(4, 0, 0, 0), EncodeSopp(0x01),
+    };
+    auto ubyte_result = RecompileForTest(ubyte, options);
+    Check(ubyte_result.decoded_dump.find("V_CVT_F32_UBYTE" + std::to_string(byte) +
+                                         " v4, v9.sdwa(sel=4,sext=0)") != std::string::npos,
+          "V_CVT_F32_UBYTE1-3 SDWA instruction was not decoded");
+    bool byte_extract = false;
+    size_t byte_converts = 0;
+    for (const auto *block : ubyte_result.program.blocks) {
+      for (const auto &inst : *block) {
+        byte_extract |=
+            inst.GetOpcode() == ShaderRecompiler::IR::ValueOpcode::BitFieldUExtract &&
+            inst.Arg(1).IsImmediate() && inst.Arg(1).U32() == byte * 8u;
+        byte_converts +=
+            inst.GetOpcode() == ShaderRecompiler::IR::ValueOpcode::ConvertF32U32;
+      }
+    }
+    // Bytes 2 and 3 of a 16-bit field are zero and may fold to a constant.
+    Check((byte != 1 || byte_extract) && (byte != 1 || byte_converts != 0u),
+          "V_CVT_F32_UBYTE1 SDWA did not extract bits 8-15 of the selected word");
+    CheckSpirvBinaryValidates(ubyte_result.spirv);
+  }
 }
 
 void TestNewShaderRecompilerCapturedFractF64() {
@@ -7471,6 +7566,69 @@ void TestPerspectiveSampleInputs() {
   }
 }
 
+// SPI_PS_INPUT_ADDR lays the VGPRs out when SPI_PS_INPUT_ENA enables only part of it: inputs in
+// ADDR alone keep their slots, so the enabled ones after them stay in place.
+void TestPsInputAddrWiderThanEna() {
+  using namespace ShaderRecompiler::IR;
+  constexpr uint32_t ena = 0x00008002u;  // persp center, POS_FIXED_PT
+  constexpr uint32_t addr = 0x0000b003u; // + persp sample, front face, ancillary
+  // Center I/J in v2-v3 (after the sample pair), front face v4, ancillary v5, POS_FIXED_PT v6.
+  const std::vector<uint32_t> shader = {EncodeExp0(0x00, 0xf), EncodeExp1(2, 3, 6, 6),
+                                        EncodeSopp(0x01)};
+  HW::PixelShaderInfo regs{};
+  regs.ps_regs.data_addr = reinterpret_cast<uint64_t>(shader.data());
+  ShaderMappedData mapped{};
+  mapped.code_size_bytes = shader.size() * sizeof(uint32_t);
+  ShaderMapUserData(regs.ps_regs.data_addr, mapped);
+  HW::ShaderRegisters sh{};
+  sh.ps_input_ena = ena;
+  sh.ps_input_addr = addr;
+  sh.m_cbShaderMask = 0xf;
+  const std::array<Prospero::ColorComponentMapping, 8> mappings{};
+  ShaderPixelInputInfo pixel{};
+  (void)PrepareProgram(regs, sh, mappings, pixel);
+  Check(pixel.ps_perspective_sample_vgpr == UINT32_MAX && pixel.ps_perspective_center_vgpr == 2 &&
+            pixel.ps_perspective_centroid_vgpr == UINT32_MAX && pixel.ps_system_input_base == 4 &&
+            !pixel.ps_pos_x && pixel.ps_front_face && pixel.ps_ancillary && pixel.ps_pos_fixed_pt &&
+            !pixel.ps_sample_shading,
+        "pixel inputs were not laid out by SPI_PS_INPUT_ADDR");
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.input_info.pixel = &pixel;
+  const auto result = RecompileForTest(shader, options);
+  Check(ProgramHasInput(result.program, StageInputKind::BaryCoordSmooth) &&
+            ProgramHasInput(result.program, StageInputKind::FragCoord) &&
+            !ProgramHasInput(result.program, StageInputKind::PackedAncillary),
+        "ADDR-only inputs moved the enabled center I/J or POS_FIXED_PT VGPRs");
+  bool fixed_pt = false;
+  for (const auto *block : result.program.blocks) {
+    for (const auto &inst : *block) fixed_pt |= inst.GetOpcode() == ValueOpcode::ConvertU32F32;
+  }
+  Check(fixed_pt, "POS_FIXED_PT after ADDR-only front face and ancillary was not read from v6");
+  CheckSpirvBinaryValidates(result.spirv);
+
+  // The binary's register defaults predict the same layout.
+  const ShaderRegister cx[] = {{Pm4::SPI_PS_INPUT_ENA, ena},
+                               {Pm4::SPI_PS_INPUT_ADDR, addr},
+                               {Pm4::SPI_PS_IN_CONTROL, 0}};
+  const ShaderRegister sh_regs[] = {{Pm4::SPI_SHADER_PGM_RSRC2_PS, 0}};
+  ShaderMappedData defaults{};
+  defaults.type = Prospero::ShaderBinaryType::kPs;
+  defaults.cx_registers = cx;
+  defaults.num_cx_registers = 3;
+  defaults.sh_registers = sh_regs;
+  defaults.num_sh_registers = 1;
+  ShaderPixelInputInfo predicted{};
+  uint32_t user_data_count = 0;
+  Check(ShaderPredictPixelProgram(defaults, predicted, user_data_count) &&
+            predicted.ps_perspective_sample_vgpr == pixel.ps_perspective_sample_vgpr &&
+            predicted.ps_perspective_center_vgpr == pixel.ps_perspective_center_vgpr &&
+            predicted.ps_system_input_base == pixel.ps_system_input_base &&
+            predicted.ps_front_face == pixel.ps_front_face &&
+            predicted.ps_ancillary == pixel.ps_ancillary &&
+            predicted.ps_pos_fixed_pt == pixel.ps_pos_fixed_pt,
+        "the predicted pixel program refused or misplaced SPI_PS_INPUT_ADDR-only inputs");
+}
+
 void TestPsInputCountRegisterDecode() {
   HW::Context context;
   // NUM_INTERP is 3 while bit 14 is an independent control flag that must be
@@ -7691,6 +7849,29 @@ void TestPixelAncillaryLayerInput() {
   Check(SpirvContainsOpcode(loop_result.spirv, 246u),
         "ancillary regression did not retain its scalar loop");
   CheckSpirvBinaryValidates(loop_result.spirv);
+
+  // The sample index read after two nested scalar loops, then the register overwritten under a
+  // lane-dependent EXEC: what is left of the word is reached through the loops' trivial phis.
+  const uint32_t nested_loops[] = {
+      EncodeSMovB32(2, 128),
+      EncodeSMovB32(3, 128),
+      EncodeSop2(0x00, 3, 3, 129),
+      EncodeSopc(0x0a, 3, 131),
+      EncodeSopp(0x05, 0xfffdu),
+      EncodeSop2(0x00, 2, 2, 129),
+      EncodeSopc(0x0a, 2, 131),
+      EncodeSopp(0x05, 0xfff9u),
+      EncodeVop3Word0(0x148, 6), EncodeVop3Word1(5 + 256, 128 + 8, 128 + 4),
+      EncodeVopc(0x01, 128, 2),
+      EncodeSop1(0x24, 8, 106),
+      EncodeVop1(0x01, 5, 6 + 256),
+      EncodeExp0(0x00, 0x3), EncodeExp1(5, 6, 0, 0), EncodeSopp(0x01),
+  };
+  auto nested_result = RecompileForTest(nested_loops, options);
+  Check(ProgramHasInput(nested_result.program, StageInputKind::SampleId) &&
+            !ProgramHasInput(nested_result.program, StageInputKind::PackedAncillary),
+        "overwrite after nested loops retained the ancillary register value");
+  CheckSpirvBinaryValidates(nested_result.spirv);
 
   const uint32_t unused[] = {EncodeSopp(0x01)};
   auto unused_result = RecompileForTest(unused, options);
@@ -9260,6 +9441,37 @@ void TestNewShaderRecompilerCfgPostEndTargetMergePS() {
   Check(SpirvContainsOpcode(result.spirv, 247),
         "post-end terminal branch SPIR-V lacks OpSelectionMerge");
   CheckSpirvBinaryValidates(result.spirv);
+}
+
+void TestNewShaderRecompilerCfgOutOfLineBlockPS() {
+  // An out-of-line block after s_endpgm, reached by a branch and returning by s_branch; the data
+  // word before it is reached by nothing and must stay undecoded.
+  const uint32_t shader[] = {
+      EncodeSopp(0x04, 3),      // 0x00 s_cbranch_scc0 0x10
+      EncodeSMovB32(0, 129),    // 0x04
+      0xbf810000u,              // 0x08 s_endpgm
+      0xffffffffu,              // 0x0c data
+      EncodeSMovB32(1, 129),    // 0x10 out-of-line block
+      EncodeSopp(0x02, 0xfffcu) // 0x14 s_branch 0x08
+  };
+
+  auto options = MakeCompileOptions(ShaderType::Pixel);
+  options.dump_ir = true;
+
+  auto result = RecompileForTest(shader, options);
+  Check((result.decoded_dump.find("0x00000010: S_MOV_B32") != std::string::npos) &&
+            (result.decoded_dump.find("0x00000014: S_BRANCH") != std::string::npos),
+        "out-of-line block after s_endpgm was not decoded");
+  Check((result.decoded_dump.find("0x0000000c:") == std::string::npos),
+        "unreached data word after s_endpgm was decoded");
+  Check((result.ir_dump.find("pc=0x00000010") != std::string::npos),
+        "out-of-line block did not reach IR blocks");
+  CheckSpirvBinaryValidates(result.spirv);
+  // Decoder users without a CFG (vertex write scan, tessellation split) keep stopping at s_endpgm.
+  ShaderRecompiler::Decoder::Program linear;
+  ShaderRecompiler::Decoder::DecodeProgram(shader, linear);
+  Check(linear.instructions.size() == 3u && linear.instructions.back().pc == 0x08u,
+        "plain decode went past s_endpgm");
 }
 
 void TestNewShaderRecompilerCfgIdenticalBranchTargets() {
@@ -13212,6 +13424,13 @@ void TestMergedShaderUserDataSnapshot() {
             first_input.mesh.primitives_per_group == 10 &&
             first_input.mesh.max_primitives == 160 && first_input.mesh.threads_num[0] == 192,
         "merged shader lost its identity, scratch size or amplified subgroup bounds");
+  context.SetGsMaxVertOut(0);
+  ShaderVertexInputInfo silent_input{};
+  const auto silent = PrepareProgram(regs, context, user_config, silent_input);
+  Check(silent.hash == second.hash && silent_input.logical_stage == ShaderType::Mesh &&
+            silent_input.mesh.primitives_per_group == 0,
+        "geometry shader that emits no vertex was not reported as drawing nothing");
+  context.SetGsMaxVertOut(18);
   CompileOptions options{};
   options.stage = ShaderType::Mesh;
   options.user_data_base = 0;
@@ -16212,6 +16431,21 @@ void TestNewShaderRecompilerExpPixelOutputs() {
         "compressed UINT16 MRT export was incorrectly decoded as FP16");
   CheckSpirvBinaryValidates(uint16_result.spirv);
 
+  ShaderPixelInputInfo stencil_info;
+  stencil_info.ps_stencil_export = ShaderStencilExport::Operation;
+  options.input_info.pixel = &stencil_info;
+  for (const bool compressed : {false, true}) {
+    const uint32_t stencil_shader[] = {
+        EncodeExp0(0x08, 0x3, true, compressed),
+        EncodeExp1(0, 1, 0, 0),
+        0xbf810000u,
+    };
+    const auto stencil_result = RecompileForTest(stencil_shader, options);
+    Check(SpirvContainsCapability(stencil_result.spirv, 5013u) != compressed,
+          "only an uncompressed MRTZ export holds the stencil value in its second component");
+    CheckSpirvBinaryValidates(stencil_result.spirv);
+  }
+
   ShaderPixelInputInfo sint16_info;
   sint16_info.target_output_mode[0] = 8;
   sint16_info.target_sint_mask = 1;
@@ -18841,6 +19075,13 @@ void TestPixelProgramCacheBindingIdentity() {
   depth_export.ps_depth_export_enable = true;
   Check(MakeStageStaticKey(no_depth_export) != MakeStageStaticKey(depth_export),
         "pixel shader identity omitted depth-export semantics");
+  auto test_export = no_depth_export;
+  test_export.ps_stencil_export = ShaderStencilExport::Test;
+  auto operation_export = no_depth_export;
+  operation_export.ps_stencil_export = ShaderStencilExport::Operation;
+  Check(MakeStageStaticKey(no_depth_export) != MakeStageStaticKey(test_export) &&
+            MakeStageStaticKey(test_export) != MakeStageStaticKey(operation_export),
+        "pixel shader identity omitted the exported stencil value");
 
   auto check_program_identity = [&](std::span<const uint32_t> shader) {
     HW::PixelShaderInfo regs{};
@@ -19918,6 +20159,60 @@ void TestFatalCheckRetiresSpeculativeThread() {
   std::printf("fatal check on a speculative thread: retired without unwinding, process alive\n");
 }
 
+std::vector<std::string> DescribeFatalShaderParts(const ShaderRecompiler::FatalShader &shader) {
+  std::vector<std::string> parts;
+  ShaderRecompiler::DescribeFatalShader(shader,
+                                        [&](std::string_view text) { parts.emplace_back(text); });
+  return parts;
+}
+
+void TestFatalStopDescribesTheDecodedShader() {
+  namespace Decoder = ShaderRecompiler::Decoder;
+
+  const uint32_t shader[] = {
+      EncodeSop2(0x23, 8, 255, 129), 0xfffffffeu,
+      EncodeSopp(0x01),
+  };
+  Decoder::Program decoded;
+  Decoder::DecodeProgram(shader, decoded);
+  const auto listing = Decoder::ProgramToString(decoded);
+  Check(decoded.instructions.size() == 2u &&
+            listing.find("0x00000008: ") != std::string::npos,
+        "fatal shader listing fixture did not decode two instructions");
+
+  Check(DescribeFatalShaderParts(
+            {.stage = ShaderType::Pixel, .hash = 0x0123456789abcdefull, .code = shader}) ==
+            std::vector<std::string>{"--- Shader ---\nShaderRecompiler PS decoded RDNA2: "
+                                     "hash=0x0123456789abcdef\n",
+                                     listing},
+        "fatal stop did not describe the decoded shader with its stage and hash before decoding it");
+  Check(DescribeFatalShaderParts({.stage = ShaderType::Compute, .hash = 1u}) ==
+            std::vector<std::string>{"--- Shader ---\nShaderRecompiler CS decoded RDNA2: "
+                                     "hash=0x0000000000000001\n"},
+        "fatal stop without shader code wrote a listing");
+
+  const uint32_t front[] = {EncodeSop1(0x20, 0, 6)};
+  const uint32_t back[] = {EncodeSop1(0x1f, 0, 0), EncodeSopp(0x01)};
+  Decoder::Program back_decoded;
+  Decoder::DecodeProgram(back, back_decoded);
+  for (auto &inst : back_decoded.instructions) {
+    inst.pc += sizeof(front);
+    inst.branch_target += sizeof(front);
+  }
+  const auto split = DescribeFatalShaderParts(
+      {.stage = ShaderType::Vertex, .hash = 2u, .code = front, .back_code = back});
+  Check(split == std::vector<std::string>{"--- Shader ---\nShaderRecompiler VS decoded RDNA2: "
+                                          "hash=0x0000000000000002\n",
+                                          Decoder::ProgramToString(
+                                              Decoder::DecodeFrontProgram(front)),
+                                          "back half:\n" +
+                                              Decoder::ProgramToString(back_decoded)},
+        "fatal stop did not list both halves of a split shader with S_GETPC_B64");
+  Check(split.back().starts_with("back half:\n0x00000004: s_getpc_b64"),
+        "fatal stop listed the back half at other PCs than the fused program uses");
+  std::printf("fatal stop listing: stage and hash, decoded program, split shader halves\n");
+}
+
 } // namespace
 } // namespace Libs::Graphics
 
@@ -20001,6 +20296,7 @@ int main(int argc, char **argv) {
   TestNativeStoreCompletion();
   TestVop1SwapB32();
   TestMultiWaveWorkgroupHiddenBarriers();
+  TestMultiWaveWorkgroupWideAtomicBarriers();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxClass();
   TestVopcCmpxClassF16Decoder();
   TestNewShaderRecompilerCapturedVopcSdwaCmpxLtU16();
@@ -20021,6 +20317,7 @@ int main(int argc, char **argv) {
   TestNewShaderRecompilerStructuredU64Phi();
   TestNewShaderRecompilerCfgTerminalExitMergePS();
   TestNewShaderRecompilerCfgPostEndTargetMergePS();
+  TestNewShaderRecompilerCfgOutOfLineBlockPS();
   TestNewShaderRecompilerCfgIdenticalBranchTargets();
   TestNewShaderRecompilerCfgLoopBreakContinue();
   TestNewShaderRecompilerCfgLoopHeaderDynamicScalarBufferLoadStructured();
@@ -20172,6 +20469,7 @@ int main(int argc, char **argv) {
   TestVop3F16InterpolationTranslation();
   TestPerspectiveCentroidInputs();
   TestPerspectiveSampleInputs();
+  TestPsInputAddrWiderThanEna();
   TestGraphicsCreateInterpolantMapping();
   TestNewShaderRecompilerPixelPipelineEntry();
   TestComputeLdsAllocationIdentity();
@@ -20193,6 +20491,7 @@ int main(int argc, char **argv) {
   TestDecoderTrailingDwordLength();
   TestNewShaderRecompilerVop3LaneReadDestinationEncoding();
   TestFatalCheckRetiresSpeculativeThread();
+  TestFatalStopDescribesTheDecodedShader();
 
   return 0;
 }

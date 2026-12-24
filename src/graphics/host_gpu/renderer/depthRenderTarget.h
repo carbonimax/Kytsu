@@ -6,11 +6,16 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/shader.h"
 
 #include <cstdint>
 #include <optional>
 
 namespace Libs::Graphics {
+
+namespace HW {
+class Context;
+}
 
 struct RenderDepthInfo {
 	// Discovery keeps guest image information but can remap the view into a larger cache image.
@@ -29,9 +34,14 @@ struct RenderDepthInfo {
 	vk::StencilOpState          stencil_front;
 	vk::StencilOpState          stencil_back;
 	ImageId                     image_id;
+	// The host cannot express the depth state: the draw is left out.
+	bool                        left_out                 = false;
 
 	[[nodiscard]] vk::ImageAspectFlags AttachmentWriteAspects() const;
 };
+
+[[nodiscard]] ShaderStencilExport ResolveStencilExport(const HW::Context& registers,
+                                                       bool               supported);
 
 inline vk::ImageAspectFlags DepthFeedbackAspects(vk::ImageAspectFlags draw_writes,
                                                  const ImageViewInfo& target,

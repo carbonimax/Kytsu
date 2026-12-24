@@ -416,6 +416,16 @@ void Translator::S_WQM(const Decoder::Instruction& inst, bool wide) {
 	ir.SetScc(IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
 }
 
+// KYTY_MOVREL_STRIDE=0 ignores the known-zero low bits of M0 when choosing V_MOVRELS candidates.
+// Read once.
+static bool MovrelStride() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_MOVREL_STRIDE");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
 void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 	if (inst.dst.kind != Decoder::OperandKind::Vgpr ||
 	    inst.src0.kind != Decoder::OperandKind::Vgpr) {
@@ -457,7 +467,8 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 	}
 	// A binary search on M0 over the candidates, then v0 for an M0 past them: one select per
 	// candidate instead of a compare and a select per register. Each select tests M0 against its
-	// upper half's first index, so a bound on M0 rules out the halves above it.
+	// upper half's first index, so a bound on M0 rules out the halves above it, and an M0 that is a
+	// multiple of a larger power of two (an array of vectors) the halves between its multiples.
 	std::vector<IR::U32> level;
 	for (uint32_t index = base; index < std::max(current_vector_limit, base + 1u); index++) {
 		level.push_back(ir.GetVectorReg(static_cast<IR::VectorReg>(index)));
@@ -466,7 +477,9 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 	for (uint32_t span = 1u; level.size() > 1u; span <<= 1u) {
 		for (uint32_t i = 1u; i < level.size(); i += 2u) {
 			const auto upper = ir.ULessThan(IR::U32(IR::Value(i * span - 1u)), m0);
-			upper.Instruction()->SetFlags(IR::IntegerCompareFlags {.register_index = true});
+			const bool past_end = i + 1u == level.size();
+			upper.Instruction()->SetFlags(IR::IntegerCompareFlags {
+			    .register_index = true, .register_span = past_end || !MovrelStride() ? 0u : span});
 			level[i / 2]     = ir.Select(upper, level[i], level[i - 1]);
 		}
 		if (level.size() % 2u != 0u) {

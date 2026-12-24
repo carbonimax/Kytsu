@@ -701,6 +701,16 @@ add_executable(stream_reuse_policy_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(stream_reuse_policy_tests PRIVATE ${inc_headers})
 
+add_executable(image_presence_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ImagePresenceTests.cpp"
+)
+target_include_directories(image_presence_tests PRIVATE ${inc_headers})
+
+add_executable(adaptive_spin_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/AdaptiveSpinTests.cpp"
+)
+target_include_directories(adaptive_spin_tests PRIVATE ${inc_headers})
+
 add_executable(unmap_wait_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/UnmapWaitPolicyTests.cpp"
 )
@@ -990,6 +1000,15 @@ if(KYTY_NOTO_SANS_DIR)
 	target_compile_definitions(font_tests PRIVATE KYTY_NOTO_SANS_DIR="${KYTY_NOTO_SANS_DIR}")
 endif()
 
+add_executable(hle_import_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/HleImportTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libJson2.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libTextToSpeech2.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(hle_import_tests common nlohmann_json::nlohmann_json kyty_test_gtest)
+target_include_directories(hle_import_tests PRIVATE ${inc_headers})
+
 add_executable(splash_animation_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SplashAnimationTests.cpp")
 target_link_libraries(splash_animation_tests kyty_test_gtest)
 target_include_directories(splash_animation_tests PRIVATE ${inc_headers})
@@ -1123,10 +1142,15 @@ add_kyty_full_emulator_test(kernel_thread_tests "${KYTY_TESTS_DIR}/KernelThreadT
 target_link_libraries(kernel_thread_tests kyty_test_gtest)
 
 add_kyty_full_emulator_test(kernel_event_flag_tests "${KYTY_TESTS_DIR}/KernelEventFlagTests.cpp")
+target_sources(kernel_event_flag_tests PRIVATE "${KYTY_TESTS_DIR}/KernelSemaphoreTests.cpp")
 target_link_libraries(kernel_event_flag_tests kyty_test_gtest)
+
+add_kyty_full_emulator_test(video_dec2_tests "${KYTY_TESTS_DIR}/VideoDec2Tests.cpp")
+target_link_libraries(video_dec2_tests kyty_test_gtest)
 
 add_kyty_full_emulator_test(user_service_tests "${KYTY_TESTS_DIR}/UserServiceTests.cpp")
 target_link_libraries(user_service_tests kyty_test_gtest)
+target_sources(user_service_tests PRIVATE "${KYTY_TESTS_DIR}/TimeZoneTests.cpp")
 
 # These tests use exceptions.
 if(NOT KYTY_CLANG_CL)
@@ -1210,11 +1234,14 @@ if(BUILD_TESTING)
 	# These count the walker's guest reads: KYTY_SRT_WALK_REUSE validation would add reads.
 	set_tests_properties(shader_cfg resource_materialization resource_tracking PROPERTIES
 	                     ENVIRONMENT "KYTY_SRT_WALK_REUSE=0")
+	add_test(NAME srt_random_walkers COMMAND ${CMAKE_COMMAND} -E env KYTY_SRT_INLINE_THUNKS=2 $<TARGET_FILE:resource_materialization_tests> --random-walkers)
 	add_test(NAME srt_walk_reuse COMMAND ${CMAKE_COMMAND} -E env KYTY_SRT_WALK_REUSE=1 $<TARGET_FILE:resource_tracking_tests> --walk-reuse-only)
 	add_test(NAME aliased_color_pass_policy COMMAND $<TARGET_FILE:aliased_color_pass_policy_tests>)
 	add_test(NAME buffer_cache_policy COMMAND $<TARGET_FILE:buffer_cache_policy_tests>)
 	add_test(NAME dispatch_chain_policy COMMAND $<TARGET_FILE:dispatch_chain_policy_tests>)
 	add_test(NAME stream_reuse_policy COMMAND $<TARGET_FILE:stream_reuse_policy_tests>)
+	add_test(NAME image_presence COMMAND $<TARGET_FILE:image_presence_tests>)
+	add_test(NAME adaptive_spin COMMAND $<TARGET_FILE:adaptive_spin_tests>)
 	add_test(NAME unmap_wait_policy COMMAND $<TARGET_FILE:unmap_wait_policy_tests>)
 	add_test(NAME mesh_indirect_policy COMMAND $<TARGET_FILE:mesh_indirect_policy_tests>)
 	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
@@ -1261,11 +1288,14 @@ if(BUILD_TESTING)
 	add_test(NAME voice COMMAND $<TARGET_FILE:voice_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
+	add_test(NAME hle_import COMMAND $<TARGET_FILE:hle_import_tests>)
+	add_test(NAME kernel_event_flag COMMAND $<TARGET_FILE:kernel_event_flag_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	# Its buffer-cache GC cases set the memory thresholds themselves (see buffer_cache_dirty_gc).
 	set_tests_properties(shader_recompiler_compute PROPERTIES ENVIRONMENT KYTY_BUFFER_IDLE_FRAMES=0)
 	add_test(NAME shader_recompiler_mad_f32 COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-f32-only)
+	add_test(NAME shader_recompiler_runtime_records_store COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --runtime-records-store-only)
 	add_test(NAME shader_recompiler_movrel COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --movrel-only)
 	add_test(NAME shader_recompiler_movrel_array COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --movrel-only)
 	add_test(NAME shader_recompiler_dpp_row_xor COMMAND ${CMAKE_COMMAND} -E env KYTY_DPP_ROW_XOR=1 $<TARGET_FILE:shader_recompiler_compute_tests> --dpp-row-only)
@@ -1300,6 +1330,7 @@ if(BUILD_TESTING)
 	set_tests_properties(shader_recompiler_f16_store_rtz PROPERTIES ENVIRONMENT KYTY_F16_STORE_RTZ=1)
 	add_test(NAME shader_recompiler_hw_sincos COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --hw-table-only sincos)
 	add_test(NAME shader_recompiler_omod_negative_zero COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --fork-correctness-only omod-negative-zero)
+	add_test(NAME host_gpu_clock COMMAND ${CMAKE_COMMAND} -E env KYTY_GPU_CLOCK=host KYTY_EOP_AT_GPU=1 $<TARGET_FILE:shader_recompiler_compute_tests> --host-gpu-clock-only)
 	add_test(NAME shader_recompiler_helper_quad
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --ds-append-helper-quad-only)
 	add_test(NAME shader_recompiler_tessellation
@@ -1530,6 +1561,8 @@ if(BUILD_TESTING)
 		buffer_cache_policy_tests
 		dispatch_chain_policy_tests
 		stream_reuse_policy_tests
+		image_presence_tests
+		adaptive_spin_tests
 		unmap_wait_policy_tests
 		mesh_indirect_policy_tests
 		image_heap_policy_tests
@@ -1570,6 +1603,8 @@ if(BUILD_TESTING)
 		voice_tests
 		playgo_tests
 		vr_tracker2_tests
+		hle_import_tests
+		kernel_event_flag_tests
 		psml_tests
 		user_service_tests
 	)

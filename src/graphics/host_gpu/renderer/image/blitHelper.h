@@ -60,6 +60,8 @@ private:
 	};
 
 	[[nodiscard]] vk::Pipeline GetPipeline(PipelineKey key);
+	void ResolveDepthFirstSample(Image& source, Image& destination, uint32_t base_layer,
+	                             uint32_t layer_count);
 
 	GraphicContext&         m_graphics;
 	CommandScheduler&       m_scheduler;

@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -63,48 +64,32 @@
 
 namespace Libs::Graphics {
 
-std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
-	                                           const ShaderVertexInputInfo& vs_input_info) {
-	auto     vertex_offset   = static_cast<int32_t>(index_offset);
-	uint32_t instance_offset = 0;
+std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t                     index_offset,
+                                                const ShaderVertexInputInfo& vs_input_info,
+                                                int32_t first_vertex, uint32_t first_instance) {
+	// A table that stayed native reads memory itself and adds the patched SGPRs: passing the
+	// bases as well would apply them twice.
 	if (!vs_input_info.fetch_embedded) {
-		return {vertex_offset, instance_offset};
+		return {static_cast<int32_t>(index_offset), 0};
 	}
 
 	EXIT_IF(!vs_input_info.stage);
 	const auto& program   = *vs_input_info.stage.program;
 	const auto& resources = *vs_input_info.stage.resources;
-	if (index_offset == 0 &&
-	    program.info.vertex_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
-		const auto index =
-		    static_cast<uint32_t>(program.info.vertex_offset_sgpr) - program.user_data_base;
-		if (index < resources.user_data.size()) {
-			vertex_offset = static_cast<int32_t>(resources.user_data[index]);
-		}
-	}
-	if (program.info.instance_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
-		const auto index =
-		    static_cast<uint32_t>(program.info.instance_offset_sgpr) - program.user_data_base;
-		if (index < resources.user_data.size()) {
-			instance_offset = resources.user_data[index];
-		}
-	}
-
-	return {vertex_offset, instance_offset};
-}
-
-std::pair<int32_t, uint32_t> ResolveIndirectArgsOffsets(int32_t first_vertex, uint32_t first_instance,
-                                                        const ShaderVertexInputInfo& vs_input_info) {
-	// Only rewritten fetches read host vertex attributes, whose index includes the Vulkan bases.
-	// A table that stayed native reads memory itself and adds the patched SGPRs: passing the
-	// bases as well would apply them twice.
-	const bool rewritten = vs_input_info.fetch_embedded && vs_input_info.stage.program != nullptr &&
-	                       std::ranges::any_of(vs_input_info.stage.program->info.vertex_fetch_components,
-	                                           [](uint8_t components) { return components != 0; });
-	if (!rewritten) {
-		return {0, 0};
-	}
-	return {first_vertex, first_instance};
+	// The translator takes a recognized prolog SGPR off the index VGPRs, so the host index must
+	// carry it, also when the fetch yields only constants. Rewritten fetches read host attributes,
+	// whose index includes the Vulkan bases.
+	const auto rewritten    = std::ranges::any_of(program.info.vertex_fetch_components,
+	                                              [](uint8_t components) { return components != 0; });
+	const auto fetch_offset = [&](int32_t sgpr, uint32_t first) {
+		const auto index = static_cast<uint32_t>(sgpr) - program.user_data_base;
+		return index < resources.user_data.size() ? resources.user_data[index]
+		       : rewritten                        ? first
+		                                          : 0u;
+	};
+	return {static_cast<int32_t>(index_offset + fetch_offset(program.info.vertex_offset_sgpr,
+	                                                         static_cast<uint32_t>(first_vertex))),
+	        fetch_offset(program.info.instance_offset_sgpr, first_instance)};
 }
 
 static std::atomic<uint32_t> g_draw_state_log_count   = 0;
@@ -501,7 +486,7 @@ bool MeshIndirectGpuDue() {
 	const auto min_frame_us = static_cast<uint64_t>(Common::Once(min_frame_us_once, [] {
 		const char* value = std::getenv("KYTY_MESH_INDIRECT_GPU_MIN_FRAME_MS");
 		return static_cast<int64_t>(value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull
-		                                             : 25000ull);
+		                                             : CpPipeline::SlowFrameUs);
 	}));
 	return MeshIndirect::GpuDue(MeshIndirectGpuMode(), PerfStats::RecentFrameUs(), min_frame_us) &&
 	       !PerfStats::AbOff("mesh_indirect_gpu");
@@ -663,28 +648,34 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		depth.desc.info.metadata.clear_word = std::bit_cast<uint32_t>(depth.depth_clear_value);
 		// The image keeps the clear value for pending HTile clears applied outside a depth bind.
 		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
-		const auto& metadata   = depth.desc.info.metadata;
-		const auto  aspects    = depth.desc.view_info.aspect;
-		const bool meta_clear =
-		    metadata.kind == ImageMetadataKind::Htile &&
-		    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
-		depth.load_clear_aspects = {};
-		if (depth.depth_clear_enable || (meta_clear && (aspects & vk::ImageAspectFlagBits::eDepth)))
-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
-		// Apply pending clears to compressed stencil as well as depth.
-		if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
-		if (meta_clear &&
-		    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
-			EXIT("failed to consume HTile clear state\n");
+		// Apply pending clears to compressed stencil as well as depth, on every layer the view
+		// renders: all pending clear at load, only some are cleared here.
+		const auto aspects      = depth.desc.view_info.aspect;
+		auto       meta_aspects = aspects;
+		if (!depth.desc.info.metadata.stencil_compressed) {
+			meta_aspects &= ~vk::ImageAspectFlags {vk::ImageAspectFlagBits::eStencil};
 		}
+		depth.load_clear_aspects = {};
+		const auto meta_layers = std::min(state.num_layers, depth.desc.view_info.layer_count);
+		// A load clear in a pass rendering fewer layers than the view also cleared the other
+		// layers (seen on AMD): use it only when the pass renders the whole view.
+		if (cache.ConsumeMetaClears(buffer, depth.image_id, depth.desc.view_info.base_layer, meta_layers,
+		                            meta_aspects, {depth.depth_clear_value, depth.stencil_clear_value},
+		                            meta_layers == depth.desc.view_info.layer_count)) {
+			depth.load_clear_aspects = meta_aspects;
+		}
+		if (depth.depth_clear_enable)
+			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
+		if (depth.stencil_clear_enable)
+			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
 		auto& image = cache.GetImage(depth.image_id);
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
 		const auto draw_writes = depth.AttachmentWriteAspects();
 		vk::ImageAspectFlags sampled_aspects;
 		for (const auto* stage: stages) {
 			for (const auto& binding: stage->images) {
-				if (binding.image_id != depth.image_id ||
+				// A first-sample binding reads a copy.
+				if (binding.image_id != depth.image_id || binding.first_sample ||
 				    binding.desc.type != TextureCache::BindingType::Texture) continue;
 				const auto native =
 				    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
@@ -1261,6 +1252,8 @@ struct TargetInputs {
 	HW::StencilMask                                            sm {};
 	float                                                      depth_clear   = 0.0f;
 	uint8_t                                                    stencil_clear = 0;
+	// ResolveStencilExport: the depth state also depends on DB_SHADER_CONTROL's stencil exports.
+	ShaderStencilExport                                        stencil_export = ShaderStencilExport::None;
 };
 
 template <typename T>
@@ -1275,8 +1268,11 @@ static void CopyBytes(T& kept, const T& current) {
 	std::memcpy(&kept, &current, sizeof(T));
 }
 
-static bool SameTargetInputs(const TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask) {
-	if (in.mrt_mask != mrt_mask || in.rt_mask != hw.GetRenderTargetMask()) return false;
+static bool SameTargetInputs(const TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask,
+                             ShaderStencilExport stencil_export) {
+	if (in.mrt_mask != mrt_mask || in.rt_mask != hw.GetRenderTargetMask() ||
+	    in.stencil_export != stencil_export)
+		return false;
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((mrt_mask & (1u << slot)) != 0 && !SameBytes(in.rt[slot], hw.GetRenderTarget(slot))) return false;
 	}
@@ -1288,8 +1284,10 @@ static bool SameTargetInputs(const TargetInputs& in, const HW::Context& hw, uint
 	       in.stencil_clear == stencil_clear;
 }
 
-static void CaptureTargetInputs(TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask) {
-	in.mrt_mask = mrt_mask;
+static void CaptureTargetInputs(TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask,
+                                ShaderStencilExport stencil_export) {
+	in.mrt_mask       = mrt_mask;
+	in.stencil_export = stencil_export;
 	in.rt_mask  = hw.GetRenderTargetMask();
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((mrt_mask & (1u << slot)) != 0) CopyBytes(in.rt[slot], hw.GetRenderTarget(slot));
@@ -1440,7 +1438,7 @@ static bool PredictTargets(const CpPipeline::DrawRecord& record, DrawRenderState
 		if (found->second.image_id) state.color_info[state.color_count++] = found->second;
 	}
 	const auto depth = g_depth_targets.find(DepthTargetKey(hw));
-	if (depth == g_depth_targets.end()) return false;
+	if (depth == g_depth_targets.end() || depth->second.left_out) return false;
 	state.depth_info = depth->second;
 	const auto colors       = std::span {state.color_info, state.color_count};
 	const auto pass_samples = state.depth_info.image_id ? state.depth_info.desc.info.samples
@@ -1527,7 +1525,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		if (track) {
 			PerfStats::ScopedTimer key_timer(PerfStats::Counter::TgtKeyNs, prof);
 			if (split) mark[0] = Clock::now();
-			same = previous.valid && SameTargetInputs(previous.inputs, hw, state.mrt_mask);
+			same = previous.valid &&
+			       SameTargetInputs(previous.inputs, hw, state.mrt_mask,
+			                        ResolveStencilExport(hw, buffer.GetGraphics().stencil_export_enabled));
 			if (split) mark[1] = Clock::now();
 			// Mode 1: the replay checks the epoch under its own lock.
 			reusable = same && previous.kept && (reuse_mode == 1 || previous.epoch == cache.ImageIndexEpoch());
@@ -1666,7 +1666,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 		if (track && !reused) {
 			PerfStats::ScopedTimer key_timer(PerfStats::Counter::TgtKeyNs, prof);
-			CaptureTargetInputs(next.inputs, hw, state.mrt_mask);
+			CaptureTargetInputs(next.inputs, hw, state.mrt_mask,
+			                    ResolveStencilExport(hw, buffer.GetGraphics().stencil_export_enabled));
 		}
 		if (prof) {
 			const auto ns = static_cast<uint64_t>(
@@ -1726,6 +1727,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	}
 	if (prepared != DrawPrepared::No && DrawStateInPlaceMode() == 2) {
 		CheckResolvedDrawState(state);
+	}
+	if (state.depth_info.left_out) {
+		return false;
 	}
 	// TODO(PPSA09243): Vulkan passes take one sample count. Where PS5 attachments mix counts,
 	// keep those matching the raster count instead of resolving multisampled shadows.
@@ -1945,7 +1949,8 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	    depth.desc.view_info.layer_count != 1 || color.desc.view_info.layer_count != 1 ||
 	    hw.GetBlendControl(0).enable || state.ps_input_info.ps_pixel_kill_enable ||
 	    state.ps_input_info.ps_depth_export_enable ||
-	    state.ps_input_info.ps_sample_mask_export_enable);
+	    state.ps_input_info.ps_sample_mask_export_enable ||
+	    state.ps_input_info.ps_stencil_export != ShaderStencilExport::None);
 	// In place: the guest converts its depth buffer into a color view of the same memory. Finding
 	// the color image replaces the depth image with a copy of its data, which is the whole copy.
 	if (color.desc.info.data.address == depth.desc.info.data.address) {
@@ -2067,6 +2072,52 @@ bool RenderExecutor::AsyncTargetsDrawnBefore(const DrawRenderState& state, uint6
 	return drawn;
 }
 
+// KYTY_ASYNC_GEOMETRY_PASS (default on, "0": such a draw waits, as any draw into a new target). Idea of
+// skipping multi-target depth-tested passes from their first frame: usa-ratt (a5a933c6, GPL-2.0).
+bool RenderExecutor::AsyncGeometryPass(const DrawRenderState& state, uint64_t frame) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_ASYNC_GEOMETRY_PASS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	const auto& depth = state.depth_info;
+	if (!enabled || !depth.image_id) return false;
+	uint32_t targets       = 0;
+	uint32_t colors_before = 0;
+	uint32_t smallest_side = UINT32_MAX;
+	bool     depth_before  = false;
+	ForEachAsyncTarget(state, [&](uint64_t key, const TextureCache::ImageDesc& desc, uint32_t level, uint32_t) {
+		const auto found  = m_async_targets.find(key);
+		const bool before = found != m_async_targets.end() && AsyncTargetDrawnBefore(found->second, frame);
+		if (targets++ < state.color_count) {
+			colors_before += before ? 1u : 0u;
+		} else {
+			depth_before = before;
+		}
+		smallest_side = std::min({smallest_side, desc.info.extent.width >> level, desc.info.extent.height >> level});
+	});
+	return AsyncGeometryPassRuns(state.color_count, colors_before, depth_before, smallest_side,
+	                             depth.depth_test_enable && depth.depth_write_enable &&
+	                                 depth.depth_compare_op != vk::CompareOp::eAlways);
+}
+
+// KYTY_ASYNC_PIPELINE: only a draw whose effects are this frame's colors may be skipped while its pipeline is
+// created; any other miss waits, counted by reason.
+// KYTY_ASYNC_TESS: a depth-only tessellation draw is skipped too (its creation froze the draw thread); later
+// passes then miss its depth for the frames it waits.
+PerfStats::Counter RenderExecutor::AsyncBlockReason(const DrawRenderState& state, bool passes) {
+	using PerfStats::Counter;
+	const auto& pipeline_cache = m_context.GetPipelineCache();
+	const bool  tess_skip      = pipeline_cache.AsyncTess() && state.VertexStages().size() == 3;
+	const auto  frame          = pipeline_cache.Frame();
+	return passes                                       ? Counter::AsyncBlockPasses
+	       : DrawWritesAnything(state)                  ? Counter::AsyncBlockWrites
+	       : state.color_count == 0 && !tess_skip       ? Counter::AsyncBlockDepthOnly
+	       : m_context.GetOcclusionQueries().Counting() ? Counter::AsyncBlockQuery
+	       : !AsyncTargetsDrawnBefore(state, frame) && !AsyncGeometryPass(state, frame)
+	           ? Counter::AsyncBlockNotRedrawn
+	           : Counter::Count;
+}
+
 void RenderExecutor::NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame) {
 	if (AsyncAnyTarget()) return;
 	// shortcut: one entry per target subresource the session ever drew, never pruned (a few thousand).
@@ -2078,7 +2129,7 @@ void RenderExecutor::NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_
 void RenderExecutor::LogAsyncTargets(char kind, const DrawRenderState& state, uint64_t frame) {
 	ForEachAsyncTarget(state, [&](uint64_t key, const TextureCache::ImageDesc& desc, uint32_t level, uint32_t layer) {
 		int64_t age = -1;
-		if (kind == 'S') {
+		if (kind == 'S' || kind == 'G') {
 			m_async_skipped_targets.try_emplace(key, frame);
 		} else if (kind == 'R') {
 			const auto skipped = m_async_skipped_targets.find(key);
@@ -2087,7 +2138,8 @@ void RenderExecutor::LogAsyncTargets(char kind, const DrawRenderState& state, ui
 			m_async_skipped_targets.erase(skipped);
 		}
 		const auto found = m_async_targets.find(key);
-		// T kind(S skipped, N waits: not drawn before, R first drawn after a skip) time frame address
+		// T kind(S skipped, G skipped with a new target: AsyncGeometryPass, N waits: not drawn before, R first drawn
+		//   after a skip) time frame address
 		//   level layer guest_format width height last_drawn_frame(-1: never) frames_since_skip(R)
 		//   color_count depth_written
 		PerfStats::CompileLogLine("T %c %" PRIu64 " %" PRIu64 " %010" PRIx64 " %u %u %u %ux%u %" PRId64 " %" PRId64 " %u %d",
@@ -2254,18 +2306,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			pipelines[0] = pipeline_cache.FindGraphicsPipeline(buffer, state, colors, depth_feedback);
 		}
 		if (pipelines[0] == nullptr) {
-			// KYTY_ASYNC_PIPELINE: only a draw whose effects are this frame's colors may be skipped while
-			// its pipeline is created; any other miss waits (below), counted by reason.
-			// KYTY_ASYNC_TESS: a depth-only tessellation draw is skipped too (its creation froze the draw
-			// thread); later passes then miss its depth for the frames it waits.
 			using PerfStats::Counter;
-			const bool tess_skip = pipeline_cache.AsyncTess() && state.VertexStages().size() == 3;
-			const auto block = passes                                       ? Counter::AsyncBlockPasses
-			                   : DrawWritesAnything(state)                  ? Counter::AsyncBlockWrites
-			                   : state.color_count == 0 && !tess_skip       ? Counter::AsyncBlockDepthOnly
-			                   : m_context.GetOcclusionQueries().Counting() ? Counter::AsyncBlockQuery
-			                   : !AsyncTargetsDrawnBefore(state, pipeline_cache.Frame()) ? Counter::AsyncBlockNotRedrawn
-			                                                                : Counter::Count;
+			const auto block = AsyncBlockReason(state, passes);
 			if (block != Counter::Count) {
 				PerfStats::Add(block, 1);
 				if (block == Counter::AsyncBlockNotRedrawn && PerfStats::CompileLogEnabled()) [[unlikely]] {
@@ -2273,7 +2315,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 				}
 			} else if (pipeline_cache.SkipMissing(buffer, state, colors, depth_feedback)) {
 				if (PerfStats::CompileLogEnabled()) [[unlikely]] {
-					LogAsyncTargets('S', state, pipeline_cache.Frame());
+					const auto frame = pipeline_cache.Frame();
+					LogAsyncTargets(AsyncTargetsDrawnBefore(state, frame) ? 'S' : 'G', state, frame);
 				}
 				PerfStats::Add(Counter::AsyncSkipped, 1);
 				static uint64_t last_frame = UINT64_MAX;
@@ -2510,13 +2553,10 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig& ucfg,
 		}
 		return DrawEmitInfo {.indirect = indirect};
 	}
-	if (source == DrawOffsetSource::IndirectArgs) {
-		const auto [vertex_offset, instance_offset] =
-		    ResolveIndirectArgsOffsets(first_vertex, first_instance, vs);
-		return DrawEmitInfo {vertex_offset, instance_offset};
-	}
-	const auto [vertex_offset, instance_offset] = ResolveDrawOffsets(ucfg.GetIndexOffset(), vs);
-	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
+	const auto index_offset = source == DrawOffsetSource::IndirectArgs ? 0u : ucfg.GetIndexOffset();
+	const auto [vertex_offset, instance_offset] =
+	    ResolveDrawOffsets(index_offset, vs, first_vertex, first_instance);
+	return DrawEmitInfo {vertex_offset, instance_offset};
 }
 
 // KYTY_PERF_STATS ("PERF cpindirect"): drain and body of a draw PipelineDraw left to the GPU thread
@@ -3248,7 +3288,8 @@ void RenderExecutor::PipelineFeedback(void* /*context*/, const CpPipeline::DrawR
 }
 
 void RenderExecutor::PipelinePrefetch(void* context) {
-	auto& cache = static_cast<RenderExecutor*>(context)->m_context.GetPipelineCache();
+	auto* self  = static_cast<RenderExecutor*>(context);
+	auto& cache = self->m_context.GetPipelineCache();
 	// Back thread only: each queued record is looked at once.
 	static uint64_t        scanned = 0;
 	static DrawRenderState state;
@@ -3260,7 +3301,8 @@ void RenderExecutor::PipelinePrefetch(void* context) {
 		PerfStats::Add(PerfStats::Counter::PrefetchRecords, 1);
 		if (state.vertex_info[0].stage && PredictTargets(record, state)) {
 			cache.Prefetch(record.registers, record.user_config, state,
-			               {state.color_info, state.color_count}, index);
+			               {state.color_info, state.color_count},
+			               self->AsyncBlockReason(state, false) != PerfStats::Counter::Count, index);
 		} else {
 			PerfStats::Add(PerfStats::Counter::PrefetchNoTargets, 1);
 			if (PerfStats::CompileLogEnabled()) [[unlikely]] {
@@ -3301,12 +3343,14 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	}
 
 	auto& cache = m_context.GetTextureCache();
-	cache.MarkGpuWritten(dst.image_id);
+	const ImageSubresourceRange written {dst.desc.view_info.base_level, 1,
+	                                     dst.desc.view_info.base_layer, 1};
+	cache.MarkGpuWritten(dst.image_id, &written);
 	auto& source      = cache.GetImage(src.image_id);
 	auto& destination = cache.GetImage(dst.image_id);
 	destination.Resolve(source,
 	                    {src.desc.view_info.base_level, 1, src.desc.view_info.base_layer, 1},
-	                    {dst.desc.view_info.base_level, 1, dst.desc.view_info.base_layer, 1});
+	                    written);
 	return true;
 }
 

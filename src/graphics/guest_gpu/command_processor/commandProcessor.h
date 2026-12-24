@@ -137,7 +137,7 @@ private:
 	void NoteFlipForGc();
 	void WriteEopLabel(void* dst, const void* data, uint64_t size);
 	void ReleaseMemAtGpu(uint32_t data_sel, bool interrupt, void* address, uint64_t data,
-	                     uint32_t interrupt_context_id);
+	                     uint32_t interrupt_context_id, uint32_t clock_size = sizeof(uint64_t));
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
 	void                CountDraw();

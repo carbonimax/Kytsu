@@ -547,7 +547,7 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 		handoff.opcode = Decoder::Opcode::S_ENDPGM;
 		handoff.src_count = 0;
 	} else {
-		Decoder::DecodeProgram(code, source.decoded);
+		Decoder::DecodeProgram(code, source.decoded, true);
 	}
 	if (source.decoded.has_swap_pc) {
 		PrepareCallTargets(source, options);
@@ -655,12 +655,26 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		ir = Frontend::TranslateProgram(decoded, cfg, translate_options);
 		IR::RewriteToSsa(ir.blocks);
 	}
-	const auto simplify = [&ir] {
-		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
-		IR::RemoveIdentities(ir);
-		IR::EliminateDeadCode(ir.blocks);
+	const auto simplify = [](IR::Program& program) {
+		IR::ConstantPropagationPass(program.blocks, program.wave_size);
+		IR::RemoveIdentities(program);
+		IR::EliminateDeadCode(program.blocks);
 	};
-	simplify();
+	// The array keeps every register of its window alive. When bounds of M0 leave each MOVREL a few
+	// candidates (the array starts at a window of 16), selects between those are cheaper.
+	if (ir.vgpr_array_count != 0 && IR::MovRelCountedLoops()) {
+		translate_options.vgpr_array = false;
+		auto selects = Frontend::TranslateProgram(decoded, cfg, translate_options);
+		IR::RewriteToSsa(selects.blocks);
+		simplify(selects);
+		static_cast<void>(IR::EliminateReadLane(selects, selects.wave_size));
+		const auto candidates = IR::PruneMovRelCandidates(selects.blocks);
+		LOGF("%s MOVREL array: stage=%s hash=0x%016" PRIx64 " %s, %" PRIu32 " tests left without it\n",
+		     GetDumpLabel(options), StageName(options.stage), options.shader_hash,
+		     candidates < 16u ? "dropped" : "kept", candidates);
+		if (candidates < 16u) ir = std::move(selects);
+	}
+	simplify(ir);
 	const auto read_lane_stats = IR::EliminateReadLane(ir, ir.wave_size);
 	if (read_lane_stats.rewritten_reads != 0 || read_lane_stats.rewritten_reductions != 0) {
 		LOGF("%s read-lane elimination: reads=%" PRIu32 " reductions=%" PRIu32 "\n",
@@ -676,7 +690,7 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	}
 	IR::PruneMovRelCandidates(ir.blocks);
 	// Cleanup also exposes profitable folds by removing dead predicate consumers.
-	simplify();
+	simplify(ir);
 	if (decoded.has_swap_pc) {
 		// Leaf returns are resolved CFG edges; native PC values must not escape into GPU data.
 		for (const auto* block: ir.blocks)
@@ -758,7 +772,14 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 			} else {
 				continue;
 			}
+			// Stores that check the shader's own NUM_RECORDS (runtime_records) keep that word.
+			const bool records = op == IR::ValueOpcode::GetBufferResource &&
+			                     std::ranges::any_of(inst.Uses(), [&](const IR::Use& use) {
+				                     return ir.memory_info[use.user->Flags<IR::MemoryFlags>().index]
+				                         .runtime_records;
+			                     });
 			for (size_t index = first; index < inst.NumArgs(); index++) {
+				if (records && index == 2u) continue;
 				inst.SetArg(index, IR::Value(0u));
 			}
 		}
@@ -828,6 +849,33 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 		result.ir_dump      = std::move(ir_dump);
 	}
 	return result;
+}
+
+void DescribeFatalShader(const FatalShader&                                shader,
+                         const std::function<void(std::string_view text)>& write) {
+	write(fmt::format("--- Shader ---\nShaderRecompiler {} decoded RDNA2: hash=0x{:016x}\n",
+	                  StageName(shader.stage), shader.hash));
+	if (shader.code.empty()) {
+		return;
+	}
+	Decoder::Program decoded;
+	if (!shader.back_code.empty() || shader.stage == ShaderType::Local) {
+		decoded = Decoder::DecodeFrontProgram(shader.code);
+	} else {
+		Decoder::DecodeProgram(shader.code, decoded);
+	}
+	write(Decoder::ProgramToString(decoded));
+	if (!shader.back_code.empty()) {
+		// Decoded on its own: the fused decode refuses S_GETPC_B64 in the back half.
+		Decoder::Program back;
+		Decoder::DecodeProgram(shader.back_code, back);
+		const auto back_pc = static_cast<uint32_t>(decoded.code.size() * sizeof(uint32_t));
+		for (auto& inst: back.instructions) {
+			inst.pc += back_pc;
+			inst.branch_target += back_pc;
+		}
+		write("back half:\n" + Decoder::ProgramToString(back));
+	}
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler

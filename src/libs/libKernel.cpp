@@ -2440,6 +2440,7 @@ LIB_DEFINE(InitLibKernel_1_Posix) {
 	LIB_FUNC_POSIX_KERNEL("dQHWEsJtoE4", Posix::pthread_mutexattr_init);
 	LIB_FUNC_POSIX_KERNEL("mDmgMOGVUqg", Posix::pthread_mutexattr_settype);
 	LIB_FUNC("5txKfcMUAok", Posix::pthread_mutexattr_setprotocol);
+	LIB_FUNC("yDaWxUE50s0", Posix::pthread_mutexattr_getprotocol);
 	LIB_FUNC_POSIX_KERNEL("HF7lK46xzjY", Posix::pthread_mutexattr_destroy);
 	LIB_FUNC_POSIX_KERNEL("ltCfaGr2JGE", Posix::pthread_mutex_destroy);
 	LIB_FUNC("mkx2fVhNMsg", Posix::pthread_cond_broadcast);
@@ -2450,8 +2451,8 @@ LIB_DEFINE(InitLibKernel_1_Posix) {
 	LIB_FUNC_POSIX_KERNEL("1471ajPzxh0", Posix::pthread_rwlock_destroy);
 	LIB_FUNC_POSIX_KERNEL("ytQULN-nhL4", Posix::pthread_rwlock_init);
 	LIB_FUNC("sIlRvQqsN2Y", Posix::pthread_rwlock_wrlock);
-	LIB_FUNC("SFxTMOfuCkE", LibKernel::PthreadRwlockTryrdlock);
-	LIB_FUNC("XhWHn6P5R7U", LibKernel::PthreadRwlockTrywrlock);
+	LIB_FUNC("SFxTMOfuCkE", Posix::pthread_rwlock_tryrdlock);
+	LIB_FUNC("XhWHn6P5R7U", Posix::pthread_rwlock_trywrlock);
 	LIB_FUNC_POSIX_KERNEL("mqULNdimTn0", Posix::pthread_key_create);
 	LIB_FUNC_POSIX_KERNEL("6BpEZuDT7YI", Posix::pthread_key_delete);
 	LIB_FUNC_POSIX_KERNEL("WrOLvHU0yQM", Posix::pthread_setspecific);
@@ -3555,6 +3556,10 @@ LIB_DEFINE(InitLibKernel_1_Equeue) {
 	LIB_FUNC("Q0qr9AyqJSk", EventQueue::KernelGetEventFflags);
 	LIB_FUNC("Uu-iDFC9aUc", EventQueue::KernelGetEventError);
 	LIB_FUNC("4R6-OvI2cEA", EventQueue::KernelAddUserEvent);
+	LIB_FUNC("VHCS3rCd0PM", EventQueue::KernelAddReadEvent);
+	LIB_FUNC("JxJ4tfgKlXA", EventQueue::KernelDeleteReadEvent);
+	LIB_FUNC("R-tyYMpYaxY", EventQueue::KernelAddWriteEvent);
+	LIB_FUNC("cBGTk8S92XM", EventQueue::KernelDeleteWriteEvent);
 	LIB_FUNC("WDszmSbWuDk", EventQueue::KernelAddUserEventEdge);
 	LIB_FUNC("F6e0kwo4cnk", EventQueue::KernelTriggerUserEvent);
 	LIB_FUNC("LJDwdSNTnDg", EventQueue::KernelDeleteUserEvent);
@@ -3572,6 +3577,8 @@ LIB_DEFINE(InitLibKernel_1_EventFlag) {
 	LIB_FUNC("PZku4ZrXJqg", EventFlag::KernelCancelEventFlag);
 	LIB_FUNC("7uhBFWRAS60", EventFlag::KernelClearEventFlag);
 	LIB_FUNC("BpFoboUJoZU", EventFlag::KernelCreateEventFlag);
+	LIB_FUNC("1vDaenmJtyA", EventFlag::KernelOpenEventFlag);
+	LIB_FUNC("s9-RaxukuzQ", EventFlag::KernelCloseEventFlag);
 	LIB_FUNC("8mql9OcQnd4", EventFlag::KernelDeleteEventFlag);
 	LIB_FUNC("9lvj5DjHZiA", EventFlag::KernelPollEventFlag);
 	LIB_FUNC("JTvBflhYazQ", EventFlag::KernelWaitEventFlag);
@@ -3604,6 +3611,7 @@ LIB_DEFINE(InitLibKernel_1_Pthread) {
 	LIB_FUNC("F8bUHwAG284", LibKernel::PthreadMutexattrInit);
 	LIB_FUNC("iMp8QpE+XO4", LibKernel::PthreadMutexattrSettype);
 	LIB_FUNC("1FGvU0i9saQ", LibKernel::PthreadMutexattrSetprotocol);
+	LIB_FUNC("GoTmFeui+hQ", LibKernel::PthreadMutexattrGetprotocol);
 
 	LIB_FUNC("aI+OeCz8xrQ", LibKernel::PthreadSelf);
 	LIB_FUNC("EotR8a3ASf4", LibKernel::PthreadSelf);
@@ -3658,11 +3666,11 @@ LIB_DEFINE(InitLibKernel_1_Pthread) {
 	LIB_FUNC("6ULAa0fq4jA", LibKernel::PthreadRwlockInit);
 	LIB_FUNC("BB+kb08Tl9A", LibKernel::PthreadRwlockDestroy);
 	LIB_FUNC("Ox9i0c7L5w0", LibKernel::PthreadRwlockRdlock);
-	LIB_FUNC_POSIX_KERNEL("iGjsr1WAtI0", LibKernel::PthreadRwlockRdlock);
+	LIB_FUNC_POSIX_KERNEL("iGjsr1WAtI0", Posix::pthread_rwlock_rdlock);
 	LIB_FUNC("+L98PIbGttk", LibKernel::PthreadRwlockUnlock);
-	LIB_FUNC_POSIX_KERNEL("EgmLo6EWgso", LibKernel::PthreadRwlockUnlock);
+	LIB_FUNC_POSIX_KERNEL("EgmLo6EWgso", Posix::pthread_rwlock_unlock);
 	LIB_FUNC("mqdNorrB+gI", LibKernel::PthreadRwlockWrlock);
-	LIB_FUNC("sIlRvQqsN2Y", LibKernel::PthreadRwlockWrlock);
+	LIB_FUNC("sIlRvQqsN2Y", Posix::pthread_rwlock_wrlock);
 	LIB_FUNC("bIHoZCTomsI", LibKernel::PthreadRwlockTrywrlock);
 	LIB_FUNC("XD3mDeybCnk", LibKernel::PthreadRwlockTryrdlock);
 	LIB_FUNC("iPtZRWICjrM", LibKernel::PthreadRwlockTimedrdlock);
@@ -3675,7 +3683,7 @@ LIB_DEFINE(InitLibKernel_1_Pthread) {
 
 	LIB_FUNC("2Tb92quprl0", LibKernel::PthreadCondInit);
 	LIB_FUNC("g+PZd2hiacg", LibKernel::PthreadCondDestroy);
-	LIB_FUNC_POSIX_KERNEL("RXXqi4CtF8w", LibKernel::PthreadCondDestroy);
+	LIB_FUNC_POSIX_KERNEL("RXXqi4CtF8w", Posix::pthread_cond_destroy);
 	LIB_FUNC("WKAXJ4XBPQ4", LibKernel::PthreadCondWait);
 	LIB_FUNC("JGgj7Uvrl+A", LibKernel::PthreadCondBroadcast);
 	LIB_FUNC("kDh-NfxgMtE", LibKernel::PthreadCondSignal);

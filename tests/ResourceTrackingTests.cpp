@@ -2752,7 +2752,7 @@ void TestBoundedComputeImageLoop() {
       Check(first == 0u ? indirect->key_count.Resolve() == count.Resolve()
                         : indirect->selector_first == Value(first) && !indirect->signed_count,
             "bounded compute loop lost its runtime image count");
-    if (first != 0u)
+    if (first != 0u && !post_test)
       for (const auto word : words)
         Check(!word.Instruction()->HasUses() &&
                   fixture.program.memory_info[word.Instruction()->Flags<MemoryFlags>().index].planning_only,
@@ -2827,10 +2827,13 @@ void TestBoundedComputeImageLoop() {
   CheckFatal([&] { post_test_plan(PostTest::Unsigned, 0u); }, "not a valid runtime value",
              "post-tested image loop accepted a zero unsigned bound");
   // A nonzero immediate start below the bound enumerates [first, bound).
-  post_test_plan(PostTest::Unsigned, 6u, 1u);
-  for (const auto first : {6u, UINT32_MAX})
-    CheckFatal([&] { post_test_plan(PostTest::Unsigned, 6u, first); }, "not a valid runtime value",
-               "post-tested image loop accepted an initial value at or past its bound");
+  for (const auto post : {PostTest::Signed, PostTest::Unsigned}) {
+    for (const auto first : {1u, 5u})
+      post_test_plan(post, 6u, first);
+    for (const auto first : {6u, 0x80000000u, UINT32_MAX})
+      CheckFatal([&] { post_test_plan(post, 6u, first); }, "not a valid runtime value",
+                 "post-tested image loop accepted an initial value outside its bound");
+  }
   CheckFatal([&] { post_test_plan(PostTest::Signed, 6u, 0u, Variant::WrongStep); },
              "not a valid runtime value", "post-tested image loop accepted a two-step induction");
 
@@ -4857,6 +4860,7 @@ void TestSampledMsaaImageReadsFirstSample() {
     user_data[1] = static_cast<uint32_t>(
         Libs::Graphics::Prospero::BufferFormat::k32_32_32_32Float) << 20u;
     user_data[3] = Libs::Graphics::DstSel(4, 5, 6, 7) | (FourSamples << 16u) |
+        (static_cast<uint32_t>(Libs::Graphics::Prospero::TileMode::kRenderTarget) << 20u) |
         (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2DMsaa) << 28u);
     user_data[5] = FourSamples << 4u;
     const SrtRuntime runtime{.user_data = user_data};
@@ -4868,6 +4872,13 @@ void TestSampledMsaaImageReadsFirstSample() {
               snapshot.images[0].dwords == user_data &&
               specialization.images[0].dimension == expected,
           "a 2D MSAA T# read only by 2D samples did not specialize as its sample 0, or another access did");
+    if (access == Access::CompareSample) {
+      user_data[3] = (user_data[3] & ~(0x1fu << 20u)) |
+          (static_cast<uint32_t>(Libs::Graphics::Prospero::TileMode::kDepth) << 20u);
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                specialization.images[0].dimension == Decoder::ImageDimension::Dim2D,
+            "a comparison of a multisampled depth T# did not specialize as its sample 0");
+    }
   }
 }
 
@@ -5009,13 +5020,19 @@ void TestImageDescriptorFields() {
     }
     for (uint32_t fragments = 0u; fragments <= 4u; ++fragments) {
       user_data = valid_descriptor;
-      user_data[3] = (user_data[3] & 0xfffu) | (fragments << 16u) |
-          (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2DMsaa) << 28u);
-      user_data[5] = fragments << 4u;
-      Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
-                (fragments >= 1u && fragments <= 3u
-                    ? snapshot.images[0].dwords == user_data : is_null()),
-            "MSAA fragment encoding was confused with a mip range");
+      using Libs::Graphics::Prospero::TileMode;
+      for (const auto tile : {TileMode::kLinear, TileMode::kStandard64KB, TileMode::kRenderTarget,
+                              TileMode::kDepth}) {
+        user_data[3] = (user_data[3] & 0xfffu) | (fragments << 16u) |
+            (static_cast<uint32_t>(tile) << 20u) |
+            (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2DMsaa) << 28u);
+        user_data[5] = fragments << 4u;
+        const bool stores_samples = tile == TileMode::kRenderTarget || tile == TileMode::kDepth;
+        Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                  (fragments >= 1u && fragments <= 3u && stores_samples
+                      ? snapshot.images[0].dwords == user_data : is_null()),
+              "MSAA fragment encoding was confused with a mip range, or its tiling stores no samples");
+      }
       user_data[3] |= 1u << 12u;
       Check(MaterializeResources(plan, runtime, snapshot, specialization) && is_null(),
             "MSAA view accepted a nonzero base mip");
@@ -8124,6 +8141,42 @@ void TestBoundedBufferRecords(uint32_t d32_components) {
               "unproved loop did not use the bounded descriptor table");
     }
   }
+  const auto unproven = MakeBufferRecordFixture(1u, true, false, 0u, false, false, d32_components);
+  const auto unproven_plan = ExtractResourcePlan(unproven->program);
+  const auto selectable = [&](const std::array<uint32_t, 4>& words) {
+    return MaterializeResources(unproven_plan, runtime, snapshot, specialization) &&
+           std::ranges::any_of(snapshot.buffers, [&](const auto& buffer) {
+             return std::equal(words.begin(), words.end(), buffer.dwords.begin());
+           });
+  };
+  struct Probe {
+    uint32_t member;
+    std::array<uint32_t, 4> other, usable;
+  };
+  const auto formatted_words = (format << 12u) | DstSel(4, 5, 6, 1);
+  for (const auto& [member, other, usable] : {
+           Probe{160u, {0x200001u, 8u << 16u, 16u, formatted_words}, {0x200000u, 8u << 16u, 16u, formatted_words}},
+           Probe{160u, {0x00001081u, 0x0001d22cu, 0xcb550000u, 0x00020050u},
+                 {0x210000u, 8u << 16u, 16u, formatted_words}},
+           Probe{176u, {0x49770000u, 0x00010020u, 0x08000000u, 0x30005004u}, {0x220000u, 3u << 16u, 16u, 0x5204u}}}) {
+    const bool probed = std::ranges::any_of(unproven_plan.info.buffers, [&](const auto& buffer) {
+      const auto& source = unproven_plan.descriptor_sources[buffer.source];
+      return source.indirect_descriptor && source.indirect_descriptor->table_immediate == member;
+    });
+    Check(probed == (member == 176u || d32_components == 0u),
+          "an unproven key was not read from the descriptor table");
+    if (!probed) continue;
+    const auto words = memory.words.begin() + (table_offset + 192u + 64u + member) / 4u;
+    memory.words[0] = 4u;
+    std::ranges::copy(other, words);
+    Check(!selectable(other) && !snapshot.buffers.empty(),
+          "a table entry that the access cannot use became a candidate");
+    Check(MaterializeResources(unproven_plan, runtime, snapshot, specialization),
+          "a table entry that the access cannot use stopped the shader");
+    std::ranges::copy(usable, words);
+    Check(selectable(usable), "a usable entry of an unproven key was lost");
+    std::fill_n(words, 4u, 0xdeadbeefu);
+  }
 }
 
 void TestGuardedWaterfallBufferRecords() {
@@ -8306,6 +8359,272 @@ void TestGuardedWaterfallBufferRecords() {
     memory.reads = 0;
     Check(!materialize() && memory.reads == 0u, "waterfall accepted an excessive runtime bound");
     user_data[2] = 2u;
+  }
+}
+
+void TestRuntimeRecordsBufferStore() {
+  // A compute V# whose NUM_RECORDS is a v_readfirstlane result, the other words being valid runtime
+  // values and word 3 an immediate without ADD_TID: its DWORD stores bind the host-readable words
+  // with NUM_RECORDS 0xffffffff and check the shader's own count. Any other such V# stays fatal.
+  enum class Variant { Stores, LaneAddress, LaneRecords, RuntimeWord3, AddTid, Load, Graphics };
+  const auto build = [](Variant variant) {
+    auto fixture = std::make_unique<Fixture>(variant == Variant::Graphics ? ShaderType::Pixel
+                                                                          : ShaderType::Compute);
+    auto &f = *fixture;
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    auto count = f.Emit(
+        ValueOpcode::ShiftRightLogical32,
+        {f.Emit(ValueOpcode::ReadFirstLane,
+                {f.Emit(ValueOpcode::IAdd32, {lane, Value(160u)}), Value(true)}),
+         Value(2u)});
+    // The address word takes a V_MOV/V_READFIRSTLANE round trip, as compilers emit it.
+    auto base = f.Emit(ValueOpcode::ReadFirstLane,
+                       {f.Emit(ValueOpcode::IAdd32, {f.UserData(0), Value(0x100u)}), Value(true)});
+    if (variant == Variant::LaneAddress) base = f.Emit(ValueOpcode::IAdd32, {base, lane});
+    // A per-lane count is not one value for the wave, as an SGPR is.
+    if (variant == Variant::LaneRecords) count = f.Emit(ValueOpcode::ShiftRightLogical32, {lane, Value(2u)});
+    const auto word1 = f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(1), Value(0x40000u)});
+    const auto word3 = variant == Variant::RuntimeWord3 ? f.UserData(3)
+                       : Value(variant == Variant::AddTid ? 0x16204u | (1u << 23u) : 0x16204u);
+    const auto handle = f.Buffer({base, word1, count, word3});
+    MemoryInfo memory{.kind = ResourceKind::Buffer, .idxen = true};
+    for (const uint32_t pc : {0x20u, 0x28u})
+      f.Emit(ValueOpcode::StoreBufferU32, {handle, lane, Value(0u), Value(0u), lane, Value(true)},
+             f.AddMemory(memory, pc));
+    if (variant == Variant::Load)
+      f.Emit(ValueOpcode::LoadBufferU32, {handle, lane, Value(0u), Value(0u), Value(true)},
+             f.AddMemory(memory, 0x30u));
+    return fixture;
+  };
+  auto fixture = build(Variant::Stores);
+  fixture->PlanAndTrack();
+  const auto &program = fixture->program;
+  Check(program.info.buffers.size() == 1u && program.info.buffers[0].written &&
+            program.memory_info[0].kind == ResourceKind::Buffer &&
+            program.memory_info[0].runtime_records && program.memory_info[1].runtime_records &&
+            program.memory_info[0].resource == 0u && program.memory_info[1].resource == 0u,
+        "stores through a V# with a lane-computed record count were not bound as one buffer");
+  auto plan = ExtractResourcePlan(fixture->program);
+  std::array<uint32_t, 2> user_data{0x12340000u, 0x0002u};
+  SrtRuntime runtime{.user_data = user_data};
+  DescriptorValue value;
+  Check(EvaluateSrtDescriptor(plan, runtime, program.info.buffers[0].source, value) &&
+            value.dwords[0] == 0x12340100u && value.dwords[1] == 0x40002u &&
+            value.dwords[2] == 0xffffffffu && value.dwords[3] == 0x16204u,
+        "the host binding of a lane-computed record count did not take NUM_RECORDS 0xffffffff");
+  for (const auto variant : {Variant::LaneAddress, Variant::LaneRecords, Variant::RuntimeWord3, Variant::AddTid,
+                             Variant::Load, Variant::Graphics}) {
+    auto invalid = build(variant);
+    CheckFatal([&] { invalid->PlanAndTrack(); },
+               "pc=0x00000020 buffer descriptor is not a valid runtime value",
+               "a lane-computed V# outside the store-only record count shape was bound");
+  }
+}
+
+void TestRuntimeRecordsHostLoadStore() {
+  // The same store-only record count, with the V# address built from a header that uniform buffer
+  // loads read at offsets 24 and 108 under the dispatch bounds (a lane-dependent EXEC the lane
+  // read's mask implies), added with a carry chain. On a user-data base it binds that base with
+  // NUM_RECORDS 0xffffffff and the shader adds the offset, so the host reads no header. On any other
+  // base the host reads the header (host_load_words), and shapes whose host values could differ from
+  // the guest's stay fatal. A load through the same V# stays on the GPU-address path.
+  enum class Variant { Stores, HostRecords, MaskNotImplied, HeaderStore, UnalignedOffset, LaneAddress, NoFactor };
+  const auto build = [](Variant variant, bool user_base) {
+    auto fixture = std::make_unique<Fixture>();
+    auto &f = *fixture;
+    const auto base = user_base ? f.UserData(2) : f.Emit(ValueOpcode::BitwiseAnd32, {f.UserData(2), Value(~3u)});
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const auto inside = f.Emit(ValueOpcode::ULessThan32, {lane, Value(48u)});
+    const auto header = [&](uint32_t offset, uint32_t pc) {
+      const auto table = f.Buffer({f.UserData(2), f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(3), Value(0x01000000u)}),
+                                   Value(1u), Value(0x16204u)});
+      const auto loaded = f.Emit(ValueOpcode::LoadBufferU32, {table, Value(0u), Value(0u), Value(0u), inside},
+                                 f.AddMemory({.kind = ResourceKind::Buffer, .offset = offset}, pc));
+      return f.Emit(ValueOpcode::SelectU32, {inside, loaded, Value(0u)});
+    };
+    const auto flags = header(24u, 0x5cu);
+    const auto count = header(variant == Variant::UnalignedOffset ? 106u : 108u, 0x64u);
+    const auto below = f.Emit(ValueOpcode::ULessThan32, {lane, Value(40u)});
+    const auto active = variant == Variant::NoFactor ? below : f.Emit(ValueOpcode::LogicalAnd, {below, inside});
+    const auto offset = f.Emit(
+        ValueOpcode::SelectU32,
+        {f.Emit(ValueOpcode::INotEqual32, {f.Emit(ValueOpcode::BitwiseAnd32, {flags, Value(16u)}), Value(0u)}),
+         f.Emit(ValueOpcode::ShiftLeftLogical32, {count, Value(5u)}), Value(0u)});
+    const auto carry = [&](Value sum, Value term, Value mask) {
+      const auto wrapped = f.Emit(ValueOpcode::ULessThan32, {sum, term});
+      return f.Emit(ValueOpcode::SelectU32,
+                    {mask.IsEmpty() ? wrapped : f.Emit(ValueOpcode::LogicalAnd, {mask, wrapped}), Value(1u), Value(0u)});
+    };
+    const auto low0 = f.Emit(ValueOpcode::IAdd32, {base, Value(0x100u)});
+    const auto high0 = f.Emit(ValueOpcode::IAdd32, {f.UserData(3), carry(low0, base, {})});
+    auto low = f.Emit(ValueOpcode::IAdd32, {low0, offset});
+    const auto high = f.Emit(ValueOpcode::IAdd32, {high0, carry(low, low0, active)});
+    if (variant == Variant::LaneAddress) low = f.Emit(ValueOpcode::IAdd32, {low, lane});
+    const auto first = [&](Value value) {
+      return f.Emit(ValueOpcode::ReadFirstLane, {f.Emit(ValueOpcode::SelectU32, {active, value, Value(0u)}), active});
+    };
+    const auto word0 = first(low);
+    const auto word1 = variant == Variant::HostRecords
+                           ? f.Emit(ValueOpcode::BitwiseOr32, {Value(0x40000u), first(high)})
+                           : f.Emit(ValueOpcode::BitwiseOr32, {first(high), Value(0x40000u)});
+    const auto records = f.Emit(
+        ValueOpcode::ShiftRightLogical32,
+        {f.Emit(ValueOpcode::ReadFirstLane, {variant == Variant::HostRecords
+                                                 ? f.UserData(0)
+                                                 : f.Emit(ValueOpcode::IAdd32, {lane, Value(160u)}), active}), Value(2u)});
+    const auto store_mask = variant == Variant::MaskNotImplied ? inside : active;
+    MemoryInfo memory{.kind = ResourceKind::Buffer, .idxen = true};
+    for (const uint32_t pc : {0x18cu, 0x194u})
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {f.Buffer({word0, word1, records, Value(0x16204u)}), lane, Value(0u), Value(0u), lane, store_mask},
+             f.AddMemory(memory, pc));
+    f.Emit(ValueOpcode::LoadBufferU32,
+           {f.Buffer({word0, word1, records, Value(0x16204u)}), lane, Value(0u), Value(0u), active},
+           f.AddMemory(memory, 0x128u));
+    // A store whose base is the header's, at a lane index, may overwrite a loaded word.
+    if (variant == Variant::HeaderStore)
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {f.Buffer({f.UserData(2), f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(3), Value(0x40000u)}),
+                        Value(64u), Value(0x16204u)}),
+              lane, Value(0u), Value(0u), lane, active},
+             f.AddMemory(memory, 0x1a0u));
+    return fixture;
+  };
+  auto fixture = build(Variant::Stores, false);
+  fixture->PlanAndTrack();
+  const auto &program = fixture->program;
+  const auto resource = program.memory_info[2].resource;
+  Check(program.memory_info[2].kind == ResourceKind::Buffer && program.memory_info[2].runtime_records &&
+            program.memory_info[3].runtime_records && program.memory_info[3].resource == resource &&
+            resource < program.info.buffers.size() && program.info.buffers[resource].written &&
+            program.info.buffers[resource].host_load_words && !program.info.buffers[resource].user_base &&
+            program.memory_info[4].kind == ResourceKind::IndirectBuffer,
+        "stores through a V# built from header loads were not bound as one host-load buffer");
+  auto plan = ExtractResourcePlan(fixture->program);
+  LinearTestMemory memory;
+  memory.words[24 / 4] = 0x10u;
+  memory.words[108 / 4] = 3u;
+  std::array<uint32_t, 4> user_data{0u, 0u, 0x1000u, 0u};
+  SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                     .read_specialization_memory = ReadLinearTestMemory};
+  // The walker loads the header words straight from guest memory.
+  FakeGuestMemory fake(ReadLinearTestMemory, &memory);
+  for (const bool flagged : {true, false}) {
+    memory.words[24 / 4] = flagged ? 0x10u : 0x8u;
+    DescriptorValue value;
+    Check(EvaluateSrtDescriptor(plan, runtime, program.info.buffers[resource].source, value) &&
+              value.dwords[0] == (flagged ? 0x1160u : 0x1100u) && value.dwords[1] == 0x40000u &&
+              value.dwords[2] == 0xffffffffu && value.dwords[3] == 0x16204u,
+          "the host did not evaluate a V# address built from header loads");
+  }
+  for (const auto variant : {Variant::MaskNotImplied, Variant::HeaderStore, Variant::UnalignedOffset,
+                             Variant::LaneAddress, Variant::NoFactor}) {
+    auto invalid = build(variant, false);
+    CheckFatal([&] { invalid->PlanAndTrack(); },
+               "pc=0x0000018c buffer descriptor is not a valid runtime value",
+               "a V# built from header loads whose host value may differ from the guest's was bound");
+  }
+  for (const auto variant : {Variant::Stores, Variant::HostRecords, Variant::HeaderStore, Variant::UnalignedOffset,
+                             Variant::NoFactor}) {
+    auto bound = build(variant, true);
+    bound->PlanAndTrack();
+    const auto &tracked = bound->program;
+    const auto &store = tracked.memory_info[2];
+    Check(store.kind == ResourceKind::Buffer && store.runtime_records &&
+              tracked.info.buffers[store.resource].user_base && !tracked.info.buffers[store.resource].host_load_words &&
+              tracked.memory_info[3].resource == store.resource,
+          "stores at a header offset from a user-data base were not bound at the base");
+    auto bound_plan = ExtractResourcePlan(bound->program);
+    memory.reads = 0;
+    DescriptorValue value;
+    Check(EvaluateSrtDescriptor(bound_plan, runtime, tracked.info.buffers[store.resource].source, value) &&
+              memory.reads == 0u && value.dwords[0] == 0x1000u && value.dwords[1] == 0x40000u &&
+              value.dwords[2] == 0xffffffffu && value.dwords[3] == 0x16204u,
+          "the host read the header of a store bound at its user-data base");
+  }
+  for (const auto variant : {Variant::MaskNotImplied, Variant::LaneAddress}) {
+    auto invalid = build(variant, true);
+    CheckFatal([&] { invalid->PlanAndTrack(); },
+               "pc=0x0000018c buffer descriptor is not a valid runtime value",
+               "a V# whose address may lie below its user-data base was bound at the base");
+  }
+}
+
+void TestHeaderStoredBeforeLoad() {
+  // A V# address loaded from header[0] by a shader that also stores the header. The host reads that
+  // word before the dispatch, which is right only if no store may change it before the load.
+  // Forwarded: one store always precedes the load and its value is known to the host.
+  enum class Variant { Forwarded, LoadedFirst, OtherWord, LaneValue, Branch, NarrowMask, Loop, SecondStore };
+  enum class Outcome { Forwarded, Header, Overwritten };
+  for (const auto [variant, outcome] : {std::pair{Variant::Forwarded, Outcome::Forwarded},
+                                       std::pair{Variant::LoadedFirst, Outcome::Header},
+                                       std::pair{Variant::OtherWord, Outcome::Header},
+                                       std::pair{Variant::LaneValue, Outcome::Overwritten},
+                                       std::pair{Variant::Branch, Outcome::Overwritten},
+                                       std::pair{Variant::NarrowMask, Outcome::Overwritten},
+                                       std::pair{Variant::Loop, Outcome::Overwritten},
+                                       std::pair{Variant::SecondStore, Outcome::Overwritten}}) {
+    for (const bool write : {true, false}) {
+      Fixture f;
+      const auto lane = f.Emit(ValueOpcode::LaneId);
+      const auto stored = f.UserData(2);
+      const auto header = f.Buffer({f.UserData(0), f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(1), Value(0x01000000u)}),
+                                    Value(1u), Value(0x16204u)});
+      auto *side = f.block;
+      if (variant == Variant::Branch) {
+        side = f.AddBlock();
+        auto *merge = f.AddBlock();
+        f.block->AddBranch(side);
+        f.block->AddBranch(merge);
+        side->AddBranch(merge);
+        f.block = merge;
+      } else if (variant == Variant::Loop) {
+        auto *loop = f.AddBlock();
+        f.block->AddBranch(loop);
+        loop->AddBranch(loop);
+        f.block = side = loop;
+      }
+      const auto store = [&](Value value, uint32_t pc) {
+        const auto mask = variant == Variant::NarrowMask ? f.Emit(ValueOpcode::ULessThan32, {lane, Value(8u)}) : Value(true);
+        f.Emit(ValueOpcode::StoreBufferU32, {header, Value(0u), Value(0u), Value(0u), value, mask},
+               f.AddMemory({.kind = ResourceKind::Buffer, .offset = variant == Variant::OtherWord ? 4u : 0u}, pc), side);
+      };
+      const bool after = variant == Variant::LoadedFirst || variant == Variant::Loop;
+      if (!after)
+        store(variant == Variant::LaneValue ? f.Emit(ValueOpcode::IAdd32, {stored, lane}) : stored, 0x10u);
+      if (variant == Variant::SecondStore) store(f.UserData(3), 0x18u);
+      const auto loaded = f.Emit(ValueOpcode::LoadBufferU32, {header, Value(0u), Value(0u), Value(0u), Value(true)},
+                                 f.AddMemory({.kind = ResourceKind::Buffer}, 0x20u));
+      const auto low = f.Emit(ValueOpcode::ReadFirstLane, {loaded, Value(true)});
+      if (after) store(stored, 0x28u);
+      const auto table = f.Buffer({low, Value(0x40000u), Value(64u), Value(0x16204u)});
+      const auto access = f.AddMemory({.kind = ResourceKind::Buffer, .idxen = true}, 0x30u);
+      if (write)
+        f.Emit(ValueOpcode::StoreBufferU32, {table, lane, Value(0u), Value(0u), lane, Value(true)}, access);
+      else
+        f.Emit(ValueOpcode::LoadBufferU32, {table, lane, Value(0u), Value(0u), Value(true)}, access);
+      f.PlanAndTrack();
+      const auto &tracked = f.program.memory_info[access.index];
+      const auto name = "header store variant " + std::to_string(static_cast<int>(variant)) + (write ? " store: " : " load: ");
+      // The host binds a store, so it keeps the header's V#; a load follows the shader's own V#.
+      if (outcome == Outcome::Overwritten && !write) {
+        Check(tracked.kind == ResourceKind::IndirectBuffer, (name + "a V# the shader may overwrite was bound by the host").c_str());
+        continue;
+      }
+      Check(tracked.kind == ResourceKind::Buffer, (name + "the V# lost its host binding").c_str());
+      LinearTestMemory memory;
+      memory.words[0] = 0x5000u;
+      const std::array<uint32_t, 4> user_data{0x1000u, 0u, 0x6000u, 0x7000u};
+      const SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                               .read_specialization_memory = ReadLinearTestMemory};
+      FakeGuestMemory fake(ReadLinearTestMemory, &memory);
+      const auto plan = ExtractResourcePlan(f.program);
+      DescriptorValue value;
+      Check(EvaluateSrtDescriptor(plan, runtime, f.program.info.buffers[tracked.resource].source, value) &&
+                value.dwords[0] == (outcome == Outcome::Forwarded ? 0x6000u : 0x5000u) &&
+                value.dwords[1] == 0x40000u && value.dwords[2] == 64u,
+            (name + "the host bound the wrong V#").c_str());
+    }
   }
 }
 
@@ -10412,6 +10731,193 @@ void TestLoopExitAtomicBindsCarriedBuffer() {
   }
 }
 
+void TestStoreRecordCountAtLoadOffset() {
+  enum class Variant {
+    Counted, SameWord, WideStore, RuntimeIndex, RuntimeTarget, ShiftedStore, EarlierStore, AddressStore,
+    BaseStore, RuntimeBase, ScaledBase, SubtractedBase, WideBase, SelectedBase, LaneBase, MaskedLane,
+    VectorOffset, ScalarOffset, OtherStride, OtherFormat, MaskedLoad, LaneLoad, LaneLoadWiderStore, LaneNarrowStore, LaneSelect, NestedLane, Load
+  };
+  const auto make = [](Variant variant, bool written_table = true) {
+    auto fixture = std::make_unique<Fixture>();
+    auto &f = *fixture;
+    const auto base = f.UserData(0);
+    const auto table = written_table ? base : f.UserData(4);
+    const auto stride = f.UserData(1);
+    const auto rows = f.UserData(6);
+    const auto shifted = [&](uint32_t bytes) {
+      return f.Emit(ValueOpcode::IAdd32, {base, Value(bytes)});
+    };
+    const auto header = [&] { return f.Buffer({base, stride, rows, Value(0x16204u)}); };
+    const auto memory = [&](uint32_t offset, uint32_t pc, uint32_t dwords = 1u, bool idxen = false) {
+      return f.AddMemory({.kind = ResourceKind::Buffer, .offset = offset, .data_dwords = dwords,
+                          .idxen = idxen}, pc);
+    };
+    const auto lane = f.Emit(ValueOpcode::LaneId);
+    const bool lane_load = variant == Variant::LaneLoad || variant == Variant::LaneLoadWiderStore ||
+                           variant == Variant::LaneNarrowStore || variant == Variant::LaneSelect ||
+                           variant == Variant::NestedLane;
+    const auto first = lane_load ? f.Emit(ValueOpcode::ULessThan32, {lane, Value(1u)}) : Value(true);
+    const auto filled = f.Emit(ValueOpcode::INotEqual32, {rows, Value(0u)});
+    const auto load = [&](uint32_t offset, uint32_t pc) {
+      const auto exec = variant == Variant::MaskedLoad
+          ? f.Emit(ValueOpcode::INotEqual32, {rows, Value(0u)})
+          : variant == Variant::LaneSelect || variant == Variant::NestedLane ? filled : first;
+      return f.Emit(ValueOpcode::LoadBufferU32,
+                    {f.Buffer({table, stride, rows, Value(0x16204u)}), Value(0u), Value(0u), Value(0u), exec},
+                    memory(offset, pc));
+    };
+    const auto count = load(108u, 0x10u);
+    const auto mask = variant == Variant::MaskedLane
+        ? f.Emit(ValueOpcode::INotEqual32, {rows, Value(0u)}) : Value(true);
+    const auto low = f.Emit(
+        ValueOpcode::ReadFirstLane,
+        {variant == Variant::BaseStore
+             ? load(0u, 0x18u)
+             : f.Emit(ValueOpcode::SelectU32,
+                      {mask, shifted(variant == Variant::RuntimeTarget ? 64u : 256u), shifted(64u)}),
+         mask});
+    const auto store = [&](Value buffer, Value index, uint32_t offset) {
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {buffer, index, Value(0u), Value(0u), Value(7u), Value(true)},
+             memory(offset, 0x20u, 1u, index == lane));
+    };
+    store(header(), Value(0u),
+          variant == Variant::SameWord ? 108u : variant == Variant::BaseStore ? 0u : 112u);
+    store(header(), lane, variant == Variant::RuntimeIndex ? 108u : 112u);
+    store(f.Buffer({shifted(96u), stride, rows, Value(0x16204u)}), Value(0u),
+          variant == Variant::ShiftedStore ? 12u : 16u);
+    store(f.Buffer({shifted(0u - 16u), stride, rows, Value(0x16204u)}), Value(0u),
+          variant == Variant::EarlierStore ? 124u : 120u);
+    store(f.Buffer({f.UserData(5), stride, rows, Value(0x16204u)}), lane, 0u);
+    if (variant == Variant::RuntimeBase || variant == Variant::ScaledBase)
+      store(f.Buffer({variant == Variant::RuntimeBase
+                          ? f.Emit(ValueOpcode::IAdd32, {base, f.UserData(5)})
+                          : f.Emit(ValueOpcode::ShiftLeftLogical32, {base, Value(1u)}),
+                      stride, rows, Value(0x16204u)}),
+            Value(0u), 112u);
+    const auto store_before = [&](Value address) {
+      store(f.Buffer({address, stride, rows, Value(0x16204u)}), Value(0u), 124u);
+    };
+    const auto wide = [&](Value low) {
+      return f.Emit(ValueOpcode::CompositeConstructU64, {low, Value(0u)});
+    };
+    if (variant == Variant::SubtractedBase)
+      store_before(f.Emit(ValueOpcode::ISub32, {base, Value(16u)}));
+    if (variant == Variant::WideBase)
+      store_before(f.Emit(ValueOpcode::CompositeExtractU64,
+                          {f.Emit(ValueOpcode::ISub64, {wide(base), wide(Value(16u))}), Value(0u)}));
+    if (variant == Variant::SelectedBase)
+      store_before(f.Emit(ValueOpcode::SelectU32,
+                          {f.Emit(ValueOpcode::INotEqual32, {rows, Value(0u)}), shifted(0u - 16u),
+                           f.UserData(5)}));
+    if (variant == Variant::LaneBase)
+      store_before(f.Emit(ValueOpcode::ReadFirstLane, {shifted(0u - 16u), Value(true)}));
+    if (variant == Variant::VectorOffset || variant == Variant::ScalarOffset)
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {header(), Value(0u), variant == Variant::VectorOffset ? lane : Value(0u),
+              variant == Variant::ScalarOffset ? rows : Value(0u), Value(7u), Value(true)},
+             memory(112u, 0x22u));
+    if (variant == Variant::OtherStride || variant == Variant::OtherFormat)
+      store(f.Buffer({base, variant == Variant::OtherStride ? f.UserData(3) : stride, rows,
+                      variant == Variant::OtherFormat ? f.UserData(4) : Value(0x16204u)}),
+            Value(0u), 12u);
+    const auto pair = f.Emit(ValueOpcode::CompositeConstructU32x2, {Value(1u), Value(2u)});
+    f.Emit(ValueOpcode::StoreBufferU32x2,
+           {header(), Value(0u), Value(0u), Value(0u), pair, Value(true)},
+           memory(variant == Variant::WideStore ? 104u : 100u, 0x24u, 2u));
+    if (variant == Variant::AddressStore)
+      f.Emit(ValueOpcode::StoreAddressU32,
+             {f.Address(f.UserData(4), f.UserData(5)), Value(0u), Value(0u), Value(9u), Value(true)},
+             f.AddMemory({.kind = ResourceKind::Flat, .address_is_full = true}, 0x28u));
+    const auto records = f.Emit(
+        ValueOpcode::ReadFirstLane,
+        {lane_load ? f.Emit(ValueOpcode::SelectU32,
+                            {first,
+                             variant == Variant::NestedLane
+                                 ? f.Emit(ValueOpcode::ReadFirstLane, {count, filled})
+                                 : count,
+                             Value(0u)})
+                   : count,
+         first});
+    const auto target = f.Buffer({low, f.UserData(3), records, Value(0x16204u)});
+    const auto flags = memory(0u, 0x30u, 1u, true);
+    if (variant == Variant::Load)
+      f.Emit(ValueOpcode::LoadBufferU32, {target, lane, Value(0u), Value(0u), Value(true)}, flags);
+    else
+      f.Emit(ValueOpcode::StoreBufferU32,
+             {target, lane, Value(0u), Value(0u), Value(7u),
+              variant == Variant::LaneLoad          ? first
+              : variant == Variant::LaneNarrowStore ? f.Emit(ValueOpcode::LogicalAnd, {first, filled})
+              : variant == Variant::LaneSelect || variant == Variant::NestedLane ? filled
+                                                    : Value(true)},
+             flags);
+    return std::make_tuple(std::move(fixture), count, flags.index);
+  };
+  for (const auto bound : {Variant::Counted, Variant::LaneLoad, Variant::LaneNarrowStore}) {
+    // The shader writes other words of the count's table: its own check takes the count, and the host
+    // does not read a table that dispatches write.
+    auto [owned, owned_count, owned_target] = make(bound);
+    owned->PlanAndTrack();
+    const auto &store = owned->program.memory_info[owned_target];
+    Check(store.kind == ResourceKind::Buffer && store.runtime_records,
+          "the host reads a record count from a table that the shader writes");
+    // Loaded from a table it does not write, the count bounds the binding.
+    auto [fixture, count, target] = make(bound, false);
+    fixture->PlanAndTrack();
+    const auto &program = fixture->program;
+    const auto resource = program.memory_info[target].resource;
+    Check(program.info.buffers.size() == 6u && resource == 5u && program.info.buffers[resource].written &&
+              !program.memory_info[target].runtime_records,
+          "store with a loaded record count was not bound");
+    Check(!ValidateRuntimeValue(program, count) &&
+              !ValidateRuntimeValue(program, count, RuntimeValueType::Integer),
+          "offset load became a host value outside a store descriptor");
+    const auto plan = ExtractResourcePlan(program);
+    struct Case {
+      uint32_t stride, rows, expected;
+    };
+    for (const auto [stride, rows, expected] : {Case{256u, 1u, 72u}, Case{112u, 1u, 72u}, Case{108u, 1u, 0u},
+                                                Case{108u, 2u, 0u}, Case{64u, 4u, 0u}, Case{256u, 0u, 0u}}) {
+      std::array<uint32_t, 7> user_data{0x1000u, stride << 16u, 0u, 32u << 16u, 0x1000u, 0x2000u, rows};
+      LinearTestMemory memory;
+      memory.words[108u / 4u] = 72u;
+      memory.watched_address = 0x1000u + 108u;
+      SrtRuntime runtime{.user_data = user_data, .userdata = &memory,
+                         .read_specialization_memory = ReadLinearTestMemory};
+      FakeGuestMemory fake(ReadLinearTestMemory, &memory);
+      ResourceSnapshot snapshot;
+      ResourceSpecialization specialization;
+      Check(MaterializeResources(plan, runtime, snapshot, specialization) &&
+                snapshot.buffers[resource].dwords[0] == 0x1100u &&
+                snapshot.buffers[resource].dwords[2] == expected &&
+                memory.watched_reads == (expected != 0u ? 1u : 0u),
+            "record count ignored the load offset or the stride bound");
+    }
+  }
+  auto [load, load_count, load_target] = make(Variant::Load);
+  load->PlanAndTrack();
+  Check(load->program.memory_info[load_target].kind == ResourceKind::IndirectBuffer,
+        "load with a loaded record count left the GPU-selected path");
+  for (const auto variant : {Variant::SameWord, Variant::WideStore, Variant::RuntimeIndex,
+                             Variant::RuntimeTarget, Variant::ShiftedStore, Variant::EarlierStore,
+                             Variant::AddressStore, Variant::BaseStore, Variant::RuntimeBase,
+                             Variant::ScaledBase, Variant::SubtractedBase, Variant::WideBase,
+                             Variant::SelectedBase, Variant::LaneBase, Variant::MaskedLane,
+                             Variant::VectorOffset, Variant::ScalarOffset, Variant::OtherStride,
+                             Variant::OtherFormat, Variant::MaskedLoad, Variant::LaneLoadWiderStore,
+                             Variant::LaneSelect, Variant::NestedLane}) {
+    // The host never reads such a count: the store falls back to the record count the shader
+    // computes (a v_readfirstlane result), bound with NUM_RECORDS 0xffffffff. BaseStore's address
+    // word is a header load at offset 0 that a store overwrites: plain validation evaluates it on
+    // the host, as for any V#, with no overwrite check (base rule, not this path's).
+    auto [invalid, invalid_count, invalid_target] = make(variant);
+    invalid->PlanAndTrack();
+    const auto &memory = invalid->program.memory_info[invalid_target];
+    Check(memory.kind == ResourceKind::Buffer && memory.runtime_records,
+          "descriptor word that the shader may overwrite was read on the host");
+  }
+}
+
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 void TestDescriptorBehindLongPhiChain() {
   // The descriptor word passes through far more loop phis than a 64 KiB stack
@@ -11699,6 +12205,13 @@ int main(int argc, char **argv) {
       std::printf("srt walk reuse tests passed\n");
       return 0;
     }
+    if (argc > 1 && std::string_view(argv[1]) == "--runtime-records-only") {
+      TestRuntimeRecordsBufferStore();
+      TestRuntimeRecordsHostLoadStore();
+      TestHeaderStoredBeforeLoad();
+      std::printf("runtime record count buffer store tests passed\n");
+      return 0;
+    }
     const auto Run = [](const char *name, auto test) {
       try {
         test();
@@ -11766,6 +12279,9 @@ int main(int argc, char **argv) {
       TestGuardedWaterfallBufferRecords();
     });
     Run("GPU-selected buffer records", TestGpuSelectedBufferRecords);
+    Run("runtime record count buffer store", TestRuntimeRecordsBufferStore);
+    Run("runtime record count host-load store", TestRuntimeRecordsHostLoadStore);
+    Run("header stored before its load", TestHeaderStoredBeforeLoad);
     Run("workgroup-selected buffer records", TestWorkgroupSelectedBufferRecords);
     Run("packed material buffer store", TestPackedMaterialBufferStore);
     Run("unbounded key buffer store table", TestUnboundedKeyBufferStoreTable);
@@ -11785,6 +12301,7 @@ int main(int argc, char **argv) {
     Run("loop-phi buffer atomic iadd32", TestLoopPhiBufferAtomicIAdd32);
     Run("invariant loop phi", TestInvariantLoopPhi);
     Run("loop-exit atomic binds carried buffer", TestLoopExitAtomicBindsCarriedBuffer);
+    Run("store record count at a load offset", TestStoreRecordCountAtLoadOffset);
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
     Run("descriptor behind a long phi chain", TestDescriptorBehindLongPhiChain);
 #endif

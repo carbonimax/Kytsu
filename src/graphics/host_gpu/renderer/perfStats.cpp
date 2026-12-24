@@ -497,14 +497,16 @@ void MaybeReport() noexcept {
 	}
 	if (n(Counter::AsyncSkipped) + n(Counter::AsyncBlockWrites) + n(Counter::AsyncBlockDepthOnly) +
 	        n(Counter::AsyncBlockQuery) + n(Counter::AsyncBlockPasses) + n(Counter::AsyncBlockCap) +
-	            n(Counter::AsyncBlockNotRedrawn) !=
+	            n(Counter::AsyncBlockNotRedrawn) + n(Counter::AsyncProbes) !=
 	        0) {
 		std::printf("PERF async %.1fs: skipped=%" PRIu64 " skip_frames=%" PRIu64 "/%" PRIu64
 		            " blocked_writes=%" PRIu64 " blocked_depth_only=%" PRIu64 " blocked_query=%" PRIu64
-		            " blocked_passes=%" PRIu64 " blocked_cap=%" PRIu64 " blocked_not_redrawn=%" PRIu64 "\n",
+		            " blocked_passes=%" PRIu64 " blocked_cap=%" PRIu64 " blocked_not_redrawn=%" PRIu64
+		            " probes=%" PRIu64 "(hit=%" PRIu64 " %.1fms)\n",
 		            seconds, n(Counter::AsyncSkipped), n(Counter::AsyncSkipFrames), n(Counter::Frames),
 		            n(Counter::AsyncBlockWrites), n(Counter::AsyncBlockDepthOnly), n(Counter::AsyncBlockQuery),
-		            n(Counter::AsyncBlockPasses), n(Counter::AsyncBlockCap), n(Counter::AsyncBlockNotRedrawn));
+		            n(Counter::AsyncBlockPasses), n(Counter::AsyncBlockCap), n(Counter::AsyncBlockNotRedrawn),
+		            n(Counter::AsyncProbes), n(Counter::AsyncProbeHits), ms(Counter::AsyncProbeNs));
 	}
 	if (n(Counter::PrefetchScans) + n(Counter::GfxWaitBack) + n(Counter::GfxWaitFront) != 0) {
 		std::printf("PERF prefetch %.1fs: scans=%" PRIu64 " records=%" PRIu64 " no_targets=%" PRIu64
