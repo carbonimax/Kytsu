@@ -807,6 +807,15 @@ add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(ime_dialog_tests PRIVATE ${inc_headers})
 
+add_executable(ime_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ImeTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/ime.cpp"
+	"${KYTY_SOURCE_DIR}/libs/imeCommon.cpp"
+)
+target_compile_definitions(ime_tests PRIVATE KYTY_IME_TESTS)
+target_link_libraries(ime_tests common fmt::fmt)
+target_include_directories(ime_tests PRIVATE ${inc_headers})
+
 add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
@@ -1212,6 +1221,7 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --output-resolution 720p)
 	set_tests_properties(emulator_output_resolution_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME ime_dialog COMMAND $<TARGET_FILE:ime_dialog_tests>)
+	add_test(NAME ime COMMAND $<TARGET_FILE:ime_tests>)
 	add_test(NAME net_resolver COMMAND $<TARGET_FILE:net_resolver_tests>)
 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
 	add_test(NAME gpu_blit_shaders COMMAND $<TARGET_FILE:gpu_blit_shader_tests>)
@@ -1568,6 +1578,7 @@ if(BUILD_TESTING)
 
 	add_custom_target(kyty_tests DEPENDS
 		ime_dialog_tests
+		ime_tests
 		shader_cfg_tests
 		scalar_provenance_tests
 		image_page_table_tests
