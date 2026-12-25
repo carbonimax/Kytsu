@@ -200,7 +200,10 @@ void CommandScheduler::Shutdown() {
 	PopPendingOperations();
     m_guest_roots.clear();
 	DrainPriorityOperations();
-	m_priority_thread.request_stop();
+	{
+		std::lock_guard lock(m_operation_mutex);
+		m_priority_thread.request_stop();
+	}
 	m_operation_available.notify_all();
 	if (m_priority_thread.joinable()) {
 		m_priority_thread.join();
@@ -470,7 +473,8 @@ void CommandScheduler::QueueOperation(std::queue<PendingOperation>& queue, Commo
 		}
 		lock.unlock();
 		if (priority) {
-			m_operation_available.notify_one();
+			// Threads in WaitPriorityOperations wait on it too.
+			m_operation_available.notify_all();
 		}
 		return;
 	}
