@@ -2235,7 +2235,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	auto&       pixel_info        = state.ps_input_info;
 	const bool  object_primitive_id = context.HasObjectPrimitiveIdOutput();
 	const auto  write_mask          = context.GetRenderTargetMask() & sh.m_cbShaderMask;
-	uint32_t    color_output_mask   = object_primitive_id ? 1u << 7u : 0;
+	uint32_t    color_output_mask   = 0;
 	for (uint32_t index = 0; index < RENDER_COLOR_ATTACHMENTS_MAX; index++) {
 		const auto slot = ShaderPixelExportTarget(sh.m_cbShaderMask, index);
 		if (slot >= RENDER_COLOR_ATTACHMENTS_MAX) {
@@ -2258,12 +2258,16 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 	}
 	// Without color outputs, a pixel shader still runs for its depth or coverage side effects.
-	const bool pixel_active =
+	const bool guest_pixel_active =
 	    pixel_regs.ps_regs.data_addr != 0 &&
 	    (color_output_mask != 0 || db.shader_kill_enable || db.shader_z_export_enable ||
 	     db.shader_mask_export_enable || db.shader_dual_export_enable ||
 	     stencil_export != ShaderStencilExport::None || db.shader_execute_on_noop ||
 	     sh.AlphaToMask());
+	const bool pixel_active = guest_pixel_active || object_primitive_id;
+	if (object_primitive_id) {
+		color_output_mask |= 1u << 7u;
+	}
 	state.ps_active = pixel_active;
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
 	std::array<ShaderParams, 3> vertex_params;
@@ -2296,8 +2300,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 	if (object_primitive_id) {
 		// PA_CL_OBJPRIM_ID_CNTL = 2: VGT_OBJECT_ID plus the pipelined 32-bit primitive ID.
-		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || !pixel_active ||
-		                     (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
+		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
 		                     (!mesh_active && user_config.GetPrimType() != Prospero::PrimitiveType::kTriList));
 		const auto& target = context.GetRenderTarget(7);
 		EXIT_NOT_IMPLEMENTED(Prospero::ResolveRenderTargetFormat(target.info.format,
@@ -2370,7 +2373,14 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				        .export_mapping;
 			}
 		}
-		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
+		if (guest_pixel_active) {
+			pixel_params = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
+		} else {
+			static constexpr std::array<uint32_t, 1> END_PROGRAM {0xbf810000u};
+			pixel_info        = {}; // a reused draw state holds the pixel stage of an earlier draw
+			pixel_params.code = END_PROGRAM;
+			pixel_params.hash = XXH3_64bits(END_PROGRAM.data(), sizeof(END_PROGRAM));
+		}
 		pixel_info.object_primitive_id = object_primitive_id;
 		pixel_info.mesh_layer_window   = mesh_layer_window;
 		pixel_info.ps_stencil_export   = stencil_export;
