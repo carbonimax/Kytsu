@@ -96,6 +96,8 @@ public:
 
 	// Destroys the views and the host image; safe to call again (the destructor does).
 	void ReleaseBacking();
+	// Exchanges the native images, their views and serials; the rest of both images stays.
+	void SwapBacking(Image& other);
 
 	[[nodiscard]] vk::ImageView FindView(const ImageViewInfo& view_info);
 	using Barriers = std::vector<vk::ImageMemoryBarrier2>;
@@ -236,8 +238,8 @@ public:
 	static inline std::atomic<uint64_t>   serials {0};
 	static inline std::atomic<uint64_t>   gpu_writes {0};
 
-	// Unique per image, unlike ImageId: freed slots are reused.
-	const uint64_t   serial = serials.fetch_add(1u, std::memory_order_relaxed) + 1u;
+	// Unique per native image, unlike ImageId: freed slots are reused.
+	uint64_t         serial = serials.fetch_add(1u, std::memory_order_relaxed) + 1u;
 	ImageInfo        info;
 	VulkanImage      backing;
 	std::vector<CachedImageView> views;

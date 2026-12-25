@@ -222,13 +222,16 @@ namespace {
 [[nodiscard]] vk::ImageCreateFlags
 ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::ImageUsageFlags usage) {
 	vk::ImageCreateFlags flags {};
-	if (!info.IsDepth()) {
+	if (info.own_format_only) {
+		// AMD keeps no color compression for a mutable image without a list of view formats.
+		EXIT_IF(info.IsDepth() || info.IsBlock());
+	} else if (!info.IsDepth()) {
 		flags |= vk::ImageCreateFlagBits::eMutableFormat;
 		if (info.IsBlock() && graphics.supports_block_texel_view) {
 			flags |= vk::ImageCreateFlagBits::eBlockTexelViewCompatible;
 		}
 	}
-	if (usage & vk::ImageUsageFlagBits::eStorage) {
+	if ((usage & vk::ImageUsageFlagBits::eStorage) && !info.own_format_only) {
 		flags |= vk::ImageCreateFlagBits::eExtendedUsage;
 	}
 	if (info.IsVolume()) {
@@ -294,8 +297,11 @@ ImageCreateFlags(const GraphicContext& graphics, const ImageInfo& info, vk::Imag
 	if (HasFormatFeature(properties, vk::FormatFeatureFlagBits::eColorAttachment)) {
 		usage |= vk::ImageUsageFlagBits::eColorAttachment;
 	}
-	if (graphics.GetPhysicalDeviceProperties().limits.storageImageSampleCounts &
-	    static_cast<vk::SampleCountFlagBits>(info.samples)) {
+	// Without other view formats, storage needs the image's own format (not sRGB) to support it.
+	if ((!info.own_format_only ||
+	     HasFormatFeature(properties, vk::FormatFeatureFlagBits::eStorageImage)) &&
+	    (graphics.GetPhysicalDeviceProperties().limits.storageImageSampleCounts &
+	     static_cast<vk::SampleCountFlagBits>(info.samples))) {
 		usage |= vk::ImageUsageFlagBits::eStorage;
 	}
 	return usage;
@@ -1359,6 +1365,14 @@ uint64_t Image::HashGuestEdges() const {
 Image::~Image() {
 	KYTY_PROFILER_FUNCTION();
 	ReleaseBacking();
+}
+
+void Image::SwapBacking(Image& other) {
+	std::swap(backing, other.backing);
+	std::swap(views, other.views);
+	std::swap(serial, other.serial);
+	m_chain_generation       = 0;
+	other.m_chain_generation = 0;
 }
 
 void Image::ReleaseBacking() {

@@ -280,7 +280,9 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	}
 
 	const bool format_compatible = normalized.format != vk::Format::eUndefined &&
-	                               ImageViewOps::FormatsCompatible(image.format, normalized.format);
+	                               ImageViewOps::FormatsCompatible(image.format, normalized.format) &&
+	                               (normalized.format == image.format ||
+	                                (image.flags & vk::ImageCreateFlagBits::eMutableFormat));
 	const bool slice_view =
 	    image.image_type == vk::ImageType::e3D && (normalized.type == vk::ImageViewType::e2D ||
 	                                               normalized.type == vk::ImageViewType::e2DArray);

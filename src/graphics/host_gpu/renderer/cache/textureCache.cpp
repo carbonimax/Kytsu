@@ -348,7 +348,81 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	return BindingType::Texture;
 }
 
+static std::array<uint32_t, 9> FormatKind(const ImageInfo& info) {
+	return {static_cast<uint32_t>(info.pixel_format), static_cast<uint32_t>(info.type),
+	        info.extent.width, info.extent.height, info.extent.depth, info.resources.levels,
+	        info.resources.layers, info.samples, info.bgra16 ? 1u : 0u};
+}
+
+static bool OwnFormatImages() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_IMAGE_OWN_FORMAT");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+// Whether the views FindImage and its caller make for desc need more than an image of format `own`.
+static bool NeedsOtherFormat(const TextureCache::ImageDesc& desc, vk::Format own) {
+	const auto view = desc.view_info.format;
+	// A metadata clear renders through view_info.format.
+	if (desc.info.HasMetadata() && view != own) {
+		return true;
+	}
+	if (desc.sampled_format != vk::Format::eUndefined) {
+		return desc.sampled_format != own;
+	}
+	// Presentation copies or blits the image without a view.
+	return desc.type != TextureCache::BindingType::VideoOut && view != own;
+}
+
+void TextureCache::NoteOtherFormats(const ImageInfo& info) {
+	if (OwnFormatImages() && !info.IsDepth() && !info.IsBlock()) {
+		m_other_format_kinds.insert(FormatKind(info));
+	}
+}
+
+void TextureCache::AllowOtherFormats(ImageId id) {
+	NoteOtherFormats(m_slot_images[id].info);
+	const auto previous_id = CreateImage(m_slot_images[id].info);
+	auto&      image       = m_slot_images[id];
+	auto&      previous    = m_slot_images[previous_id];
+	previous.CopyImage(image);
+	ReleaseFirstSample(image);
+	image.HeapChanged();
+	image.SwapBacking(previous);
+	image.info.own_format_only = false;
+	// Resident heaps select the native image by its serial; until they resolve this one again,
+	// their descriptors sample the previous one.
+	if (image.heap_refs.exchange(0, std::memory_order_relaxed) != 0u) {
+		previous.Transit(previous.ReadLayout(), vk::AccessFlagBits2::eShaderRead, std::nullopt,
+		                 m_scheduler.Current().Handle());
+	}
+	m_scheduler.DeferRelease([this, previous_id] { m_slot_images.erase(previous_id); });
+	static std::atomic<uint32_t> s_replaced {0};
+	const auto  n    = s_replaced.fetch_add(1, std::memory_order_relaxed) + 1;
+	const auto& info = image.info;
+	LOGF("TextureCache: image replaced for a second view format (%u): format=%d extent=%ux%ux%u levels=%u "
+	     "layers=%u samples=%u kinds=%zu\n",
+	     n, static_cast<int>(info.pixel_format), info.extent.width, info.extent.height, info.extent.depth,
+	     info.resources.levels, info.resources.layers, info.samples, m_other_format_kinds.size());
+	if (std::has_single_bit(n)) {
+		std::printf("Note: image replaced for a second view format (%u so far, %zu kinds)\n", n,
+		            m_other_format_kinds.size());
+	}
+}
+
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
+	const auto id = CreateImage(info);
+	RegisterImage(id);
+	return id;
+}
+
+ImageId TextureCache::CreateImage(const ImageInfo& requested) {
+	auto info            = requested;
+	info.own_format_only = OwnFormatImages() && info.pixel_format != vk::Format::eUndefined &&
+	                       !info.IsDepth() && !info.IsBlock() &&
+	                       !m_other_format_kinds.contains(FormatKind(info));
 	auto id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	// Out of device memory: release idle images and try again before giving up.
 	while (info.pixel_format != vk::Format::eUndefined &&
@@ -362,7 +436,6 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 		}
 		id = m_slot_images.insert(m_graphics, m_scheduler, info);
 	}
-	RegisterImage(id);
 	return id;
 }
 
@@ -2454,6 +2527,9 @@ ImageId TextureCache::FindImageLocked(CommandBuffer& command, ImageDesc& desc, b
 
 		if (!result) {
 			keepable = false;
+			if (NeedsOtherFormat(desc, desc.info.pixel_format)) {
+				NoteOtherFormats(desc.info);
+			}
 			for (const auto candidate: candidates) {
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
 				const auto  overlap     = ResolveOverlap(merged_info, desc.type, candidate, result,
@@ -2569,6 +2645,13 @@ ImageId TextureCache::FindImageLocked(CommandBuffer& command, ImageDesc& desc, b
 		PerfStats::Add(C::TiRemovable, keepable && no_alias ? 1 : 0);
 		PerfStats::Add(C::TiRemovableNs, keepable && no_alias ? ns : 0);
 		PerfStats::Add(C::TiBucket, bucket != nullptr ? bucket->entries.size() : 0);
+	}
+	if (const auto& image = m_slot_images[result];
+	    image.info.own_format_only &&
+	    (NeedsOtherFormat(desc, image.backing.format) ||
+	     (desc.type == BindingType::Storage &&
+	      !(image.backing.usage & vk::ImageUsageFlagBits::eStorage)))) {
+		AllowOtherFormats(result);
 	}
 	return result;
 }
