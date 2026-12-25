@@ -9129,6 +9129,77 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Read-back pages of several buffers written by one command buffer (KYTY_EAGER_READBACK): one copy
+  // per buffer inside a single pair of barriers, and the guest sees the last bytes written.
+  void CheckEagerReadbackBarriers() {
+    constexpr const char *name = "EagerReadbackBarriers";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr std::array<uint64_t, 3> offsets{0, 2 * page, 4 * page};
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), 5 * page, page, 0, &direct) ==
+                    0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, 5 * page, 0x3, 0, direct, page) ==
+                    0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    std::memset(mapped, 0, 5 * page);
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, 5 * page);
+    const auto write = [&](u32 value) {
+      for (const auto offset : offsets) {
+        const auto [buffer, at] = cache.ObtainBuffer(base + offset, 256, true, false);
+        PerfStats::NoteWork(); // the write below stands for the draw of this binding
+        scheduler.Current().Handle().fillBuffer(buffer->Handle(), at, 256, value + static_cast<u32>(offset));
+      }
+    };
+    const auto read = [&](uint64_t offset) {
+      u32 value = 0;
+      Require(name, "guest bytes", LibKernel::Memory::TryReadBacking(base + offset, &value, sizeof(value)),
+              "guest memory was not readable");
+      return value;
+    };
+    write(0x01010101u);
+    for (const auto offset : offsets) {
+      cache.ReadMemory(base + offset, sizeof(u32)); // makes it a read-back page
+      Require(name, "first read-back", read(offset) == 0x01010101u + offset, "a read-back returned old bytes");
+    }
+    write(0x02020202u);
+    const auto tick = scheduler.CurrentTick();
+    {
+      const RecordedCommandCounter counter;
+      scheduler.Flush();
+      Require(name, "one copy per buffer", RecordedCommandCounter::copies == offsets.size(),
+              "the written read-back pages were not copied at the submission");
+      Require(name, "one pair of barriers", RecordedCommandCounter::barriers == 2,
+              "each copy of the submission recorded its own barriers");
+    }
+    scheduler.Wait(tick);
+    scheduler.WaitPriorityOperations(tick);
+    for (const auto offset : offsets) {
+      Require(name, "published bytes",
+              read(offset) == 0x02020202u + offset && !cache.IsRegionGpuModified(base + offset, 256),
+              "the grouped copies published old bytes or left the page GPU-written");
+    }
+    context.UnmapMemory(base, 5 * page);
+    scheduler.Finish();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, 5 * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, 5 * page) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckLargeSparseImageUpload() {
     constexpr const char *name = "LargeSparseImageUpload";
     constexpr uint64_t size = 576ull << 20, ring_size = 512ull << 20, page = 0x10000;
@@ -74106,6 +74177,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBufferCacheDirtyGarbageCollection();
+    vulkan.CheckEagerReadbackBarriers();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--sampler-border-only") == 0) {
@@ -74405,6 +74477,7 @@ int main(int argc, char **argv) {
   vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", TRACKER_PAGE_SIZE, {});
   vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", TRACKER_PAGE_SIZE * 3 / 2, {0, 2, 8, 9, 11});
   vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", TRACKER_PAGE_SIZE * 3 / 2, {0, 1});
+  vulkan.CheckEagerReadbackBarriers();
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();
   vulkan.CheckFaultBufferScan();
