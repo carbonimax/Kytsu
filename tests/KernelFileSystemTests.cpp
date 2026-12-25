@@ -1824,7 +1824,13 @@ void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
             FileSystem::KernelClose(read) == OK && FileSystem::KernelClose(create_existing) == OK &&
             FileSystem::KernelClose(create_directory) == OK,
         "/app0 opens existing files and directories for reading, also with O_CREAT");
+  for (const int flags : {1, 2, 0x0601}) {
+    Check(FileSystem::KernelOpen("/hostapp/dir", flags, 0777) ==
+              Libs::LibKernel::KERNEL_ERROR_EISDIR,
+          "a directory opened for writing is EISDIR");
+  }
   const int write = FileSystem::KernelOpen("/hostapp/written.bin", 0x0601, 0666);
+  Check(write == read, "a failed directory open frees its descriptor");
   Check(write >= 3 && FileSystem::KernelClose(write) == OK &&
             std::filesystem::exists(folder / "written.bin"),
         "the folder stays writable through another mount");

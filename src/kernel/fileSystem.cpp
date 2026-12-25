@@ -2070,7 +2070,13 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 			return KERNEL_ERROR_ENOTDIR;
 		}
 
-		EXIT_NOT_IMPLEMENTED(rw_mode != Common::File::Mode::Read);
+		// Games open a folder for writing, take the error and go on (FreeBSD open(2): EISDIR).
+		if (rw_mode != Common::File::Mode::Read) {
+			LOGF_COLOR(Log::Color::Red, "\tOpen dir for writing: %s, [fail]\n",
+			           Common::PathToString(file->real_name).c_str());
+			g_files->DeleteDescriptor(descriptor);
+			return KERNEL_ERROR_EISDIR;
+		}
 
 		const auto entries = GetGuestDirEntries(file->real_name);
 		file->dirents      = PackDirents(entries);
