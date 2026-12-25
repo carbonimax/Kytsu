@@ -1617,14 +1617,26 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				size = cache.FitWindow(address, size);
 			}
 			if (unmapped) {
-				static std::atomic<uint32_t> logged {0};
-				if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+				// The first 32, then one line at each power of two.
+				static std::atomic<uint32_t> ignored {0};
+				if (const auto n = ignored.fetch_add(1, std::memory_order_relaxed) + 1;
+				    n <= 32 || std::has_single_bit(n)) {
 					LOGF("FindBuffers: unmapped buffer descriptor ignored: shader=0x%016" PRIx64
-					     " buffer=%u addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
-					     program.shader_hash, resource, address, size);
+					     " buffer=%u addr=0x%016" PRIx64 " size=0x%016" PRIx64 " (%u so far)\n",
+					     program.shader_hash, resource, address, size, n);
 				}
 				source = {};
 				continue;
+			}
+			// A buffer that starts in guest memory can still end past the guest address range.
+			if (const auto available = GuestRange::Available(address); size > available) {
+				static std::atomic<uint32_t> cut {0};
+				if (const auto n = cut.fetch_add(1, std::memory_order_relaxed) + 1; std::has_single_bit(n)) {
+					LOGF("FindBuffers: buffer descriptor cut at the end of guest memory: shader=0x%016" PRIx64
+					     " buffer=%u addr=0x%016" PRIx64 " size=0x%016" PRIx64 " (%u so far)\n",
+					     program.shader_hash, resource, address, size, n);
+				}
+				size = available;
 			}
 			source = {address, size, cache.FindBuffer(address, size)};
 		}
