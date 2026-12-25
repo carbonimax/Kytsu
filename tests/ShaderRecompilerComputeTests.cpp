@@ -24757,6 +24757,45 @@ public:
                 "leading sparse page reservation release failed");
       }
 
+      // A stale descriptor outside guest memory binds nothing; one that starts inside it ends there.
+      for (const bool inside : {false, true}) {
+        constexpr uint64_t page = 0x10000;
+        const uint64_t address = inside ? LibKernel::Memory::kExtendedMemoryBase +
+                                              LibKernel::Memory::kExtendedMemorySize - page
+                                        : 0xbbd00029df0ull;
+        if (inside) {
+          Require(name, "last page reservation", LibKernel::Memory::MapPrtMemory(address, page) == 0,
+                  "the last page of the guest address range was not reserved");
+          resources.MapMemory(address, page);
+        }
+        const auto program = make_buffer_program(ShaderType::Compute, {.read = true});
+        for (const u32 records : {0x100u, 2u * static_cast<u32>(page), UINT32_MAX}) {
+          ShaderRecompiler::IR::ResourceSnapshot snapshot;
+          auto &value = snapshot.buffers.emplace_back();
+          value.dword_count = 4;
+          value.dwords = {static_cast<u32>(address), static_cast<u32>(address >> 32), records};
+          ShaderStageRuntime runtime{&program, &snapshot};
+          PreparedBindings bindings;
+          executor.PrepareBindings(runtime, bindings);
+          std::array<PreparedBindings *, 1> stages{&bindings};
+          executor.FindBuffers(stages);
+          executor.RebindBuffers(bindings);
+          const auto size = bindings.buffer_sources[0].size;
+          // An unbounded descriptor over a reservation without memory binds nothing either.
+          const bool bound = inside && records != UINT32_MAX;
+          Require(name, "buffer descriptor at the end of guest memory",
+                  size == (bound ? std::min<uint64_t>(records, page) : 0u) &&
+                      (bindings.buffers[0].buffer !=
+                       resources.GetBufferCache().GetBuffer(NULL_BUFFER_ID).Handle()) == bound,
+                  "a buffer descriptor was not limited to the guest address range");
+        }
+        if (inside) {
+          resources.UnmapMemory(address, page);
+          Require(name, "last page release", LibKernel::Memory::UnmapAmmMemory(address, page) == 0,
+                  "last page reservation release failed");
+        }
+      }
+
       {
         const auto buffer_program = make_buffer_program(ShaderType::Compute, {.read = true});
 
