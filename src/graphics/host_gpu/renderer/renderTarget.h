@@ -18,6 +18,7 @@ struct RenderAttachment {
 	bool                    depth_clear   = false;
 	bool                    has_stencil   = false;
 	bool                    stencil_clear = false;
+	bool                    color_clear   = false; // to zero
 
 	bool operator==(const RenderAttachment&) const = default;
 };

@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <map>
 #include <mutex>
@@ -84,6 +85,10 @@ public:
 	// KYTY_FIND_IMAGE_MEMO: 1 (default) reuse a FindImageMemo, 0 off, 2 search anyway and exit if
 	// the search does not give the kept image.
 	[[nodiscard]] static uint32_t FindImageMemoMode() noexcept;
+	// Image::gpu_write_seq of the last image write before the current guest frame.
+	[[nodiscard]] uint64_t FrameStartWriteSeq() const noexcept {
+		return m_frame_start_write_seq.load(std::memory_order_relaxed);
+	}
 	// The epoch FindImageMemo entries are kept at (bumped when an image is (un)registered).
 	[[nodiscard]] uint64_t ImageIndexEpoch() {
 		std::scoped_lock lock {m_lock};
@@ -458,6 +463,7 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
 	uint64_t         m_gc_tick                = 0;
+	std::atomic<uint64_t> m_frame_start_write_seq {0};
 	uint64_t         m_image_index_epoch      = 1;
 	struct CandidateCacheEntry {
 		uint64_t             address = 0;

@@ -45,6 +45,8 @@ inline constexpr uint64_t ASYNC_TARGET_STALE_FRAMES = 60;
 struct AsyncTargetHistory {
 	uint64_t first_drawn = ASYNC_PIPELINE_NOT_SKIPPED;
 	uint64_t last_drawn  = 0;
+	// Guest frame of the last skipped draw into it (ASYNC_PIPELINE_NOT_SKIPPED: none).
+	uint64_t last_skipped = ASYNC_PIPELINE_NOT_SKIPPED;
 };
 
 // A draw into the target may be skipped while its pipeline is created only once the target holds a
@@ -62,6 +64,19 @@ constexpr void AsyncTargetNoteDrawn(AsyncTargetHistory& history, uint64_t frame)
 		history.first_drawn = frame;
 	}
 	history.last_drawn = frame;
+}
+
+// KYTY_ASYNC_CLEAR_STALE: a draw into the target was skipped in this guest frame or the one before.
+[[nodiscard]] constexpr bool AsyncTargetSkippedLately(const AsyncTargetHistory& history, uint64_t frame) {
+	return history.last_skipped != ASYNC_PIPELINE_NOT_SKIPPED && frame - history.last_skipped <= 1;
+}
+
+// KYTY_ASYNC_CLEAR_STALE: a color target of a running 3D pass still holds the previous frame's picture: its depth was
+// cleared in this guest frame, and nothing wrote the color since the frame began. A game that redraws every pixel
+// does not clear its colors; where skipped draws leave a hole, the old picture (at a view switch, another view)
+// would show in it. Arguments: orders of GPU image writes (Image::gpu_write_seq, 0: not recorded).
+[[nodiscard]] constexpr bool AsyncColorIsStale(uint64_t color_write, uint64_t depth_clear, uint64_t frame_start) {
+	return color_write != 0 && color_write <= frame_start && depth_clear > frame_start;
 }
 
 // KYTY_ASYNC_GEOMETRY_PASS: a draw into a new target may be skipped too when it belongs to a 3D pass that
