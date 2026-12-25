@@ -915,6 +915,8 @@ struct Program: ResourcePlan {
 	uint32_t                      wave_size      = 64;
 	uint32_t                      scratch_dwords = 0;
 	bool                          dispatcher_fallback = false;
+	// Compute: the native group is rounded up to whole waves; EXEC starts without the added lanes.
+	bool                          whole_wave_workgroup = false;
 	// KYTY_MOVREL_ARRAY: v[first, first + count) live in a per-invocation array (count 0: none).
 	uint32_t                      vgpr_array_first = 0;
 	uint32_t                      vgpr_array_count = 0;

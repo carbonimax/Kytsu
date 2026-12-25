@@ -178,20 +178,9 @@ bool UnlaunchedLaneReadsNeeded(const EmitterState& state) {
 	if (!UnlaunchedLaneReadsEnabled()) {
 		return false;
 	}
-	if (state.program.stage == ShaderType::Compute && state.lane_count == 2) {
-		return false;
-	}
-	// A compute workgroup whose size is a multiple of the host subgroup it runs in launches every
-	// lane of every subgroup, so no lane needs redirecting.
-	if (state.program.stage != ShaderType::Compute || state.input_info.compute == nullptr) {
-		return true;
-	}
-	const auto& compute = *state.input_info.compute;
-	const auto  threads = std::max(compute.threads_num[0], 1u) *
-	                     std::max(compute.threads_num[1], 1u) *
-	                     std::max(compute.threads_num[2], 1u);
-	const auto  lanes   = state.packed_wave32 ? 64u : state.program.wave_size;
-	return lanes == 0u || threads % lanes != 0u;
+	// A compute shader that reads other lanes runs in whole waves (whole_wave_workgroup), so every
+	// lane it can read is launched.
+	return state.program.stage != ShaderType::Compute;
 }
 
 uint32_t EmitLaunchedLaneAtOrBelow(EmitterState& state, uint32_t lane) {
