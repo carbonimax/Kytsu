@@ -455,7 +455,10 @@ public:
 		bytes = 0;
 		available.notify_all();
 	}
-	void Notify() { available.notify_all(); }
+	void Notify() {
+		std::lock_guard lock(mutex);
+		available.notify_all();
+	}
 
 private:
 	std::mutex              mutex;
@@ -563,7 +566,10 @@ public:
 		queue.clear();
 		available.notify_all();
 	}
-	void Notify() { available.notify_all(); }
+	void Notify() {
+		std::lock_guard lock(mutex);
+		available.notify_all();
+	}
 
 private:
 	mutable std::mutex      mutex;
