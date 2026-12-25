@@ -125,6 +125,11 @@ struct RenderTarget {
 	ColorDccAddr    dcc_addr;
 
 	bool operator==(const RenderTarget&) const = default;
+
+	// COLOR_INVALID disables a target whose address can stay set.
+	[[nodiscard]] bool Bound() const {
+		return base.addr != 0 && info.format != Prospero::ChannelLayout::kInvalid;
+	}
 };
 
 struct DepthZInfo {
