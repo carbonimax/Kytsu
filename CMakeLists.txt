@@ -997,6 +997,15 @@ add_kyty_full_emulator_test(http_uri_parse_tests
 add_kyty_full_emulator_test(http2_abort_request_tests
 	"${KYTY_TESTS_DIR}/Http2AbortRequestTests.cpp")
 
+add_executable(net_request_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NetRequestTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libHttp2.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libNpWebApi2.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(net_request_tests common kyty_test_gtest)
+target_include_directories(net_request_tests PRIVATE ${inc_headers})
+
 add_executable(rtc_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/RtcTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/libRtc.cpp"
@@ -1329,6 +1338,7 @@ if(BUILD_TESTING)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
 	add_test(NAME http2_abort_request COMMAND $<TARGET_FILE:http2_abort_request_tests>)
+	add_test(NAME net_request COMMAND $<TARGET_FILE:net_request_tests>)
 	add_test(NAME rtc COMMAND $<TARGET_FILE:rtc_tests>)
 	add_test(NAME voice COMMAND $<TARGET_FILE:voice_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
@@ -1647,6 +1657,7 @@ if(BUILD_TESTING)
 		save_data_dialog_tests
 		http_uri_parse_tests
 		http2_abort_request_tests
+		net_request_tests
 		rtc_tests
 		voice_tests
 		playgo_tests
