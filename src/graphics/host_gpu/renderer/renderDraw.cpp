@@ -1849,6 +1849,31 @@ static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, const PreparedIndexBu
 	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
 }
 
+// One rendering per window of `layer_window` layers, each on its own views of the attachments.
+static std::vector<RenderState> SplitLayers(TextureCache& cache, std::span<const RenderColorInfo> colors,
+                                            const RenderDepthInfo& depth, const RenderState& rendering,
+                                            uint32_t layer_window) {
+	std::vector<RenderState> windows;
+	windows.reserve((rendering.num_layers + layer_window - 1) / layer_window);
+	for (uint32_t base = 0; base < rendering.num_layers; base += layer_window) {
+		auto& window      = windows.emplace_back(rendering);
+		window.num_layers = std::min(layer_window, rendering.num_layers - base);
+		const auto find_view = [&](ImageId id, ImageViewInfo view) {
+			view.base_layer += base;
+			view.layer_count = window.num_layers;
+			return cache.GetImage(id).FindView(view);
+		};
+		for (const auto& color: colors) {
+			window.color_attachments[color.target_slot].image_view =
+			    find_view(color.image_id, color.desc.view_info);
+		}
+		if (depth.image_id) {
+			window.depth_stencil_attachment.image_view = find_view(depth.image_id, depth.desc.view_info);
+		}
+	}
+	return windows;
+}
+
 static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw,
 	                             const DrawRenderState& state, uint32_t index_type_and_size,
                                  const void* index_addr) {
@@ -1987,13 +2012,18 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	return true;
 }
 
-static void ColorAttachmentPassBarrier(vk::CommandBuffer vk_buffer) {
+static void AttachmentPassBarrier(vk::CommandBuffer vk_buffer) {
 	vk::MemoryBarrier2 barrier {};
-	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
-	barrier.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite;
-	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
-	barrier.dstAccessMask =
-	    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+	                        vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+	                        vk::PipelineStageFlagBits2::eLateFragmentTests;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+	                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+	// A feedback draw also samples its attachments.
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllGraphics;
+	barrier.dstAccessMask = barrier.srcAccessMask | vk::AccessFlagBits2::eColorAttachmentRead |
+	                        vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+	                        vk::AccessFlagBits2::eShaderRead;
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &barrier;
@@ -2307,6 +2337,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		}
 		NoteAsyncTargetsDrawn(state, pipeline_cache.Frame());
 	}
+	const uint32_t layer_window = mesh_active ? state.vertex_info[0].mesh.layer_window : 0u;
+	std::array<std::vector<RenderState>, RENDER_COLOR_ATTACHMENTS_MAX> layer_windows;
 	for (uint32_t pass = 0; pass < pass_count; pass++) {
 		auto* colors = passes ? state.color_info + pass : state.color_info;
 		const auto count = passes ? 1u : state.color_count;
@@ -2317,6 +2349,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		}
 		PerfStats::ScopedTimer back_timer(PerfStats::Counter::BackTargetsNs, back_prof);
 		renderings[pass] = AcquireRenderTargets(buffer, colors, count, state.depth_info, feedback[pass], stages);
+		if (layer_window != 0 && renderings[pass].num_layers > layer_window) {
+			layer_windows[pass] = SplitLayers(m_context.GetTextureCache(), {colors, count}, state.depth_info,
+			                                  renderings[pass], layer_window);
+		}
 	}
 	vk::DeviceAddress task_params = 0;
 	if (mesh_task) {
@@ -2362,7 +2398,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 	// barriers, as their shader writes are unordered on the guest GPU too: the first draw waits
 	// for earlier accesses, the pass end makes all the writes visible to later work.
 	const auto sync_epoch   = GuestSyncEpoch();
-	const bool chain_writes = shader_write_stages && pass_count == 1 && DrawWriteChaining();
+	const bool chain_writes = shader_write_stages && pass_count == 1 && layer_windows[0].empty() && DrawWriteChaining();
 	const bool chained      = chain_writes && buffer.DrawWritesChained(sync_epoch);
 	if (buffer.DrawWritesStale(sync_epoch)) {
 		m_context.GetCommandScheduler().EndRendering();
@@ -2414,9 +2450,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 		}
 
-		if (pass != 0) {
+		// The windows of a split draw are renderings of their own, on attachments whose layout and access
+		// stay the same: nothing else orders them with the draws before and after, or with each other
+		// when they sample an attachment.
+		const bool split_layers = !layer_windows[pass].empty();
+		if (pass != 0 || split_layers) {
 			m_context.GetCommandScheduler().EndRendering();
-			ColorAttachmentPassBarrier(vk_buffer);
+			AttachmentPassBarrier(vk_buffer);
 		}
 		if (shader_write_stages && !chained) {
 			// As for dispatches, buffer writes wait for earlier accesses to the memory. Each
@@ -2428,35 +2468,61 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			                                        : shader_write_stages;
 			ShaderWriteHazardBarrier(vk_buffer, hazard_stages);
 		}
-		buffer.BeginRendering(renderings[pass]);
-		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
-		// Every aliased-target pass rasterizes the same samples: only the first one counts them.
-		auto&         occlusion_queries = m_context.GetOcclusionQueries();
-		const int32_t occlusion_query   = pass == 0 ? occlusion_queries.Begin(vk_buffer) : -1;
-		if (mesh_task) {
-			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
-		} else if (mesh_active) {
-			const MeshGridLimits grid {limits.maxMeshWorkGroupCount[0], limits.maxMeshWorkGroupCount[1],
-			                           limits.maxMeshWorkGroupTotalCount};
-			ForEachMeshSlice(mesh_groups, draw.instance_count, grid, [&](const MeshSlice& slice) {
-				if (slice.base_group != 0 || slice.base_instance != 0) {
-					const std::array<uint32_t, 2> bases {slice.base_group, slice.base_instance};
-					vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
-					                        PushData::MeshBaseGroupDword * sizeof(uint32_t),
-					                        sizeof(bases), bases.data());
-				}
-				vk_buffer.drawMeshTasksEXT(slice.groups, slice.instances, 1);
-			});
-		} else if (args_buffer.first == nullptr) {
-			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
-		} else if (draw.indexed) {
-			vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
-			                              emit.indirect.count, emit.indirect.stride);
-		} else {
-			vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
-			                       emit.indirect.count, emit.indirect.stride);
+		// A layered mesh draw above maxMeshOutputLayers runs once per window of layers.
+		const std::span<const RenderState> targets = split_layers
+		                                                 ? std::span<const RenderState> {layer_windows[pass]}
+		                                                 : std::span<const RenderState> {&renderings[pass], 1};
+		auto&   occlusion_queries = m_context.GetOcclusionQueries();
+		int32_t first_query       = -1;
+		for (uint32_t window = 0; window < targets.size(); window++) {
+			if (layer_window != 0) {
+				const uint32_t layers = window * layer_window | targets[window].num_layers << 16u;
+				vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+				                        PushData::MeshLayerBaseDword * sizeof(uint32_t), sizeof(layers),
+				                        &layers);
+			}
+			buffer.BeginRendering(targets[window]);
+			if (window == 0) {
+				vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+			}
+			// Every aliased-target pass rasterizes the same samples: only the first one counts them. The
+			// first window reserves the queries of the others.
+			const int32_t occlusion_query =
+			    pass != 0 || (window != 0 && first_query < 0)
+			        ? -1
+			        : occlusion_queries.Begin(vk_buffer, static_cast<uint32_t>(targets.size()) - window);
+			if (window == 0) {
+				first_query = occlusion_query;
+			}
+			if (mesh_task) {
+				vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+			} else if (mesh_active) {
+				const MeshGridLimits grid {limits.maxMeshWorkGroupCount[0], limits.maxMeshWorkGroupCount[1],
+				                           limits.maxMeshWorkGroupTotalCount};
+				ForEachMeshSlice(mesh_groups, draw.instance_count, grid, [&](const MeshSlice& slice) {
+					if (slice.base_group != 0 || slice.base_instance != 0 || targets.size() > 1) {
+						const std::array<uint32_t, 2> bases {slice.base_group, slice.base_instance};
+						vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+						                        PushData::MeshBaseGroupDword * sizeof(uint32_t),
+						                        sizeof(bases), bases.data());
+					}
+					vk_buffer.drawMeshTasksEXT(slice.groups, slice.instances, 1);
+				});
+			} else if (args_buffer.first == nullptr) {
+				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+			} else if (draw.indexed) {
+				vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
+				                              emit.indirect.count, emit.indirect.stride);
+			} else {
+				vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
+				                       emit.indirect.count, emit.indirect.stride);
+			}
+			occlusion_queries.End(vk_buffer, occlusion_query);
+			if (split_layers) {
+				m_context.GetCommandScheduler().EndRendering();
+				AttachmentPassBarrier(vk_buffer);
+			}
 		}
-		occlusion_queries.End(vk_buffer, occlusion_query);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);

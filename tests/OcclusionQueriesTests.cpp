@@ -55,10 +55,20 @@ void TestUnavailableResults() {
 	CHECK(TakeQueryResults(pairs.data(), 3, results.data()) == 1);
 	CHECK(results[0] == 7 && results[1] == 1 && results[2] == 0);
 }
+
+void TestDrawReservesAllItsQueries() {
+	CHECK(OcclusionQueriesFit(0, 0, OCCLUSION_QUERY_COUNT));
+	CHECK(!OcclusionQueriesFit(1, 0, OCCLUSION_QUERY_COUNT));
+	CHECK(OcclusionQueriesFit(OCCLUSION_QUERY_COUNT - 1, 0, 1));
+	CHECK(!OcclusionQueriesFit(OCCLUSION_QUERY_COUNT - 1, 0, 2));
+	CHECK(OcclusionQueriesFit(OCCLUSION_QUERY_COUNT + 5, 10, 5));
+	CHECK(!OcclusionQueriesFit(OCCLUSION_QUERY_COUNT + 5, 10, 6));
+}
 } // namespace
 
 int main() {
 	TestCounters();
 	TestUnavailableResults();
+	TestDrawReservesAllItsQueries();
 	std::puts("Occlusion query tests passed");
 }

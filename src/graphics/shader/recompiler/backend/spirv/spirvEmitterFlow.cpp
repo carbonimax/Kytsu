@@ -69,6 +69,13 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 		const auto bits  = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpLoad, TypeI32(state), value, variable);
 		state.builder.AddFunction(spv::OpBitcast, TypeU32(state), bits, value);
+		if (kind == IR::StageInputKind::Layer && state.input_info.pixel->mesh_layer_window) {
+			const auto window =
+			    EmitPushDataLoad(state, ConstantU32(state, IR::PushData::MeshLayerBaseDword));
+			return EmitAddU32(
+			    state, bits,
+			    EmitBinaryU32(state, spv::OpBitwiseAnd, window, ConstantU32(state, 0xffffu)));
+		}
 		return bits;
 	}
 	if (kind == IR::StageInputKind::FragCoord || kind == IR::StageInputKind::TessCoord) {
@@ -516,10 +523,19 @@ void EmitAuxPositionExport(ValueEmitContext& ctx, uint32_t data, const IR::Expor
 			const auto raw = ExportRawComponent(ctx, data, component);
 			if (output.layer) {
 				const auto layer = BoundLayerBits(state, raw);
-				const auto pointer = state.program.stage == ShaderType::Mesh
-				                         ? MeshOutputPointer(state, IR::StageOutputKind::Layer)
-				                         : state.layer_variable;
-				state.builder.AddFunction(spv::OpStore, pointer, layer);
+				if (state.program.stage == ShaderType::Mesh) {
+					// Mesh Layer is staged per vertex in shared memory: a lane past the subgroup's
+					// vertices would write beyond the array, over the subgroup's output counts.
+					const auto in_range = Binary(
+					    state, spv::OpULessThan, TypeBool(state), EmitLocalInvocationIndex(state),
+					    ConstantU32(state, state.input_info.vertex->mesh.max_vertices));
+					EmitIfCondition(state, in_range, [&] {
+						state.builder.AddFunction(
+						    spv::OpStore, MeshOutputPointer(state, IR::StageOutputKind::Layer), layer);
+					});
+				} else {
+					state.builder.AddFunction(spv::OpStore, state.layer_variable, layer);
+				}
 			}
 			if (output.viewport) {
 				// GFX10 MISC.z packs the viewport index in bits 16..19 alongside the layer.

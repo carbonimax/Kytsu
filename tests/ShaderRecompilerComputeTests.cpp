@@ -31313,6 +31313,84 @@ public:
             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
         read_covered("direct draw", RenderExecutorTestAccess::DrawAuto(
             executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1}));
+        // A layered mesh draw above maxMeshOutputLayers (capped at 8 here) runs once per window.
+        {
+          auto &limit = m_runtime_context.mesh_shader_properties.maxMeshOutputLayers;
+          const auto host_limit = limit;
+          limit = std::min(host_limit, 8u);
+          const auto saved_registers = registers;
+          const auto saved_shaders = shaders;
+          constexpr uint64_t layers_address = 0x0000000208000000ull;
+          constexpr uint64_t layers_size = 0x200000;
+          constexpr u32 layers = 12; // the last window holds four layers
+          int64_t layers_offset = -1;
+          void *layers_mapped = reinterpret_cast<void *>(layers_address);
+          Require("GpuMeshLayeredDraw", "memory",
+                  Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                      0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), layers_size,
+                      0x10000, 0, &layers_offset) == 0 &&
+                      Libs::LibKernel::Memory::KernelMapDirectMemory(
+                          &layers_mapped, layers_size, 0x3, 0x10, layers_offset, 0x10000) == 0 &&
+                      layers_mapped == reinterpret_cast<void *>(layers_address),
+                  "layered target mapping failed");
+          std::memset(layers_mapped, 0, layers_size);
+          context.MapMemory(layers_address, layers_size);
+          registers.SetColorBase(3, {.addr = layers_address});
+          registers.SetColorView(3, {.last_array_slice_index = layers - 1});
+          registers.SetClVsOutCntl((1u << 21u) | (1u << 18u)); // pos1.z is the layer
+          static const std::array<std::vector<u32>, 3> layer_codes{
+              mesh_program(0u), mesh_program(9u), mesh_program(13u)};
+          struct LayerCase {
+            const char *step;
+            const std::vector<u32> *code;
+            u32 written;
+          };
+          const LayerCase cases[]{{"first window", &layer_codes[0], 0},
+                                  {"second window", &layer_codes[1], 9},
+                                  {"past the last layer", &layer_codes[2], 0},
+                                  {"no layer export", &mesh_code, 0}};
+          bool broken = false; // every case runs, so the log names all that fail
+          for (const auto &item : cases) {
+            const auto address = reinterpret_cast<uint64_t>(item.code->data());
+            ShaderMapUserData(address,
+                {.type = Prospero::ShaderBinaryType::kGs, .user_data = &native_user_data,
+                 .code_size_bytes = static_cast<uint32_t>(item.code->size() * sizeof(u32))});
+            shaders.SetEsShaderBase(address);
+            RenderColorInfo target{};
+            RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(),
+                                                               target, 3);
+            TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), target.image_id,
+                {vk::ImageAspectFlagBits::eColor, 0, 1, 0, layers}, {});
+            RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
+                                               {.vertex_count = 3, .instance_count = 1});
+            for (u32 layer = 0; layer < layers; layer++) {
+              const auto pixels = ReadCachedTexel(name, context, target.image_id, {},
+                                                  {extent, extent, 1}, layer);
+              for (size_t component = 0; component < pixels.size(); component++) {
+                const u32 color = component % 4 == 3 ? 0x3f800000u : 0x3e800000u;
+                if (pixels[component] != (layer == item.written ? color : 0u)) {
+                  std::printf("[gpu]     GpuMeshLayeredDraw %s: layer %u holds 0x%08x\n",
+                              item.step, layer, pixels[component]);
+                  broken = true;
+                  break;
+                }
+              }
+            }
+          }
+          Require("GpuMeshLayeredDraw", "layers", !broken,
+                  "a layer window drew into the wrong layers");
+          context.UnmapMemory(layers_address, layers_size);
+          scheduler.Finish();
+          Require("GpuMeshLayeredDraw", "release memory",
+                  Libs::LibKernel::Memory::KernelMunmap(layers_address, layers_size) == 0 &&
+                      Libs::LibKernel::Memory::KernelReleaseDirectMemory(layers_offset,
+                                                                         layers_size) == 0,
+                  "layered target release failed");
+          registers = saved_registers;
+          shaders = saved_shaders;
+          limit = host_limit;
+          std::printf("[gpu]     %-32s ok\n", "GpuMeshLayeredDraw");
+        }
         // A layer past the last one bound goes to layer 0. The same shader then draws to a target
         // with fewer layers, which must not take the pipeline of the first.
         {
