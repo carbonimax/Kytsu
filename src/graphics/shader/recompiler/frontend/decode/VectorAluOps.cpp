@@ -276,6 +276,7 @@ constexpr OpcodeMap VOP3_OPCODE_LIST[] = {
     {0x142u, Opcode::V_MAD_I32_I24},
     {0x143u, Opcode::V_MAD_U32_U24},
     {0x176u, Opcode::V_MAD_U64_U32},
+    {0x177u, Opcode::V_MAD_I64_I32},
     {0x144u, Opcode::V_CUBEID_F32},
     {0x145u, Opcode::V_CUBESC_F32},
     {0x146u, Opcode::V_CUBETC_F32},
@@ -289,6 +290,7 @@ constexpr OpcodeMap VOP3_OPCODE_LIST[] = {
     {0x165u, Opcode::V_MUL_F64},
     {0x166u, Opcode::V_MIN_F64},
     {0x167u, Opcode::V_MAX_F64},
+    {0x168u, Opcode::V_LDEXP_F64},
     {0x148u, Opcode::V_BFE_U32},
     {0x149u, Opcode::V_BFE_I32},
     {0x14au, Opcode::V_BFI_B32},
@@ -344,6 +346,8 @@ constexpr OpcodeMap VOP3_OPCODE_LIST[] = {
     {0x30fu, Opcode::V_ADD_I32},
     {0x310u, Opcode::V_SUB_I32},
     {0x311u, Opcode::V_PACK_B32_F16},
+    {0x312u, Opcode::V_CVT_PKNORM_I16_F16},
+    {0x313u, Opcode::V_CVT_PKNORM_U16_F16},
     {0x314u, Opcode::V_LSHLREV_B16},
     {0x319u, Opcode::V_SUBREV_I32},
     {0x340u, Opcode::V_MAD_U16},
@@ -368,6 +372,8 @@ constexpr OpcodeMap VOP3_OPCODE_LIST[] = {
     {0x372u, Opcode::V_OR3_B32},
     {0x373u, Opcode::V_MAD_U32_U16},
     {0x375u, Opcode::V_MAD_I32_I16},
+    {0x376u, Opcode::V_SUB_NC_I32},
+    {0x37fu, Opcode::V_ADD_NC_I32},
     {0x377u, Opcode::V_PERMLANE16_B32},
     {0x378u, Opcode::V_PERMLANEX16_B32},
     {0x34bu, Opcode::V_FMA_F16},
@@ -459,8 +465,8 @@ bool IsVop3BCarryOutOpcode(Opcode opcode) {
 	       opcode == Opcode::V_SUBREV_I32;
 }
 
-bool IsVop3BMadU64Opcode(Opcode opcode) {
-	return opcode == Opcode::V_MAD_U64_U32;
+bool IsVop3BMad64Opcode(Opcode opcode) {
+	return opcode == Opcode::V_MAD_U64_U32 || opcode == Opcode::V_MAD_I64_I32;
 }
 
 bool IsPermlaneOpcode(Opcode opcode) {
@@ -1225,6 +1231,11 @@ uint32_t NativeVop3SourceCount(Opcode opcode) {
 		case Opcode::V_WRITELANE_B32:
 		case Opcode::V_CVT_PKRTZ_F16_F32:
 		case Opcode::V_LDEXP_F32:
+		case Opcode::V_LDEXP_F64:
+		case Opcode::V_ADD_NC_I32:
+		case Opcode::V_SUB_NC_I32:
+		case Opcode::V_CVT_PKNORM_I16_F16:
+		case Opcode::V_CVT_PKNORM_U16_F16:
 		case Opcode::V_BFM_B32:
 		case Opcode::V_BCNT_U32_B32:
 		case Opcode::V_CVT_PKNORM_I16_F32:
@@ -1385,7 +1396,10 @@ bool SupportsNativeVop3SourceModifiers(Opcode opcode) {
 		case Opcode::V_MIN3_F32:
 		case Opcode::V_MAX3_F32:
 		case Opcode::V_MED3_F32:
+		case Opcode::V_CVT_PKNORM_I16_F16:
+		case Opcode::V_CVT_PKNORM_U16_F16:
 		case Opcode::V_LDEXP_F16:
+		case Opcode::V_LDEXP_F64:
 		case Opcode::V_LDEXP_F32: return true;
 		default: return false;
 	}
@@ -1439,6 +1453,7 @@ bool IsSadOpcode(Opcode opcode) {
 bool SupportsNativeVop3Clamp(Opcode opcode) {
 	return SupportsNativeVop3ResultModifiers(opcode) || UsesInexactClampControl(opcode) ||
 	       IsSadOpcode(opcode) ||
+	       opcode == Opcode::V_ADD_NC_I32 || opcode == Opcode::V_SUB_NC_I32 ||
 	       opcode == Opcode::V_MAD_I16 || opcode == Opcode::V_MAD_U16 ||
 	       opcode == Opcode::V_MAD_U32_U16 || opcode == Opcode::V_MAD_I32_I16 ||
 	       opcode == Opcode::V_MIN3_I16 || opcode == Opcode::V_MAX3_I16 ||
@@ -1483,6 +1498,11 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mi
 			return abs != 0u || op_sel != 0u || omod != 0u || neg != 0u;
 		case Opcode::V_LDEXP_F16:
 		case Opcode::V_LDEXP_F32: return (abs & ~1u) != 0u || op_sel != 0u || (neg & ~1u) != 0u;
+		case Opcode::V_LDEXP_F64:
+			return (abs & ~1u) != 0u || op_sel != 0u || clamp != 0u || omod != 0u ||
+			       (neg & ~1u) != 0u;
+		case Opcode::V_ADD_NC_I32:
+		case Opcode::V_SUB_NC_I32: return abs != 0u || op_sel != 0u || omod != 0u || neg != 0u;
 		case Opcode::V_MAD_U32_U16:
 		case Opcode::V_MAD_I32_I16: return abs != 0u || omod != 0u || neg != 0u;
 		case Opcode::V_CVT_F32_UBYTE0:
@@ -1497,6 +1517,8 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mi
 		case Opcode::V_CNDMASK_B32:
 			return (abs & ~0x3u) != 0u || op_sel != 0u || clamp != 0u || omod != 0u ||
 			       (neg & ~0x3u) != 0u;
+		case Opcode::V_CVT_PKNORM_I16_F16:
+		case Opcode::V_CVT_PKNORM_U16_F16:
 		case Opcode::V_PACK_B32_F16:
 			return (abs & ~0x3u) != 0u || (op_sel & ~0x3u) != 0u || clamp != 0u || omod != 0u ||
 			       (neg & ~0x3u) != 0u;
@@ -1766,14 +1788,16 @@ void DecodeVop3(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 	                             (inst.opcode == Opcode::V_SUB_CO_CI_U32 && opcode == 0x129u) ||
 	                             (inst.opcode == Opcode::V_SUBREV_CO_CI_U32 && opcode == 0x12au);
 	const bool vop3b_carry_out = IsVop3BCarryOutOpcode(inst.opcode);
-	const bool vop3b_mad_u64   = IsVop3BMadU64Opcode(inst.opcode);
+	const bool vop3b_mad_64   = IsVop3BMad64Opcode(inst.opcode);
 	const bool div_scale       = inst.opcode == Opcode::V_DIV_SCALE_F32;
-	const bool vop3b_uses_sdst = carry_in_out || vop3b_carry_out || vop3b_mad_u64 || div_scale;
+	const bool vop3b_uses_sdst = carry_in_out || vop3b_carry_out || vop3b_mad_64 || div_scale;
 	const bool mad_mix         = false;
 	const bool f16_ternary     = IsNativeVop3F16TernaryOpcode(inst.opcode);
 	const bool b16_ternary     = IsNativeVop3B16TernaryOpcode(inst.opcode);
 	const bool b16_binary      = IsNativeVop3B16BinaryOpcode(inst.opcode);
-	const bool pack_b32_f16    = inst.opcode == Opcode::V_PACK_B32_F16;
+	const bool pack_b32_f16    = inst.opcode == Opcode::V_PACK_B32_F16 ||
+	                             inst.opcode == Opcode::V_CVT_PKNORM_I16_F16 ||
+	                             inst.opcode == Opcode::V_CVT_PKNORM_U16_F16;
 	const bool permlane        = IsPermlaneOpcode(inst.opcode);
 	const bool vop3_vopc       = IsVop3EncodedVopc(opcode);
 	const bool compare_exec    = vop3_vopc && IsVopcCompareExec(inst.opcode);
@@ -1862,7 +1886,7 @@ void DecodeVop3(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 		ReadLiteralOperands(code, word_index, inst);
 		return;
 	}
-	if (vop3b_mad_u64 || div_scale) {
+	if (vop3b_mad_64 || div_scale) {
 		DecodeScalarDestination(sdst, pc, inst.dst2);
 		DecodeScalarSource(src1, pc, inst.src1);
 		DecodeScalarSource(src2, pc, inst.src2);

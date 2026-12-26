@@ -149,6 +149,11 @@ void Translator::V_CVT_NORM_F16(const Decoder::Instruction& inst, bool sign) {
 	Write16Bits(DestinationOperand(inst), NormalizeF16(inst.src0, sign));
 }
 
+void Translator::V_CVT_PKNORM_F16(const Decoder::Instruction& inst, bool sign) {
+	WriteOperand(DestinationOperand(inst),
+	             PackU16Lanes(NormalizeF16(inst.src0, sign), NormalizeF16(inst.src1, sign)));
+}
+
 void Translator::V_CVT_OFF_F32_I4(const Decoder::Instruction& inst) {
 	const auto nibble =
 	    IR::U32(ir.Emit(IR::ValueOpcode::BitFieldSExtract,

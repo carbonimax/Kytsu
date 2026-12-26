@@ -170,6 +170,7 @@ private:
 	void V_FREXP_F16(const Decoder::Instruction& inst, bool mantissa_result);
 	IR::U32 NormalizeF16(const Decoder::Operand& operand, bool sign);
 	void V_CVT_NORM_F16(const Decoder::Instruction& inst, bool sign);
+	void V_CVT_PKNORM_F16(const Decoder::Instruction& inst, bool sign);
 	void V_CVT_OFF_F32_I4(const Decoder::Instruction& inst);
 	void V_CVT_PKRTZ_F16_F32(const Decoder::Instruction& inst);
 	void V_CVT_PKNORM_F32(const Decoder::Instruction& inst, IR::ValueOpcode opcode);
@@ -182,6 +183,7 @@ private:
 	                  bool invalid_negative);
 	void Float16Trig(const Decoder::Instruction& inst, IR::ValueOpcode opcode);
 	void V_LDEXP_F16(const Decoder::Instruction& inst);
+	void V_LDEXP_F64(const Decoder::Instruction& inst);
 	void Float16Binary(const Decoder::Instruction& inst, IR::ValueOpcode opcode, bool reverse);
 	void Float16Ternary(const Decoder::Instruction& inst, IR::ValueOpcode opcode, bool accumulator,
 	                    bool mix);
@@ -224,6 +226,8 @@ private:
 	void V_FFBH_32(const Decoder::Instruction& inst, bool sign);
 	void Integer24(const Decoder::Instruction& inst, bool sign, bool addend, bool high = false);
 	void V_MAD_U64_U32(const Decoder::Instruction& inst);
+	void V_MAD_I64_I32(const Decoder::Instruction& inst);
+	void V_ADD_SUB_NC_I32(const Decoder::Instruction& inst, bool subtract);
 	void IntegerDot(const Decoder::Instruction& inst, const Decoder::Operand& addend,
 	                uint32_t field_bits, bool sign);
 	IR::U32 PackedSad(IR::U32 lhs, IR::U32 rhs, uint32_t field_bits, bool masked);

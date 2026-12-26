@@ -133,6 +133,32 @@ void Translator::V_LDEXP_F16(const Decoder::Instruction& inst) {
 	                                                   {ReadF16AsF32(inst.src0), exponent})));
 }
 
+void Translator::V_LDEXP_F64(const Decoder::Instruction& inst) {
+	const auto constant = [](int32_t value) { return IR::U32(IR::Value(static_cast<uint32_t>(value))); };
+	const auto clamp    = [&](IR::U32 value, int32_t low, int32_t high) {
+		return IR::U32(ir.Emit(IR::ValueOpcode::SMin32,
+		                       {ir.Emit(IR::ValueOpcode::SMax32, {value, constant(low)}), constant(high)}));
+	};
+	auto       value = ReadOperand(inst.src0, IR::Type::F64);
+	const auto scale = [&](IR::U32 exponent) { // value * 2^exponent, a normal power
+		const auto high = ir.ShiftLeftLogical(ir.IAdd(exponent, constant(1023)), constant(20));
+		value = ir.Emit(IR::ValueOpcode::FPMul64,
+		                {value, ir.Emit(IR::ValueOpcode::BitCastF64U64, {ir.ConstructU64(constant(0), high)})});
+	};
+	// Host ldexp is undefined past the f64 range. Two exact steps bring any useful exponent within
+	// one normal power. The downward step leaves 53 bits, so only the last product can round.
+	auto exponent = clamp(ReadU32(inst.src1), -4000, 4000);
+	for (uint32_t step = 0; step < 2u; step++) {
+		const auto up   = IR::U1(ir.Emit(IR::ValueOpcode::SGreaterThan32, {exponent, constant(1023)}));
+		const auto down = IR::U1(ir.Emit(IR::ValueOpcode::SLessThan32, {exponent, constant(-1022)}));
+		const auto part = ir.Select(up, constant(1023), ir.Select(down, constant(-969), constant(0)));
+		scale(part);
+		exponent = ir.ISub(exponent, part);
+	}
+	scale(clamp(exponent, -1022, 1023));
+	WriteOperand(DestinationOperand(inst), value);
+}
+
 void Translator::Float16Ternary(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                                 bool accumulator, bool mix) {
 	std::array<IR::Value, 3> args;

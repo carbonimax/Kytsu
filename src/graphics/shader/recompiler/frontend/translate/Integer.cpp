@@ -327,6 +327,43 @@ void Translator::V_MAD_U64_U32(const Decoder::Instruction& inst) {
 	}
 }
 
+void Translator::V_MAD_I64_I32(const Decoder::Instruction& inst) {
+	const auto lhs = ReadU32(inst.src0);
+	const auto rhs = ReadU32(inst.src1);
+	// In words for the same reason as V_MAD_U64_U32.
+	const auto product_high = IR::U32(ir.Emit(IR::ValueOpcode::SMulHi, {lhs, rhs}));
+	const auto product      = ir.ConstructU64(ir.IMul(lhs, rhs), product_high);
+	const auto addend       = ReadI64(inst.src2);
+	const auto result       = IR::U64(ir.Emit(IR::ValueOpcode::IAdd64, {product, addend}));
+	WriteOperand(DestinationOperand(inst), result);
+	if (inst.dst2.kind != Decoder::OperandKind::Null &&
+	    inst.dst2.kind != Decoder::OperandKind::Unknown) {
+		// Bit 64 of the signed sum: its true sign, the opposite of bit 63 after an overflow.
+		const auto high     = ExtractU64(result)[1];
+		const auto overflow = ir.BitwiseAnd(ir.BitwiseXor(product_high, high),
+		                                    ir.BitwiseXor(ExtractU64(addend)[1], high));
+		WriteVectorMask(inst.dst2, IR::U1(ir.Emit(IR::ValueOpcode::SLessThan32,
+		                                          {ir.BitwiseXor(high, overflow), IR::Value(0u)})));
+	}
+}
+
+void Translator::V_ADD_SUB_NC_I32(const Decoder::Instruction& inst, bool subtract) {
+	const auto lhs    = ReadU32(inst.src0);
+	const auto rhs    = ReadU32(inst.src1);
+	auto       result = subtract ? ir.ISub(lhs, rhs) : ir.IAdd(lhs, rhs);
+	if (inst.dst.clamp) {
+		// The result's sign differs from src0's, and src1 pushed it that way.
+		const auto toward   = subtract ? ir.BitwiseXor(lhs, rhs) : ir.BitwiseXor(rhs, result);
+		const auto overflow = IR::U1(ir.Emit(
+		    IR::ValueOpcode::SLessThan32,
+		    {ir.BitwiseAnd(ir.BitwiseXor(lhs, result), toward), IR::Value(0u)}));
+		const auto limit = ir.BitwiseXor(ir.ShiftRightArithmetic(lhs, IR::U32(IR::Value(31u))),
+		                                 IR::U32(IR::Value(0x7fffffffu)));
+		result = ir.Select(overflow, limit, result);
+	}
+	WriteOperand(DestinationOperand(inst), result);
+}
+
 // The addend plus the products of the field_bits-wide fields of src0 and src1. Clamp saturates the exact
 // sum: two 16-bit products alone can pass 32 bits, so it adds in 64 bits.
 void Translator::IntegerDot(const Decoder::Instruction& inst, const Decoder::Operand& addend,
