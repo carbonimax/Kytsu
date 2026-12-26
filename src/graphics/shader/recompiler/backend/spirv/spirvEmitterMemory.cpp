@@ -2177,13 +2177,61 @@ uint32_t EmitSharedIncDec(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst), replacement);
 }
 
-void EmitSharedAtomicMaskedOr32(ValueEmitContext& ctx, const IR::Inst& inst) {
+uint32_t EmitSharedAtomicMaskedOrRtn32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto keep = Unary(ctx.state, spv::OpNot, TypeU32(ctx.state), ctx.Arg(inst, 1));
-	EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
-	                 [keep](EmitterState& state, uint32_t old, uint32_t value) {
-		                 return Binary(state, spv::OpBitwiseOr, TypeU32(state),
-		                               Binary(state, spv::OpBitwiseAnd, TypeU32(state), old, keep), value);
-	                 });
+	return EmitAtomicUpdate(
+	    ctx, inst, ctx.Memory(inst), [keep](EmitterState& state, uint32_t old, uint32_t value) {
+		    return Binary(state, spv::OpBitwiseOr, TypeU32(state),
+		                  Binary(state, spv::OpBitwiseAnd, TypeU32(state), old, keep), value);
+	    });
+}
+
+void EmitSharedAtomicMaskedOr32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	EmitSharedAtomicMaskedOrRtn32(ctx, inst);
+}
+
+uint32_t EmitSharedAtomicRSub32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
+	                        [](EmitterState& state, uint32_t old, uint32_t value) {
+		                        return Binary(state, spv::OpISub, TypeU32(state), value, old);
+	                        });
+}
+
+uint32_t EmitSharedAtomicFAdd32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
+	                        [](EmitterState& state, uint32_t old, uint32_t value) {
+		                        return EmitBitCastU32F32(
+		                            state, EmitFPAdd32(state, EmitBitCastF32U32(state, old),
+		                                               EmitBitCastF32U32(state, value)));
+	                        });
+}
+
+uint32_t EmitSharedAtomicFCmpSwap32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	// A float compare on the bits, so that no denormal mode applies: -0 equals +0, NaN nothing.
+	const auto comparator = ctx.Arg(inst, 1);
+	return EmitAtomicUpdate(
+	    ctx, inst, ctx.Memory(inst), [comparator](EmitterState& state, uint32_t old, uint32_t value) {
+		    const auto same = EmitLogicalAndBool(
+		        state, Binary(state, spv::OpIEqual, TypeBool(state), old, comparator),
+		        EmitLogicalNotBool(state, EmitClassifyF32Bits(state, old).nan));
+		    const auto zeros =
+		        EmitClassifyF32Bits(state, EmitOrU32(state, old, comparator)).zero;
+		    return EmitSelectValueU32(state, EmitLogicalOrBool(state, same, zeros), value, old);
+	    });
+}
+
+uint32_t EmitSharedAtomicFMinRtn32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
+	                        [](EmitterState& state, uint32_t old, uint32_t value) {
+		                        return EmitDsFloatAtomicReplacement(state, old, value, false);
+	                        });
+}
+
+uint32_t EmitSharedAtomicFMaxRtn32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst),
+	                        [](EmitterState& state, uint32_t old, uint32_t value) {
+		                        return EmitDsFloatAtomicReplacement(state, old, value, true);
+	                        });
 }
 
 uint32_t EmitSwizzleU32(ValueEmitContext& ctx, const IR::Inst& inst) {

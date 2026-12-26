@@ -28,7 +28,8 @@ constexpr OpcodeMap SOP2_OPCODE_LIST[] = {
     {0x24u, Opcode::S_BFM_B32},
     {0x25u, Opcode::S_BFM_B64},         {0x26u, Opcode::S_MUL_I32},
     {0x27u, Opcode::S_BFE_U32},         {0x28u, Opcode::S_BFE_I32},
-    {0x29u, Opcode::S_BFE_U64},         {0x2cu, Opcode::S_ABSDIFF_I32},
+    {0x29u, Opcode::S_BFE_U64},         {0x2au, Opcode::S_BFE_I64},
+    {0x2cu, Opcode::S_ABSDIFF_I32},
     {0x2eu, Opcode::S_LSHL1_ADD_U32},
     {0x2fu, Opcode::S_LSHL2_ADD_U32},   {0x30u, Opcode::S_LSHL3_ADD_U32},
     {0x31u, Opcode::S_LSHL4_ADD_U32},   {0x32u, Opcode::S_PACK_LL_B32_B16},
@@ -82,6 +83,8 @@ constexpr OpcodeMap SOP1_OPCODE_LIST[] = {
     {0x34u, Opcode::S_ABS_I32},
     {0x37u, Opcode::S_ANDN1_SAVEEXEC_B64},
     {0x38u, Opcode::S_ORN1_SAVEEXEC_B64},
+    {0x39u, Opcode::S_ANDN1_WREXEC_B64},
+    {0x3au, Opcode::S_ANDN2_WREXEC_B64},
     {0x3bu, Opcode::S_BITREPLICATE_B64_B32},
     {0x3cu, Opcode::S_AND_SAVEEXEC_B32},
     {0x3du, Opcode::S_OR_SAVEEXEC_B32},
@@ -93,6 +96,8 @@ constexpr OpcodeMap SOP1_OPCODE_LIST[] = {
     {0x43u, Opcode::S_XNOR_SAVEEXEC_B32},
     {0x44u, Opcode::S_ANDN1_SAVEEXEC_B32},
     {0x45u, Opcode::S_ORN1_SAVEEXEC_B32},
+    {0x46u, Opcode::S_ANDN1_WREXEC_B32},
+    {0x47u, Opcode::S_ANDN2_WREXEC_B32},
 };
 
 constexpr OpcodeMap SOPC_OPCODE_LIST[] = {
@@ -210,6 +215,8 @@ void DecodeSop1(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 		case Opcode::S_XNOR_SAVEEXEC_B64:
 		case Opcode::S_ANDN1_SAVEEXEC_B64:
 		case Opcode::S_ORN1_SAVEEXEC_B64:
+		case Opcode::S_ANDN1_WREXEC_B64:
+		case Opcode::S_ANDN2_WREXEC_B64:
 		case Opcode::S_BITREPLICATE_B64_B32:
 			inst.data_dwords = 2u;
 			break;
@@ -254,7 +261,8 @@ void DecodeSop2(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 
 	DecodeScalarDestination(sdst, pc, inst.dst);
 	DecodeBinarySources(pc, code, word_index, inst, ssrc0, ssrc1);
-	if (opcode == 0x0bu || (opcode >= 0x0fu && opcode <= 0x25u && (opcode & 1u)) || opcode == 0x29u)
+	if (opcode == 0x0bu || (opcode >= 0x0fu && opcode <= 0x25u && (opcode & 1u)) || opcode == 0x29u ||
+	    opcode == 0x2au)
 		inst.data_dwords = 2u;
 }
 

@@ -86,4 +86,25 @@ void Translator::EmitFloatClassCompare(const Decoder::Instruction& inst, bool ha
 	EmitCompareResult(inst, IR::U1(ir.Emit(opcode, {value, mask})), false);
 }
 
+void Translator::EmitFloat64ClassCompare(const Decoder::Instruction& inst) {
+	// An f32 of the same class carries the sign, the exponent kind and the quiet bit of the f64.
+	const auto imm  = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+	const auto bits = ExtractU64(IR::U64(
+	    ir.Emit(IR::ValueOpcode::BitCastU64F64, {ReadOperand(inst.src0, IR::Type::F64)})));
+	const auto exponent = ir.BitwiseAnd(bits[1], imm(0x7ff00000u));
+	const auto high     = ir.BitwiseAnd(bits[1], imm(0x000fffffu));
+	const auto low      = ir.Select(ir.IEqual(bits[0], imm(0u)), imm(0u), imm(1u));
+	const auto mantissa = ir.BitwiseOr(ir.ShiftLeftLogical(high, imm(3u)), low);
+	const auto finite   = ir.Select(ir.IEqual(exponent, imm(0u)), mantissa, imm(0x3f800000u));
+	const auto magnitude =
+	    ir.Select(ir.IEqual(exponent, imm(0x7ff00000u)), ir.BitwiseOr(mantissa, imm(0x7f800000u)),
+	              finite);
+	const auto value =
+	    ir.BitCastF32(ir.BitwiseOr(magnitude, ir.BitwiseAnd(bits[1], imm(0x80000000u))));
+	EmitCompareResult(inst,
+	                  IR::U1(ir.Emit(IR::ValueOpcode::FPCmpClass32,
+	                                 {value, ReadOperand(inst.src1, IR::Type::U32)})),
+	                  false);
+}
+
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

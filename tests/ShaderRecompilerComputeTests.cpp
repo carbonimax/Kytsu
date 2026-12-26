@@ -105,6 +105,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <future>
 #include <initializer_list>
 #include <limits>
@@ -36352,6 +36353,14 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::TBUFFER_STORE_FORMAT_XY:
   case Opcode::TBUFFER_STORE_FORMAT_XYZ:
   case Opcode::TBUFFER_STORE_FORMAT_XYZW:
+  case Opcode::TBUFFER_LOAD_FORMAT_D16_X:
+  case Opcode::TBUFFER_LOAD_FORMAT_D16_XY:
+  case Opcode::TBUFFER_LOAD_FORMAT_D16_XYZ:
+  case Opcode::TBUFFER_LOAD_FORMAT_D16_XYZW:
+  case Opcode::TBUFFER_STORE_FORMAT_D16_X:
+  case Opcode::TBUFFER_STORE_FORMAT_D16_XY:
+  case Opcode::TBUFFER_STORE_FORMAT_D16_XYZ:
+  case Opcode::TBUFFER_STORE_FORMAT_D16_XYZW:
   case Opcode::BUFFER_ATOMIC_SWAP:
   case Opcode::BUFFER_ATOMIC_CMPSWAP:
   case Opcode::BUFFER_ATOMIC_ADD:
@@ -36372,6 +36381,10 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::FLAT_LOAD_SBYTE:
   case Opcode::FLAT_LOAD_USHORT:
   case Opcode::FLAT_LOAD_SSHORT:
+  case Opcode::FLAT_LOAD_UBYTE_D16:
+  case Opcode::FLAT_LOAD_UBYTE_D16_HI:
+  case Opcode::FLAT_LOAD_SBYTE_D16:
+  case Opcode::FLAT_LOAD_SBYTE_D16_HI:
   case Opcode::FLAT_LOAD_SHORT_D16:
   case Opcode::FLAT_LOAD_SHORT_D16_HI:
   case Opcode::FLAT_LOAD_DWORD:
@@ -36380,6 +36393,8 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::FLAT_LOAD_DWORDX4:
   case Opcode::FLAT_STORE_BYTE:
   case Opcode::FLAT_STORE_SHORT:
+  case Opcode::FLAT_STORE_BYTE_D16_HI:
+  case Opcode::FLAT_STORE_SHORT_D16_HI:
   case Opcode::FLAT_STORE_DWORD:
   case Opcode::FLAT_STORE_DWORDX2:
   case Opcode::FLAT_STORE_DWORDX3:
@@ -36410,6 +36425,22 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::DS_XOR_RTN_B32:
   case Opcode::DS_MSKOR_B32:
   case Opcode::DS_WRXCHG_RTN_B32:
+  case Opcode::DS_RSUB_U32:
+  case Opcode::DS_RSUB_RTN_U32:
+  case Opcode::DS_CMPST_B32:
+  case Opcode::DS_CMPST_F32:
+  case Opcode::DS_CMPST_RTN_F32:
+  case Opcode::DS_ADD_F32:
+  case Opcode::DS_ADD_RTN_F32:
+  case Opcode::DS_MIN_RTN_F32:
+  case Opcode::DS_MAX_RTN_F32:
+  case Opcode::DS_MSKOR_RTN_B32:
+  case Opcode::DS_WRXCHG2_RTN_B32:
+  case Opcode::DS_WRXCHG2ST64_RTN_B32:
+  case Opcode::DS_READ_U8_D16:
+  case Opcode::DS_READ_U8_D16_HI:
+  case Opcode::DS_READ_I8_D16:
+  case Opcode::DS_READ_I8_D16_HI:
   case Opcode::DS_SWIZZLE_B32:
   case Opcode::DS_PERMUTE_B32:
   case Opcode::DS_BPERMUTE_B32:
@@ -47314,6 +47345,8 @@ TestCase Wave32VccMasksPreserveOtherHalf() {
   test.has_compute_info = true;
   return test;
 }
+
+#include "Rdna2InstructionGpuTests.inc"
 
 TestCase VectorCompareF16Ops() {
   using O = ShaderOpcode;
@@ -64985,6 +65018,11 @@ std::vector<TestCase> MakeCases() {
   AddCase(MultipleWorkitemsGlobalId);
   AddCase(DispatcherIrreducibleControlFlow);
 
+  for (const auto &family : Rdna2Families) {
+    for (auto &test : family.second()) {
+      cases.push_back(std::move(test));
+    }
+  }
   return cases;
 }
 
@@ -73614,6 +73652,23 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageAtomicSignedMinMax<true>());
     return 0;
   }
+  if (argc == 2 && std::strncmp(argv[1], "--rdna2-", 8) == 0) {
+    // --rdna2-all-only, or one family: --rdna2-compare-only, ...
+    const std::string selected(argv[1] + 8);
+    VulkanHarness vulkan;
+    u32 ran = 0;
+    for (const auto &[family, cases] : Rdna2Families) {
+      if (selected == "all-only" || selected == std::string(family) + "-only") {
+        for (const auto &test : cases()) {
+          RunCase(&vulkan, test);
+        }
+        ran++;
+      }
+    }
+    CheckRdna2Limits();
+    Require("Rdna2Instructions", "family", ran != 0, "unknown family: " + selected);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--s-memrealtime-spirv-only") == 0) {
     auto tests = ScalarMemRealtimeCases();
     for (auto &test : tests) {
@@ -75369,6 +75424,7 @@ int main(int argc, char **argv) {
   }
   const auto tests = MakeCases();
   const auto graphics_tests = MakeGraphicsCases();
+  CheckRdna2Limits();
   CheckOpcodeCoverage(tests, graphics_tests);
   for (const auto &test : tests) {
     RunCase(&vulkan, test);

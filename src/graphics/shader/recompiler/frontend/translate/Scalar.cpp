@@ -56,6 +56,11 @@ void Translator::EmitScalar(const Decoder::Instruction& inst) {
 		case O::S_XNOR_SAVEEXEC_B64: S_SAVEEXEC(inst, SaveExecOp::Xor, false, false, true, true); return;
 		case O::S_ANDN1_SAVEEXEC_B64: S_SAVEEXEC(inst, SaveExecOp::And, false, true, false, true); return;
 		case O::S_ORN1_SAVEEXEC_B64: S_SAVEEXEC(inst, SaveExecOp::Or, false, true, false, true); return;
+		// The WREXEC forms return the new EXEC instead of the old one.
+		case O::S_ANDN1_WREXEC_B32: S_SAVEEXEC(inst, SaveExecOp::And, false, true, false, false, true); return;
+		case O::S_ANDN2_WREXEC_B32: S_SAVEEXEC(inst, SaveExecOp::And, true, false, false, false, true); return;
+		case O::S_ANDN1_WREXEC_B64: S_SAVEEXEC(inst, SaveExecOp::And, false, true, false, true, true); return;
+		case O::S_ANDN2_WREXEC_B64: S_SAVEEXEC(inst, SaveExecOp::And, true, false, false, true, true); return;
 		case O::S_ADD_U32: ADD_U32(inst, false, false); return;
 		case O::S_ADDC_U32: ADD_U32(inst, false, true); return;
 		case O::S_SUB_U32: SUB_U32(inst, false, false); return;
@@ -264,6 +269,7 @@ void Translator::EmitScalar(const Decoder::Instruction& inst) {
 		case O::S_BFE_U32: return S_BFE_U32(inst, false);
 		case O::S_BFE_I32: return S_BFE_U32(inst, true);
 		case O::S_BFE_U64: return S_BFE_U64(inst);
+		case O::S_BFE_I64: return S_BFE_I64(inst);
 		case O::S_BITCMP0_B32: return S_BITCMP_B32(inst, false);
 		case O::S_BITCMP1_B32: return S_BITCMP_B32(inst, true);
 		case O::S_BITCMP0_B64: return S_BITCMP_B64(inst, false);

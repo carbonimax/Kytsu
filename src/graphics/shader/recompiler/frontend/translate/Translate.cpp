@@ -924,17 +924,24 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 			include_vector(inst.src0, 2u);
 			include_vector(inst.src2, inst.data_dwords);
 			break;
+		case Decoder::Opcode::V_MAD_I64_I32:
+			include_vector(inst.dst, 2u);
+			include_vector(inst.src2, 2u);
+			break;
 		case Decoder::Opcode::V_FMA_F64: include_vector(inst.src2, 2u); [[fallthrough]];
 		case Decoder::Opcode::V_ADD_F64:
 		case Decoder::Opcode::V_MIN_F64:
 		case Decoder::Opcode::V_MAX_F64:
 		case Decoder::Opcode::V_MUL_F64: include_vector(inst.src1, 2u); [[fallthrough]];
+		case Decoder::Opcode::V_LDEXP_F64:
 		case Decoder::Opcode::V_RCP_F64:
 		case Decoder::Opcode::V_RSQ_F64:
 		case Decoder::Opcode::V_TRUNC_F64:
 		case Decoder::Opcode::V_CEIL_F64:
 		case Decoder::Opcode::V_FLOOR_F64:
 		case Decoder::Opcode::V_FRACT_F64: include_vector(inst.dst, 2u); [[fallthrough]];
+		case Decoder::Opcode::V_CMP_CLASS_F64:
+		case Decoder::Opcode::V_CMPX_CLASS_F64:
 		case Decoder::Opcode::V_CVT_F32_F64: include_vector(inst.src0, 2u); break;
 		case Decoder::Opcode::V_CMP_F_F64:
 		case Decoder::Opcode::V_CMP_LT_F64:

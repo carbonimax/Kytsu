@@ -99,6 +99,14 @@ constexpr MemoryOpcodeInfo MTBUF_OPCODE_LIST[] = {
     {0x05u, Opcode::TBUFFER_STORE_FORMAT_XY, 2, 32, false, true, true},
     {0x06u, Opcode::TBUFFER_STORE_FORMAT_XYZ, 3, 32, false, true, true},
     {0x07u, Opcode::TBUFFER_STORE_FORMAT_XYZW, 4, 32, false, true, true},
+    {0x08u, Opcode::TBUFFER_LOAD_FORMAT_D16_X, 1, 16, false, true, true},
+    {0x09u, Opcode::TBUFFER_LOAD_FORMAT_D16_XY, 1, 16, false, true, true, 2},
+    {0x0au, Opcode::TBUFFER_LOAD_FORMAT_D16_XYZ, 2, 16, false, true, true, 3},
+    {0x0bu, Opcode::TBUFFER_LOAD_FORMAT_D16_XYZW, 2, 16, false, true, true, 4},
+    {0x0cu, Opcode::TBUFFER_STORE_FORMAT_D16_X, 1, 16, false, true, true},
+    {0x0du, Opcode::TBUFFER_STORE_FORMAT_D16_XY, 1, 16, false, true, true, 2},
+    {0x0eu, Opcode::TBUFFER_STORE_FORMAT_D16_XYZ, 2, 16, false, true, true, 3},
+    {0x0fu, Opcode::TBUFFER_STORE_FORMAT_D16_XYZW, 2, 16, false, true, true, 4},
 };
 
 constexpr MemoryOpcodeInfo FLAT_OPCODE_LIST[] = {
@@ -109,11 +117,18 @@ constexpr MemoryOpcodeInfo FLAT_OPCODE_LIST[] = {
     {0x18u, Opcode::FLAT_STORE_BYTE, 1, 8},      {0x1au, Opcode::FLAT_STORE_SHORT, 1, 16},
     {0x1cu, Opcode::FLAT_STORE_DWORD, 1, 32},    {0x1du, Opcode::FLAT_STORE_DWORDX2, 2, 32},
     {0x1eu, Opcode::FLAT_STORE_DWORDX4, 4, 32},  {0x1fu, Opcode::FLAT_STORE_DWORDX3, 3, 32},
+    {0x19u, Opcode::FLAT_STORE_BYTE_D16_HI, 1, 8},
+    {0x1bu, Opcode::FLAT_STORE_SHORT_D16_HI, 1, 16},
+    {0x20u, Opcode::FLAT_LOAD_UBYTE_D16, 1, 8},
+    {0x21u, Opcode::FLAT_LOAD_UBYTE_D16_HI, 1, 8},
+    {0x22u, Opcode::FLAT_LOAD_SBYTE_D16, 1, 8, true},
+    {0x23u, Opcode::FLAT_LOAD_SBYTE_D16_HI, 1, 8, true},
     {0x24u, Opcode::FLAT_LOAD_SHORT_D16, 1, 16}, {0x25u, Opcode::FLAT_LOAD_SHORT_D16_HI, 1, 16},
 };
 
 constexpr MemoryOpcodeInfo DS_OPCODE_LIST[] = {
     {0x00u, Opcode::DS_ADD_U32, 1, 32},          {0x01u, Opcode::DS_SUB_U32, 1, 32},
+    {0x02u, Opcode::DS_RSUB_U32, 1, 32},
     {0x03u, Opcode::DS_INC_U32, 1, 32},          {0x04u, Opcode::DS_DEC_U32, 1, 32},
     {0x05u, Opcode::DS_MIN_I32, 1, 32},          {0x06u, Opcode::DS_MAX_I32, 1, 32},
     {0x07u, Opcode::DS_MIN_U32, 1, 32},          {0x08u, Opcode::DS_MAX_U32, 1, 32},
@@ -121,15 +136,21 @@ constexpr MemoryOpcodeInfo DS_OPCODE_LIST[] = {
     {0x0bu, Opcode::DS_XOR_B32, 1, 32},          {0x0cu, Opcode::DS_MSKOR_B32, 1, 32},
     {0x0du, Opcode::DS_WRITE_B32, 1, 32},
     {0x0eu, Opcode::DS_WRITE2_B32, 2, 32},       {0x0fu, Opcode::DS_WRITE2ST64_B32, 2, 32},
+    {0x10u, Opcode::DS_CMPST_B32, 1, 32},        {0x11u, Opcode::DS_CMPST_F32, 1, 32},
     {0x12u, Opcode::DS_MIN_F32, 1, 32},          {0x13u, Opcode::DS_MAX_F32, 1, 32},
+    {0x15u, Opcode::DS_ADD_F32, 1, 32},
     {0x1eu, Opcode::DS_WRITE_B8, 1, 8},          {0x1fu, Opcode::DS_WRITE_B16, 1, 16},
     {0x20u, Opcode::DS_ADD_RTN_U32, 1, 32},      {0x21u, Opcode::DS_SUB_RTN_U32, 1, 32},
+    {0x22u, Opcode::DS_RSUB_RTN_U32, 1, 32},
     {0x23u, Opcode::DS_INC_RTN_U32, 1, 32},      {0x24u, Opcode::DS_DEC_RTN_U32, 1, 32},
     {0x25u, Opcode::DS_MIN_RTN_I32, 1, 32},      {0x26u, Opcode::DS_MAX_RTN_I32, 1, 32},
     {0x27u, Opcode::DS_MIN_RTN_U32, 1, 32},      {0x28u, Opcode::DS_MAX_RTN_U32, 1, 32},
     {0x29u, Opcode::DS_AND_RTN_B32, 1, 32},      {0x2au, Opcode::DS_OR_RTN_B32, 1, 32},
     {0x2bu, Opcode::DS_XOR_RTN_B32, 1, 32},      {0x2du, Opcode::DS_WRXCHG_RTN_B32, 1, 32},
-    {0x30u, Opcode::DS_CMPST_RTN_B32, 1, 32},
+    {0x2cu, Opcode::DS_MSKOR_RTN_B32, 1, 32},    {0x2eu, Opcode::DS_WRXCHG2_RTN_B32, 2, 32},
+    {0x2fu, Opcode::DS_WRXCHG2ST64_RTN_B32, 2, 32},
+    {0x30u, Opcode::DS_CMPST_RTN_B32, 1, 32},    {0x31u, Opcode::DS_CMPST_RTN_F32, 1, 32},
+    {0x32u, Opcode::DS_MIN_RTN_F32, 1, 32},      {0x33u, Opcode::DS_MAX_RTN_F32, 1, 32},
     {0x35u, Opcode::DS_SWIZZLE_B32, 1, 32},      {0x36u, Opcode::DS_READ_B32, 1, 32},
     {0x37u, Opcode::DS_READ2_B32, 2, 32},        {0x38u, Opcode::DS_READ2ST64_B32, 2, 32},
     {0x39u, Opcode::DS_READ_I8, 1, 8, true},     {0x3au, Opcode::DS_READ_U8, 1, 8},
@@ -139,10 +160,15 @@ constexpr MemoryOpcodeInfo DS_OPCODE_LIST[] = {
     {0x40u, Opcode::DS_ADD_U64, 2, 32},         {0x4au, Opcode::DS_OR_B64, 2, 32},
     {0x4du, Opcode::DS_WRITE_B64, 2, 32},        {0x4eu, Opcode::DS_WRITE2_B64, 4, 32},
     {0x4fu, Opcode::DS_WRITE2ST64_B64, 4, 32},   {0x68u, Opcode::DS_MAX_RTN_U64, 2, 32},
+    {0x55u, Opcode::DS_ADD_RTN_F32, 1, 32},
     {0x70u, Opcode::DS_CMPST_RTN_B64, 2, 32},   {0x76u, Opcode::DS_READ_B64, 2, 32},
     {0x77u, Opcode::DS_READ2_B64, 4, 32},        {0x78u, Opcode::DS_READ2ST64_B64, 4, 32},
     {0xa0u, Opcode::DS_WRITE_B8_D16_HI, 1, 8},
     {0xa1u, Opcode::DS_WRITE_B16_D16_HI, 1, 16},
+    {0xa2u, Opcode::DS_READ_U8_D16, 1, 8},
+    {0xa3u, Opcode::DS_READ_U8_D16_HI, 1, 8},
+    {0xa4u, Opcode::DS_READ_I8_D16, 1, 8, true},
+    {0xa5u, Opcode::DS_READ_I8_D16_HI, 1, 8, true},
     {0xa6u, Opcode::DS_READ_U16_D16, 1, 16},
     {0xa7u, Opcode::DS_READ_U16_D16_HI, 1, 16},
     {0xb0u, Opcode::DS_WRITE_ADDTID_B32, 1, 32}, {0xb1u, Opcode::DS_READ_ADDTID_B32, 1, 32},
@@ -249,10 +275,18 @@ bool InstructionMayWriteMemory(const Instruction& inst) {
 		case Opcode::TBUFFER_LOAD_FORMAT_XY:
 		case Opcode::TBUFFER_LOAD_FORMAT_XYZ:
 		case Opcode::TBUFFER_LOAD_FORMAT_XYZW:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_X:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XY:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XYZ:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XYZW:
 		case Opcode::FLAT_LOAD_UBYTE:
 		case Opcode::FLAT_LOAD_SBYTE:
 		case Opcode::FLAT_LOAD_USHORT:
 		case Opcode::FLAT_LOAD_SSHORT:
+		case Opcode::FLAT_LOAD_UBYTE_D16:
+		case Opcode::FLAT_LOAD_UBYTE_D16_HI:
+		case Opcode::FLAT_LOAD_SBYTE_D16:
+		case Opcode::FLAT_LOAD_SBYTE_D16_HI:
 		case Opcode::FLAT_LOAD_SHORT_D16:
 		case Opcode::FLAT_LOAD_SHORT_D16_HI:
 		case Opcode::FLAT_LOAD_DWORD:
@@ -272,6 +306,10 @@ bool InstructionMayWriteMemory(const Instruction& inst) {
 		case Opcode::DS_READ_U8:
 		case Opcode::DS_READ_I16:
 		case Opcode::DS_READ_U16:
+		case Opcode::DS_READ_U8_D16:
+		case Opcode::DS_READ_U8_D16_HI:
+		case Opcode::DS_READ_I8_D16:
+		case Opcode::DS_READ_I8_D16_HI:
 		case Opcode::DS_READ_U16_D16:
 		case Opcode::DS_READ_U16_D16_HI:
 		case Opcode::DS_READ2_B32:
@@ -311,6 +349,25 @@ bool IsDsWriteOpcode(Opcode opcode) {
 
 namespace {
 
+// The LDS atomics whose GDS form has no test yet.
+bool IsLdsOnlyAtomicOpcode(Opcode opcode) {
+	switch (opcode) {
+		case Opcode::DS_RSUB_U32:
+		case Opcode::DS_RSUB_RTN_U32:
+		case Opcode::DS_CMPST_B32:
+		case Opcode::DS_CMPST_F32:
+		case Opcode::DS_CMPST_RTN_F32:
+		case Opcode::DS_ADD_F32:
+		case Opcode::DS_ADD_RTN_F32:
+		case Opcode::DS_MIN_RTN_F32:
+		case Opcode::DS_MAX_RTN_F32:
+		case Opcode::DS_MSKOR_RTN_B32:
+		case Opcode::DS_WRXCHG2_RTN_B32:
+		case Opcode::DS_WRXCHG2ST64_RTN_B32: return true;
+		default: return false;
+	}
+}
+
 bool IsDsAtomicOpcode(Opcode opcode) {
 	switch (opcode) {
 		case Opcode::DS_ADD_U32:
@@ -342,7 +399,7 @@ bool IsDsAtomicOpcode(Opcode opcode) {
 		case Opcode::DS_XOR_RTN_B32:
 		case Opcode::DS_MSKOR_B32:
 		case Opcode::DS_WRXCHG_RTN_B32: return true;
-		default: return false;
+		default: return IsLdsOnlyAtomicOpcode(opcode);
 	}
 }
 
@@ -355,6 +412,12 @@ uint32_t DsSourceCount(Opcode opcode) {
 		case Opcode::DS_WRITE2ST64_B64:
 		case Opcode::DS_CMPST_RTN_B32:
 		case Opcode::DS_CMPST_RTN_B64:
+		case Opcode::DS_CMPST_B32:
+		case Opcode::DS_CMPST_F32:
+		case Opcode::DS_CMPST_RTN_F32:
+		case Opcode::DS_MSKOR_RTN_B32:
+		case Opcode::DS_WRXCHG2_RTN_B32:
+		case Opcode::DS_WRXCHG2ST64_RTN_B32:
 		case Opcode::DS_MSKOR_B32: return 3u;
 		case Opcode::DS_MIN_F32:
 		case Opcode::DS_MAX_F32:
@@ -372,6 +435,8 @@ bool IsFlatStoreOpcode(Opcode opcode) {
 	switch (opcode) {
 		case Opcode::FLAT_STORE_BYTE:
 		case Opcode::FLAT_STORE_SHORT:
+		case Opcode::FLAT_STORE_BYTE_D16_HI:
+		case Opcode::FLAT_STORE_SHORT_D16_HI:
 		case Opcode::FLAT_STORE_DWORD:
 		case Opcode::FLAT_STORE_DWORDX2:
 		case Opcode::FLAT_STORE_DWORDX3:
@@ -544,10 +609,17 @@ void DecodeFlat(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 	}
 
 	DecodeVectorGpr(IsFlatStoreOpcode(inst.opcode) ? data : vdst, inst.dst);
-	if (inst.opcode == Opcode::FLAT_LOAD_SHORT_D16 ||
-	    inst.opcode == Opcode::FLAT_LOAD_SHORT_D16_HI) {
+	switch (inst.opcode) {
 		// D16 loads reuse partial destinations to preserve the untouched half.
-		inst.dst.sdwa_sel = inst.opcode == Opcode::FLAT_LOAD_SHORT_D16_HI ? 5u : 4u;
+		case Opcode::FLAT_LOAD_UBYTE_D16:
+		case Opcode::FLAT_LOAD_SBYTE_D16:
+		case Opcode::FLAT_LOAD_SHORT_D16: inst.dst.sdwa_sel = 4u; break;
+		case Opcode::FLAT_LOAD_UBYTE_D16_HI:
+		case Opcode::FLAT_LOAD_SBYTE_D16_HI:
+		case Opcode::FLAT_LOAD_SHORT_D16_HI:
+		case Opcode::FLAT_STORE_SHORT_D16_HI: inst.dst.sdwa_sel = 5u; break;
+		case Opcode::FLAT_STORE_BYTE_D16_HI: inst.dst.sdwa_sel = 2u; break;
+		default: break;
 	}
 	DecodeVectorGpr(addr, inst.src0);
 	inst.src_count = 1;
@@ -604,6 +676,9 @@ void DecodeDs(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index, 
 	if (inst.gds && inst.opcode == Opcode::DS_CMPST_RTN_B32) {
 		SetUnsupported(inst, Family::DS, opcode, "DS compare-store return B32 GDS variant is not implemented");
 	}
+	if (inst.gds && IsLdsOnlyAtomicOpcode(inst.opcode)) {
+		SetUnsupported(inst, Family::DS, opcode, "GDS form of the DS atomic is not implemented");
+	}
 	if (inst.gds &&
 	    (inst.opcode == Opcode::DS_SWIZZLE_B32 || inst.opcode == Opcode::DS_PERMUTE_B32 ||
 	     inst.opcode == Opcode::DS_BPERMUTE_B32 ||
@@ -619,11 +694,13 @@ void DecodeDs(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index, 
 		SetUnsupported(inst, Family::DS, opcode,
 		               "DS read addtid data operands are not implemented");
 	}
-	if (inst.opcode == Opcode::DS_WRITE2_B32 || inst.opcode == Opcode::DS_READ2_B32) {
+	if (inst.opcode == Opcode::DS_WRITE2_B32 || inst.opcode == Opcode::DS_READ2_B32 ||
+	    inst.opcode == Opcode::DS_WRXCHG2_RTN_B32) {
 		inst.offset           = offset0 * 4u;
 		inst.secondary_offset = offset1 * 4u;
 	} else if (inst.opcode == Opcode::DS_WRITE2ST64_B32 ||
-	           inst.opcode == Opcode::DS_READ2ST64_B32) {
+	           inst.opcode == Opcode::DS_READ2ST64_B32 ||
+	           inst.opcode == Opcode::DS_WRXCHG2ST64_RTN_B32) {
 		inst.offset           = offset0 * 256u;
 		inst.secondary_offset = offset1 * 256u;
 	} else if (inst.opcode == Opcode::DS_WRITE2_B64 || inst.opcode == Opcode::DS_READ2_B64) {
@@ -636,11 +713,16 @@ void DecodeDs(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index, 
 	}
 
 	DecodeVectorGpr(vdst, inst.dst);
-	if (inst.opcode == Opcode::DS_READ_U16_D16 ||
-	    inst.opcode == Opcode::DS_READ_U16_D16_HI) {
+	switch (inst.opcode) {
 		// Native D16 reads update only the selected destination half. Reuse the partial
 		// destination representation so typed IR translation preserves the other half.
-		inst.dst.sdwa_sel = inst.opcode == Opcode::DS_READ_U16_D16 ? 4u : 5u;
+		case Opcode::DS_READ_U8_D16:
+		case Opcode::DS_READ_I8_D16:
+		case Opcode::DS_READ_U16_D16: inst.dst.sdwa_sel = 4u; break;
+		case Opcode::DS_READ_U8_D16_HI:
+		case Opcode::DS_READ_I8_D16_HI:
+		case Opcode::DS_READ_U16_D16_HI: inst.dst.sdwa_sel = 5u; break;
+		default: break;
 	}
 	DecodeVectorGpr(addr, inst.src0);
 	DecodeVectorGpr(data0, inst.src1);
