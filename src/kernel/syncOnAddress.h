@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/common.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <optional>
@@ -27,11 +28,14 @@ void ResumeGuestWaitWordPolls();
 // An empty word reports an invalid mapping.
 using guest_word_reader_t = void (*)(void*, std::optional<uint64_t>&);
 // The registration callback runs under the entry lock and may release E. Reacquire E after return.
-int WaitGuest64(uint64_t guest, uint64_t expected, std::optional<std::chrono::nanoseconds> timeout, bool (*registered)(void*), guest_word_reader_t read, void* context, bool (*interrupt_pending)());
+// replaced (fast waits): set once the word's mapping is replaced; a WAKE then grants another waiter of the same address.
+int WaitGuest64(uint64_t guest, uint64_t expected, std::optional<std::chrono::nanoseconds> timeout, bool (*registered)(void*), guest_word_reader_t read, void* context, bool (*interrupt_pending)(), const std::atomic<bool>* replaced = nullptr);
 int WakeGuest(uint64_t guest, int32_t count);
 // Signals every WaitGuest64 waiter parked on guest without granting a wake: each rechecks its word and interrupt_pending,
 // then waits again. Takes the registry lock, releases it, then takes the entry lock; call it holding neither.
 void InterruptGuestWaiters(uint64_t guest);
+// Fast waits: notifies every WaitGuest64 waiter without a grant, so each rereads its word (a stop). Call it holding no wait lock.
+void InterruptAllGuestWaiters();
 // Host compare-and-wait on a process-private word of size 4 or 8 (os_sync_wait_on_address, macOS 14.4). timeout_ns 0
 // waits without bound. OK: woken, or the word already differs. Else KERNEL_ERROR_ETIMEDOUT, KERNEL_ERROR_EINTR (signal,
 // spurious or ENOMEM: reread and wait again), KERNEL_ERROR_EFAULT (word unreadable) or KERNEL_ERROR_EINVAL (unavailable).

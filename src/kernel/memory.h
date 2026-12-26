@@ -1286,6 +1286,7 @@ public:
  GuestWaitWord(const GuestWaitWord&)=delete;
  GuestWaitWord& operator=(const GuestWaitWord&)=delete;
  ReadStatus Read(uint64_t* value) const;
+ const std::atomic<bool>& Replaced() const { return m_replaced; }
 
 private:
  friend class VirtualRanges;

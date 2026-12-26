@@ -285,6 +285,12 @@ _kyty_guest_copy_fixup:
 	sub x2, x2, #32
 	b 3b
 4:	cbz x2, 5f
+	cmp x2, #8
+	b.lo 1f
+	ldr x3, [x1], #8
+	str x3, [x0], #8
+	sub x2, x2, #8
+	b 4b
 1:	ldr w3, [x1], #4
 	str w3, [x0], #4
 	subs x2, x2, #4
@@ -1967,6 +1973,7 @@ thread_local volatile sig_atomic_t      g_gpu_fault_serving = 0;
 // guest_identity: consecutive services of one (pc, host page) that left the page without the faulting access's rights.
 thread_local uint64_t                   g_gpu_fault_stall_pc = 0, g_gpu_fault_stall_page = 0;
 thread_local unsigned                   g_gpu_fault_stalls = 0;
+thread_local uint64_t                   g_gpu_fault_stall_since = 0;
 thread_local std::atomic<uint64_t> g_deferred_order {0}, g_deferred_address {0}, g_deferred_object {0};
 constexpr size_t           CallRetGuard = 16384, CallRetSize = FEXCore::Core::InternalThreadState::CALLRET_STACK_SIZE;
 
@@ -2348,6 +2355,23 @@ static const char* IdentityServeRefusal() noexcept {
 #endif
  return nullptr;
 }
+// A served access whose page still lacks its rights. The x86 handler retries without a limit: the GPU can rewrite an image on this
+// page every frame, and each service then only waits for one write-back. True after 16 services in a row at one (pc, page) that
+// also lasted limit_ns: a page nobody will release. Callable from the
+// fault handler, which restores errno after it.
+static bool GpuFaultStalled(uint64_t pc,uint64_t page,bool write,int fd,uint64_t limit_ns) {
+ const uint64_t now=clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+ if(g_gpu_fault_stall_pc!=pc || g_gpu_fault_stall_page!=page) { g_gpu_fault_stall_pc=pc; g_gpu_fault_stall_page=page; g_gpu_fault_stalls=0; }
+ if(!g_gpu_fault_stalls++) g_gpu_fault_stall_since=now;
+ if(g_gpu_fault_stalls<16) return false;
+ const bool expired=now-g_gpu_fault_stall_since>=limit_ns;
+ if(g_gpu_fault_stalls==16 || expired)
+  SafeLine().Str("GPU_FAULT_STALL page=").Hex(page).Str(write ? " write" : " read").Str(" services=").Hex(g_gpu_fault_stalls).Str(" us=").Hex((now-g_gpu_fault_stall_since)/1000)
+      .Str(" readable=").Hex(KeyWatchHostWritable(page,VM_PROT_READ)).Emit(fd);
+ if(!expired) { const timespec pause {0,500'000}; (void)nanosleep(&pause,nullptr); return false; }
+ g_gpu_fault_stalls=0;
+ return true;
+}
 static bool IdentityGpuServe(uint64_t address,bool write) {
  if(!Common::GuestMemory::guest_identity || g_in_fault || g_gpu_fault_serving || IdentityServeRefusal()) return false;
  const auto access=write ? Libs::Graphics::PageFaultAccess::Write : Libs::Graphics::PageFaultAccess::Read;
@@ -2445,7 +2469,7 @@ bool HlePointer(uint64_t address, uint64_t size, bool write, uint64_t* host) {
 
 // A GPU write can watch a page again between MemoryInterval and a Mach copy into it. The copy does not
 // fault (KERN_PROTECTION_FAILURE), so the HLE watch bridge never sees it: serve the range again (MemoryInterval) and retry,
-// 3 times, then refuse. A refused copy fails its HLE call; it never reads or writes the watched (stale) bytes.
+// 16 times, then refuse. A refused copy fails its HLE call; it never reads or writes the watched (stale) bytes.
 template <typename Copy>
 static kern_return_t ResidentMachCopy(mach_vm_address_t host, uint64_t size, bool write, Copy untimed_copy, [[maybe_unused]] RetainedOutput owner=RetainedOutput::Foreign) {
 	const auto copy = [&] { return untimed_copy(); };
@@ -2455,9 +2479,12 @@ static kern_return_t ResidentMachCopy(mach_vm_address_t host, uint64_t size, boo
 	// X86Path: a Mach copy into an x86-watched page does not fault either; MemoryInterval serves it (base 0).
 	if (result == KERN_SUCCESS || !Common::GuestMemory::X86Path() || host < base || !Common::GuestMemory::Valid(host - base, size)) return result;
 	using C = Libs::Graphics::PerfStats::Counter;
-	for (int attempt = 0; attempt < 3; ++attempt) {
+	int attempt = 0;
+	const char* refusal = "attempts";
+	for (; attempt < 16; ++attempt) {
 		uint64_t served = 0;
-		if (!MemoryInterval(host - base, size, write, &served, true,owner) || served != host) break;
+		if (!MemoryInterval(host - base, size, write, &served, true,owner)) { refusal = hle_pointer_refusal; break; }
+		if (served != host) { refusal = "host_moved"; break; }
 		Libs::Graphics::PerfStats::Add(C::ResidentKernelCopyRetried, 1);
 		if ((result = copy()) == KERN_SUCCESS) {
 			Libs::Graphics::PerfStats::Add(C::ResidentKernelCopyServed, 1);
@@ -2465,6 +2492,9 @@ static kern_return_t ResidentMachCopy(mach_vm_address_t host, uint64_t size, boo
 		}
 	}
 	Libs::Graphics::PerfStats::Add(C::ResidentKernelCopyRefused, 1);
+	static std::atomic<uint32_t> refused {0};
+	if (refused.fetch_add(1, std::memory_order_relaxed) < 16)
+		Trace("RESIDENT_COPY_REFUSED host=%llx size=%llx write=%d kern=%d attempt=%d reason=%s", (unsigned long long)host, (unsigned long long)size, int(write), int(result), attempt, refusal ? refusal : "unknown");
 #endif
 	return result;
 }
@@ -2495,8 +2525,15 @@ static kern_return_t GuestMachWrite(mach_vm_address_t host, vm_offset_t data, ma
  if(boot_callback_frame && boot_callback_frame->module_init && host>=Common::GuestMemory::base &&
     Common::GuestMemory::Valid(host-Common::GuestMemory::base,size) && BootCallbackOutputRefused(host-Common::GuestMemory::base,size,owner)) return KERN_PROTECTION_FAILURE;
 #endif
-	const auto result = ResidentMachCopy(host, size, true, [&] { return mach_vm_write(mach_task_self(), host, data, size); },owner);
-	return result;
+	// Host page by host page: a page the GPU watches again only fails its own copy, not the pages already written.
+	for (uint64_t done = 0; done < size;) {
+		const auto at    = host + done;
+		const auto bytes = std::min<uint64_t>(size - done, 0x4000 - (at & 0x3fff));
+		const auto result = ResidentMachCopy(at, bytes, true, [&] { return mach_vm_write(mach_task_self(), at, data + done, mach_msg_type_number_t(bytes)); },owner);
+		if (result != KERN_SUCCESS) return result;
+		done += bytes;
+	}
+	return KERN_SUCCESS;
 }
 // DCB stub mode 2: a call the stub encoded (rax = DcbStubMagic<<32 | dwords at the HLE entry) keeps the stub's
 // packet, read at cursor_up after E is taken; the exit compares it, the returned packet and the new cursor with what the
@@ -6503,6 +6540,7 @@ const char* UmtxCall(SysvCall& call,bool& defer_eintr) {
   M::GuestWaitWord mapping;
   EpochBlockGuest epoch{};
   const char* refusal=nullptr;
+  bool unreadable=false; // published only when the wait ends in EFAULT: a WAKE granted meanwhile makes this read irrelevant
   void Read(std::optional<uint64_t>& value) {
    // The legacy pthread signal queue has no FEX delivery path.
    if(PthreadHasAnyPendingSignal(PthreadSelfOrNull())) refusal="UMTX_WAIT_GUEST_SIGNAL_UNQUALIFIED";
@@ -6512,14 +6550,14 @@ const char* UmtxCall(SysvCall& call,bool& defer_eintr) {
    switch(mapping.Read(&word)) {
     case M::GuestWaitWord::ReadStatus::Ready: value=word; break;
     case M::GuestWaitWord::ReadStatus::Invalid: break;
-    case M::GuestWaitWord::ReadStatus::HostUnreadable: refusal="UMTX_WAIT_HOST_READ_UNQUALIFIED"; break;
+    case M::GuestWaitWord::ReadStatus::HostUnreadable: unreadable=true; break;
    }
   }
  } word{M::GuestWaitWord(guest)};
  const auto signal_pending=[] { return PthreadHasAnyPendingSignal(PthreadSelfOrNull()); };
  std::optional<uint64_t> initial;
  word.Read(initial);
- if(!initial) return word.refusal ? word.refusal : "UMTX_WAIT_MEMORY";
+ if(!initial) return word.refusal ? word.refusal : word.unreadable ? "UMTX_WAIT_HOST_READ_UNQUALIFIED" : "UMTX_WAIT_MEMORY";
  if(*initial!=value) return signal_pending() ? "UMTX_WAIT_GUEST_SIGNAL_UNQUALIFIED" : finish(OK);
  // Its timeout already ran out in the direct wait (bit 16): the result a native timed WAIT gives now, without a second sleep.
  if(direct_timed_out && timeout) {
@@ -6538,11 +6576,12 @@ const char* UmtxCall(SysvCall& call,bool& defer_eintr) {
  // Publish the word before the wait tests the exception bit: with the raiser's fence, either it finds this word or the
  // wait sees its bit. A missed or stale word only costs a poll slice.
  if(rendezvous_current) { rendezvous_current->umtx_wait_guest.store(guest,std::memory_order_relaxed); std::atomic_thread_fence(std::memory_order_seq_cst); }
- const int result=Sync::WaitGuest64(guest,value,timeout,registered,poll,&word,GuestExceptionWaitInterruptPending);
+ const int result=Sync::WaitGuest64(guest,value,timeout,registered,poll,&word,GuestExceptionWaitInterruptPending,&word.mapping.Replaced());
  if(rendezvous_current) rendezvous_current->umtx_wait_guest.store(0,std::memory_order_relaxed);
  if(!word.epoch.Released()) return "UMTX_WAIT_EPOCH";
  word.epoch.Reacquire();
  if(word.refusal) return word.refusal;
+ if(result==KERNEL_ERROR_EFAULT && word.unreadable) return "UMTX_WAIT_HOST_READ_UNQUALIFIED";
  if(signal_pending()) return "UMTX_WAIT_GUEST_SIGNAL_UNQUALIFIED";
  // WAIT ends even with SA_RESTART, but libc publishes errno only after the handler returns.
  defer_eintr=result==KERNEL_ERROR_EINTR;
@@ -7766,20 +7805,16 @@ struct GuestCallbackServiceEpoch {
 // guest_identity: the tracker's service of a JIT access, outside the signal. Parked with E released as a blocking HLE
 // (ServeGpuWatch), so a rendezvous claims this thread's ack instead of timing out while the service waits for the GPU
 // thread; E is taken again (after any rendezvous) before the replay. A service that leaves the page without the access's
-// rights 16 times in a row at one (pc, page) is refused by name, as in the fault handler.
+// rights for 10 s at one (pc, page) is refused by name, as in the fault handler (GpuFaultStalled).
 const char* ServeIdentityGpuFault(const WatchStoreBridge& b) {
  const bool write=b.access!=WatchAccess::Load;
  { EpochDispatch epoch(false,g->hle_calls); RendezvousPhaseSet(RendezvousPhase::Parked); EpochUnlockShared(); epoch_released_guest=true; }
  const bool served=IdentityGpuServe(b.guest_far,write);
  const bool progress=served && KeyWatchHostWritable(b.guest_far,write ? VM_PROT_READ|VM_PROT_WRITE : VM_PROT_READ);
+ if(progress) g_gpu_fault_stalls=0;
+ const bool stalled=served && !progress && GpuFaultStalled(b.context.__ss.__pc,b.guest_far&~uint64_t(0x3fff),write,g->options.trace_fd,10'000'000'000ull); // sleeps parked
  { EpochDispatch epoch(false,g->hle_calls); } // back to Guest
- if(!served) return "unserved";
- if(progress) { g_gpu_fault_stalls=0; return nullptr; }
- const uint64_t pc=b.context.__ss.__pc,page=b.guest_far&~uint64_t(0x3fff);
- if(g_gpu_fault_stall_pc!=pc || g_gpu_fault_stall_page!=page) { g_gpu_fault_stall_pc=pc; g_gpu_fault_stall_page=page; g_gpu_fault_stalls=0; }
- if(++g_gpu_fault_stalls<16) return nullptr;
- g_gpu_fault_stalls=0;
- return "gpu_fault_no_progress";
+ return !served ? "unserved" : stalled ? "gpu_fault_no_progress" : nullptr;
 }
 const char* ServeWatchStore(const WatchStoreBridge& b) {
  stack_t altstack {};
@@ -8368,8 +8403,8 @@ public:
    if(!error) {
 #if defined(KYTY_FEX_GUEST)
     const auto active=fibers_guest.find(s.gregs[REG_RDI]);
+    // An idle fiber belongs to no thread: any thread may run it (FiberTransfer), finalize it or initialize it again.
     if(active!=fibers_guest.end() && active->second.runner) error="FIBER_RUNNING_LIFECYCLE_REFUSED";
-    else if(child_lifecycle && active!=fibers_guest.end() && active->second.owner!=PthreadCurrentToken()) error="FIBER_OWNER_REFUSED";
     if(!error) FiberLifecycleRanges(&fiber_child_ranges,s.gregs[REG_RDI]);
 #endif
     if(!fiber_memory_lock) fiber_memory_lock.emplace();
@@ -12608,7 +12643,7 @@ void FaultHandler(int signal, siginfo_t* info, void* context) {
  // HLE, CP, host), is served as the x86 handler does (KytyExceptionHandler): a backing remap in progress, then the GPU tracker
  // (HandleGpuFault), then the access is replayed. Same blocking contract as that handler, with two named refusals that end
  // in the terminal report below instead of a hang: a fault inside this thread's own service (its cache mutexes are not
- // recursive), and a tracker answer that leaves the page without the access's rights 16 times in a row at one (pc, page)
+ // recursive), and a tracker answer that leaves the page without the access's rights for 10 s at one (pc, page)
  // (an untracked protected page of a GPU mapping would replay forever). A served write-back wait or a watch the CP arms
  // again before the replay costs one such answer, then the next service lifts the watch. Anything else takes the paths below.
  const char* identity_refusal=nullptr;
@@ -12630,15 +12665,12 @@ void FaultHandler(int signal, siginfo_t* info, void* context) {
    const bool served=remap || Libs::LibKernel::Memory::HandleGpuFault(access,far,pc);
    g_gpu_fault_serving=0;
    const bool progress=served && (remap || KeyWatchHostWritable(far,write ? VM_PROT_READ|VM_PROT_WRITE : VM_PROT_READ));
+   if(progress) g_gpu_fault_stalls=0;
+   // 1 s while this thread keeps E, which others wait for.
+   const bool stalled=served && !progress && GpuFaultStalled(pc,far&~uint64_t(0x3fff),write,g ? g->options.trace_fd : 2,epoch_depth_guest && !epoch_released_guest ? 1'000'000'000ull : 10'000'000'000ull);
    errno=saved_errno;
-   if(progress) { g_gpu_fault_stalls=0; return; }
-   if(served) {
-    const uint64_t page=far&~uint64_t(0x3fff);
-    if(g_gpu_fault_stall_pc!=pc || g_gpu_fault_stall_page!=page) { g_gpu_fault_stall_pc=pc; g_gpu_fault_stall_page=page; g_gpu_fault_stalls=0; }
-    if(++g_gpu_fault_stalls<16) return;
-    g_gpu_fault_stalls=0;
-    identity_refusal="gpu_fault_no_progress";
-   }
+   if(served && !stalled) return;
+   if(stalled) identity_refusal="gpu_fault_no_progress";
   }
  }
 	const int      fd  = g != nullptr ? g->options.trace_fd : 2;

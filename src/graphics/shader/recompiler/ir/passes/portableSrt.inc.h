@@ -271,7 +271,52 @@ static bool WalkPortableSrt(const ResourcePlan& plan,const SrtRuntime& runtime,s
 			case ValueOpcode::UGreaterThanEqual32: known=arg(0,a)&&arg(1,b); out=uint32_t(a)>=uint32_t(b); break;
 			case ValueOpcode::UMin32: known=arg(0,a)&&arg(1,b); out=std::min(uint32_t(a),uint32_t(b)); break;
 			case ValueOpcode::UMax32: known=arg(0,a)&&arg(1,b); out=std::max(uint32_t(a),uint32_t(b)); break;
-			case ValueOpcode::BitFieldUExtract: known=arg(0,a)&&arg(1,b)&&arg(2,c)&&b<32&&c<=32-b; if(known) out=c ? uint32_t(a>>b)&(UINT32_MAX>>(32-c)) : 0; break;
+			case ValueOpcode::BitFieldUExtract: known=arg(0,a)&&arg(1,b)&&arg(2,c)&&b+c<=32; if(known) out=c ? uint32_t(a>>b)&(UINT32_MAX>>(32-c)) : 0; break;
+			// The remaining uniform operations of the x86 walker (WalkerCompiler::EmitStrict), with the same results.
+			case ValueOpcode::BitFieldSExtract: known=arg(0,a)&&arg(1,b)&&arg(2,c)&&b+c<=32; if(known) out=c ? uint32_t(int32_t(uint32_t(a)<<(32-b-c))>>(32-c)) : 0; break;
+			case ValueOpcode::BitFieldInsert: {
+				uint64_t width=0;
+				known=arg(0,a)&&arg(1,b)&&arg(2,c)&&arg(3,width)&&c+width<=32;
+				if (known) { const uint64_t mask=((uint64_t{1}<<width)-1)<<c; out=uint32_t((a&~mask)|((b<<c)&mask)); }
+				break;
+			}
+			case ValueOpcode::UMulHi: known=arg(0,a)&&arg(1,b); out=(uint64_t(uint32_t(a))*uint32_t(b))>>32; break;
+			case ValueOpcode::SMin32: known=arg(0,a)&&arg(1,b); out=uint32_t(std::min(int32_t(a),int32_t(b))); break;
+			case ValueOpcode::SMax32: known=arg(0,a)&&arg(1,b); out=uint32_t(std::max(int32_t(a),int32_t(b))); break;
+			case ValueOpcode::ShiftRightArithmetic64: known=arg(0,a)&&arg(1,b); out=uint64_t(int64_t(a)>>(b&63)); break;
+			case ValueOpcode::IEqual64: known=arg(0,a)&&arg(1,b); out=a==b; break;
+			case ValueOpcode::INotEqual64: known=arg(0,a)&&arg(1,b); out=a!=b; break;
+			case ValueOpcode::SLessThan32: known=arg(0,a)&&arg(1,b); out=int32_t(a)<int32_t(b); break;
+			case ValueOpcode::SGreaterThanEqual32: known=arg(0,a)&&arg(1,b); out=int32_t(a)>=int32_t(b); break;
+			case ValueOpcode::ConvertF32U32: known=arg(0,a); out=std::bit_cast<uint32_t>(float(uint32_t(a))); break;
+			// Conversions to integers saturate and map NaN to zero.
+			case ValueOpcode::ConvertU32F32: {
+				known=arg(0,a);
+				const auto x=std::bit_cast<float>(uint32_t(a));
+				out=!(x>0.0f) ? 0u : x>=4294967296.0f ? UINT32_MAX : uint32_t(x);
+				break;
+			}
+			case ValueOpcode::ConvertS32F32: {
+				known=arg(0,a);
+				const auto x=std::bit_cast<float>(uint32_t(a));
+				out=uint32_t(x!=x ? 0 : x>=2147483648.0f ? INT32_MAX : x<-2147483648.0f ? INT32_MIN : int32_t(x));
+				break;
+			}
+			case ValueOpcode::FPMul32: known=arg(0,a)&&arg(1,b); out=std::bit_cast<uint32_t>(std::bit_cast<float>(uint32_t(a))*std::bit_cast<float>(uint32_t(b))); break;
+			case ValueOpcode::FPTrunc32: known=arg(0,a); out=std::bit_cast<uint32_t>(std::trunc(std::bit_cast<float>(uint32_t(a)))); break;
+			// Normal positive powers of two have exact normal reciprocals in every FP mode.
+			case ValueOpcode::FPRecipIFlag32: known=arg(0,a)&&!(a&0x807fffffu)&&(a>>23) && (a>>23)<254; if(known) out=(254-(a>>23))<<23; break;
+			case ValueOpcode::FPIsNan32: known=arg(0,a); out=(a&0x7fffffffu)>0x7f800000u; break;
+			case ValueOpcode::FPOrdLessThanEqual32:
+			case ValueOpcode::FPOrdGreaterThanEqual32: {
+				known=arg(0,a)&&arg(1,b);
+				if (inst->Flags<FPCompareFlags>().flush_input_denorms) {
+					for (auto* bits:{&a,&b}) if ((*bits&0x7fffffffu)<0x00800000u) *bits&=0x80000000u;
+				}
+				const auto x=std::bit_cast<float>(uint32_t(a)),y=std::bit_cast<float>(uint32_t(b));
+				out=inst->GetOpcode()==ValueOpcode::FPOrdLessThanEqual32 ? x<=y : x>=y;
+				break;
+			}
 			default: break;
 		}
 		if (context!=SIZE_MAX) lane_reads[context].values[index]={uint8_t(known ? 2 : 3),masked,out};
