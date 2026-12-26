@@ -707,6 +707,324 @@ std::vector<TestCase> Rdna2DsCases() {
   return tests;
 }
 
+// One atomic operation: what it leaves in memory, given the memory and its operands in the order of
+// the instruction. A buffer compare and swap takes the new value first, a DS one the value to compare.
+struct AtomicForm {
+  const char *name;
+  const char *contention;
+  bool lds;
+  u32 opcode, return_opcode; // The buffer forms have one opcode: GLC returns the old value.
+  ShaderOpcode decoded, return_decoded;
+  u32 width; // In dwords.
+  u32 operands;
+  std::function<uint64_t(uint64_t memory, uint64_t data0, uint64_t data1)> update;
+  std::vector<std::array<uint64_t, 3>> rows; // memory, data0, data1
+  // The contention test: the shared cell, then the operands of the enabled lanes, by rank.
+  uint64_t shared;
+  std::function<std::array<uint64_t, 2>(uint64_t rank)> contend;
+};
+
+// The buffer cells follow every column of the table.
+constexpr u32 AtomicCells = 64 * 64;
+
+void AppendAtomic(std::vector<u32> *code, const AtomicForm &form, bool returns, u32 offset, u32 vdst) {
+  const u32 data = LaneTable::FirstSource + form.width;
+  if (form.lds) {
+    code->insert(code->end(), {EncodeDs0(returns ? form.return_opcode : form.opcode, offset),
+                               EncodeDs1Ex(vdst, data + form.width, data, 10)});
+    return;
+  }
+  if (returns) { // The result replaces the first operand.
+    for (u32 i = 0; i < form.width * form.operands; ++i) {
+      code->push_back(EncodeVop1(0x01, vdst + i, Vgpr(data + i)));
+    }
+  }
+  code->insert(code->end(), {EncodeMubuf0(form.opcode, offset, false, true, returns),
+                             EncodeMubuf1(returns ? vdst : data, 12, 10)});
+}
+
+void AppendAtomicCell(std::vector<u32> *code, const AtomicForm &form, bool store, u32 offset, u32 reg) {
+  if (form.lds) {
+    const u32 opcode = store ? (form.width == 2 ? 0x4d : 0x0d) : (form.width == 2 ? 0x76 : 0x36);
+    code->insert(code->end(), {EncodeDs0(opcode, offset), EncodeDs1(store ? 0 : reg, store ? reg : 0, 10)});
+  } else {
+    const u32 opcode = (store ? 0x1c : 0x0c) + form.width - 1;
+    code->insert(code->end(), {EncodeMubuf0(opcode, offset), EncodeMubuf1(reg, 12, 10)});
+  }
+}
+
+void AppendAtomicWords(std::vector<u32> *row, uint64_t value, u32 width) {
+  row->push_back(static_cast<u32>(value));
+  if (width == 2) {
+    row->push_back(static_cast<u32>(value >> 32u));
+  }
+}
+
+uint64_t AtomicWords(const u32 *words, u32 width, u32 stride = 1) {
+  return words[0] | (width == 2 ? uint64_t{words[stride]} << 32u : 0u);
+}
+
+LaneTable AtomicTable(const AtomicForm &form) {
+  using O = ShaderOpcode;
+  const bool wide = form.width == 2;
+  LaneTable table;
+  table.opcodes = {form.decoded, form.return_decoded};
+  if (form.lds) {
+    table.opcodes.insert(table.opcodes.end(), {wide ? O::DS_READ_B64 : O::DS_READ_B32,
+                                               wide ? O::DS_WRITE_B64 : O::DS_WRITE_B32});
+  } else if (wide) {
+    table.opcodes.insert(table.opcodes.end(), {O::BUFFER_LOAD_DWORDX2, O::BUFFER_STORE_DWORDX2});
+  }
+  table.sources = form.width * 3;
+  return table;
+}
+
+// Every lane owns two cells: one for the form without a returned value, one for the other.
+TestCase AtomicLanes(const AtomicForm &form) {
+  auto table = AtomicTable(form);
+  table.name = form.name;
+  const u32 width = form.width, out = LaneTable::FirstDest;
+  for (const auto &values : form.rows) {
+    std::vector<u32> row;
+    for (const auto value : values) {
+      AppendAtomicWords(&row, value, width);
+    }
+    for (u32 i = 0; i < width * 4; ++i) {
+      row.push_back(0xaaaa5555u + i);
+    }
+    table.rows.push_back(std::move(row));
+  }
+  table.emit = [=](std::vector<u32> *code) {
+    AppendSetExec(code, ~uint64_t{0});
+    AppendVMovLiteral(code, 10, form.lds ? 0 : AtomicCells * 4);
+    code->push_back(EncodeVop2(0x1a, 11, InlineU32(4), 0));
+    code->push_back(EncodeVop2(0x25, 10, Vgpr(11), 10)); // v10 = the cells + lane * 16
+    AppendAtomicCell(code, form, true, 0, LaneTable::FirstSource);
+    AppendAtomicCell(code, form, true, 8, LaneTable::FirstSource);
+    AppendSetExec(code, LaneTable::Exec);
+    // The exchange returns a value in both forms; the second one replaces it.
+    AppendAtomic(code, form, false, 0, out + width * 2);
+    AppendAtomic(code, form, true, 8, out + width * 2);
+  };
+  table.after = [=](std::vector<u32> *code) {
+    AppendAtomicCell(code, form, false, 0, out);
+    AppendAtomicCell(code, form, false, 8, out + width);
+    if (!form.lds) {
+      AppendVMovU32(code, 1, 0);
+      AppendVMovU32(code, 2, 0);
+      AppendAtomicCell(code, form, true, 0, 1);
+      AppendAtomicCell(code, form, true, 8, 1);
+    }
+  };
+  table.reference = [=](const u32 *source, u32 *dest, bool active, u32) {
+    const auto memory = AtomicWords(source, width);
+    const auto after = active ? form.update(memory, AtomicWords(source + width, width),
+                                            AtomicWords(source + width * 2, width))
+                              : memory;
+    const auto set = [&](u32 slot, uint64_t value) {
+      std::vector<u32> words;
+      AppendAtomicWords(&words, value, width);
+      std::ranges::copy(words, dest + slot * width);
+    };
+    set(0, after);
+    set(1, after);
+    if (active) {
+      set(2, memory);
+      if (!form.lds && form.operands == 2) {
+        set(3, AtomicWords(source + width * 2, width));
+      }
+    }
+  };
+  if (!form.lds) {
+    table.finish = [](TestCase *test) {
+      Require(test->name, "table", test->initial.size() <= AtomicCells, "the cells overlap the table");
+      test->initial.resize(AtomicCells + 64 * 4);
+      test->expected.resize(test->initial.size());
+    };
+  }
+  return MakeLaneTable(table);
+}
+
+// Sixty lanes update one cell. The returned values and the last one in memory are right when some
+// order of the sixty operations, one after the other, gives them all.
+TestCase AtomicContention(const AtomicForm &form) {
+  auto table = AtomicTable(form);
+  table.name = form.contention;
+  const u32 width = form.width, out = LaneTable::FirstDest, sources = table.sources;
+  constexpr u32 Unset = 0xaaaa5555u;
+  for (u32 rank = 0; rank < 60; ++rank) {
+    std::vector<u32> row;
+    AppendAtomicWords(&row, form.shared, width);
+    for (const auto value : form.contend(rank)) {
+      AppendAtomicWords(&row, value, width);
+    }
+    row.insert(row.end(), width * 3, Unset); // The returned value and its copied operand, then the cell.
+    table.rows.push_back(std::move(row));
+  }
+  table.emit = [=](std::vector<u32> *code) {
+    AppendVMovLiteral(code, 10, form.lds ? 0 : AtomicCells * 4);
+    if (form.lds) {
+      AppendAtomicCell(code, form, true, 0, LaneTable::FirstSource);
+      code->push_back(EncodeSopp(0x0a, 0));
+    }
+    AppendAtomic(code, form, true, 0, out);
+    if (form.lds) {
+      code->push_back(EncodeSopp(0x0a, 0));
+      AppendAtomicCell(code, form, false, 0, out + width * 2);
+    }
+  };
+  table.reference = [=](const u32 *source, u32 *dest, bool active, u32) {
+    if (active && !form.lds && form.operands == 2) {
+      std::copy_n(source + width * 2, width, dest + width);
+    }
+  };
+  table.finish = [=](TestCase *test) {
+    if (form.lds) {
+      test->opcodes.push_back(ShaderOpcode::S_BARRIER);
+    } else {
+      for (auto *words : {&test->initial, &test->expected}) {
+        words->resize(AtomicCells);
+        AppendAtomicWords(words, form.shared, width);
+      }
+    }
+    test->settle = [=, name = test->name, expected = test->expected](std::vector<u32> *words) {
+      constexpr u32 lanes = LaneTable::Lanes;
+      struct Operation {
+        uint64_t data0, data1, returned;
+      };
+      std::vector<Operation> pending;
+      const auto column = [&](u32 word, u32 lane) {
+        return AtomicWords(words->data() + word * lanes + lane, width, lanes);
+      };
+      auto last = form.lds ? column(sources + width * 2, 0) : AtomicWords(words->data() + AtomicCells, width);
+      for (u32 lane = 0; lane < lanes; ++lane) {
+        if (((LaneTable::Exec >> lane) & 1u) != 0) {
+          pending.push_back({column(width, lane), column(width * 2, lane), column(sources, lane)});
+          Require(name, "cell", !form.lds || column(sources + width * 2, lane) == last,
+                  "the lanes read different values");
+        }
+      }
+      auto state = form.shared;
+      while (!pending.empty()) {
+        // An operation that changes nothing can always go first.
+        auto next = std::ranges::find_if(pending, [&](const Operation &op) {
+          return op.returned == state && form.update(state, op.data0, op.data1) == state;
+        });
+        if (next == pending.end()) {
+          next = std::ranges::find(pending, state, &Operation::returned);
+        }
+        Require(name, "order", next != pending.end(),
+                "no lane returned " + std::to_string(state) + ", " + std::to_string(pending.size()) +
+                    " operations left");
+        state = form.update(state, next->data0, next->data1);
+        pending.erase(next);
+      }
+      Require(name, "order", state == last,
+              "the cell holds " + std::to_string(last) + " instead of " + std::to_string(state));
+      const auto settle = [&](size_t index) { (*words)[index] = expected[index]; };
+      for (u32 lane = 0; lane < lanes; ++lane) {
+        if (((LaneTable::Exec >> lane) & 1u) != 0) {
+          for (u32 i = 0; i < width; ++i) {
+            settle((sources + i) * lanes + lane);
+            if (form.lds) {
+              settle((sources + width * 2 + i) * lanes + lane);
+            }
+          }
+        }
+      }
+      for (u32 i = 0; !form.lds && i < width; ++i) {
+        settle(AtomicCells + i);
+      }
+    };
+  };
+  return MakeLaneTable(table);
+}
+
+// Every pair of 64-bit edges: carries between the halves, signs, halves that differ alone.
+std::vector<std::array<uint64_t, 3>> AtomicPairs64() {
+  constexpr uint64_t edges[] = {0ull,
+                                1ull,
+                                0xffffffffull,
+                                0x100000000ull,
+                                0x7fffffffffffffffull,
+                                0x8000000000000000ull,
+                                0x8000000080000000ull,
+                                0xffffffffffffffffull,
+                                0x123456789abcdef0ull,
+                                0x12345678f0debc9aull};
+  std::vector<std::array<uint64_t, 3>> rows;
+  for (const auto a : edges) {
+    for (const auto b : edges) {
+      rows.push_back({a, b, 0x0f1e2d3c4b5a6978ull});
+    }
+  }
+  return rows;
+}
+
+// Every pair against both operands of a compare and swap.
+std::vector<std::array<uint64_t, 3>> AtomicCompares(std::vector<std::array<uint64_t, 3>> rows) {
+  for (size_t i = 0, count = rows.size(); i < count; ++i) {
+    rows.push_back({rows[i][0], rows[i][2], rows[i][1]});
+  }
+  return rows;
+}
+
+std::vector<TestCase> Rdna2AtomicCases() {
+  using O = ShaderOpcode;
+  std::vector<AtomicForm> forms;
+  using Contend = std::array<uint64_t, 2>;
+  const auto pairs = AtomicPairs64();
+  // A different amount for every lane, whose sum crosses the halves.
+  const auto amount = [](uint64_t rank) { return Contend{(rank + 1u) * 0x40000001ull, 0}; };
+  const auto bit = [](uint64_t rank) { return Contend{1ull << rank, 0}; };
+  // Values on both sides of zero, in no order; the low half runs against the high one.
+  const auto spread = [](uint64_t rank) {
+    const uint64_t value = rank * 37u % 60u;
+    return Contend{((value - 30u) << 32u) | (100u - value), 0};
+  };
+  const auto smin = [](uint64_t a, uint64_t b, uint64_t) {
+    return static_cast<int64_t>(b) < static_cast<int64_t>(a) ? b : a;
+  };
+  const auto smax = [](uint64_t a, uint64_t b, uint64_t) {
+    return static_cast<int64_t>(b) > static_cast<int64_t>(a) ? b : a;
+  };
+  const auto umax = [](uint64_t a, uint64_t b, uint64_t) { return std::max(a, b); };
+  const auto sub = [](uint64_t a, uint64_t b, uint64_t) { return a - b; };
+  const auto bit_xor = [](uint64_t a, uint64_t b, uint64_t) { return a ^ b; };
+  // Lane k replaces k by k + 1, in both halves.
+  constexpr uint64_t Both = 0x100000001ull;
+
+  const auto buffer64 = [&](const char *name, const char *contention, u32 opcode, O decoded, auto update,
+                            uint64_t shared, std::function<Contend(uint64_t)> contend) {
+    forms.push_back({name, contention, false, opcode, opcode, decoded, decoded, 2, 1, update, pairs,
+                     shared, std::move(contend)});
+  };
+  buffer64("Rdna2BufferSubX2", "Rdna2BufferSubX2Contention", 0x53, O::BUFFER_ATOMIC_SUB_X2, sub,
+           0x30000001dull, amount);
+  buffer64("Rdna2BufferSMinX2", "Rdna2BufferSMinX2Contention", 0x55, O::BUFFER_ATOMIC_SMIN_X2, smin,
+           0x1100000000ull, spread);
+  buffer64("Rdna2BufferSMaxX2", "Rdna2BufferSMaxX2Contention", 0x57, O::BUFFER_ATOMIC_SMAX_X2, smax,
+           0xfffffff000000000ull, spread);
+  buffer64("Rdna2BufferUMaxX2", "Rdna2BufferUMaxX2Contention", 0x58, O::BUFFER_ATOMIC_UMAX_X2, umax, 5,
+           spread);
+  buffer64("Rdna2BufferXorX2", "Rdna2BufferXorX2Contention", 0x5b, O::BUFFER_ATOMIC_XOR_X2, bit_xor,
+           0x5555555533333333ull, bit);
+  forms.push_back({"Rdna2BufferCmpswapX2", "Rdna2BufferCmpswapX2Contention", false, 0x51, 0x51,
+                   O::BUFFER_ATOMIC_CMPSWAP_X2, O::BUFFER_ATOMIC_CMPSWAP_X2, 2, 2,
+                   [](uint64_t memory, uint64_t data, uint64_t compare) {
+                     return memory == compare ? data : memory;
+                   },
+                   AtomicCompares(pairs), 0,
+                   [](uint64_t rank) { return Contend{(rank + 1u) * Both, rank * Both}; }});
+
+  std::vector<TestCase> tests;
+  for (const auto &form : forms) {
+    tests.push_back(AtomicLanes(form));
+    tests.push_back(AtomicContention(form));
+  }
+  return tests;
+}
+
 // The exact sum of the products of the packed fields.
 int64_t FieldDot(u32 a, u32 b, u32 bits, bool sign) {
   int64_t sum = 0;
@@ -1297,6 +1615,7 @@ constexpr Rdna2Family Rdna2Families[] = {
     {"typed-d16", Rdna2TypedD16Cases},
     {"flat-d16", Rdna2FlatD16Cases},
     {"ds", Rdna2DsCases},
+    {"atomic", Rdna2AtomicCases},
     {"dot", Rdna2DotCases},
     {"vop2", Rdna2Vop2Cases},
     {"scalar", Rdna2ScalarCases},

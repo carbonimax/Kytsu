@@ -1012,6 +1012,11 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 			break;
 		default: break;
 	}
+	if (inst.opcode == Decoder::Opcode::BUFFER_ATOMIC_CMPSWAP ||
+	    inst.opcode == Decoder::Opcode::BUFFER_ATOMIC_CMPSWAP_X2) {
+		// The value to compare follows the value to store.
+		include_vector(inst.dst, inst.data_dwords * 2u);
+	}
 	if (inst.family == Decoder::Family::DS) {
 		switch (inst.opcode) {
 			case Decoder::Opcode::DS_ADD_U64:

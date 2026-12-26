@@ -490,18 +490,20 @@ void Translator::BUFFER_ATOMIC(const Decoder::Instruction& inst, IR::ValueOpcode
 	const auto data_src = MemorySourceAt(inst, 0);
 	const auto flags    = AddMemoryInfo(memory, inst.pc);
 	IR::Value  result;
-	if (opcode == IR::ValueOpcode::BufferAtomicCmpSwap32) {
-		const auto desired    = ReadU32(data_src);
-		const auto comparator = ReadU32(OffsetOperand(data_src, 1u));
+	const auto read     = [&](const Decoder::Operand& operand) -> IR::Value {
+		return memory.data_dwords == 2u ? IR::Value(ReadU64(operand)) : IR::Value(ReadU32(operand));
+	};
+	if (opcode == IR::ValueOpcode::BufferAtomicCmpSwap32 ||
+	    opcode == IR::ValueOpcode::BufferAtomicCmpSwap64) {
+		const auto desired    = read(data_src);
+		const auto comparator = read(OffsetOperand(data_src, memory.data_dwords));
 		result = ir.Emit(opcode,
 		                 {resource, address.index, address.offset, address.soffset, desired,
 		                  comparator, ir.GetExec()},
 		                 flags);
 	} else {
-		const IR::Value value =
-		    memory.data_dwords == 2u ? IR::Value(ReadU64(data_src)) : IR::Value(ReadU32(data_src));
 		result = ir.Emit(opcode,
-		                 {resource, address.index, address.offset, address.soffset, value,
+		                 {resource, address.index, address.offset, address.soffset, read(data_src),
 		                  ir.GetExec()},
 		                 flags);
 	}
@@ -1052,22 +1054,32 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicSwap32);
 		case Decoder::Opcode::BUFFER_ATOMIC_CMPSWAP:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicCmpSwap32);
+		case Decoder::Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicCmpSwap64);
 		case Decoder::Opcode::BUFFER_ATOMIC_SWAP_X2:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicSwap64);
 		case Decoder::Opcode::BUFFER_ATOMIC_ADD:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicIAdd32);
 		case Decoder::Opcode::BUFFER_ATOMIC_SUB:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicISub32);
+		case Decoder::Opcode::BUFFER_ATOMIC_SUB_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicISub64);
 		case Decoder::Opcode::BUFFER_ATOMIC_SMIN:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicSMin32);
+		case Decoder::Opcode::BUFFER_ATOMIC_SMIN_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicSMin64);
 		case Decoder::Opcode::BUFFER_ATOMIC_UMIN:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicUMin32);
 		case Decoder::Opcode::BUFFER_ATOMIC_UMIN_X2:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicUMin64);
 		case Decoder::Opcode::BUFFER_ATOMIC_SMAX:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicSMax32);
+		case Decoder::Opcode::BUFFER_ATOMIC_SMAX_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicSMax64);
 		case Decoder::Opcode::BUFFER_ATOMIC_UMAX:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicUMax32);
+		case Decoder::Opcode::BUFFER_ATOMIC_UMAX_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicUMax64);
 		case Decoder::Opcode::BUFFER_ATOMIC_AND:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicAnd32);
 		case Decoder::Opcode::BUFFER_ATOMIC_AND_X2:
@@ -1078,6 +1090,8 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicOr64);
 		case Decoder::Opcode::BUFFER_ATOMIC_XOR:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicXor32);
+		case Decoder::Opcode::BUFFER_ATOMIC_XOR_X2:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicXor64);
 		case Decoder::Opcode::BUFFER_ATOMIC_FMIN:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicFMin32);
 		case Decoder::Opcode::BUFFER_ATOMIC_FMAX:

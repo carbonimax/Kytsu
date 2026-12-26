@@ -1761,6 +1761,8 @@ struct TestCase {
   size_t max_spirv_words = 0;
   // Words equal to .first may all read back as .second instead (a host-chosen rounding); logged.
   std::optional<std::pair<u32, u32>> expected_or;
+  // Replaces the words whose value may vary, once they are checked, by the expected ones.
+  std::function<void(std::vector<u32> *)> settle;
 };
 
 struct GraphicsCase {
@@ -35771,6 +35773,9 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
                    needs_storage_image ? &storage_image_uint : nullptr,
                    sampler);
   auto actual = vulkan->ReadBuffer(test.name, buffer, test.expected.size());
+  if (test.settle) {
+    test.settle(&actual);
+  }
   if (!test.expected_gds.empty()) {
     const auto gds_actual =
         vulkan->ReadBuffer(test.name, gds_buffer, test.expected_gds.size());
@@ -36363,18 +36368,24 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::TBUFFER_STORE_FORMAT_D16_XYZW:
   case Opcode::BUFFER_ATOMIC_SWAP:
   case Opcode::BUFFER_ATOMIC_CMPSWAP:
+  case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
   case Opcode::BUFFER_ATOMIC_ADD:
   case Opcode::BUFFER_ATOMIC_SUB:
+  case Opcode::BUFFER_ATOMIC_SUB_X2:
   case Opcode::BUFFER_ATOMIC_SMIN:
+  case Opcode::BUFFER_ATOMIC_SMIN_X2:
   case Opcode::BUFFER_ATOMIC_UMIN:
   case Opcode::BUFFER_ATOMIC_UMIN_X2:
   case Opcode::BUFFER_ATOMIC_SMAX:
+  case Opcode::BUFFER_ATOMIC_SMAX_X2:
   case Opcode::BUFFER_ATOMIC_UMAX:
+  case Opcode::BUFFER_ATOMIC_UMAX_X2:
   case Opcode::BUFFER_ATOMIC_AND:
   case Opcode::BUFFER_ATOMIC_ADD_X2:
   case Opcode::BUFFER_ATOMIC_AND_X2:
   case Opcode::BUFFER_ATOMIC_OR:
   case Opcode::BUFFER_ATOMIC_XOR:
+  case Opcode::BUFFER_ATOMIC_XOR_X2:
   case Opcode::BUFFER_ATOMIC_FMIN:
   case Opcode::BUFFER_ATOMIC_FMAX:
   case Opcode::FLAT_LOAD_UBYTE:
