@@ -20,6 +20,7 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "graphics/presentation/window.h"
 #include "kernel/memory.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -3549,6 +3550,13 @@ Pthread PthreadSwapSelfForSignal(Pthread thread) {
 	auto* previous = g_pthread_self;
 	g_pthread_self = thread;
 	return previous;
+}
+
+void ExitGame(int code) {
+	Log::WriteToConsoleAndLog(fmt::format("The game called exit({})\n", code));
+	Graphics::WindowSavePipelineCache();
+	std::fflush(nullptr);
+	std::quick_exit(code);
 }
 
 uint64_t PthreadGetHostThreadId(Pthread thread) {

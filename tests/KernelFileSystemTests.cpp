@@ -48,6 +48,13 @@ int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount
 #include <unordered_map>
 #include <vector>
 
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #if defined(__linux__)
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -55,6 +62,10 @@ int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+
+namespace Libs::LibC {
+void InitLibC_1(Loader::SymbolDatabase *symbols);
+}
 
 namespace Libs::LibKernelApr {
 void InitLibKernel_1_Apr(Loader::SymbolDatabase *symbols);
@@ -335,6 +346,40 @@ void TestPendingSignalDispatch() {
   Check(PthreadJoin(successor, &result) == OK && result == nullptr &&
             canceled == KERNEL_ERROR_ESRCH,
         "canceling a joined thread leaves its successor running");
+}
+
+[[noreturn]] void ExitLikeAGame(const char *nid) {
+  std::atexit([] { std::_Exit(91); });
+  Loader::SymbolDatabase symbols;
+  Libs::InitLibKernel_1(&symbols);
+  Libs::LibC::InitLibC_1(&symbols);
+  const auto *symbol = symbols.FindByNid(nid, Loader::SymbolType::Func);
+  Check(symbol != nullptr, "exit export resolves");
+  reinterpret_cast<void(KYTY_SYSV_ABI *)(int)>(symbol->vaddr)(7);
+  std::_Exit(92);
+}
+
+int RunExitChild(const char *executable, const char *nid) {
+#if defined(_WIN32)
+  return static_cast<int>(_spawnlp(_P_WAIT, executable, "KernelFileSystemTests", "--exit-child", nid,
+                                  static_cast<char *>(nullptr)));
+#else
+  const pid_t pid = fork();
+  if (pid == 0) {
+    execlp(executable, executable, "--exit-child", nid, static_cast<char *>(nullptr));
+    _exit(127);
+  }
+  int status = 0;
+  Check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status), "exit child ran");
+  return WEXITSTATUS(status);
+#endif
+}
+
+void TestGameExitSkipsCleanup(const char *executable) {
+  for (const auto *nid : {"6Z83sYWFlA8", "uMei1W9uyNo"}) {
+    Check(RunExitChild(executable, nid) == 7,
+          "a game's exit ends the process without the cleanup its running threads need");
+  }
 }
 
 class TempDirectory {
@@ -4028,6 +4073,16 @@ int main(int argc, char** argv) {
     FileSystem::Shutdown();
     subsystems.Destroy();
     std::printf("KernelFileSystemTests: APR cases passed\n");
+    return 0;
+  }
+
+  if (argc == 3 && std::string_view(argv[1]) == "--exit-child") {
+    ExitLikeAGame(argv[2]);
+  }
+  TestGameExitSkipsCleanup(argv[0]);
+  if (argc == 2 && std::string_view(argv[1]) == "--exit-only") {
+    subsystems.Destroy();
+    std::printf("KernelFileSystemTests: exit cases passed\n");
     return 0;
   }
 
