@@ -324,9 +324,10 @@ void Translator::V_MAD_U64_U32(const Decoder::Instruction& inst) {
 	}
 }
 
-// src2 plus the products of the field_bits-wide fields of src0 and src1. Clamp saturates the exact
+// The addend plus the products of the field_bits-wide fields of src0 and src1. Clamp saturates the exact
 // sum: two 16-bit products alone can pass 32 bits, so it adds in 64 bits.
-void Translator::IntegerDot(const Decoder::Instruction& inst, uint32_t field_bits, bool sign) {
+void Translator::IntegerDot(const Decoder::Instruction& inst, const Decoder::Operand& addend,
+                            uint32_t field_bits, bool sign) {
 	const auto zero  = IR::U32(IR::Value(0u));
 	const auto shift = IR::U32(IR::Value(31u));
 	const auto widen = [&](IR::U32 value) {
@@ -340,7 +341,7 @@ void Translator::IntegerDot(const Decoder::Instruction& inst, uint32_t field_bit
 		                       {ReadU32(operand), IR::Value(index * field_bits),
 		                        IR::Value(field_bits)}));
 	};
-	auto      result = ReadU32(inst.src2);
+	auto      result = ReadU32(addend);
 	IR::Value wide   = inst.dst.clamp ? widen(result) : IR::Value();
 	for (uint32_t index = 0; index < 32u / field_bits; index++) {
 		const auto product = ir.IMul(field(inst.src0, index), field(inst.src1, index));

@@ -447,6 +447,7 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_MUL_F16: return Float16Binary(inst, IR::ValueOpcode::FPMul32, false);
 		case O::V_MIN_F16: return Float16Binary(inst, IR::ValueOpcode::FPMin32, false);
 		case O::V_MAX_F16: return Float16Binary(inst, IR::ValueOpcode::FPMax32, false);
+		case O::V_LDEXP_F16: return V_LDEXP_F16(inst);
 		case O::V_FMAC_F16: return Float16Ternary(inst, IR::ValueOpcode::FPFma32, true, false);
 		case O::V_FMAMK_F16:
 		case O::V_FMAAK_F16:
@@ -517,12 +518,13 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_MED3_F32: return FloatTernary(inst, IR::ValueOpcode::FPMedTri32, false, false);
 		case O::V_DOT2C_F32_F16: return V_DOT2C_F32_F16(inst);
 		case O::V_DOT2_F32_F16: return V_DOT2_F32_F16(inst);
-		case O::V_DOT2_I32_I16: return IntegerDot(inst, 16u, true);
-		case O::V_DOT2_U32_U16: return IntegerDot(inst, 16u, false);
-		case O::V_DOT4_I32_I8: return IntegerDot(inst, 8u, true);
-		case O::V_DOT4_U32_U8: return IntegerDot(inst, 8u, false);
-		case O::V_DOT8_I32_I4: return IntegerDot(inst, 4u, true);
-		case O::V_DOT8_U32_U4: return IntegerDot(inst, 4u, false);
+		case O::V_DOT2_I32_I16: return IntegerDot(inst, inst.src2, 16u, true);
+		case O::V_DOT2_U32_U16: return IntegerDot(inst, inst.src2, 16u, false);
+		case O::V_DOT4_I32_I8: return IntegerDot(inst, inst.src2, 8u, true);
+		case O::V_DOT4_U32_U8: return IntegerDot(inst, inst.src2, 8u, false);
+		case O::V_DOT8_I32_I4: return IntegerDot(inst, inst.src2, 4u, true);
+		case O::V_DOT4C_I32_I8: return IntegerDot(inst, inst.dst, 8u, true);
+		case O::V_DOT8_U32_U4: return IntegerDot(inst, inst.src2, 4u, false);
 		case O::V_CUBEID_F32: return V_CUBEID_F32(inst);
 		case O::V_CUBESC_F32: return V_CUBESC_F32(inst);
 		case O::V_CUBETC_F32: return V_CUBETC_F32(inst);

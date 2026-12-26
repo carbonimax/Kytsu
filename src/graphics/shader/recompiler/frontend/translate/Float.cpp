@@ -124,6 +124,15 @@ void Translator::Float16Binary(const Decoder::Instruction& inst, IR::ValueOpcode
 	WriteF16(DestinationOperand(inst), IR::F32(ir.Emit(opcode, {lhs, rhs})));
 }
 
+void Translator::V_LDEXP_F16(const Decoder::Instruction& inst) {
+	// Within +-60 every scaled half stays exact in f32; past it the result is 0 or infinity anyway.
+	const auto low = ir.Emit(IR::ValueOpcode::SMax32, {ReadU16AsU32(inst.src1, true),
+	                                                   IR::Value(static_cast<uint32_t>(-60))});
+	const auto exponent = ir.Emit(IR::ValueOpcode::SMin32, {low, IR::Value(60u)});
+	WriteF16(DestinationOperand(inst), IR::F32(ir.Emit(IR::ValueOpcode::FPLdexp,
+	                                                   {ReadF16AsF32(inst.src0), exponent})));
+}
+
 void Translator::Float16Ternary(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                                 bool accumulator, bool mix) {
 	std::array<IR::Value, 3> args;

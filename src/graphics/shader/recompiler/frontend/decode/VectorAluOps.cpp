@@ -36,6 +36,7 @@ constexpr Vop2OpcodeInfo VOP2_OPCODE_LIST[] = {
     {0x0au, Opcode::V_MUL_HI_I32_I24, Vop2SdwaProfile::IntegerPartialDestination},
     {0x0bu, Opcode::V_MUL_U32_U24, Vop2SdwaProfile::IntegerPartialDestination},
     {0x0cu, Opcode::V_MUL_HI_U32_U24, Vop2SdwaProfile::IntegerPartialDestination},
+    {0x0du, Opcode::V_DOT4C_I32_I8},
     {0x0fu, Opcode::V_MIN_F32},
     {0x10u, Opcode::V_MAX_F32},
     {0x11u, Opcode::V_MIN_I32, Vop2SdwaProfile::IntegerPartialDestination},
@@ -77,6 +78,7 @@ constexpr Vop2OpcodeInfo VOP2_OPCODE_LIST[] = {
     {0x38u, Opcode::V_FMAAK_F16},
     {0x39u, Opcode::V_MAX_F16, Vop2SdwaProfile::Float16},
     {0x3au, Opcode::V_MIN_F16, Vop2SdwaProfile::Float16},
+    {0x3bu, Opcode::V_LDEXP_F16, Vop2SdwaProfile::Float16},
     {0x3cu, Opcode::V_PK_FMAC_F16},
 };
 
@@ -398,7 +400,7 @@ bool IsVop2LiteralMadOpcode(uint32_t opcode) {
 }
 
 bool IsUnsupportedVop3EncodedVop2Alias(uint32_t opcode) {
-	return IsVop2LiteralMadOpcode(opcode) || opcode == 0x02u || opcode == 0x39u ||
+	return IsVop2LiteralMadOpcode(opcode) || opcode == 0x02u || opcode == 0x0du || opcode == 0x39u ||
 	       opcode == 0x3au;
 }
 
@@ -828,7 +830,8 @@ bool IsVop2FloatOpcode(Opcode opcode) {
 		case Opcode::V_FMAMK_F16:
 		case Opcode::V_FMAAK_F16:
 		case Opcode::V_MAX_F16:
-		case Opcode::V_MIN_F16: return true;
+		case Opcode::V_MIN_F16:
+		case Opcode::V_LDEXP_F16: return true;
 		default: return false;
 	}
 }
@@ -961,6 +964,10 @@ bool IsFullWidthVop2Sdwa(const Vop2SdwaFields& fields) {
 bool ValidateVop2Sdwa(Instruction& inst, uint32_t opcode, const Vop2SdwaFields& fields) {
 	if (fields.src0_sel > 6u || fields.src1_sel > 6u || fields.dst_sel > 6u) {
 		SetUnsupported(inst, Family::VOP2, opcode, "VOP2 SDWA selector is invalid");
+		return false;
+	}
+	if (inst.opcode == Opcode::V_LDEXP_F16 && (fields.src1_neg != 0u || fields.src1_abs != 0u)) {
+		SetUnsupported(inst, Family::VOP2, opcode, "V_LDEXP_F16 exponent has no float modifiers");
 		return false;
 	}
 	if ((fields.clamp != 0u || fields.omod != 0u) && !IsVop2FloatOpcode(inst.opcode)) {
@@ -1096,6 +1103,10 @@ void DecodeVop2Dpp(uint32_t pc, std::span<const uint32_t> code, uint32_t word_in
 		inst.src1.negate_hi = inst.src1.negate;
 	}
 
+	if (inst.opcode == Opcode::V_LDEXP_F16 && (inst.src1.negate || inst.src1.absolute)) {
+		SetUnsupported(inst, Family::VOP2, opcode, "V_LDEXP_F16 exponent has no float modifiers");
+		return;
+	}
 	if (!IsVop2FloatOpcode(inst.opcode) && !packed_fmac &&
 	    (inst.src0.negate || inst.src0.absolute || inst.src1.negate || inst.src1.absolute)) {
 		SetUnsupported(inst, Family::VOP2, opcode,
@@ -1358,6 +1369,7 @@ bool SupportsNativeVop3SourceModifiers(Opcode opcode) {
 		case Opcode::V_MIN3_F32:
 		case Opcode::V_MAX3_F32:
 		case Opcode::V_MED3_F32:
+		case Opcode::V_LDEXP_F16:
 		case Opcode::V_LDEXP_F32: return true;
 		default: return false;
 	}
@@ -1384,6 +1396,7 @@ bool SupportsNativeVop3ResultModifiers(Opcode opcode) {
 		case Opcode::V_MED3_F16:
 		case Opcode::V_CUBEID_F32:
 		case Opcode::V_CVT_PKRTZ_F16_F32:
+		case Opcode::V_LDEXP_F16:
 		case Opcode::V_LDEXP_F32:
 		case Opcode::V_MIN3_F32:
 		case Opcode::V_MAX3_F32:
@@ -1452,6 +1465,7 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mi
 		case Opcode::V_MUL_HI_U32_U24:
 			// The high product fits in 32 bits, so clamp has no effect.
 			return abs != 0u || op_sel != 0u || omod != 0u || neg != 0u;
+		case Opcode::V_LDEXP_F16:
 		case Opcode::V_LDEXP_F32: return (abs & ~1u) != 0u || op_sel != 0u || (neg & ~1u) != 0u;
 		case Opcode::V_MAD_U32_U16:
 		case Opcode::V_MAD_I32_I16: return abs != 0u || omod != 0u || neg != 0u;

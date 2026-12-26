@@ -178,6 +178,7 @@ private:
 	void Float16Unary(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
 	                  bool invalid_negative);
 	void Float16Trig(const Decoder::Instruction& inst, IR::ValueOpcode opcode);
+	void V_LDEXP_F16(const Decoder::Instruction& inst);
 	void Float16Binary(const Decoder::Instruction& inst, IR::ValueOpcode opcode, bool reverse);
 	void Float16Ternary(const Decoder::Instruction& inst, IR::ValueOpcode opcode, bool accumulator,
 	                    bool mix);
@@ -220,7 +221,8 @@ private:
 	void V_FFBH_32(const Decoder::Instruction& inst, bool sign);
 	void Integer24(const Decoder::Instruction& inst, bool sign, bool addend, bool high = false);
 	void V_MAD_U64_U32(const Decoder::Instruction& inst);
-	void IntegerDot(const Decoder::Instruction& inst, uint32_t field_bits, bool sign);
+	void IntegerDot(const Decoder::Instruction& inst, const Decoder::Operand& addend,
+	                uint32_t field_bits, bool sign);
 	IR::U32 PackedSad(IR::U32 lhs, IR::U32 rhs, uint32_t field_bits, bool masked);
 	IR::U32 SadAccumulate(const Decoder::Instruction& inst, IR::U32 sum, IR::U32 addend, bool half);
 	void V_SAD_U32(const Decoder::Instruction& inst);

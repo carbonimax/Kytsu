@@ -129,6 +129,18 @@ constexpr uint64_t DoubleEdges[] = {
     0x7fefffffffffffffull, 0xffefffffffffffffull, 0x7ff0000000000000ull, 0xfff0000000000000ull,
     0x7ff8000000000000ull, 0xfff8000000000001ull, 0x7ff0000000000001ull, 0xfff4000000000000ull};
 
+// Rounds to the nearest half, ties to even.
+u32 HalfBits(double value) {
+  const u32 sign = std::signbit(value) ? 0x8000u : 0u;
+  const double magnitude = std::fabs(value);
+  if (magnitude == 0 || std::isinf(magnitude)) {
+    return sign | (magnitude == 0 ? 0u : 0x7c00u);
+  }
+  const int exponent = std::max(std::ilogb(magnitude), -14);
+  const auto mantissa = static_cast<int>(std::nearbyint(std::ldexp(magnitude, 10 - exponent)));
+  return sign | static_cast<u32>(std::min((std::min(exponent, 16) + 14) * 1024 + mantissa, 0x7c00));
+}
+
 // The sixteen float compares in opcode order: F LT EQ LE GT LG GE O U NGE NLG NGT NLE NEQ NLT TRU.
 bool FloatCompareResult(u32 op, double a, double b) {
   const bool unordered = std::isnan(a) || std::isnan(b);
@@ -831,6 +843,83 @@ std::vector<TestCase> Rdna2DotCases() {
   return tests;
 }
 
+std::vector<TestCase> Rdna2Vop2Cases() {
+  using O = ShaderOpcode;
+  std::vector<TestCase> tests;
+  LaneTable ldexp;
+  ldexp.name = "Rdna2LdexpF16";
+  ldexp.opcodes = {O::V_LDEXP_F16};
+  ldexp.sources = 2;
+  for (const u32 value : HalfEdges) {
+    for (const int exponent : {0, 1, -1, 5, -10, -11, 24, 25, -24, -25, -26, 40, 41, 127, -127, 0x7fff,
+                               -0x7fff, -0x8000}) {
+      const u32 low = static_cast<u32>(exponent) & 0xffffu;
+      ldexp.rows.push_back({value | (~value << 16u), low | (~low << 16u), 0xaaaa5555u, 0xaaaa5555u,
+                            0xaaaa5555u, 0xaaaa5555u, 0xaaaa5555u, 0xaaaa5555u});
+      ldexp.rows.push_back({(value << 16u) | 0x3c00u, (low << 16u) | 0x0001u, 0x12345678u, 0x12345678u,
+                            0x12345678u, 0x12345678u, 0x12345678u, 0x12345678u});
+    }
+  }
+  ldexp.emit = [](std::vector<u32> *code) {
+    code->push_back(EncodeVop2(0x3b, 20, Vgpr(1), 2));
+    AppendVop3(code, 0x13b, 21, Vgpr(1), Vgpr(2), 0, 0, 0, true);          // clamp
+    AppendVop3(code, 0x13b, 22, Vgpr(1), Vgpr(2), 0, 1, 0, false, 0, 1);   // -|src0|
+    AppendVop3(code, 0x13b, 23, Vgpr(1), 193);                             // An inline -1.
+    code->push_back(EncodeVop2(0x3b, 24, 249, 2)); // High words in, high word out.
+    code->push_back(EncodeVop2Sdwa(1, 5, 2, 5, 5));
+    code->push_back(EncodeVop2(0x3b, 25, 250, 2)); // Every lane reads itself, negated.
+    code->push_back(EncodeVop2Dpp(1, 0xe4, 0xf, 0xf, 1));
+  };
+  ldexp.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+    if (!active) {
+      return;
+    }
+    const auto scale = [](u32 half, u32 exponent) {
+      half &= 0xffffu;
+      if (std::isnan(HalfValue(half))) {
+        return half | 0x200u;
+      }
+      return HalfBits(std::ldexp(HalfValue(half), static_cast<int16_t>(exponent)));
+    };
+    const auto low = [&](u32 slot, u32 half) { dest[slot] = (dest[slot] & 0xffff0000u) | half; };
+    const u32 plain = scale(source[0], source[1]);
+    low(0, plain);
+    const double value = HalfValue(plain);
+    low(1, std::isnan(value) || value <= 0 ? 0u : HalfBits(std::min(value, 1.0)));
+    low(2, scale(source[0] | 0x8000u, source[1]));
+    low(3, scale(source[0], 0xffffu));
+    dest[4] = (dest[4] & 0xffffu) | (scale(source[0] >> 16u, source[1] >> 16u) << 16u);
+    low(5, scale(source[0] ^ 0x8000u, source[1]));
+  };
+  tests.push_back(MakeLaneTable(ldexp));
+
+  LaneTable dot;
+  dot.name = "Rdna2Dot4cI32I8";
+  dot.opcodes = {O::V_DOT4C_I32_I8};
+  dot.sources = 2;
+  constexpr u32 fields[] = {0x00000000u, 0x01010101u, 0x80808080u, 0x7f7f7f7fu,
+                            0x7f80ff01u, 0xffffffffu, 0x12345678u};
+  for (u32 a : fields) {
+    for (u32 b : fields) {
+      for (u32 c : {0u, 0x7fffffffu, 0x80000000u, 0xffffffffu}) {
+        dot.rows.push_back({a, b, c, c});
+      }
+    }
+  }
+  dot.emit = [](std::vector<u32> *code) {
+    code->push_back(EncodeVop2(0x0d, 20, Vgpr(1), 2));
+    code->push_back(EncodeVop2(0x0d, 21, 250, 2));
+    code->push_back(EncodeVop2Dpp(1, 0xe4));
+  };
+  dot.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+    for (u32 i = 0; active && i < 2; ++i) {
+      dest[i] += static_cast<u32>(FieldDot(source[0], source[1], 8, true));
+    }
+  };
+  tests.push_back(MakeLaneTable(dot));
+  return tests;
+}
+
 // Encodings that must keep stopping with a message.
 void CheckRdna2Unsupported(const char *name, const std::vector<u32> &words) {
   namespace D = ShaderRecompiler::Decoder;
@@ -849,6 +938,7 @@ constexpr Rdna2Family Rdna2Families[] = {
     {"flat-d16", Rdna2FlatD16Cases},
     {"ds", Rdna2DsCases},
     {"dot", Rdna2DotCases},
+    {"vop2", Rdna2Vop2Cases},
 };
 
 void CheckRdna2Limits() {
@@ -870,4 +960,13 @@ void CheckRdna2Limits() {
   dot(0x16, 7, 1, 0, 0, Vgpr(1)); // Bytes and nibbles have no selector.
   dot(0x18, 6, 0, 0, 0, Vgpr(1));
   dot(0x14, 7, 0, 0, 0, 242); // An inline 1.0 as integer fields.
+  // V_DOT4C_I32_I8 has no VOP3 form. The exponent of V_LDEXP_F16 has no float modifier.
+  CheckRdna2Unsupported("V_DOT4C_I32_I8 VOP3",
+                        {EncodeVop3Word0(0x10d, 3), EncodeVop3Word1(Vgpr(0), Vgpr(1))});
+  CheckRdna2Unsupported("V_LDEXP_F16 VOP3 exponent sign",
+                        {EncodeVop3Word0(0x13b, 3), EncodeVop3Word1(Vgpr(0), Vgpr(1), 0, 0, 2)});
+  CheckRdna2Unsupported("V_LDEXP_F16 SDWA exponent sign",
+                        {EncodeVop2(0x3b, 3, 249, 1), EncodeVop2Sdwa(0, 6, 0, 6, 6, 0, 0, 0, 0, 1)});
+  CheckRdna2Unsupported("V_LDEXP_F16 DPP exponent sign",
+                        {EncodeVop2(0x3b, 3, 250, 1), EncodeVop2Dpp(0, 0xe4, 0xf, 0xf, 0, 0, 1)});
 }
