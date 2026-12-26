@@ -527,6 +527,174 @@ std::vector<TestCase> Rdna2FlatD16Cases() {
   return tests;
 }
 
+// LDS atomics: every lane owns eight bytes, the form without and the form with a returned value.
+std::vector<TestCase> Rdna2DsCases() {
+  using O = ShaderOpcode;
+  std::vector<TestCase> tests;
+  const auto as_float = [](u32 bits) { return std::bit_cast<float>(bits); };
+  struct Atomic {
+    const char *name;
+    u32 opcode, return_opcode;
+    O decoded, return_decoded;
+    std::vector<std::vector<u32>> rows; // memory, data0, data1
+    std::function<u32(u32 memory, u32 data0, u32 data1)> update;
+  };
+  // Pairs of finite values, infinities, both zeros and a quiet NaN.
+  std::vector<std::vector<u32>> floats;
+  constexpr u32 values[] = {0x00000000u, 0x80000000u, 0x3f800000u, 0xc0200000u, 0x7f7fffffu,
+                            0x7f800000u, 0xff800000u, 0x7fc00000u};
+  for (u32 a : values) {
+    for (u32 b : values) {
+      floats.push_back({a, b, 0x12345678u});
+    }
+  }
+  auto sums = floats;
+  std::erase_if(sums, [](const auto &row) { // The sign of the NaN of inf - inf is not specified.
+    return (row[0] ^ row[1]) == 0x80000000u && (row[0] & 0x7fffffffu) == 0x7f800000u;
+  });
+  sums.push_back({0x00000001u, 0x00000001u, 0}); // Denormals are kept.
+  sums.push_back({0x00800000u, 0x80000001u, 0});
+  auto compares = floats;
+  compares.push_back({0x00000001u, 0x00000001u, 5});
+  compares.push_back({0x00000001u, 0x00000000u, 5});
+  const auto minmax = [as_float](u32 a, u32 b, bool max) {
+    if (std::isnan(as_float(a)) || std::isnan(as_float(b))) {
+      return std::isnan(as_float(a)) ? b : a;
+    }
+    if (((a | b) & 0x7fffffffu) == 0) { // -0 is below +0.
+      return max ? a & b : a | b;
+    }
+    return (max ? as_float(b) > as_float(a) : as_float(b) < as_float(a)) ? b : a;
+  };
+  const std::vector<std::vector<u32>> integers = {
+      {5, 3, 7}, {3, 3, 7}, {0, 1, 0xffffffffu}, {0x80000000u, 0, 1}, {0xffffffffu, 0xffffffffu, 0},
+      {0xf0f00ff0u, 0x00ff00ffu, 0x33000300u}, {0x12345678u, 0xffffffffu, 0x80000001u}};
+  const std::vector<Atomic> atomics = {
+      {"Rdna2DsRsub", 0x02, 0x22, O::DS_RSUB_U32, O::DS_RSUB_RTN_U32, integers,
+       [](u32 memory, u32 data, u32) { return data - memory; }},
+      {"Rdna2DsCmpst", 0x10, 0x30, O::DS_CMPST_B32, O::DS_CMPST_RTN_B32, integers,
+       [](u32 memory, u32 compare, u32 data) { return memory == compare ? data : memory; }},
+      {"Rdna2DsCmpstF32", 0x11, 0x31, O::DS_CMPST_F32, O::DS_CMPST_RTN_F32, compares,
+       [as_float](u32 memory, u32 compare, u32 data) {
+         return as_float(memory) == as_float(compare) ? data : memory;
+       }},
+      {"Rdna2DsAddF32", 0x15, 0x55, O::DS_ADD_F32, O::DS_ADD_RTN_F32, sums,
+       [as_float](u32 memory, u32 data, u32) {
+         return std::isnan(as_float(memory)) || std::isnan(as_float(data))
+                    ? 0x7fc00000u
+                    : std::bit_cast<u32>(as_float(memory) + as_float(data));
+       }},
+      {"Rdna2DsMinF32", 0x12, 0x32, O::DS_MIN_F32, O::DS_MIN_RTN_F32, floats,
+       [minmax](u32 memory, u32 data, u32) { return minmax(memory, data, false); }},
+      {"Rdna2DsMaxF32", 0x13, 0x33, O::DS_MAX_F32, O::DS_MAX_RTN_F32, floats,
+       [minmax](u32 memory, u32 data, u32) { return minmax(memory, data, true); }},
+      {"Rdna2DsMskor", 0x0c, 0x2c, O::DS_MSKOR_B32, O::DS_MSKOR_RTN_B32, integers,
+       [](u32 memory, u32 mask, u32 data) { return (memory & ~mask) | data; }}};
+  for (const auto &atomic : atomics) {
+    LaneTable table;
+    table.name = atomic.name;
+    table.opcodes = {atomic.decoded, atomic.return_decoded, O::DS_WRITE_B32, O::DS_READ_B32};
+    table.sources = 3;
+    table.rows = atomic.rows;
+    for (auto &row : table.rows) {
+      row.insert(row.end(), {0xaaaa5555u, 0xaaaa5555u, 0xaaaa5555u});
+    }
+    table.emit = [atomic](std::vector<u32> *code) {
+      code->push_back(EncodeVop2(0x1a, 10, InlineU32(3), 0)); // v10 = lane * 8
+      for (u32 i = 0; i < 2; ++i) {
+        code->insert(code->end(), {EncodeDs0(0x0d, i * 4), EncodeDs1(0, 1, 10)});
+      }
+      code->insert(code->end(), {EncodeDs0(atomic.opcode, 0), EncodeDs1Ex(0, 3, 2, 10)});
+      code->insert(code->end(), {EncodeDs0(atomic.return_opcode, 4), EncodeDs1Ex(22, 3, 2, 10)});
+      for (u32 i = 0; i < 2; ++i) {
+        code->insert(code->end(), {EncodeDs0(0x36, i * 4), EncodeDs1(20 + i, 0, 10)});
+      }
+    };
+    table.reference = [atomic](const u32 *source, u32 *dest, bool active, u32) {
+      if (active) {
+        dest[0] = dest[1] = atomic.update(source[0], source[1], source[2]);
+        dest[2] = source[0];
+      }
+    };
+    tests.push_back(MakeLaneTable(table));
+  }
+
+  // Two exchanges, their offsets in dwords and in blocks of 64 dwords.
+  for (const bool wide : {false, true}) {
+    LaneTable table;
+    table.name = wide ? "Rdna2DsWrxchg2St64" : "Rdna2DsWrxchg2";
+    table.opcodes = {wide ? O::DS_WRXCHG2ST64_RTN_B32 : O::DS_WRXCHG2_RTN_B32, O::DS_WRITE_B32,
+                     O::DS_READ_B32};
+    table.sources = 4;
+    for (u32 i = 0; i < 60; ++i) {
+      table.rows.push_back({0x1000u + i, 0x2000u + i, 0x3000u + i, 0x4000u + i, 1, 2, 3, 4});
+    }
+    const u32 second = wide ? 256 * 3 : 4 * 3;
+    table.emit = [wide, second](std::vector<u32> *code) {
+      code->push_back(EncodeVop2(0x1a, 10, InlineU32(wide ? 2 : 5), 0));
+      code->insert(code->end(), {EncodeDs0(0x0d, 0), EncodeDs1(0, 1, 10)});
+      code->insert(code->end(), {EncodeDs0(0x0d, second), EncodeDs1(0, 2, 10)});
+      code->insert(code->end(), {EncodeDs0(wide ? 0x2f : 0x2e, 3u << 8u), EncodeDs1Ex(20, 4, 3, 10)});
+      code->insert(code->end(), {EncodeDs0(0x36, 0), EncodeDs1(22, 0, 10)});
+      code->insert(code->end(), {EncodeDs0(0x36, second), EncodeDs1(23, 0, 10)});
+    };
+    table.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+      if (active) {
+        std::copy_n(source, 4, dest);
+      }
+    };
+    tests.push_back(MakeLaneTable(table));
+  }
+
+  LaneTable bytes;
+  bytes.name = "Rdna2DsReadByteD16";
+  bytes.opcodes = {O::DS_READ_U8_D16, O::DS_READ_U8_D16_HI, O::DS_READ_I8_D16, O::DS_READ_I8_D16_HI,
+                   O::DS_WRITE_B32};
+  bytes.sources = 2;
+  for (const u32 word : {0x807f01ffu, 0x00fe8000u, 0x12345678u}) {
+    for (u32 offset = 0; offset < 4; ++offset) {
+      bytes.rows.push_back({word, offset, 0xaaaa5555u, 0xaaaa5555u, 0x12345678u, 0x12345678u});
+    }
+  }
+  bytes.emit = [](std::vector<u32> *code) {
+    code->push_back(EncodeVop2(0x1a, 10, InlineU32(2), 0));
+    code->insert(code->end(), {EncodeDs0(0x0d, 16), EncodeDs1(0, 1, 10)});
+    code->push_back(EncodeVop2(0x25, 10, Vgpr(2), 10));
+    for (u32 i = 0; i < 4; ++i) {
+      code->insert(code->end(), {EncodeDs0(0xa2 + i, 16), EncodeDs1(20 + i, 0, 10)});
+    }
+  };
+  bytes.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+    const u32 byte = (source[0] >> (source[1] * 8u)) & 0xffu;
+    for (u32 i = 0; active && i < 4; ++i) {
+      const u32 value = i >= 2 && (byte & 0x80u) != 0 ? 0xff00u | byte : byte;
+      dest[i] = (i & 1u) != 0 ? (dest[i] & 0xffffu) | (value << 16u)
+                              : (dest[i] & 0xffff0000u) | value;
+    }
+  };
+  tests.push_back(MakeLaneTable(bytes));
+
+  // Sixty lanes add one to the same dword.
+  LaneTable shared;
+  shared.name = "Rdna2DsAddF32Contention";
+  shared.opcodes = {O::DS_ADD_F32, O::DS_WRITE_B32, O::DS_READ_B32, O::S_BARRIER};
+  shared.sources = 2;
+  shared.rows = {{0x3f800000u, 0x00000000u, 0xaaaa5555u}};
+  shared.emit = [](std::vector<u32> *code) {
+    AppendVMovU32(code, 10, 0);
+    code->insert(code->end(), {EncodeDs0(0x0d, 0), EncodeDs1(0, 2, 10), EncodeSopp(0x0a, 0)});
+    code->insert(code->end(), {EncodeDs0(0x15, 0), EncodeDs1(0, 1, 10), EncodeSopp(0x0a, 0)});
+    code->insert(code->end(), {EncodeDs0(0x36, 0), EncodeDs1(20, 0, 10)});
+  };
+  shared.reference = [](const u32 *, u32 *dest, bool active, u32) {
+    if (active) {
+      dest[0] = std::bit_cast<u32>(static_cast<float>(std::popcount(LaneTable::Exec)));
+    }
+  };
+  tests.push_back(MakeLaneTable(shared));
+  return tests;
+}
+
 // Encodings that must keep stopping with a message.
 void CheckRdna2Unsupported(const char *name, const std::vector<u32> &words) {
   namespace D = ShaderRecompiler::Decoder;
@@ -543,10 +711,14 @@ constexpr Rdna2Family Rdna2Families[] = {
     {"compare", Rdna2CompareCases},
     {"typed-d16", Rdna2TypedD16Cases},
     {"flat-d16", Rdna2FlatD16Cases},
+    {"ds", Rdna2DsCases},
 };
 
 void CheckRdna2Limits() {
   // RDNA2 has no SDWA or DPP form of the f64 class compare.
   CheckRdna2Unsupported("V_CMP_CLASS_F64 SDWA", {EncodeVopc(0xa8, 249, 3), EncodeVopcSdwa(1)});
   CheckRdna2Unsupported("V_CMP_CLASS_F64 DPP", {EncodeVopc(0xa8, 250, 3), EncodeVop1Dpp(1, 0xe4)});
+  for (const u32 opcode : {0x02, 0x10, 0x11, 0x15, 0x22, 0x2c, 0x2e, 0x2f, 0x31, 0x32, 0x33, 0x55}) {
+    CheckRdna2Unsupported("DS atomic GDS", {EncodeDs0(opcode, 0, true), EncodeDs1Ex(3, 2, 1, 0)});
+  }
 }

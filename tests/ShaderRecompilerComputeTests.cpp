@@ -105,6 +105,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <future>
 #include <initializer_list>
 #include <limits>
@@ -36424,6 +36425,22 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::DS_XOR_RTN_B32:
   case Opcode::DS_MSKOR_B32:
   case Opcode::DS_WRXCHG_RTN_B32:
+  case Opcode::DS_RSUB_U32:
+  case Opcode::DS_RSUB_RTN_U32:
+  case Opcode::DS_CMPST_B32:
+  case Opcode::DS_CMPST_F32:
+  case Opcode::DS_CMPST_RTN_F32:
+  case Opcode::DS_ADD_F32:
+  case Opcode::DS_ADD_RTN_F32:
+  case Opcode::DS_MIN_RTN_F32:
+  case Opcode::DS_MAX_RTN_F32:
+  case Opcode::DS_MSKOR_RTN_B32:
+  case Opcode::DS_WRXCHG2_RTN_B32:
+  case Opcode::DS_WRXCHG2ST64_RTN_B32:
+  case Opcode::DS_READ_U8_D16:
+  case Opcode::DS_READ_U8_D16_HI:
+  case Opcode::DS_READ_I8_D16:
+  case Opcode::DS_READ_I8_D16_HI:
   case Opcode::DS_SWIZZLE_B32:
   case Opcode::DS_PERMUTE_B32:
   case Opcode::DS_BPERMUTE_B32:
