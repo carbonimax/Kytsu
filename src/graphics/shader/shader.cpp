@@ -271,8 +271,7 @@ static constexpr uint32_t PsInputSupportedBits = 0x0000ffffu;
 
 // SPI_PS_INPUT_ENA/ADDR combinations the pixel input layout supports.
 static bool ShaderPsInputsSupported(uint32_t ps_input_ena, uint32_t ps_input_addr) {
-	return (ps_input_ena & ~PsInputSupportedBits) == 0 && (ps_input_addr & ~PsInputSupportedBits) == 0 &&
-	       ps_input_ena == ps_input_addr;
+	return (ps_input_ena & ~PsInputSupportedBits) == 0 && (ps_input_addr & ~PsInputSupportedBits) == 0;
 }
 
 static uint32_t ShaderCalcPsSystemInputBase(uint32_t ps_input_ena, uint32_t ps_input_addr) {
@@ -301,7 +300,16 @@ static uint32_t ShaderCalcPsSystemInputBase(uint32_t ps_input_ena, uint32_t ps_i
 	static_assert(supported_ps_input_bits == PsInputSupportedBits);
 	EXIT_NOT_IMPLEMENTED((ps_input_ena & ~supported_ps_input_bits) != 0);
 	EXIT_NOT_IMPLEMENTED((ps_input_addr & ~supported_ps_input_bits) != 0);
-	EXIT_NOT_IMPLEMENTED(ps_input_ena != ps_input_addr);
+	// SPI_PS_INPUT_ADDR lays the VGPRs out; SPI_PS_INPUT_ENA is the part of them the hardware
+	// fills, an input in ADDR alone keeps its VGPRs with undefined values.
+	if (ps_input_ena != ps_input_addr) {
+		static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+		if (!logged.test_and_set(std::memory_order_relaxed)) {
+			LOGF("PS inputs: SPI_PS_INPUT_ENA = 0x%08" PRIx32 ", SPI_PS_INPUT_ADDR = 0x%08" PRIx32
+			     ", the VGPRs laid out as ADDR (first pair only)\n",
+			     ps_input_ena, ps_input_addr);
+		}
+	}
 
 	const uint32_t inputs = ps_input_addr;
 	uint32_t       reg    = 0;
@@ -342,24 +350,28 @@ static void ShaderSetPixelInputLayout(uint32_t ps_input_ena, uint32_t ps_input_a
 		ps_info.wave_size = 32;
 	}
 	ps_info.ps_system_input_base = ShaderCalcPsSystemInputBase(ps_input_ena, ps_input_addr);
+	// The VGPRs follow ADDR (layout_inputs); the barycentric pairs are read only when the hardware
+	// fills them too (active_inputs). A system VGPR in ADDR alone keeps its slot and gets a value
+	// anyway, so the VGPRs after it stay where the shader reads them.
+	const uint32_t layout_inputs = ps_input_addr;
 	const uint32_t active_inputs = ps_input_ena & ps_input_addr;
 	if ((active_inputs & 0x00000001u) != 0) {
 		ps_info.ps_perspective_sample_vgpr = 0;
 	}
 	if ((active_inputs & 0x00000002u) != 0) {
-		ps_info.ps_perspective_center_vgpr = (active_inputs & 0x00000001u) != 0 ? 2u : 0u;
+		ps_info.ps_perspective_center_vgpr = (layout_inputs & 0x00000001u) != 0 ? 2u : 0u;
 	}
 	if ((active_inputs & 0x00000004u) != 0) {
-		ps_info.ps_perspective_centroid_vgpr = 2u * std::popcount(active_inputs & 0x3u);
+		ps_info.ps_perspective_centroid_vgpr = 2u * std::popcount(layout_inputs & 0x3u);
 	}
-	ps_info.ps_pos_x      = (active_inputs & 0x00000100u) != 0;
-	ps_info.ps_pos_y      = (active_inputs & 0x00000200u) != 0;
-	ps_info.ps_pos_z      = (active_inputs & 0x00000400u) != 0;
-	ps_info.ps_pos_w      = (active_inputs & 0x00000800u) != 0;
-	ps_info.ps_front_face = (active_inputs & 0x00001000u) != 0;
-	ps_info.ps_ancillary  = (active_inputs & 0x00002000u) != 0;
-	ps_info.ps_sample_coverage_input = (active_inputs & 0x00004000u) != 0;
-	ps_info.ps_pos_fixed_pt          = (active_inputs & 0x00008000u) != 0;
+	ps_info.ps_pos_x      = (layout_inputs & 0x00000100u) != 0;
+	ps_info.ps_pos_y      = (layout_inputs & 0x00000200u) != 0;
+	ps_info.ps_pos_z      = (layout_inputs & 0x00000400u) != 0;
+	ps_info.ps_pos_w      = (layout_inputs & 0x00000800u) != 0;
+	ps_info.ps_front_face = (layout_inputs & 0x00001000u) != 0;
+	ps_info.ps_ancillary  = (layout_inputs & 0x00002000u) != 0;
+	ps_info.ps_sample_coverage_input = (layout_inputs & 0x00004000u) != 0;
+	ps_info.ps_pos_fixed_pt          = (layout_inputs & 0x00008000u) != 0;
 	if (ps_info.ps_sample_coverage_input) {
 		static std::atomic_flag logged = ATOMIC_FLAG_INIT;
 		if (!logged.test_and_set(std::memory_order_relaxed)) {
@@ -592,13 +604,14 @@ void BuildStageStaticKey(const ShaderVertexInputInfo& info, std::vector<uint32_t
 	key.push_back(info.mesh.threads_num[0]);
 	if (info.mesh.threads_num[0] != 0) {
 		const auto& mesh = info.mesh;
-		key.insert(key.end(), {mesh.wave_size, mesh.host_subgroup_size, mesh.lds_size_dwords,
-		                       mesh.scratch_size_dwords, mesh.input_primitive,
-		                       mesh.output_primitive_size, mesh.primitives_per_group,
-		                       mesh.vertices_per_group, mesh.max_vertices, mesh.max_primitives,
-		                       mesh.provoking_vertex, static_cast<uint32_t>(mesh.fast_launch),
-		                       static_cast<uint32_t>(mesh.input_primitive_id),
-		                       static_cast<uint32_t>(mesh.output_primitive_id)});
+		key.insert(key.end(),
+		           {mesh.wave_size, mesh.host_subgroup_size, mesh.lds_size_dwords,
+		            mesh.scratch_size_dwords, mesh.input_primitive, mesh.output_primitive_size,
+		            mesh.primitives_per_group, mesh.vertices_per_group, mesh.max_vertices,
+		            mesh.max_primitives, mesh.provoking_vertex, mesh.layer_window,
+		            static_cast<uint32_t>(mesh.fast_launch),
+		            static_cast<uint32_t>(mesh.input_primitive_id),
+		            static_cast<uint32_t>(mesh.output_primitive_id)});
 	}
 	// Each tessellation stage keys only the layout fields its module depends on.
 	const auto& tess = info.tess;
@@ -648,15 +661,18 @@ void BuildStageStaticKey(const ShaderPixelInputInfo& info, std::vector<uint32_t>
 	key.push_back(static_cast<uint32_t>(info.ps_front_face_all_bits));
 	key.push_back(static_cast<uint32_t>(info.ps_ancillary) |
 	              (static_cast<uint32_t>(info.ps_sample_coverage_input) << 1u) |
-	              (static_cast<uint32_t>(info.ps_pos_fixed_pt) << 2u));
+	              (static_cast<uint32_t>(info.ps_pos_fixed_pt) << 2u) |
+	              (static_cast<uint32_t>(info.ps_pixel_sample_mask) << 3u));
 	key.push_back(static_cast<uint32_t>(info.ps_no_perspective));
 	key.push_back(static_cast<uint32_t>(info.parameter_mode));
 	key.push_back(static_cast<uint32_t>(info.ps_depth_export_enable));
 	key.push_back(static_cast<uint32_t>(info.ps_sample_mask_export_enable));
+	key.push_back(static_cast<uint32_t>(info.ps_stencil_export));
 	key.push_back(static_cast<uint32_t>(info.ps_early_z));
 	key.push_back(static_cast<uint32_t>(info.ps_early_late_z));
 	key.push_back(static_cast<uint32_t>(info.dual_source_blending));
 	key.push_back(static_cast<uint32_t>(info.object_primitive_id));
+	key.push_back(static_cast<uint32_t>(info.mesh_layer_window));
 	key.push_back(static_cast<uint32_t>(info.alpha_blend_source));
 	key.insert(key.end(), std::begin(info.target_merge_slot), std::end(info.target_merge_slot));
 	key.insert(key.end(), std::begin(info.target_merge_mask), std::end(info.target_merge_mask));
@@ -867,6 +883,11 @@ ShaderParams PrepareProgram(const HW::VertexShaderInfo& regs, const HW::Context&
 		mesh.scratch_size_dwords = std::max(mesh.scratch_size_dwords, back.scratch_size_dwords);
 	}
 	const auto& group = user_config.GetGeControl();
+	// A geometry shader allowed no output vertex draws nothing: primitives_per_group stays 0 and the
+	// caller drops the draw. A native NGG shader leaves the register at 0 and still draws.
+	if (!native_ngg && sh.m_vgtGsMaxVertOut == 0u) {
+		return params;
+	}
 	if (mesh.fast_launch) {
 		const auto& user_vgpr = user_config.GetGeUserVgprEn();
 		EXIT_NOT_IMPLEMENTED(data.type != Prospero::ShaderBinaryType::kGs ||

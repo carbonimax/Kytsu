@@ -11,8 +11,10 @@
 
 #include <array>
 #include <bitset>
+#include <functional>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler {
@@ -118,6 +120,20 @@ const Decoder::Program& RefreshShaderSource(ShaderSource& source, const IR::SrtR
                                            const CompileOptions& options,
                                            const IR::ResourceSpecialization& specialization,
 	                                       IR::PushData::Window push_data = {});
+
+// The shader a fatal stop happened in, for its report.
+struct FatalShader {
+	ShaderType                stage = ShaderType::Compute;
+	uint64_t                  hash  = 0;
+	std::span<const uint32_t> code;
+	std::span<const uint32_t> back_code;
+};
+
+// Writes the stage and hash, then the decoded listing (each half of a split shader on its own, the
+// back half at the PCs of the fused program), one part per call, so a decoder stop keeps the parts
+// already written.
+void DescribeFatalShader(const FatalShader&                                shader,
+                         const std::function<void(std::string_view text)>& write);
 
 } // namespace Libs::Graphics::ShaderRecompiler
 

@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "graphics/host_gpu/renderer/dispatchChainPolicy.h"
+#include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -232,18 +233,23 @@ public:
 	[[nodiscard]] bool RecordsChainedDispatch(vk::CommandBuffer vk_buffer) const noexcept {
 		return m_dispatch_recording && m_buffer == vk_buffer;
 	}
+	// The chained dispatch being recorded writes memory (DispatchChain::Decide gives it the chain's
+	// hazard barrier if the chain has none yet).
+	[[nodiscard]] bool ChainedDispatchWrites() const noexcept { return m_dispatch_writes; }
 	void                                FlushDispatchChain() const;
 	class DispatchRecording {
 	public:
-		DispatchRecording(const CommandBuffer& buffer, bool active) noexcept
+		DispatchRecording(const CommandBuffer& buffer, bool active, bool writes) noexcept
 		    : m_buffer(buffer), m_active(active) {
 			if (m_active) {
 				m_buffer.m_dispatch_recording = true;
+				m_buffer.m_dispatch_writes    = writes;
 			}
 		}
 		~DispatchRecording() {
 			if (m_active) {
 				m_buffer.m_dispatch_recording = false;
+				m_buffer.m_dispatch_writes    = false;
 			}
 		}
 		DispatchRecording(const DispatchRecording&)            = delete;
@@ -309,6 +315,7 @@ private:
 	mutable uint64_t               m_draw_write_epoch = 0;
 	mutable DispatchChain::State   m_dispatch_chain;
 	mutable bool                   m_dispatch_recording = false;
+	mutable bool                   m_dispatch_writes    = false;
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;
 	HW::Shader*         m_shaders     = nullptr;
@@ -399,7 +406,14 @@ private:
 	// KYTY_ASYNC_PIPELINE: true when each target of the draw was drawn in an earlier guest frame;
 	// notes the targets of a draw that is drawn (not skipped).
 	[[nodiscard]] bool AsyncTargetsDrawnBefore(const DrawRenderState& state, uint64_t frame);
-	void               NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame);
+	// KYTY_ASYNC_GEOMETRY_PASS: true when the draw adds a new target to a 3D pass that already runs.
+	[[nodiscard]] bool AsyncGeometryPass(const DrawRenderState& state, uint64_t frame);
+	// Why a draw waits for its missing pipeline instead of being skipped (an AsyncBlock* counter); Count: it may
+	// be skipped. `passes`: drawn in aliased-target passes.
+	[[nodiscard]] PerfStats::Counter AsyncBlockReason(const DrawRenderState& state, bool passes);
+	// True when a draw into one of them was skipped lately (KYTY_ASYNC_CLEAR_STALE).
+	bool               NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame);
+	void               NoteAsyncTargetsSkipped(const DrawRenderState& state, uint64_t frame);
 	void               LogAsyncTargets(char kind, const DrawRenderState& state, uint64_t frame);
 	[[nodiscard]] RenderState AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
 	                                               uint32_t color_count, RenderDepthInfo& depth,

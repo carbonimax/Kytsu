@@ -1441,10 +1441,13 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	const auto pointer = EmitStorageBufferElementPointer(
 	    state, wide, index, TypeStorageBufferElementPointer(state, 64));
 	const auto snapshot = state.builder.AllocateId();
+	const bool relaxed  = FenceJoinsWorkgroup(state);
 	state.builder.AddFunction(spv::OpAtomicLoad, TypeU64(state), snapshot, pointer,
 	                          ConstantU32(state, spv::ScopeDevice),
-	                          ConstantU32(state, spv::MemorySemanticsAcquireMask |
-	                                                 spv::MemorySemanticsUniformMemoryMask));
+	                          ConstantU32(state, relaxed ? spv::MemorySemanticsMaskNone
+	                                                     : spv::MemorySemanticsAcquireMask |
+	                                                           spv::MemorySemanticsUniformMemoryMask));
+	if (relaxed) EmitWaveFence(state);
 	const std::array<uint32_t, 4> words {
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(0u)),
 	    EmitCompositeExtractU64(state, snapshot, IR::Value(1u))};
@@ -1548,10 +1551,13 @@ void StoreBuffer(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t component
 				           Unary(state, spv::OpUConvert, u64, words[1]), ConstantU32(state, 32u)));
 				const auto pointer = EmitStorageBufferElementPointer(
 				    state, wide_resource, index, TypeStorageBufferElementPointer(state, 64));
+				const bool relaxed = FenceJoinsWorkgroup(state);
+				if (relaxed) EmitWaveFence(state);
 				state.builder.AddFunction(
 				    spv::OpAtomicStore, pointer, ConstantU32(state, spv::ScopeDevice),
-				    ConstantU32(state, spv::MemorySemanticsReleaseMask |
-				                           spv::MemorySemanticsUniformMemoryMask),
+				    ConstantU32(state, relaxed ? spv::MemorySemanticsMaskNone
+				                               : spv::MemorySemanticsReleaseMask |
+				                                     spv::MemorySemanticsUniformMemoryMask),
 				    value);
 			});
 			EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), whole),
@@ -1878,13 +1884,15 @@ void EmitSharedAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto old = state.builder.AllocateId();
 		const auto opcode = SpirvAtomicOpcode(inst.GetOpcode());
 		const auto scope = ConstantU32(state, spv::ScopeWorkgroup);
-		const auto acquire_release =
-		    ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | semantics);
+		// Relaxed, as the 32-bit LDS atomics are, where the driver would add a workgroup wait.
+		const bool relaxed = FenceJoinsWorkgroup(state);
+		const auto acquire_release = ConstantU32(
+		    state, relaxed ? spv::MemorySemanticsMaskNone : spv::MemorySemanticsAcquireReleaseMask | semantics);
 		if (opcode == spv::OpAtomicCompareExchange) {
 			// RDNA2 DS compares DATA and stores DATA2, opposite to BUFFER atomics.
 			state.builder.AddFunction(
 			    opcode, TypeU64(state), old, pointer, scope, acquire_release,
-			    ConstantU32(state, spv::MemorySemanticsAcquireMask | semantics),
+			    ConstantU32(state, relaxed ? spv::MemorySemanticsMaskNone : spv::MemorySemanticsAcquireMask | semantics),
 			    ctx.Arg(inst, 2), ctx.Arg(inst, 1));
 		} else {
 			state.builder.AddFunction(opcode, TypeU64(state), old, pointer, scope,
@@ -2100,9 +2108,46 @@ void EmitLoadMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	ctx.Define(inst, value);
 }
 
+// MemoryInfo::runtime_records: the binding has NUM_RECORDS 0xffffffff, so the store also takes the
+// hardware checks with the count the shader computed (V# word 2). Words 1 and 3 are the binding's:
+// its specialized stride and swizzle, and word 3, an immediate without ADD_TID. The address words
+// are not read.
+// shortcut: a DWORDX2-X4 store only partly in bounds is dropped whole (hardware keeps its in-bounds
+// dwords); check each dword if a title writes such straddling stores.
+uint32_t RuntimeRecordsInBounds(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t components) {
+	auto&       state  = ctx.state;
+	const auto& mem    = ctx.Memory(inst);
+	const auto& handle = *inst.Arg(0).ResolveInstruction();
+	const auto  packed = StorageBufferPackedStride(state, mem);
+	const auto  stride = packed & 0x3fffu;
+	const bool  swizzle = stride != 0u && (packed & (1u << 14u)) != 0u;
+	const auto& source = state.program.descriptor_sources.at(state.program.info.buffers.at(mem.resource).source);
+	const auto  word3  = source.dwords[3].Resolve().U32();
+	auto offset = ctx.Arg(inst, 2);
+	if (mem.offset != 0u) {
+		offset = Binary(state, spv::OpIAdd, TypeU32(state), offset, ConstantU32(state, mem.offset));
+	}
+	const auto buffer = PrepareIndirectBuffer(
+	    state, {ConstantU32(state, 0u), ConstantU32(state, (stride << 16u) | (swizzle ? 1u << 31u : 0u)),
+	            ctx.Arg(handle, 2), ConstantU32(state, word3), ctx.Arg(inst, 1), offset, ctx.Arg(inst, 3),
+	            ConstantU32(state, 0u)}); // no ADD_TID (ResourceTracking)
+	return AndCondition(state,
+	                    Binary(state, spv::OpINotEqual, TypeBool(state), buffer.format, ConstantU32(state, 0)),
+	                    IndirectBufferInBounds(state, buffer, 0u, ConstantU32(state, 4u * components),
+	                                           components != 1u));
+}
+
 void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto  op                = inst.GetOpcode();
 	const auto& mem               = ctx.Memory(inst);
+	if (mem.runtime_records) {
+		const auto components = IR::BufferComponentCount(op);
+		EmitIfCondition(ctx.state, RuntimeRecordsInBounds(ctx, inst, components), [&] {
+			if (components > 1u) StoreBuffer(ctx, inst, components);
+			else StoreWord(ctx, inst, mem);
+		});
+		return;
+	}
 	const auto  buffer_components = IR::BufferComponentCount(op);
 	const auto  shared_components = IR::SharedComponentCount(op);
 	const auto  type              = inst.Arg(inst.NumArgs() - 2).GetType();

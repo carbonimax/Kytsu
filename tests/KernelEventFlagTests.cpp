@@ -151,6 +151,51 @@ TEST(KernelEventFlag, NamesHaveAtMost31Characters) {
 	EXPECT_EQ(KernelDeleteEventFlag(ef), OK);
 }
 
+TEST(KernelEventFlag, OpenSharesTheFlagUntilTheLastClose) {
+	KernelEventFlag created = nullptr;
+	ASSERT_EQ(KernelCreateEventFlag(&created, "evf-open", 0, 0x5, nullptr), OK);
+
+	KernelEventFlag opened = nullptr;
+	ASSERT_EQ(KernelOpenEventFlag(&opened, "evf-open"), OK);
+	EXPECT_EQ(opened, created);
+	EXPECT_EQ(KernelCloseEventFlag(opened), OK);
+
+	// The creator's reference keeps the flag alive.
+	uint64_t result = 0;
+	EXPECT_EQ(KernelPollEventFlag(created, 0x4, AND, &result), OK);
+	EXPECT_EQ(result, 0x5u);
+	EXPECT_EQ(KernelCloseEventFlag(created), OK);
+
+	EXPECT_EQ(KernelOpenEventFlag(&opened, "evf-open"), KERNEL_ERROR_ESRCH);
+	EXPECT_EQ(KernelCloseEventFlag(created), KERNEL_ERROR_ESRCH);
+	EXPECT_EQ(KernelDeleteEventFlag(created), KERNEL_ERROR_ESRCH);
+}
+
+TEST(KernelEventFlag, OpenFindsTheFirstLiveFlagOfAName) {
+	auto*           first  = Create(0, 0);
+	auto*           second = Create(0, 0);
+	KernelEventFlag opened = nullptr;
+	ASSERT_EQ(KernelOpenEventFlag(&opened, "test"), OK);
+	EXPECT_EQ(opened, first);
+	EXPECT_EQ(KernelCloseEventFlag(opened), OK);
+
+	// Deleting the second flag keeps the first one's name.
+	EXPECT_EQ(KernelDeleteEventFlag(second), OK);
+	ASSERT_EQ(KernelOpenEventFlag(&opened, "test"), OK);
+	EXPECT_EQ(opened, first);
+	EXPECT_EQ(KernelCloseEventFlag(opened), OK);
+
+	// Delete ends the flag whatever its open count.
+	ASSERT_EQ(KernelOpenEventFlag(&opened, "test"), OK);
+	EXPECT_EQ(KernelDeleteEventFlag(first), OK);
+	EXPECT_EQ(KernelCloseEventFlag(opened), KERNEL_ERROR_ESRCH);
+	EXPECT_EQ(KernelOpenEventFlag(&opened, "test"), KERNEL_ERROR_ESRCH);
+
+	EXPECT_EQ(KernelOpenEventFlag(nullptr, "test"), KERNEL_ERROR_EINVAL);
+	EXPECT_EQ(KernelOpenEventFlag(&opened, nullptr), KERNEL_ERROR_EINVAL);
+	EXPECT_EQ(KernelCloseEventFlag(nullptr), KERNEL_ERROR_ESRCH);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

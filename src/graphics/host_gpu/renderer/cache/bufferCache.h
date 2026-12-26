@@ -340,8 +340,10 @@ private:
 	void WaitEager(uint64_t vaddr, uint64_t size, EagerWait kind);
 	void CollectDownload(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                     std::vector<vk::BufferCopy>& copies, uint64_t& total_size);
+	void DownloadBarrier(bool before);
+	// Without `barriers` the caller records them around several calls.
 	void RecordCollected(Buffer& buffer, std::vector<vk::BufferCopy> copies, uint64_t total_size,
-	                     Common::UniqueFunction<void>& publish, bool may_wait = true);
+	                     Common::UniqueFunction<void>& publish, bool may_wait = true, bool barriers = true);
 	[[nodiscard]] std::shared_ptr<ReadbackCompletion>
 	DownloadCollected(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                  std::vector<vk::BufferCopy> copies, uint64_t total_size,

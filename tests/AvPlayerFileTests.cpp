@@ -252,6 +252,7 @@ uint64_t FirstFrameAfterLatePoll(const char* skip) {
 	Check(source.Start() == 0, "start late-poll fixture");
 	std::this_thread::sleep_for(std::chrono::milliseconds(300));
 	AvPlayerFrameInfoEx info {};
+	Check(!source.Video(&info), "the first poll after Start gets no frame, even a late one");
 	Check(source.Video(&info), "a late poll gets a frame");
 	Check(source.Stop() == 0 && memory.allocations == memory.deallocations, "stop releases skipped buffers");
 	SetEnv("KYTY_AVPLAYER_SKIP_LATE", "");
@@ -348,6 +349,83 @@ void CheckStopAtEndOfStream() {
 	          memory.allocations == memory.deallocations,
 	      "close a stopped player");
 }
+// The end of a stream reaches a game twice: IsActive turns false for the threads that poll it, and
+// STATE_STOP arrives on the event thread. The event must not come first for any polling thread.
+void CheckStopWaitsForPollers() {
+	using Clock = std::chrono::steady_clock;
+	using std::chrono::milliseconds;
+	enum class Then { Poll, Nothing, Stop, Start, Jump, Close };
+	for (const auto then: {Then::Poll, Then::Nothing, Then::Stop, Then::Start, Then::Jump, Then::Close}) {
+		VideoMemory memory;
+		Events      events;
+		const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
+		auto* player = create_player(allocator, {}, {&events, RecordStopEvent}, false, 6);
+		Check(add_source(player, "/app0/movie.m4v", AvPlayerSourceFileMp4) == 0, "add video source");
+		Check(AvPlayerSetAvSyncMode(player, 1) == 0, "free-running video");
+		Check(AvPlayerStart(player) == 0, "start playback");
+		Check(AvPlayerIsActive(player) != 0, "the slow thread polls the playing player");
+		Clock::time_point end;
+		std::thread([&] {
+			PlayToEnd(player);
+			end = Clock::now();
+		}).join();
+		Check(events.Is(AVPLAYER_EVENT_STATE_STOP, 0), "STATE_STOP waits for the slow thread");
+		unsigned expected = 0;
+		switch (then) {
+			case Then::Poll:
+				std::this_thread::sleep_for(milliseconds(100));
+				Check(events.Is(AVPLAYER_EVENT_STATE_STOP, 0), "STATE_STOP still waits for the slow thread");
+				Check(AvPlayerIsActive(player) == 0 && events.Is(AVPLAYER_EVENT_STATE_STOP, 1) &&
+				          Clock::now() - end < AVPLAYER_END_EVENT_LIMIT,
+				      "STATE_STOP follows the last thread that learns the end");
+				expected = 1;
+				break;
+			case Then::Nothing:
+				Check(events.Is(AVPLAYER_EVENT_STATE_STOP, 1) &&
+				          Clock::now() - end >= AVPLAYER_END_EVENT_LIMIT - milliseconds(20),
+				      "a thread that stopped polling delays STATE_STOP only for a while");
+				expected = 1;
+				break;
+			case Then::Stop:
+				Check(AvPlayerStop(player) == 0, "stop the ended player");
+				expected = 1;
+				break;
+			case Then::Start: Check(AvPlayerStart(player) == 0, "restart the ended player"); break;
+			case Then::Jump: Check(AvPlayerJumpToTime(player, 0) == 0, "jump in the ended player"); break;
+			case Then::Close: Check(AvPlayerClose(player) == 0, "close the ended player"); break;
+		}
+		std::this_thread::sleep_for(AVPLAYER_END_EVENT_LIMIT + milliseconds(100));
+		Check(events.Is(AVPLAYER_EVENT_STATE_STOP, expected), "no stale or repeated STATE_STOP");
+		if (then != Then::Close) {
+			Check(AvPlayerClose(player) == 0, "close the player");
+		}
+	}
+
+	VideoMemory memory;
+	Events      events;
+	const AvPlayerMemAllocator allocator {&memory, Allocate, Deallocate, Allocate, Deallocate};
+	auto* player = create_player(allocator, {}, {&events, RecordStopEvent}, false, 6);
+	Check(add_source(player, "/app0/movie.m4v", AvPlayerSourceFileMp4) == 0, "add video source");
+	Check(AvPlayerSetAvSyncMode(player, 1) == 0, "free-running video");
+	Check(AvPlayerStart(player) == 0, "start playback");
+	const auto          deadline = Clock::now() + std::chrono::seconds(2);
+	auto                last     = Clock::now();
+	AvPlayerFrameInfoEx info {};
+	const auto          stopped = [&] {
+		std::lock_guard lock(events.mutex);
+		return !events.ids.empty() && events.ids.back() == AVPLAYER_EVENT_STATE_STOP;
+	};
+	while (!stopped()) {
+		Check(Clock::now() < deadline, "a game that never polls IsActive gets STATE_STOP");
+		if (AvPlayerGetVideoDataEx(player, &info) != 0) {
+			last = Clock::now();
+		}
+		std::this_thread::sleep_for(milliseconds(1));
+	}
+	Check(Clock::now() - last < AVPLAYER_END_EVENT_LIMIT, "without IsActive STATE_STOP comes at once");
+	Check(AvPlayerClose(player) == 0, "close the player");
+}
+
 void* KYTY_SYSV_ABI HeapAllocate(void* object, uint32_t, uint32_t size) {
 	auto& heap = *static_cast<GuestHeap*>(object);
 	auto* block = new uint8_t[size];
@@ -618,6 +696,7 @@ int main() {
 	CheckSkipLateVideo();
 	CheckFileUriSource();
 	CheckStopAtEndOfStream();
+	CheckStopWaitsForPollers();
 	CheckStateEvents();
 	CheckManualStartAndPause();
 	CheckFailedAutoStartEvents();

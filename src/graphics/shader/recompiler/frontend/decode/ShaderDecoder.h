@@ -945,7 +945,9 @@ Family GetInstructionFamily(uint32_t word);
 // The output object must be freshly initialized.
 void DecodeInstruction(std::span<const uint32_t> code, uint32_t word_index, Instruction& inst);
 Program DecodeFrontProgram(std::span<const uint32_t> front);
-void DecodeProgram(std::span<const uint32_t> code, Program& program);
+// out_of_line_blocks: also decode the blocks after the stopping S_ENDPGM that direct branches reach (for
+// programs that build a CFG); off, decoding stops at that S_ENDPGM.
+void DecodeProgram(std::span<const uint32_t> code, Program& program, bool out_of_line_blocks = false);
 bool IsConditionalBranch(Opcode opcode);
 bool IsDirectBranch(Opcode opcode);
 bool IsDsWriteOpcode(Opcode opcode);

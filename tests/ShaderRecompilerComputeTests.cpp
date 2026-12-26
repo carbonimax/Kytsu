@@ -105,6 +105,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <initializer_list>
 #include <limits>
 #include <map>
@@ -470,6 +471,17 @@ struct TextureCacheTestAccess {
     return owner != nullptr && owner->registered;
   }
 
+  static bool RetireThroughGuestMemory(TextureCache &cache, ImageId replacement,
+                                       ImageId retired) {
+    std::lock_guard lock(cache.m_lock);
+    return cache.RetireThroughGuestMemory(replacement, retired);
+  }
+
+  static bool CanDownload(TextureCache &cache, ImageId id) {
+    std::lock_guard lock(cache.m_lock);
+    return cache.CanDownload(cache.m_slot_images[id]);
+  }
+
   static std::vector<ImageId> FindImages(TextureCache &cache, uint64_t address,
                                          uint64_t size) {
     std::lock_guard lock(cache.m_lock);
@@ -577,10 +589,28 @@ struct TextureCacheTestAccess {
     return cache.DownloadImageMemory(id);
   }
 
-  static void RegisterHtileMeta(TextureCache &cache, uint64_t address) {
+  // An HTile range owned by a registered depth image of `depth`'s shape.
+  static void RegisterHtileMeta(TextureCache &cache, ImageInfo depth,
+                                GuestRange range) {
+    depth.metadata.kind = ImageMetadataKind::Htile;
+    depth.metadata.range = range;
     std::lock_guard lock(cache.m_lock);
-    auto &metadata = cache.m_surface_metas[address];
+    auto &metadata = cache.m_surface_metas[range.address];
     metadata.clear_mask.reset();
+    metadata.depth_address = depth.data.address;
+    (void)cache.InsertImage(depth);
+  }
+
+  // The owning depth image moves to another HTile range; the entry stays.
+  static void MoveHtileOwner(TextureCache &cache, uint64_t address,
+                             uint64_t new_address) {
+    std::lock_guard lock(cache.m_lock);
+    cache.ForEachImageInRegion(cache.m_surface_metas.at(address).depth_address, 1,
+                               [&](ImageId, Image &image) {
+                                 if (image.info.metadata.range.address == address) {
+                                   image.info.metadata.range.address = new_address;
+                                 }
+                               });
   }
 
   static TileManager &Tiler(TextureCache &cache) { return cache.m_tiler; }
@@ -1527,8 +1557,7 @@ constexpr std::array min_lod_refusals{
     MinLodRefusalCase{"anisotropy-ratio-two", "minimum LOD has unsupported sampler"},
     MinLodRefusalCase{"unnormalized-sampler", "minimum LOD has unsupported sampler"},
     MinLodRefusalCase{"invalid-interval", "minimum LOD has unsupported sampler"},
-    MinLodRefusalCase{"invalid-mip-filter", "minimum LOD has unsupported sampler"},
-    MinLodRefusalCase{"minimum-beyond-view", "cannot emulate its minimum LOD"}};
+    MinLodRefusalCase{"invalid-mip-filter", "minimum LOD has unsupported sampler"}};
 
 void CheckImageMinLodRefusals(const char *executable) {
   auto cases = std::vector(min_lod_refusals.begin(), min_lod_refusals.end());
@@ -2498,6 +2527,7 @@ const bool g_host_single_wave_atomic_barrier = [] {
 // Profile::const_read_alias of every compiled case: on unless KYTY_CONST_READ_ALIAS=0.
 bool g_host_const_read_alias = false;
 bool g_host_bary_interp_once = false;
+bool g_host_fence_joins_workgroup = false;
 
 // The plan a restarted game loads from the shader cache, which saves back to the same bytes.
 ShaderRecompiler::IR::ResourcePlan LoadedResourcePlan(const char *name,
@@ -2538,6 +2568,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   profile.exec_branches = g_host_exec_branches;
   profile.single_wave_atomic_barrier = g_host_single_wave_atomic_barrier;
   profile.const_read_alias = g_host_const_read_alias;
+  profile.fence_joins_workgroup = g_host_fence_joins_workgroup;
   options.profile = &profile;
   options.dump_ir = true;
   options.emit_debug_info = true; // Checks find variables and functions by OpName.
@@ -3770,7 +3801,7 @@ public:
                 released == 0,
             "a release ran while the command buffer restarted after it still recorded");
     scheduler.Flush();
-    scheduler.Wait(restarted_tick);
+    scheduler.WaitRetired(restarted_tick);
     scheduler.StartOperation();
     scheduler.StartOperation();
     Require("SchedulerTimeline", "release after the restarted tick", released == 4,
@@ -3783,7 +3814,7 @@ public:
     scheduler.Wait(attributed_tick);
     scheduler.DeferRelease([&attributed] { ++attributed; });
     scheduler.StartOperation();
-    scheduler.Wait(attributed_tick + 1);
+    scheduler.WaitRetired(attributed_tick + 1);
     scheduler.StartOperation();
     Require("SchedulerTimeline", "release attributed to the recording tick",
             attributed == 1,
@@ -3938,7 +3969,7 @@ public:
       Require(name, "sealed", TextureCacheTestAccess::Owner(cache, image) != nullptr,
               "a released texture slot was not held until the operation boundary");
       scheduler.Flush();
-      scheduler.Wait(recorded_tick + 1);
+      scheduler.WaitRetired(recorded_tick + 1);
       scheduler.StartOperation();
       Require(name, "released", TextureCacheTestAccess::Owner(cache, image) == nullptr,
               "a sealed texture release did not erase its slot");
@@ -4004,6 +4035,194 @@ public:
     scheduler.Finish();
     context.ShutdownGpu();
     std::printf("[host]    %-32s ok\n", "GpuMappedRangeLifecycle");
+  }
+
+  void CheckStencilAssociationOwner() {
+    constexpr const char *name = "StencilAssociationOwner";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t plane_size = 0x10000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "stencil association allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "stencil association mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      const auto depth_target = [&](uint64_t depth, uint64_t stencil) {
+        auto desc = MakeLinearDesc(base + depth, plane_size, vk::Format::eD32SfloatS8Uint,
+                                   Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+                                   {128, 128, 1}, 1, 4, 1);
+        desc.type = TextureCache::BindingType::DepthTarget;
+        desc.info.stencil = {base + stencil, plane_size};
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      const auto associate = [&](TextureCache::ImageDesc desc) {
+        const auto id = cache.FindImage(desc);
+        TextureCacheTestAccess::AssociateStencil(cache, id, desc.info.stencil);
+        return id;
+      };
+
+      const auto first = depth_target(0x00000, 0x10000);
+      const auto first_id = associate(first);
+      const auto first_planes = cache.GetImage(first_id).stencil_ids;
+      Require(name, "first target", first_planes.size() == 1 &&
+          cache.GetImage(first_planes[0]).depth_id == first_id,
+          "the first depth target has no stencil association");
+
+      const auto second = depth_target(0x20000, 0x00000);
+      const auto second_id = associate(second);
+      Require(name, "depth image kept", !cache.GetImage(first_id).depth_id &&
+          cache.GetImage(first_id).info.IsDepth() &&
+          cache.GetImage(first_id).info.HasStencil() &&
+          cache.GetImage(first_id).stencil_ids == first_planes,
+          "a depth image became the stencil association of another depth target");
+      const auto second_planes = cache.GetImage(second_id).stencil_ids;
+      Require(name, "own association", second_planes.size() == 1 && second_planes[0] != first_id &&
+          cache.GetImage(second_planes[0]).depth_id == second_id &&
+          cache.GetImage(second_planes[0]).info.data == second.info.stencil,
+          "the second depth target has no stencil association of its own");
+
+      cache.UnmapMemory(first.info.data.address, first.info.data.size);
+      scheduler.Finish();
+      Require(name, "retired together",
+          !TextureCacheTestAccess::Contains(cache, first_id) &&
+              !TextureCacheTestAccess::Contains(cache, first_planes[0]) &&
+              TextureCacheTestAccess::Contains(cache, second_id),
+          "a retired depth image left its stencil association behind");
+
+      auto standalone = MakeLinearDesc(base + 0x50000, plane_size, vk::Format::eS8Uint,
+                                       Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+                                       {128, 128, 1}, 1, 1, 1);
+      standalone.type = TextureCache::BindingType::DepthTarget;
+      standalone.info.stencil = standalone.info.data;
+      standalone.view_info.aspect = vk::ImageAspectFlagBits::eStencil;
+      standalone.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+      const auto standalone_id = cache.FindImage(standalone);
+      const auto third_id = associate(depth_target(0x40000, 0x50000));
+      Require(name, "standalone stencil adopted",
+          cache.GetImage(third_id).stencil_ids == std::vector{standalone_id} &&
+              cache.GetImage(standalone_id).depth_id == third_id,
+          "a standalone stencil target did not become the stencil association");
+
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "stencil association release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckHtileClearAcrossDepthFormats() {
+    constexpr const char *name = "HtileClearAcrossDepthFormats";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t size = 0x100000;
+    constexpr uint64_t depth_size = 0x4000;
+    constexpr uint64_t depth_htile = base + 0x80000;
+    constexpr uint64_t depth_stencil_htile = base + 0x90000;
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "HTile clear allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x33, 0x10, physical, size) == 0 && mapped == reinterpret_cast<void *>(base),
+        "HTile clear mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      const auto linear = [&](uint64_t offset, vk::Format format) {
+        return MakeLinearDesc(base + offset, depth_size, format, Prospero::BufferFormat::k32Float,
+                              Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+      };
+      const auto depth_target = [&](uint64_t offset, vk::Format format, uint64_t htile) {
+        auto desc = linear(offset, format);
+        desc.type = TextureCache::BindingType::DepthTarget;
+        desc.info.metadata.kind = ImageMetadataKind::Htile;
+        desc.info.metadata.range = {htile, 0x1000};
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        if (format == vk::Format::eD32SfloatS8Uint) {
+          desc.info.stencil = {base + offset + 0x10000, 0x1000};
+          desc.view_info.aspect |= vk::ImageAspectFlagBits::eStencil;
+        }
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      const auto bind = [&](TextureCache::ImageDesc desc) {
+        const auto id = cache.FindImage(desc);
+        (void)cache.FindDepthTarget(id, desc);
+        return id;
+      };
+      const auto depth = depth_target(0, vk::Format::eD32Sfloat, depth_htile);
+      const auto depth_stencil =
+          depth_target(0, vk::Format::eD32SfloatS8Uint, depth_stencil_htile);
+
+      const auto depth_id = bind(depth);
+      const bool initial_clear = cache.IsMetaCleared(depth_htile, 0) &&
+                                 cache.TouchMeta(depth_htile, 0, false);
+      const auto depth_stencil_id = bind(depth_stencil);
+      Require(name, "format change", initial_clear && depth_stencil_id != depth_id &&
+          !TextureCacheTestAccess::Contains(cache, depth_id),
+          "the depth/stencil binding did not replace the depth image");
+      Require(name, "clear of the unbound depth HTile", cache.ClearMeta(depth_htile),
+          "the depth HTile was forgotten when its surface was bound with stencil");
+      (void)bind(depth);
+      Require(name, "depth clear pending", cache.IsMetaCleared(depth_htile, 0) &&
+          !cache.IsMetaCleared(depth_stencil_htile, 0) && cache.TouchMeta(depth_htile, 0, false),
+          "the depth binding lost the clear of its HTile");
+      Require(name, "clear of the unbound depth/stencil HTile", cache.ClearMeta(depth_stencil_htile),
+          "the depth/stencil HTile was forgotten when its surface was bound without stencil");
+      (void)bind(depth_stencil);
+      Require(name, "depth/stencil clear pending", cache.IsMetaCleared(depth_stencil_htile, 0) &&
+          !cache.IsMetaCleared(depth_htile, 0),
+          "the depth/stencil binding lost its clear or repeated a consumed one");
+
+      auto storage = linear(0, vk::Format::eR32Sfloat);
+      storage.type = TextureCache::BindingType::Storage;
+      storage.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+      (void)cache.FindImage(storage);
+      Require(name, "storage replacement",
+          !cache.IsMeta(depth_htile) && !cache.IsMeta(depth_stencil_htile),
+          "a storage replacement kept the HTile state of the depth surface");
+
+      (void)bind(depth);
+      (void)bind(depth_stencil);
+      const auto other = depth_target(0x40000, vk::Format::eD32Sfloat, depth_htile);
+      (void)bind(other);
+      cache.UnmapMemory(depth.info.data.address, depth_size);
+      Require(name, "HTile of another surface",
+          cache.IsMeta(depth_htile) && !cache.IsMeta(depth_stencil_htile),
+          "a retired surface kept its HTile or released one that another surface had bound");
+      cache.UnmapMemory(other.info.data.address, depth_size);
+      Require(name, "last surface", !cache.IsMeta(depth_htile),
+          "the last depth image kept its HTile state");
+
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "HTile clear release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   void CheckStreamBufferRing() {
@@ -8080,6 +8299,15 @@ public:
     constexpr uint64_t read_write_meta = 0x0000000204202000ull;
     constexpr uint64_t write_only_meta = 0x0000000204202100ull;
     constexpr uint64_t mixed_meta = 0x0000000204202200ull;
+    constexpr uint64_t single_meta = 0x0000000204202400ull;
+    constexpr uint64_t layered_meta = 0x0000000204202500ull;
+    constexpr uint64_t moved_meta = 0x0000000204202600ull;
+    constexpr uint64_t paired_meta = 0x0000000204202700ull;
+    // One HTile layer of a 256x128 depth image (one 32 KiB block).
+    constexpr uint64_t layer_size = 0x8000;
+    constexpr uint32_t layer_records = layer_size / 16;
+    constexpr uint32_t image_layers = 3;
+    constexpr uint32_t viewed_layers = 2;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -8088,10 +8316,31 @@ public:
     HW::Shader shaders{};
     scheduler.Begin(registers, user_config, shaders);
     auto &texture_cache = context.GetTextureCache();
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_only_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, read_write_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, write_only_meta);
-    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, mixed_meta);
+    ImageInfo depth{};
+    depth.data = {0x0000000204210000ull, 0x10000};
+    depth.pixel_format = vk::Format::eD16Unorm;
+    depth.guest_format = Prospero::BufferFormat::k16UNorm;
+    depth.type = Prospero::ImageType::kColor2D;
+    depth.extent = {256, 128, 1};
+    depth.resources = {1, 1};
+    depth.pitch = 256;
+    depth.bytes_per_block = 2;
+    depth.samples = 1;
+    depth.tile_mode = Prospero::TileMode::kDepth;
+    depth.UpdateSize();
+    for (const auto address : {read_only_meta, read_write_meta, write_only_meta,
+                               mixed_meta, single_meta, moved_meta,
+                               paired_meta}) {
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, depth,
+                                                {address, layer_size});
+    }
+    TextureCacheTestAccess::MoveHtileOwner(texture_cache, moved_meta,
+                                           moved_meta + layer_size);
+    depth.data.size *= image_layers;
+    depth.resources.layers = image_layers;
+    depth.UpdateSize();
+    TextureCacheTestAccess::RegisterHtileMeta(texture_cache, depth,
+                                              {layered_meta, layer_size * viewed_layers});
 
     // An empty dispatch must not inspect even an unreadable shader address.
     shaders.SetCsShader({.data_addr = 1});
@@ -8117,7 +8366,7 @@ public:
     const auto MakeInput = [](uint64_t address, bool read, bool written,
                               ShaderRecompiler::IR::CompiledShaderInfo &program,
                               ShaderRecompiler::IR::ResourceSnapshot &snapshot,
-                              uint32_t records = 8) {
+                              uint32_t records = layer_records) {
       program.stage = ShaderType::Compute;
       ShaderRecompiler::IR::BufferResource resource{};
       resource.read = read;
@@ -8182,6 +8431,62 @@ public:
             write_only_consumed &&
                 texture_cache.IsMetaCleared(write_only_meta, 0),
             "a metadata write-only fill was not consumed as a clear");
+
+    // A fill at an HTile base always marks the pending clear; the dispatch is dropped only when it
+    // writes whole HTile layers of the depth image that owns the range.
+    const auto ConsumesFill = [&](uint64_t address, uint32_t records) {
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      const auto input =
+          MakeInput(address, false, true, program, snapshot, records);
+      const bool consumed =
+          RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input,
+                                                               command);
+      Require(name, "clear kept", texture_cache.IsMetaCleared(address, 0),
+              "a fill at an HTile base did not mark a pending clear");
+      (void)texture_cache.TouchMeta(address, 0, false);
+      return consumed;
+    };
+    Require(name, "part of a layer preserved",
+            !ConsumesFill(single_meta, layer_records / 4),
+            "a fill smaller than an HTile layer was dropped");
+    Require(name, "write past the layers preserved",
+            !ConsumesFill(single_meta, layer_records * 2) &&
+                !ConsumesFill(layered_meta, layer_records * (image_layers + 1)),
+            "a fill larger than the image's HTile was dropped");
+    Require(name, "moved owner preserved",
+            !ConsumesFill(moved_meta, layer_records),
+            "a fill of a range its depth image left was dropped");
+    Require(name, "whole layers consumed",
+            ConsumesFill(layered_meta, layer_records) &&
+                ConsumesFill(layered_meta, layer_records * image_layers),
+            "a fill of whole HTile layers was not consumed");
+
+    const auto ConsumesFills = [&](uint32_t first_records,
+                                   uint32_t second_records) {
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      (void)MakeInput(single_meta, false, true, program, snapshot,
+                      first_records);
+      const auto input = MakeInput(paired_meta, false, true, program, snapshot,
+                                   second_records);
+      const bool consumed =
+          RenderExecutorTestAccess::TryConsumeComputeMetaClear(executor, input,
+                                                               command);
+      const bool first = texture_cache.IsMetaCleared(single_meta, 0);
+      const bool second = texture_cache.IsMetaCleared(paired_meta, 0);
+      (void)texture_cache.TouchMeta(single_meta, 0, false);
+      (void)texture_cache.TouchMeta(paired_meta, 0, false);
+      return std::array{consumed, first, second};
+    };
+    Require(name, "two whole ranges consumed",
+            ConsumesFills(layer_records, layer_records) ==
+                std::array{true, true, true},
+            "a dispatch that fills two HTile ranges did not clear both");
+    Require(name, "second range kept",
+            ConsumesFills(layer_records, layer_records / 4) ==
+                std::array{false, true, true},
+            "a dispatch that fills part of a second range was dropped");
     texture_cache.UnmapMemory(read_write_meta,
                               write_only_meta - read_write_meta);
     Require(name, "unmapped metadata range",
@@ -8238,7 +8543,7 @@ public:
         0x0000000204203600ull, 0x0000000204203700ull, 0x0000000204203800ull,
         0x0000000204203900ull};
     for (const auto meta : metas) {
-      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, meta);
+      TextureCacheTestAccess::RegisterHtileMeta(texture_cache, depth, {meta, layer_size});
     }
     const auto consume = [&](uint64_t meta, uint32_t read_records, bool dma, bool gds) {
       ShaderRecompiler::IR::CompiledShaderInfo program{};
@@ -8462,6 +8767,63 @@ public:
                 LibKernel::Memory::KernelReleaseDirectMemory(direct, pages * page) == 0,
             "guest allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckGuestProtectionWriteTracking() {
+    constexpr const char *name = "GuestProtectionWriteTracking";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr auto size = 2 * page;
+    constexpr int cpu_gpu_read_write = 0x33;
+    constexpr u32 stale = 0x11111111u;
+    constexpr u32 fresh = 0x22222222u;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, page, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, cpu_gpu_read_write, 0,
+                                                         direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    auto *second_page = static_cast<uint8_t *>(mapped) + page;
+    auto *word = reinterpret_cast<volatile u32 *>(second_page);
+    *word = stale;
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      const auto upload = [&] {
+        context.GetGpu().SendCommandSync([&] {
+          auto &scheduler = context.GetCommandScheduler();
+          scheduler.Begin(registers, user_config, shaders);
+          (void)cache.ObtainBuffer(base, size, false, false);
+          scheduler.Finish();
+        });
+      };
+      upload();
+      Require(name, "upload", !cache.IsRegionCpuModified(base + page, page),
+              "the buffer did not take the guest bytes");
+      Require(name, "protection",
+              LibKernel::Memory::KernelMprotect(second_page, page, cpu_gpu_read_write) == 0,
+              "sceKernelMprotect failed");
+      *word = fresh;
+      Require(name, "write after sceKernelMprotect", cache.IsRegionCpuModified(base + page, page),
+              "the cache keeps the old bytes: the protection change removed the write watch");
+      upload();
+      context.UnmapMemory(base, size);
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[host]    %-32s ok\n", name);
   }
 
   void CheckBdaSyncUploads() {
@@ -8767,6 +9129,77 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // Read-back pages of several buffers written by one command buffer (KYTY_EAGER_READBACK): one copy
+  // per buffer inside a single pair of barriers, and the guest sees the last bytes written.
+  void CheckEagerReadbackBarriers() {
+    constexpr const char *name = "EagerReadbackBarriers";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr std::array<uint64_t, 3> offsets{0, 2 * page, 4 * page};
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), 5 * page, page, 0, &direct) ==
+                    0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, 5 * page, 0x3, 0, direct, page) ==
+                    0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    std::memset(mapped, 0, 5 * page);
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, 5 * page);
+    const auto write = [&](u32 value) {
+      for (const auto offset : offsets) {
+        const auto [buffer, at] = cache.ObtainBuffer(base + offset, 256, true, false);
+        PerfStats::NoteWork(); // the write below stands for the draw of this binding
+        scheduler.Current().Handle().fillBuffer(buffer->Handle(), at, 256, value + static_cast<u32>(offset));
+      }
+    };
+    const auto read = [&](uint64_t offset) {
+      u32 value = 0;
+      Require(name, "guest bytes", LibKernel::Memory::TryReadBacking(base + offset, &value, sizeof(value)),
+              "guest memory was not readable");
+      return value;
+    };
+    write(0x01010101u);
+    for (const auto offset : offsets) {
+      cache.ReadMemory(base + offset, sizeof(u32)); // makes it a read-back page
+      Require(name, "first read-back", read(offset) == 0x01010101u + offset, "a read-back returned old bytes");
+    }
+    write(0x02020202u);
+    const auto tick = scheduler.CurrentTick();
+    {
+      const RecordedCommandCounter counter;
+      scheduler.Flush();
+      Require(name, "one copy per buffer", RecordedCommandCounter::copies == offsets.size(),
+              "the written read-back pages were not copied at the submission");
+      Require(name, "one pair of barriers", RecordedCommandCounter::barriers == 2,
+              "each copy of the submission recorded its own barriers");
+    }
+    scheduler.Wait(tick);
+    scheduler.WaitPriorityOperations(tick);
+    for (const auto offset : offsets) {
+      Require(name, "published bytes",
+              read(offset) == 0x02020202u + offset && !cache.IsRegionGpuModified(base + offset, 256),
+              "the grouped copies published old bytes or left the page GPU-written");
+    }
+    context.UnmapMemory(base, 5 * page);
+    scheduler.Finish();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, 5 * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, 5 * page) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckLargeSparseImageUpload() {
     constexpr const char *name = "LargeSparseImageUpload";
     constexpr uint64_t size = 576ull << 20, ring_size = 512ull << 20, page = 0x10000;
@@ -8897,7 +9330,7 @@ public:
   void CheckUnifiedTextureCacheFlow() {
     constexpr const char *name = "UnifiedTextureCacheFlow";
     constexpr uintptr_t base = 0x0000000200600000ull;
-    constexpr uint64_t allocation_size = 0x3000000;
+    constexpr uint64_t allocation_size = 0x4e00000;
     constexpr uint64_t allocation_alignment = 0x200000;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
@@ -8938,6 +9371,772 @@ public:
                   wide_download != nullptr && wide_download_offset % 16 == 0,
               "wide/block image readback was not aligned to its texel block");
       resources.MapMemory(base, allocation_size);
+
+      {
+        constexpr uint64_t offset = 0x47f0000;
+        constexpr uint32_t footprint_levels = 2;
+        constexpr uint32_t footprint_layers = 4;
+        constexpr uint32_t contained_levels = 1;
+        constexpr uint32_t contained_layers = footprint_layers - 1;
+        const auto make_view = [&](uint32_t levels, uint32_t layers) {
+          auto desc = MakeLinearDesc(
+              base + offset, 0, vk::Format::eR8Uint,
+              Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+              {4, 4, 1}, layers, 1, 1);
+          desc.info.resources = {levels, layers};
+          desc.info.pitch = 0;
+          desc.info.UpdateSize();
+          desc.view_info.level_count = levels;
+          desc.view_info.layer_count = layers;
+          desc.view_info.type = vk::ImageViewType::e2DArray;
+          return desc;
+        };
+        auto footprint = make_view(footprint_levels, footprint_layers);
+        const auto footprint_id = texture_cache.FindImage(footprint);
+        (void)texture_cache.FindTexture(footprint_id, footprint);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(0x5au);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), footprint_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, footprint_layers}, clear);
+        auto contained = make_view(contained_levels, contained_layers);
+        const auto contained_id = texture_cache.FindImage(contained);
+        Require(name, "contained mip/layer view",
+                contained_id == footprint_id,
+                "an in-footprint view missed its backing");
+        auto adjacent = make_view(1, footprint_layers + 1);
+        adjacent.view_info.base_layer = footprint_layers;
+        adjacent.view_info.layer_count = 1;
+        const auto adjacent_id = texture_cache.FindImage(adjacent);
+        Require(name, "adjacent layer view",
+                adjacent_id != footprint_id,
+                "a view starting past the layer footprint reused its backing");
+      }
+
+      {
+        constexpr uint64_t offset = 0x4800000;
+        std::memset(memory + offset, 0x5a, 0x2c0000);
+        auto cached = MakeLinearDesc(
+            base + offset, 0, vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {1024, 1024, 1}, 1, 1, 1);
+        cached.info.tile_mode = Prospero::TileMode::kStandard64KB;
+        cached.info.resources = {11, 1};
+        cached.view_info.level_count = 11;
+        cached.info.UpdateSize();
+        auto requested = cached;
+        requested.info.data.size = 0;
+        requested.info.resources = {9, 2};
+        requested.view_info.level_count = 9;
+        requested.view_info.layer_count = 2;
+        requested.view_info.type = vk::ImageViewType::e2DArray;
+        requested.info.UpdateSize();
+        Require(name, "mixed resource footprints",
+                cached.info.data.size == 0x160000 &&
+                    requested.info.data.size == 0x2c0000 &&
+                    cached.info.first_tail_level == 3 &&
+                    requested.info.first_tail_level == 3,
+                "unexpected tiled fixture layout");
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(before, cached);
+        for (uint32_t mip = 0; mip < cached.info.resources.levels; ++mip) {
+          vk::ClearValue clear{};
+          clear.color.uint32.fill(0x10u + mip);
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), before,
+              {vk::ImageAspectFlagBits::eColor, mip, 1, 0, 1}, clear);
+        }
+        const auto after = texture_cache.FindImage(requested);
+        Require(name, "layer growth with fewer levels",
+                after != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    texture_cache.GetImage(after).info.resources ==
+                        requested.info.resources,
+                "insufficient backing was retained");
+        (void)texture_cache.FindTexture(after, requested);
+        for (uint32_t mip = 0; mip < 9; ++mip) {
+          Require(name, "mixed resource contents",
+                  ReadCachedTexel(name, context, after, {}, {4, 1, 1}, 0, mip) ==
+                          std::vector<u32>{(0x10u + mip) * 0x01010101u} &&
+                      ReadCachedTexel(name, context, after, {}, {4, 1, 1}, 1, mip) ==
+                          std::vector<u32>{0x5a5a5a5au},
+                  "lost GPU contents or failed to initialize the added layer");
+        }
+        const auto restored = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(restored, cached);
+        Require(name, "mixed resource round trip",
+                ReadCachedTexel(name, context, restored, {}, {2, 2, 1}, 0, 9) ==
+                    std::vector<u32>{0x19191919u},
+                "retiring the mip chain lost a GPU-only tail mip");
+      }
+      {
+        constexpr uint64_t offset = 0x4b10000;
+        constexpr uint32_t requested_layers = 8;
+        std::memset(memory + offset, 0x6b, 0x80000);
+        auto cached = MakeLinearDesc(
+            base + offset, 0, vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {256, 256, 1}, 1, 1, 1);
+        cached.info.tile_mode = Prospero::TileMode::kStandard64KB;
+        cached.info.resources = {9, 1};
+        cached.view_info.level_count = 9;
+        cached.info.UpdateSize();
+        auto requested = cached;
+        requested.info.data.size = 0;
+        requested.info.resources = {1, requested_layers};
+        requested.view_info.level_count = 1;
+        requested.view_info.layer_count = requested_layers;
+        requested.view_info.type = vk::ImageViewType::e2DArray;
+        requested.info.UpdateSize();
+        const uint64_t layer_size = requested.info.data.size / requested_layers;
+        const uint32_t mip0_layer =
+            static_cast<uint32_t>(cached.info.mip_layout[0].offset / layer_size);
+        Require(name, "array footprints",
+                requested.info.data.size == 0x80000 &&
+                    requested.info.data.size > cached.info.data.size &&
+                    cached.info.mip_layout[0].offset % layer_size == 0 &&
+                    mip0_layer + 1 < requested_layers,
+                "unexpected tiled array fixture layout");
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(before, cached);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(0x21u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), before,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        clear.color.uint32.fill(0x37u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), before,
+            {vk::ImageAspectFlagBits::eColor, 1, 1, 0, 1}, clear);
+        const auto after = texture_cache.FindImage(requested);
+        Require(name, "array growth with one level",
+                after != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    texture_cache.GetImage(after).info.resources ==
+                        requested.info.resources,
+                "insufficient backing was retained");
+        (void)texture_cache.FindTexture(after, requested);
+        Require(name, "array growth contents",
+                ReadCachedTexel(name, context, after, {}, {4, 1, 1}, mip0_layer) ==
+                        std::vector<u32>{0x21212121u} &&
+                    ReadCachedTexel(name, context, after, {}, {4, 1, 1},
+                                    requested_layers - 1) ==
+                        std::vector<u32>{0x6b6b6b6bu},
+                "lost GPU contents or failed to initialize the added layers");
+        const auto restored = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(restored, cached);
+        Require(name, "array resource round trip",
+                ReadCachedTexel(name, context, restored, {}, {4, 1, 1}, 0, 1) ==
+                    std::vector<u32>{0x37373737u},
+                "retiring the mip chain lost a GPU-only mip");
+      }
+      {
+        constexpr uint64_t offset = 0x4c00000;
+        constexpr uint32_t requested_layers = 8;
+        auto cached = MakeLinearDesc(
+            base + offset, 0, vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {256, 256, 1}, 1, 1, 1);
+        cached.info.tile_mode = Prospero::TileMode::kStandard64KB;
+        cached.info.resources = {9, 1};
+        cached.view_info.level_count = 9;
+        cached.info.UpdateSize();
+        auto requested = cached;
+        requested.info.data.size = 0;
+        requested.info.resources = {1, requested_layers};
+        requested.view_info.level_count = 1;
+        requested.view_info.layer_count = requested_layers;
+        requested.view_info.type = vk::ImageViewType::e2DArray;
+        requested.info.UpdateSize();
+        const uint64_t layer_size = requested.info.data.size / requested_layers;
+        const uint32_t mip0_layer =
+            static_cast<uint32_t>(cached.info.mip_layout[0].offset / layer_size);
+        for (uint32_t layer = 0; layer < requested_layers; ++layer) {
+          std::memset(memory + offset + layer * layer_size,
+                      static_cast<int>(0x40u + layer), layer_size);
+        }
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(before, cached);
+        Require(name, "guest-current array source",
+                mip0_layer != 0 &&
+                    !texture_cache.GetImage(before).IsGpuModified(),
+                "the tiled array fixture was GPU-modified or kept level 0 in layer 0");
+        const auto after = texture_cache.FindImage(requested);
+        (void)texture_cache.FindTexture(after, requested);
+        Require(name, "guest-current array growth contents",
+                after != before &&
+                    ReadCachedTexel(name, context, after, {}, {4, 1, 1}, 0) ==
+                        std::vector<u32>{0x40404040u} &&
+                    ReadCachedTexel(name, context, after, {}, {4, 1, 1},
+                                    mip0_layer) ==
+                        std::vector<u32>{(0x40u + mip0_layer) * 0x01010101u},
+                "a guest-current source overwrote layers at the wrong guest offsets");
+      }
+      {
+        constexpr uint64_t offset = 0x4b00000;
+        const std::array<uint32_t, 4> values{
+            0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+        std::memcpy(memory + offset, values.data(), sizeof(values));
+        auto cached = MakeLinearDesc(
+            base + offset, sizeof(values), vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, 4, 1);
+        cached.info.resources = {2, 1};
+        cached.info.mip_layout[0] = {0, 8, 2, 1};
+        cached.info.mip_layout[1] = {8, 4, 1, 1};
+        cached.view_info.level_count = 2;
+        auto requested = MakeLinearDesc(
+            base + offset, sizeof(values), vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 2, 4, 1);
+        requested.view_info.base_layer = 1;
+        requested.view_info.layer_count = 1;
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(before, cached);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(0xabcdef01u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), before,
+            {vk::ImageAspectFlagBits::eColor, 1, 1, 0, 1}, clear);
+        const auto after = texture_cache.FindImage(requested);
+        Require(name, "missing-layer fallback replacement",
+                after != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    texture_cache.GetImage(after).info.resources ==
+                        requested.info.resources,
+                "FindImage returned a backing without the requested layer");
+        Require(name, "missing-layer texture acquisition",
+                texture_cache.FindTexture(after, requested) != nullptr &&
+                    ReadCachedTexel(name, context, after, {}, {1, 1, 1}, 1) ==
+                        std::vector<u32>{0xabcdef01u},
+                "the requested layer lost GPU-written guest bytes");
+        clear.color.uint32.fill(0x55667788u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), after,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 1, 1}, clear);
+        const auto restored = texture_cache.FindImage(cached);
+        (void)texture_cache.FindTexture(restored, cached);
+        Require(name, "missing-layer round trip",
+                ReadCachedTexel(name, context, restored, {}, {1, 1, 1}, 0, 1) ==
+                    std::vector<u32>{0x55667788u},
+                "retiring the array lost GPU-written guest bytes");
+      }
+      const auto HostReadBarrier = [&](vk::Buffer buffer, uint64_t size,
+                                       vk::PipelineStageFlags source_stage,
+                                       vk::AccessFlags source_access) {
+        vk::BufferMemoryBarrier barrier{};
+        barrier.sType = vk::StructureType::eBufferMemoryBarrier;
+        barrier.srcAccessMask = source_access;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = buffer;
+        barrier.offset = 0;
+        barrier.size = size;
+        scheduler.Current().Handle().pipelineBarrier(
+            source_stage, vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
+            &barrier, 0, nullptr);
+      };
+      {
+        constexpr uint64_t unsafe_offset = 0x4bd0000;
+        constexpr uint64_t compressed_offset = 0x4be0000;
+        constexpr uint32_t retired_levels = 2;
+        constexpr uint32_t retired_gpu_level = 1;
+        constexpr uint32_t replacement_levels = 1;
+        constexpr uint32_t replacement_layers = 1;
+        const std::array<uint32_t, 4> guest_bytes{
+            0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u};
+        std::memcpy(memory + unsafe_offset, guest_bytes.data(),
+                    sizeof(guest_bytes));
+        std::memcpy(memory + compressed_offset, guest_bytes.data(),
+                    sizeof(guest_bytes));
+        auto retired = MakeLinearDesc(
+            base + unsafe_offset, sizeof(guest_bytes), vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, 4, 1);
+        retired.info.resources = {retired_levels, 1};
+        retired.info.mip_layout[0] = {0, 8, 2, 1};
+        retired.info.mip_layout[1] = {8, 4, 1, 1};
+        retired.view_info.level_count = retired_levels;
+        const auto retired_id = texture_cache.FindImage(retired);
+        (void)texture_cache.FindTexture(retired_id, retired);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(0xb2b2b2b2u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), retired_id,
+            {vk::ImageAspectFlagBits::eColor, retired_gpu_level, 1, 0, 1},
+            clear);
+        texture_cache.GetImage(retired_id).MarkCpuDirty();
+        Require(name, "unsafe retired source state",
+                texture_cache.GetImage(retired_id).IsGpuModified() &&
+                    texture_cache.GetImage(retired_id).IsCpuDirty() &&
+                    !texture_cache.GetImage(retired_id).SafeToDownload(),
+                "the unsafe source was not GPU-modified and CPU-dirty");
+        Require(name, "unsafe retired source publishable",
+                TextureCacheTestAccess::CanDownload(texture_cache, retired_id),
+                "the unsafe source could not be published");
+        auto replacement = retired;
+        replacement.info.resources = {replacement_levels, replacement_layers};
+        replacement.view_info.level_count = replacement_levels;
+        const auto unsafe_replacement =
+            TextureCacheTestAccess::InsertImage(texture_cache, replacement.info);
+        Require(name, "unsafe retired source kept",
+                !TextureCacheTestAccess::RetireThroughGuestMemory(
+                    texture_cache, unsafe_replacement, retired_id) &&
+                    TextureCacheTestAccess::Contains(texture_cache, retired_id) &&
+                    texture_cache.GetImage(retired_id).IsGpuModified() &&
+                    std::memcmp(memory + unsafe_offset, guest_bytes.data(),
+                                sizeof(guest_bytes)) == 0,
+                "an unsafe GPU-modified source was published");
+        TextureCacheTestAccess::DeleteImage(texture_cache, unsafe_replacement);
+        TextureCacheTestAccess::DeleteImage(texture_cache, retired_id);
+        auto compressed = MakeLinearDesc(
+            base + compressed_offset, sizeof(guest_bytes), vk::Format::eR8Uint,
+            Prospero::BufferFormat::k8UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, 4, 1);
+        compressed.info.resources = {retired_levels, 1};
+        compressed.info.mip_layout[0] = {0, 8, 2, 1};
+        compressed.info.mip_layout[1] = {8, 4, 1, 1};
+        compressed.view_info.level_count = retired_levels;
+        const auto compressed_id = texture_cache.FindImage(compressed);
+        (void)texture_cache.FindTexture(compressed_id, compressed);
+        clear.color.uint32.fill(0xc3c3c3c3u);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), compressed_id,
+            {vk::ImageAspectFlagBits::eColor, retired_gpu_level, 1, 0, 1},
+            clear);
+        auto compressed_replacement = compressed;
+        compressed_replacement.info.resources = {replacement_levels,
+                                                 replacement_layers};
+        compressed_replacement.view_info.level_count = replacement_levels;
+        compressed_replacement.info.metadata.kind = ImageMetadataKind::Dcc;
+        compressed_replacement.info.metadata.range = {
+            base + compressed_offset + 0x800, 0x1000};
+        compressed_replacement.info.metadata.compression =
+            VideoOutCompression::Dcc256_256_0;
+        const auto compressed_replacement_id =
+            TextureCacheTestAccess::InsertImage(texture_cache,
+                                                compressed_replacement.info);
+        Require(name, "compressed replacement kept the source",
+                !TextureCacheTestAccess::RetireThroughGuestMemory(
+                    texture_cache, compressed_replacement_id, compressed_id) &&
+                    TextureCacheTestAccess::Contains(texture_cache, compressed_id) &&
+                    texture_cache.GetImage(compressed_id).IsGpuModified() &&
+                    std::memcmp(memory + compressed_offset, guest_bytes.data(),
+                                sizeof(guest_bytes)) == 0,
+                "a compressed replacement retired the source without a copy");
+        TextureCacheTestAccess::DeleteImage(texture_cache, compressed_replacement_id);
+        TextureCacheTestAccess::DeleteImage(texture_cache, compressed_id);
+      }
+      enum class StencilSource { Gpu, GuestAfterGpu, GpuUnderBufferDepth };
+      for (const auto stencil_source :
+           {StencilSource::Gpu, StencilSource::GuestAfterGpu,
+            StencilSource::GpuUnderBufferDepth}) {
+        constexpr uint64_t depth_offset = 0x4bd8000;
+        constexpr uint64_t stencil_offset = 0x4bd9000;
+        constexpr uint64_t stencil_page = 0x1000;
+        constexpr uint8_t guest_stencil = 0x11;
+        constexpr uint8_t newer_guest_stencil = 0x77;
+        constexpr std::array<uint8_t, 2> gpu_stencil{0x5a, 0x3c};
+        constexpr uint32_t gpu_in_guest_layout_stencil = 0x5a5a113cu;
+        constexpr uint32_t only_newer_guest_stencil = 0x77777777u;
+        constexpr float gpu_depth = 0.25f;
+        constexpr std::array<float, 4> guest_depth{0.5f, 0.625f, 0.75f, 0.875f};
+        constexpr vk::ImageAspectFlags depth_stencil =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        const auto write_stencil = [&](uint8_t value) {
+          (void)resources.HandleFault(PageFaultAccess::Write, base + stencil_offset);
+          std::memset(memory + stencil_offset, value, stencil_page);
+        };
+        (void)resources.HandleFault(PageFaultAccess::Write, base + depth_offset);
+        std::memcpy(memory + depth_offset, guest_depth.data(), sizeof(guest_depth));
+        write_stencil(guest_stencil);
+        const auto stencil_size = [](ImageSubresources subresources) {
+          ImageInfo plane{};
+          plane.pixel_format = vk::Format::eS8Uint;
+          plane.guest_format = Prospero::BufferFormat::k8UInt;
+          plane.type = Prospero::ImageType::kColor2D;
+          plane.extent = vk::Extent3D{2, 1, 1};
+          plane.resources = subresources;
+          plane.tile_mode = Prospero::TileMode::kLinear;
+          plane.pitch = plane.extent.width;
+          plane.UpdateSize();
+          return plane.data.size;
+        };
+        const auto depth_stencil_desc = [&](uint64_t texels, uint32_t layers) {
+          auto desc = MakeLinearDesc(
+              base + depth_offset, texels * sizeof(float),
+              vk::Format::eD32SfloatS8Uint, Prospero::BufferFormat::k32Float,
+              Prospero::ImageType::kColor2D, {2, 1, 1}, layers, sizeof(float), 1);
+          desc.type = BindingType::DepthTarget;
+          desc.info.stencil = {base + stencil_offset, stencil_size({1, layers})};
+          desc.view_info.aspect = depth_stencil;
+          return desc;
+        };
+        auto retired = depth_stencil_desc(3, 1);
+        retired.info.resources = {2, 1};
+        retired.info.stencil.size = stencil_size(retired.info.resources);
+        retired.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        retired.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        retired.view_info.level_count = retired.info.resources.levels;
+        const auto retired_id = texture_cache.FindImage(retired);
+        (void)texture_cache.FindDepthTarget(retired_id, retired);
+        for (uint32_t level = 0; level < gpu_stencil.size(); level++) {
+          vk::ClearValue clear{};
+          clear.depthStencil =
+              vk::ClearDepthStencilValue{gpu_depth, gpu_stencil[level]};
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), retired_id,
+              {depth_stencil, level, 1, 0, 1}, clear);
+        }
+        texture_cache.MarkGpuWritten(retired_id);
+        Require(name, "GPU-written stencil source",
+                texture_cache.GetImage(retired_id).SafeToDownload() &&
+                    TextureCacheTestAccess::CanDownload(texture_cache, retired_id),
+                "the depth-stencil source was not a downloadable GPU write");
+        uint32_t expected_stencil = gpu_in_guest_layout_stencil;
+        auto expected_depth =
+            std::bit_cast<std::array<u32, 2>>(std::array{gpu_depth, guest_depth[3]});
+        if (stencil_source == StencilSource::GuestAfterGpu) {
+          write_stencil(newer_guest_stencil);
+          expected_stencil = only_newer_guest_stencil;
+        } else if (stencil_source == StencilSource::GpuUnderBufferDepth) {
+          texture_cache.InvalidateMemoryFromGPU(retired.info.data.address,
+                                                retired.info.data.size);
+          expected_depth = std::bit_cast<std::array<u32, 2>>(
+              std::array{guest_depth[2], guest_depth[3]});
+        }
+        auto requested = depth_stencil_desc(4, 2);
+        const auto replacement_id = texture_cache.FindImage(requested);
+        Require(name, "stencil source replaced",
+                replacement_id != retired_id &&
+                    !TextureCacheTestAccess::Contains(texture_cache, retired_id),
+                "the request with more layers kept the depth-stencil source");
+        (void)texture_cache.FindDepthTarget(replacement_id, requested);
+        auto readback = CreateHostBuffer(
+            name, 0x1000, vk::BufferUsageFlagBits::eTransferDst, {});
+        vk::BufferImageCopy copy{};
+        copy.imageSubresource = {vk::ImageAspectFlagBits::eStencil, 0, 0, 2};
+        copy.imageExtent = {2, 1, 1};
+        texture_cache.GetImage(replacement_id)
+            .Download({&copy, 1}, readback.buffer, 0, readback.size);
+        HostReadBarrier(readback.buffer, readback.size,
+                        vk::PipelineStageFlagBits::eTransfer,
+                        vk::AccessFlagBits::eTransferWrite);
+        scheduler.Finish();
+        const auto stencil_words = ReadBuffer(name, readback, 1);
+        DestroyBuffer(&readback);
+        Require(name, "replaced stencil contents",
+                stencil_words.at(0) == expected_stencil,
+                "the replacement does not hold the newest stencil at its guest offsets");
+        Require(name, "depth mip of a replaced depth-stencil image",
+                ReadCachedTexel(name, context, replacement_id, {}, {2, 1, 1}, 1) ==
+                    std::vector<u32>(expected_depth.begin(), expected_depth.end()),
+                "replacing a depth-stencil image lost a depth mip it does not "
+                "share with the replacement");
+        TextureCacheTestAccess::DeleteImage(texture_cache, replacement_id);
+      }
+      {
+        constexpr uint64_t depth_offset = 0x4d00000;
+        constexpr uint64_t stencil_offset = 0x4d80000;
+        constexpr uint64_t stencil_size = 0x20000;
+        constexpr uint32_t extent = 256;
+        constexpr uint8_t newer_guest_stencil = 0xee;
+        constexpr vk::ImageAspectFlags depth_stencil =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        std::vector<uint8_t> pattern(stencil_size);
+        for (size_t i = 0; i < pattern.size(); i++) {
+          pattern[i] = static_cast<uint8_t>((i * 0x9e3779b1u) >> 24u);
+        }
+        const auto write_stencil = [&](const std::vector<uint8_t> &bytes) {
+          for (uint64_t page = 0; page < stencil_size; page += 0x1000) {
+            (void)resources.HandleFault(PageFaultAccess::Write,
+                                        base + stencil_offset + page);
+          }
+          std::memcpy(memory + stencil_offset, bytes.data(), bytes.size());
+        };
+        const auto tiled_desc = [&](ImageSubresources subresources) {
+          auto desc = MakeLinearDesc(
+              base + depth_offset, 0, vk::Format::eD32SfloatS8Uint,
+              Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+              {extent, extent, 1}, subresources.layers, sizeof(float), 1);
+          desc.type = BindingType::DepthTarget;
+          desc.info.resources = subresources;
+          desc.info.tile_mode = Prospero::TileMode::kDepth;
+          desc.info.pitch = 0;
+          desc.info.mip_layout = {};
+          desc.info.UpdateSize();
+          desc.info.stencil = {base + stencil_offset, stencil_size};
+          desc.view_info.aspect = depth_stencil;
+          desc.view_info.level_count = subresources.levels;
+          return desc;
+        };
+        const auto read_stencil = [&](ImageId id, ImageSubresources subresources) {
+          std::vector<vk::BufferImageCopy> copies;
+          uint64_t size = 0;
+          for (uint32_t level = 0; level < subresources.levels; level++) {
+            const uint32_t width = extent >> level;
+            vk::BufferImageCopy copy{};
+            copy.bufferOffset = size;
+            copy.imageSubresource = {vk::ImageAspectFlagBits::eStencil, level, 0,
+                                     subresources.layers};
+            copy.imageExtent = {width, width, 1};
+            copies.push_back(copy);
+            size += uint64_t{width} * width * subresources.layers;
+          }
+          auto readback = CreateHostBuffer(
+              name, size, vk::BufferUsageFlagBits::eTransferDst, {});
+          texture_cache.GetImage(id).Download(copies, readback.buffer, 0,
+                                              readback.size);
+          HostReadBarrier(readback.buffer, readback.size,
+                          vk::PipelineStageFlagBits::eTransfer,
+                          vk::AccessFlagBits::eTransferWrite);
+          scheduler.Finish();
+          auto words = ReadBuffer(name, readback, size / sizeof(uint32_t));
+          DestroyBuffer(&readback);
+          return words;
+        };
+        const auto bind = [&](auto desc) {
+          const auto id = texture_cache.FindImage(desc);
+          (void)texture_cache.FindDepthTarget(id, desc);
+          return id;
+        };
+        write_stencil(pattern);
+        const auto mipped = tiled_desc({2, 1});
+        const auto layered = tiled_desc({1, 2});
+        const auto mipped_id = bind(mipped);
+        const auto written = read_stencil(mipped_id, {2, 1});
+        write_stencil(std::vector<uint8_t>(stencil_size, newer_guest_stencil));
+        texture_cache.MarkGpuWritten(mipped_id);
+        const auto layered_id = bind(layered);
+        Require(name, "tiled stencil source replaced",
+                layered_id != mipped_id &&
+                    !TextureCacheTestAccess::Contains(texture_cache, mipped_id),
+                "the request with more layers kept the tiled depth-stencil source");
+        const auto mipped_again_id = bind(mipped);
+        const auto again = read_stencil(mipped_again_id, {2, 1});
+        Require(name, "tiled stencil written back",
+                mipped_again_id != layered_id && again == written,
+                "a replaced tiled depth image lost its GPU-written stencil");
+        write_stencil(std::vector<uint8_t>(stencil_size, newer_guest_stencil));
+        texture_cache.MarkGpuWritten(mipped_again_id);
+        auto color = mipped;
+        color.type = BindingType::RenderTarget;
+        color.info.pixel_format = vk::Format::eR32Sfloat;
+        color.info.stencil = {};
+        color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+        const auto color_id = texture_cache.FindImage(color);
+        const auto after_color_id = bind(mipped);
+        const auto after_color = read_stencil(after_color_id, {2, 1});
+        Require(name, "stencil of a depth image replaced by a color image",
+                color_id != mipped_again_id && after_color_id != color_id &&
+                    after_color == written,
+                "a depth image replaced by a color image lost its GPU-written stencil");
+        TextureCacheTestAccess::DeleteImage(texture_cache, after_color_id);
+      }
+      {
+        constexpr uint64_t depth_offset = 0x4bdc000;
+        constexpr uint64_t stencil_offset = 0x4bde000;
+        constexpr vk::ImageAspectFlags depth_stencil =
+            vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        const auto multisample_desc = [&](uint32_t layers) {
+          constexpr uint32_t samples = 2;
+          const uint64_t stored = uint64_t{2} * samples * layers;
+          auto desc = MakeLinearDesc(
+              base + depth_offset, stored * sizeof(float),
+              vk::Format::eD32SfloatS8Uint, Prospero::BufferFormat::k32Float,
+              Prospero::ImageType::kColor2D, {2, 1, 1}, layers, sizeof(float),
+              samples);
+          desc.type = BindingType::DepthTarget;
+          desc.info.stencil = {base + stencil_offset, stored};
+          desc.view_info.aspect = depth_stencil;
+          return desc;
+        };
+        auto single = multisample_desc(1);
+        auto array = multisample_desc(2);
+        const auto single_id = texture_cache.FindImage(single);
+        (void)texture_cache.FindDepthTarget(single_id, single);
+        texture_cache.MarkGpuWritten(single_id);
+        const auto array_id = texture_cache.FindImage(array);
+        const auto plane_id = texture_cache.FindImageFromRange(
+            array.info.stencil.address, array.info.stencil.size, false);
+        Require(name, "multisample stencil source replaced",
+                array_id != single_id &&
+                    !TextureCacheTestAccess::Contains(texture_cache, single_id) &&
+                    texture_cache.GetImage(array_id).backing.samples == 2 &&
+                    plane_id &&
+                    texture_cache.GetImage(plane_id).depth_id == array_id &&
+                    texture_cache.GetImage(plane_id).IsGpuModified(),
+                "a replaced multisample depth image lost its GPU-written stencil");
+        TextureCacheTestAccess::DeleteImage(texture_cache, array_id);
+      }
+      {
+        constexpr uint64_t offset = 0x4bdb000;
+        constexpr uint32_t written = 0xd4d4d4d4u;
+        std::memset(memory + offset, 0, 4 * sizeof(uint32_t));
+        auto queued = MakeLinearDesc(
+            base + offset, 3 * sizeof(uint32_t), vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, sizeof(uint32_t), 1);
+        queued.info.resources = {2, 1};
+        queued.info.mip_layout[0] = {0, 2 * sizeof(uint32_t), 2, 1};
+        queued.info.mip_layout[1] = {2 * sizeof(uint32_t), sizeof(uint32_t), 1, 1};
+        queued.view_info.level_count = 2;
+        const auto queued_id = texture_cache.FindImage(queued);
+        (void)texture_cache.FindTexture(queued_id, queued);
+        vk::ClearValue clear{};
+        clear.color.uint32.fill(written);
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), queued_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 2, 0, 1}, clear);
+        TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
+        TextureCacheTestAccess::TrackDownload(texture_cache, queued_id);
+        auto requested = queued;
+        requested.info.data.size = 0;
+        requested.info.resources = {1, 2};
+        requested.info.mip_layout = {};
+        requested.info.UpdateSize();
+        requested.view_info.level_count = 1;
+        const auto requested_id = texture_cache.FindImage(requested);
+        texture_cache.ProcessDownloadImages();
+        TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
+        scheduler.Finish();
+        uint32_t guest = 0;
+        std::memcpy(&guest, memory + offset, sizeof(guest));
+        Require(name, "queued readback of a retired image",
+                !TextureCacheTestAccess::Contains(texture_cache, queued_id) &&
+                    guest == written,
+                "retiring an image dropped its queued write to guest memory");
+        TextureCacheTestAccess::DeleteImage(texture_cache, requested_id);
+      }
+      {
+        constexpr uint64_t offset = 0x4bda000;
+        constexpr std::array<float, 4> depths{0.25f, 0.5f, 0.75f, 1.f};
+        std::memcpy(memory + offset, depths.data(), sizeof(depths));
+        auto cached = MakeLinearDesc(
+            base + offset, 3 * sizeof(float), vk::Format::eD32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D,
+            {2, 1, 1}, 1, sizeof(float), 1);
+        cached.type = BindingType::DepthTarget;
+        cached.info.resources = {2, 1};
+        cached.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        cached.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        cached.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        cached.view_info.level_count = 2;
+        const auto cached_id = texture_cache.FindImage(cached);
+        Require(name, "guest-current retire source",
+                !texture_cache.GetImage(cached_id).IsGpuModified(),
+                "the depth source was GPU-modified");
+        auto requested = cached;
+        requested.info.data.size = 0;
+        requested.info.resources = {1, 2};
+        requested.info.UpdateSize();
+        const auto requested_id =
+            TextureCacheTestAccess::InsertImage(texture_cache, requested.info);
+        Require(name, "guest-current retirement",
+                TextureCacheTestAccess::RetireThroughGuestMemory(
+                    texture_cache, requested_id, cached_id) &&
+                    !TextureCacheTestAccess::Contains(texture_cache, cached_id),
+                "a guest-current source was not retired through guest memory");
+        TextureCacheTestAccess::DeleteImage(texture_cache, requested_id);
+      }
+      const auto linear_d32 = [](uint64_t address, uint64_t size,
+                                 uint32_t levels, uint32_t layers) {
+        auto desc = MakeLinearDesc(address, size, vk::Format::eD32Sfloat,
+                                   Prospero::BufferFormat::k32Float,
+                                   Prospero::ImageType::kColor2D, {2, 1, 1},
+                                   layers, sizeof(float), 1);
+        desc.type = BindingType::DepthTarget;
+        desc.info.resources.levels = levels;
+        desc.view_info.format = vk::Format::eD32Sfloat;
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        desc.view_info.level_count = levels;
+        desc.view_info.layer_count = layers;
+        desc.view_info.type = layers > 1 ? vk::ImageViewType::e2DArray
+                                         : vk::ImageViewType::e2D;
+        return desc;
+      };
+      const auto depth_texels = [](float first, float second) {
+        return std::vector<u32>{std::bit_cast<u32>(first),
+                                std::bit_cast<u32>(second)};
+      };
+      constexpr uint32_t depth_array_layers = 4;
+      constexpr std::array<float, 2 * depth_array_layers> depth_guest{
+          0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.875f, 1.0f};
+      {
+        constexpr uint64_t offset = 0x4ba0000;
+        constexpr std::array<float, 2> mip_clears{0.0625f, 0.9375f};
+        constexpr float layer_clear = 0.3125f;
+        std::memcpy(memory + offset, depth_guest.data(), sizeof(depth_guest));
+        auto cached = linear_d32(base + offset, 3 * sizeof(float), 2, 1);
+        cached.info.mip_layout[0] = {0, 2 * sizeof(float), 2, 1};
+        cached.info.mip_layout[1] = {2 * sizeof(float), sizeof(float), 1, 1};
+        auto requested =
+            linear_d32(base + offset, sizeof(depth_guest), 1, depth_array_layers);
+        const auto before = texture_cache.FindImage(cached);
+        (void)texture_cache.FindDepthTarget(before, cached);
+        for (uint32_t mip = 0; mip < mip_clears.size(); ++mip) {
+          vk::ClearValue clear{};
+          clear.depthStencil.depth = mip_clears[mip];
+          TextureCacheTestAccess::ClearImage(
+              texture_cache, scheduler.Current(), before,
+              {vk::ImageAspectFlagBits::eDepth, mip, 1, 0, 1}, clear);
+        }
+        const auto after = texture_cache.FindImage(requested);
+        Require(name, "depth layer growth",
+                after != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before) &&
+                    texture_cache.GetImage(after).info.resources ==
+                        requested.info.resources,
+                "insufficient depth backing was retained");
+        (void)texture_cache.FindDepthTarget(after, requested);
+        Require(name, "depth layer growth contents",
+                ReadCachedTexel(name, context, after, {}, {2, 1, 1}, 0) ==
+                        depth_texels(mip_clears[0], mip_clears[0]) &&
+                    ReadCachedTexel(name, context, after, {}, {2, 1, 1}, 1) ==
+                        depth_texels(mip_clears[1], depth_guest[3]) &&
+                    ReadCachedTexel(name, context, after, {}, {2, 1, 1}, 3) ==
+                        depth_texels(depth_guest[6], depth_guest[7]),
+                "lost a GPU-only depth mip or failed to initialize the added layers");
+        vk::ClearValue clear{};
+        clear.depthStencil.depth = layer_clear;
+        TextureCacheTestAccess::ClearImage(
+            texture_cache, scheduler.Current(), after,
+            {vk::ImageAspectFlagBits::eDepth, 0, 1, 1, 1}, clear);
+        const auto restored = texture_cache.FindImage(cached);
+        (void)texture_cache.FindDepthTarget(restored, cached);
+        Require(name, "depth mip round trip",
+                ReadCachedTexel(name, context, restored, {}, {1, 1, 1}, 0, 1) ==
+                    std::vector<u32>{std::bit_cast<u32>(layer_clear)},
+                "retiring the depth array lost GPU-written guest bytes");
+      }
+      {
+        constexpr uint64_t offset = 0x4bb0000;
+        // Other values than the block above, whose freed image memory may be reused here.
+        constexpr std::array<float, 2 * depth_array_layers> guest_only{
+            0.03125f, 0.09375f, 0.15625f, 0.21875f, 0.28125f, 0.34375f, 0.40625f, 0.46875f};
+        std::memcpy(memory + offset, guest_only.data(), sizeof(guest_only));
+        auto cached = linear_d32(base + offset, 2 * sizeof(float), 1, 1);
+        auto requested =
+            linear_d32(base + offset, sizeof(guest_only), 1, depth_array_layers);
+        const auto before = texture_cache.FindImage(cached);
+        texture_cache.UpdateImage(before);
+        Require(name, "guest-only depth source",
+                !texture_cache.GetImage(before).IsGpuModified(),
+                "the guest-only depth source was GPU-modified before growth");
+        const auto after = texture_cache.FindImage(requested);
+        Require(name, "guest-only depth layer growth",
+                after != before &&
+                    !TextureCacheTestAccess::Contains(texture_cache, before),
+                "insufficient depth backing was retained");
+        (void)texture_cache.FindDepthTarget(after, requested);
+        Require(name, "guest-only depth layer contents",
+                ReadCachedTexel(name, context, after, {}, {2, 1, 1}, 3) ==
+                    depth_texels(guest_only[6], guest_only[7]),
+                "the added depth layers were never initialized from guest memory");
+      }
+
 
       auto sampled =
           MakeLinearDesc(base, sizeof(initial), vk::Format::eR8G8B8A8Srgb,
@@ -9281,22 +10480,6 @@ public:
                       vk::Extent3D{9, 1, 1},
               "a smaller render area replaced its compatible larger backing");
 
-      const auto HostReadBarrier = [&](vk::Buffer buffer, uint64_t size,
-                                       vk::PipelineStageFlags source_stage,
-                                       vk::AccessFlags source_access) {
-        vk::BufferMemoryBarrier barrier{};
-        barrier.sType = vk::StructureType::eBufferMemoryBarrier;
-        barrier.srcAccessMask = source_access;
-        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
-        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        barrier.buffer = buffer;
-        barrier.offset = 0;
-        barrier.size = size;
-        scheduler.Current().Handle().pipelineBarrier(
-            source_stage, vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1,
-            &barrier, 0, nullptr);
-      };
       const auto TransferReadBarrier = [&](vk::Buffer buffer, uint64_t size) {
         vk::BufferMemoryBarrier barrier{};
         barrier.sType = vk::StructureType::eBufferMemoryBarrier;
@@ -14617,6 +15800,17 @@ public:
       scheduler.Begin(registers, user_config, shaders);
       context.MapMemory(base, allocation_size);
       auto &textures = context.GetTextureCache();
+      {
+        // No image yet: a write elsewhere does not wait for a thread working in the cache.
+        auto lock = TextureCacheTestAccess::Lock(textures);
+        auto write = std::async(std::launch::async,
+                                [&] { textures.InvalidateMemory(base + 0x10, sizeof(u32)); });
+        const bool skipped = write.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        lock.unlock();
+        write.wait();
+        Require(name, "invalidation without images", skipped,
+                "it waited for the texture cache lock");
+      }
       // 1024 texels from 0x800 on two tracker pages, which also hold bytes beside it.
       auto desc = MakeLinearDesc(base + 0x800, 0x1000, vk::Format::eR32Uint,
                                  Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
@@ -14685,6 +15879,47 @@ public:
                   std::memcmp(reinterpret_cast<const void *>(base + 0x800), &reused,
                               sizeof(reused)) == 0,
               "the GC wrote an image back over the guest's write to its untracked edge");
+      // Under pressure the GC writes an evicted image back: a guest store before the copy lands
+      // waits for it instead of being replaced by the older image bytes.
+      const auto evicted = textures.FindImage(desc);
+      constexpr u32 image_value = 0x3c5a3c5au;
+      constexpr u32 guest_value = 0x51515151u;
+      Require(name, "evicted image clear",
+              textures.ClearImageFromBuffer(scheduler.Current(), desc.info.data.address,
+                                            desc.info.data.size, image_value),
+              "failed to write the evicted image");
+      TextureCacheTestAccess::ConfigureGarbageCollection(textures, std::array{evicted}, 81, 0);
+      std::binary_semaphore parked{0};
+      scheduler.DeferPriorityOperation([&] { parked.acquire(); });
+      textures.RunGarbageCollector();
+      scheduler.Flush();
+      auto *evicted_memory = reinterpret_cast<void *>(desc.info.data.address);
+      Libs::LibKernel::Memory::InstallGpuResources(&context);
+      const auto faults = g_handled_gpu_faults.load();
+      std::atomic<bool> stored{false};
+      std::binary_semaphore started{0};
+      std::jthread guest([&] {
+        started.release();
+        std::memcpy(evicted_memory, &guest_value, sizeof(guest_value));
+        stored = true;
+      });
+      started.acquire();
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      const bool store_waited = !stored;
+      parked.release();
+      guest.join();
+      const auto store_faults = g_handled_gpu_faults.load() - faults;
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      std::array<u32, 2> landed{};
+      std::memcpy(landed.data(), evicted_memory, sizeof(landed));
+      Libs::LibKernel::Memory::InstallGpuResources(nullptr);
+      Require(name, "guest store after an eviction",
+              !TextureCacheTestAccess::Contains(textures, evicted) && store_waited &&
+                  store_faults > 0 && store_faults < 16 &&
+                  landed == std::array{guest_value, image_value} &&
+                  !TextureCacheTestAccess::WriteBacksPending(textures),
+              "the write-back of an evicted image replaced a later guest store");
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     }
@@ -15361,6 +16596,13 @@ public:
       RenderColorInfo whole{};
       RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(),
                                                          whole, 1);
+      // Nothing uploads the zeroed guest bytes before the resolve: define the other subresources.
+      const auto &whole_resources = whole.desc.info.resources;
+      TextureCacheTestAccess::ClearImage(context.GetTextureCache(), scheduler.Current(),
+                                         whole.image_id,
+                                         {vk::ImageAspectFlagBits::eColor, 0,
+                                          whole_resources.levels, 0, whole_resources.layers},
+                                         vk::ClearValue{});
       const auto &layout = whole.desc.info.mip_layout;
       const auto side = mip ? extent / 2 : extent;
       set_target(1, destination + (mip ? layout[1].offset : layout[0].size / 2), side, 1, 1);
@@ -15385,6 +16627,111 @@ public:
                               mip ? 1 : 0) == std::vector<u32>{0xff0000ffu} &&
                   ReadCachedTexel(name, context, whole.image_id) == std::vector<u32>{0u},
               "the resolve wrote the register level and layer, not the placed ones");
+
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "resolve direct mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "resolve direct-memory allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // A resolve writes one level and layer: the rest of the target keeps its guest bytes, and only the
+  // written level counts as newer than an overlapping image.
+  void CheckColorResolveKeepsGuestSubresources() {
+    constexpr const char *name = "ColorResolveKeepsGuest";
+    constexpr uintptr_t base = 0x0000000209800000ull;
+    constexpr uint64_t destination = base + 0x100000;
+    constexpr uint32_t extent = 256;
+    constexpr u32 guest_texel = 0x3c5ac369u;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint64_t allocation_size = 0x200000;
+    EnsureRuntimeContext();
+
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "resolve direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "resolve fixed mapping failed");
+
+    for (const bool mip : {false, true}) {
+      std::fill_n(static_cast<u32 *>(mapped), allocation_size / sizeof(u32), guest_texel);
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      const auto set_target = [&](uint32_t slot, uint64_t address, uint32_t side,
+                                  uint32_t layer, uint32_t level) {
+        registers.SetColorBase(slot, {.addr = address});
+        registers.SetColorInfo(slot, {.format = Prospero::ChannelLayout::k8_8_8_8,
+                                      .channel_type = Prospero::ChannelType::kUNorm,
+                                      .channel_order = Prospero::ChannelOrder::kStandard});
+        registers.SetColorView(slot, {.base_array_slice_index = layer,
+                                      .last_array_slice_index = layer,
+                                      .current_mip_level = level});
+        registers.SetColorAttrib2(slot, {.height = side - 1, .width = side - 1,
+                                         .num_mip_levels = level});
+        registers.SetColorAttrib3(slot, {.tile_mode = Prospero::TileMode::kRenderTarget,
+                                         .dimension = 1,
+                                         .metadata_pipe_aligned = true});
+      };
+      const uint32_t layer = mip ? 0 : 1;
+      const uint32_t level = mip ? 1 : 0;
+      set_target(0, base, extent >> level, 0, 0);
+      set_target(1, destination, extent, layer, level);
+      registers.SetRenderTargetMask(0xff);
+      registers.SetColorControl({.mode = 3});
+      scheduler.Begin(registers, user_config, shaders);
+      auto &executor = context.GetRenderExecutor();
+      auto &texture_cache = context.GetTextureCache();
+      context.MapMemory(base, allocation_size);
+
+      RenderColorInfo source{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(),
+                                                         source, 0);
+      vk::ClearValue red{};
+      red.color.float32 = std::array{1.0f, 0.0f, 0.0f, 1.0f};
+      TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), source.image_id,
+                                         {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, red);
+      Require(name, "resolve",
+              RenderExecutorTestAccess::ResolveColorTargets(executor, scheduler.Current()),
+              "the resolve draw was not consumed");
+
+      RenderColorInfo target{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(),
+                                                         target, 1);
+      const auto &image = texture_cache.GetImage(target.image_id);
+      Require(name, "target shape",
+              image.info.resources == ImageSubresources{level + 1, layer + 1} &&
+                  image.IsGpuModified(),
+              "the resolve target is not one GPU-written image with two subresources");
+      Require(name, "resolved subresource",
+              ReadCachedTexel(name, context, target.image_id, {}, {1, 1, 1}, layer, level) ==
+                  std::vector<u32>{0xff0000ffu},
+              "the resolved level and layer do not hold the source");
+      Require(name, "other subresource",
+              ReadCachedTexel(name, context, target.image_id) == std::vector<u32>{guest_texel},
+              "a level or layer the resolve does not write lost its guest bytes");
+      Require(name, "write order",
+              image.level_write_seq[0] == 0 &&
+                  (!mip || image.level_write_seq[1] == image.gpu_write_seq),
+              "guest bytes the resolve did not write are ordered as a new GPU write");
 
       RenderExecutorTestAccess::ResetBindings(executor);
       context.UnmapMemory(base, allocation_size);
@@ -16220,7 +17567,6 @@ public:
         else if (refusal == "unnormalized-sampler") common.fields[0] = 1u << 15u;
         else if (refusal == "invalid-interval") common.fields[1] = 512u | (256u << 12u);
         else if (refusal == "invalid-mip-filter") common.fields[2] = 3u << 26u;
-        else if (refusal == "minimum-beyond-view") texture.fields[1] = (texture.fields[1] & ~0xfff00u) | (1792u << 8u);
         else Require(name, "fatal selector", false, "unknown minLod refusal case");
       }
       for (u32 i = 0; i < 8; ++i) shaders.SetCsUserSgpr(i, texture.fields[i]);
@@ -16749,6 +18095,389 @@ public:
     context.ShutdownGpu();
     Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
             "call fixture release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // BUFFER_STORE_DWORD through a V# the shader builds: its base from a user pointer and a header
+  // DWORD read at +108 (through a V_MOV/V_READFIRSTLANE round trip), stride 4, and NUM_RECORDS
+  // from lane data (readfirstlane(lane + s2) >> 2). The binding starts at the user pointer and the
+  // shader adds the header's offset: the host does not read the header, here a GPU write that guest
+  // memory lacks. Stores past the shader's count are dropped, and the written bytes reach a later
+  // CPU read. The store runs if the DWORD at +200 is 1: the host reads that table, between the
+  // user pointer and the stores, and it may not end their binding.
+  void CheckRuntimeRecordsStore() {
+    constexpr const char *name = "RuntimeRecordsStore";
+    constexpr uintptr_t base = 0x0000000204e00000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr u32 header = 3u, sentinel = 0xa5a5a5a5u;
+    constexpr auto output = base + 0x100u + header * 32u;
+    constexpr u32 word3 = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+    // One DWORD per element (stride 4), then one DWORDX4 per element (stride 16).
+    std::array<std::vector<u32>, 2> codes;
+    for (const bool wide : {false, true}) {
+    auto &code = codes[wide];
+    code = {
+        EncodeSmem0(0x00, 10, 0), EncodeSmem1(108, 125), // s_load_dword s10, s[0:1], 108
+        EncodeSmem0(0x00, 14, 0), EncodeSmem1(200, 125), // s_load_dword s14, s[0:1], 200
+        EncodeVop2(0x25, 1, 2, 0),                        // v1 = s2 + lane
+        EncodeVop1(0x02, 6, Vgpr(1)),                     // s6 = readfirstlane(v1)
+        EncodeSop2(0x20, 6, 6, InlineU32(2)),             // s6 >>= 2 (NUM_RECORDS)
+        EncodeSopp(0x0c, 0),                              // s_waitcnt
+        EncodeSop2(0x1e, 10, 10, InlineU32(5)),           // s10 <<= 5
+        EncodeSop2(0x00, 8, 0, 10),                       // s8 = s0 + s10
+        EncodeSop2(0x04, 9, 1, InlineU32(0)),             // s9 = s1 + carry
+        EncodeSop2(0x00, 8, 8, 255), 0x100u,              // s8 += 0x100
+        EncodeSop2(0x04, 9, 9, InlineU32(0)),
+        EncodeSop2(0x10, 5, 9, 255), wide ? 0x100000u : 0x40000u, // s5 = s9 | stride
+        EncodeVop1(0x01, 2, 8),                           // v2 = s8
+        EncodeVop1(0x02, 4, Vgpr(2)),                     // s4 = readfirstlane(v2)
+        EncodeSop1(0x03, 7, 255), word3,                  // s7 = word 3
+        EncodeVop2(0x25, 3, InlineU32(1), 0),             // v3 = lane + 1
+        EncodeVop2(0x25, 4, InlineU32(2), 0),             // v4..v6 = lane + 2..4
+        EncodeVop2(0x25, 5, InlineU32(3), 0),
+        EncodeVop2(0x25, 6, InlineU32(4), 0),
+        EncodeSopc(0x06, 14, InlineU32(1)),               // s_cmp_eq_u32 s14, 1
+        EncodeSopp(0x04, 2),                              // s_cbranch_scc0 past the store
+        EncodeMubuf0(wide ? 0x1eu : 0x1cu, 0, true, false), EncodeMubuf1(3, 1, 0)}; // at index lane
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    }
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 &&
+            mapped == reinterpret_cast<void *>(base), "mapping failed");
+    std::vector<u32> fill(size / sizeof(u32), sentinel);
+    fill[108 / sizeof(u32)] = header + 1u;
+    fill[200 / sizeof(u32)] = 1u;
+    Require(name, "backing", LibKernel::Memory::TryWriteBacking(base, fill.data(), size),
+            "guest memory could not be written");
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &shaders = processor.GetShCtx();
+      for (const bool wide : {false, true})
+      for (const u32 records : {40u, 0u, 64u}) {
+        const u32 width = wide ? 4u : 1u;
+        cache.FillBuffer(output, 64u * width * sizeof(u32), sentinel, false);
+        // FillBuffer writes a clean range on the CPU.
+        const auto [buffer, offset] = cache.ObtainBuffer(base + 108u, sizeof(u32), true, true);
+        buffer->Fill(offset, sizeof(u32), header);
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(codes[wide].data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 4});
+        shaders.SetCsUserSgpr(0, static_cast<u32>(base));
+        shaders.SetCsUserSgpr(1, static_cast<u32>(base >> 32u));
+        shaders.SetCsUserSgpr(2, records * 4u);
+        shaders.SetCsUserSgpr(3, 0u);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        Require(name, "header left on the GPU", cache.HasGpuDirtyBytes(base + 108u, sizeof(u32)),
+                "the host read back the header of the store address");
+        Require(name, "GPU-written ownership",
+                records == 0u || cache.HasGpuDirtyBytes(output, records * width * sizeof(u32)),
+                "the stores did not mark their bytes GPU-written");
+        cache.ReadMemory(output, 64u * width * sizeof(u32));
+        std::vector<u32> actual(64u * width);
+        Require(name, "readback", LibKernel::Memory::TryReadBacking(output, actual.data(), actual.size() * sizeof(u32)),
+                "output was unreadable");
+        for (u32 i = 0; i < actual.size(); ++i) {
+          const auto expected = i / width < records ? i / width + i % width + 1u : sentinel;
+          Require(name, "shader record count", actual[i] == expected,
+                  "width=" + std::to_string(width) + " records=" + std::to_string(records) + " word " + std::to_string(i) + " expected " +
+                      Hex(expected) + ", got " + Hex(actual[i]));
+        }
+      }
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // A V# whose address word is a header load at offset 0, in a shader that also stores that word.
+  // variant 0: the store runs before the load, so the V# must take the stored address.
+  // variant 1: the store runs after the load, so the V# must take the address the dispatch found.
+  // variant 2: as 0, but only the GPU knows the stored address and the V# is loaded from.
+  void CheckHostHeaderOverwrite(int variant) {
+    constexpr std::array names {"HostHeaderStoredThenLoaded", "HostHeaderLoadedThenStored",
+                                "HostHeaderStoredThenLoadedFrom"};
+    const char *name = names[variant];
+    constexpr uintptr_t base = 0x0000000205b00000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr u32 found = 0x1000u, stored = 0x2000u, output = 0x3000u;
+    constexpr u32 word3 = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+    const std::vector<u32> store_word = {
+        EncodeMubuf0(0x1c, 0, false, false), EncodeMubuf1(1, 2, 0), // header[0] = v1
+        EncodeSopp(0x0c, 0), 0xbbfd0000u};                          // s_waitcnt, s_waitcnt_vscnt
+    std::vector<u32> code = {
+        EncodeSop1(0x03, 8, 0),                   // header V# s[8:11] = s[0:1]
+        EncodeSop2(0x10, 9, 1, 255), 0x01000000u, // stride 256
+        EncodeSop1(0x03, 10, InlineU32(1)),       // one record
+        EncodeSop1(0x03, 11, 255), word3,
+        EncodeVop1(0x01, 1, 2)};             // v1 = s2, the new address
+    if (variant == 2)
+      code.insert(code.end(), {EncodeMubuf0(0x0c, 200, false, false), EncodeMubuf1(1, 2, 0), // v1 = header[200]
+                               EncodeSopp(0x0c, 0)});
+    if (variant != 1) code.insert(code.end(), store_word.begin(), store_word.end());
+    code.insert(code.end(), {
+        EncodeMubuf0(0x0c, 0, false, false), EncodeMubuf1(2, 2, 0), // v2 = header[0]
+        EncodeSopp(0x0c, 0),
+        EncodeVop1(0x02, 4, Vgpr(2)),        // s4 = readfirstlane(v2)
+        EncodeSop2(0x10, 5, 1, 255), 0x40000u, // stride 4
+        EncodeSop1(0x03, 6, 255), 64u,
+        EncodeSop1(0x03, 7, 255), word3});
+    if (variant == 1) code.insert(code.end(), store_word.begin(), store_word.end());
+    if (variant == 2) {
+      code.insert(code.end(), {
+          EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(3, 1, 0), // v3 = table[lane]
+          EncodeSopp(0x0c, 0),
+          EncodeSop2(0x00, 4, 0, 255), output, // s4 = the output's address
+          EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(3, 1, 0)}); // output[lane] = v3
+    } else {
+      code.insert(code.end(), {
+          EncodeVop2(0x25, 3, 255, 0), 1000u,  // v3 = 1000 + lane
+          EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(3, 1, 0)}); // table[lane] = v3
+    }
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 &&
+            mapped == reinterpret_cast<void *>(base), "mapping failed");
+    std::vector<u32> memory(size / sizeof(u32), 0u);
+    memory[0] = static_cast<u32>(base) + found;
+    if (variant == 2) {
+      memory[200 / 4] = static_cast<u32>(base) + stored;
+      for (u32 i = 0; i < 64u; ++i) {
+        memory[found / 4u + i] = 3000u + i;
+        memory[stored / 4u + i] = 1000u + i;
+      }
+    }
+    Require(name, "backing", LibKernel::Memory::TryWriteBacking(base, memory.data(), size),
+            "guest memory could not be written");
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &shaders = processor.GetShCtx();
+      const auto word = [&](u32 offset) {
+        u32 value = 0;
+        cache.ReadMemory(base + offset, sizeof(value));
+        Require(name, "readback", LibKernel::Memory::TryReadBacking(base + offset, &value, sizeof(value)),
+                "output was unreadable");
+        return value;
+      };
+      const auto dispatch = [&] {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 3});
+        shaders.SetCsUserSgpr(0, static_cast<u32>(base));
+        shaders.SetCsUserSgpr(1, static_cast<u32>(base >> 32u));
+        shaders.SetCsUserSgpr(2, static_cast<u32>(base) + stored);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+      };
+      dispatch();
+      if (variant == 2) {
+        const u32 loaded = word(output + 20u);
+        Require(name, "load address", loaded == 1005u,
+                "the load did not use the header word the shader stored: got " + std::to_string(loaded));
+        context.UnmapMemory(base, size);
+        context.GetCommandScheduler().Finish();
+        return;
+      }
+      const u32 want = variant == 0 ? stored : found, other = variant == 0 ? found : stored;
+      std::printf("%s: header=%s found[5]=%u stored[5]=%u\n", name, Hex(word(0)).c_str(),
+                  word(found + 20u), word(stored + 20u));
+      Require(name, "store address", word(want + 20u) == 1005u && word(other + 20u) == 0u,
+              "the store did not use the header word its load read");
+      dispatch();
+      Require(name, "second dispatch", word(stored + 20u) == 1005u,
+              "the second dispatch did not use the header the first one wrote");
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // The same store-only record count, but the V# address comes from a header read by
+  // BUFFER_LOAD_DWORD at offsets 24 and 108 (vector loads at a uniform address), added in VGPRs
+  // with a carry chain and read back by V_READFIRSTLANE under a narrowed EXEC. Each active lane
+  // then swaps a[lane] and a[63 - lane]: two loads through that V# (GPU address, bounded by the
+  // shader's count) before two stores through it (the sentinel binding). Checks the first
+  // dispatch on memory the cache never saw, a second one reading the first's writes, a CPU write
+  // in between, both header layouts and the count's bounds on loads and stores.
+  void CheckRuntimeRecordsHostLoads() {
+    constexpr const char *name = "RuntimeRecordsHostLoads";
+    constexpr uintptr_t base = 0x0000000205a00000ull;
+    constexpr uint64_t size = 0x10000;
+    constexpr u32 word3 = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+    std::vector<u32> code = {
+        EncodeSMovB32(8, 0),                                     // header V# s[8:11]
+        EncodeSop2(0x10, 9, 1, 255), 0x01000000u,                // stride 256
+        EncodeSop1(0x03, 10, InlineU32(1)),                      // one record
+        EncodeSop1(0x03, 11, 255), word3,
+        EncodeMubuf0(0x0c, 24, false, false), EncodeMubuf1(5, 2, 0),  // v5 = header[24]
+        EncodeMubuf0(0x0c, 108, false, false), EncodeMubuf1(4, 2, 0), // v4 = header[108]
+        EncodeSopp(0x0c, 0),                                     // s_waitcnt
+        EncodeVopc(0xc4, 3, 0),                                  // vcc = s3 > lane
+        EncodeSop1(0x24, 20, 106),                               // s_and_saveexec_b64 s[20:21], vcc
+        EncodeVop2(0x1a, 4, InlineU32(5), 4),                    // v4 <<= 5
+        EncodeVop2(0x1b, 1, InlineU32(16), 5),                   // v1 = v5 & 16
+        EncodeVopc(0xc5, InlineU32(0), 1),                       // vcc = v1 != 0
+        EncodeVop2(0x01, 4, InlineU32(0), 4),                    // v4 = vcc ? v4 : 0
+        EncodeSop2(0x00, 16, 0, 255), 0x100u,                    // s[16:17] = s[0:1] + 0x100
+        EncodeSop2(0x04, 17, 1, InlineU32(0)),
+        EncodeVop3BWord0(0x30f, 7, 106), EncodeVop3Word1(16, Vgpr(4)), // v7 = s16 + v4, carry in vcc
+        EncodeVop1(0x01, 9, InlineU32(0)),                       // v9 = 0
+        EncodeVop2(0x28, 8, 17, 9),                              // v8 = s17 + v9 + vcc
+        EncodeVop1(0x02, 4, Vgpr(7)),                            // s4 = readfirstlane(v7)
+        EncodeVop1(0x02, 5, Vgpr(8)),                            // s5 = readfirstlane(v8)
+        EncodeSop2(0x10, 5, 5, 255), 0x40000u,                   // stride 4
+        EncodeVop2(0x25, 10, 2, 0),                              // v10 = s2 + lane
+        EncodeVop1(0x02, 6, Vgpr(10)),                           // s6 = readfirstlane(v10)
+        EncodeSop2(0x20, 6, 6, InlineU32(2)),                    // s6 >>= 2 (NUM_RECORDS)
+        EncodeSop1(0x03, 7, 255), word3,
+        EncodeVop2(0x26, 11, InlineU32(63), 0),                  // v11 = 63 - lane
+        EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(12, 1, 0),  // v12 = a[lane]
+        EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(13, 1, 11), // v13 = a[63 - lane]
+        EncodeSopp(0x0c, 0),
+        EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(13, 1, 0),  // a[lane] = v13
+        EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(12, 1, 11)}; // a[63 - lane] = v12
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    EnsureRuntimeContext();
+    int64_t physical = -1;
+    Require(name, "allocate", LibKernel::Memory::KernelAllocateDirectMemory(
+        0, LibKernel::Memory::KernelGetDirectMemorySize(), size, size, 0, &physical) == 0,
+        "allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
+        &mapped, size, 0x3, 0x10, physical, size) == 0 &&
+            mapped == reinterpret_cast<void *>(base), "mapping failed");
+    // Header: +24 flags (bit 4 selects the +108 count), +108 count; arrays at +0x100 (no flag)
+    // and +0x100 + 16 * 32 (flag). Every other word holds its own index plus a tag.
+    std::vector<u32> memory(size / sizeof(u32));
+    for (u32 i = 0; i < memory.size(); ++i) memory[i] = 0x10000000u + i;
+    memory[24 / 4] = 0x10u;
+    memory[108 / 4] = 16u;
+    Require(name, "backing", LibKernel::Memory::TryWriteBacking(base, memory.data(), size),
+            "guest memory could not be written");
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &shaders = processor.GetShCtx();
+      const auto dispatch = [&](u32 records, u32 lanes) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 4});
+        shaders.SetCsUserSgpr(0, static_cast<u32>(base));
+        shaders.SetCsUserSgpr(1, static_cast<u32>(base >> 32u));
+        shaders.SetCsUserSgpr(2, records * 4u);
+        shaders.SetCsUserSgpr(3, lanes);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+      };
+      // The swap on the CPU model: loads past the count read zero, stores past it are dropped.
+      const auto model = [&](u32 first, u32 records, u32 lanes) {
+        auto *a = memory.data() + first / 4u;
+        for (u32 lane = 0; lane < lanes; ++lane) {
+          const u32 other = 63u - lane;
+          const u32 x = lane < records ? a[lane] : 0u, y = other < records ? a[other] : 0u;
+          if (lane < records) a[lane] = y;
+          if (other < records) a[other] = x;
+        }
+      };
+      const auto check = [&](const char *step, u32 first, u32 records) {
+        const auto address = base + first;
+        Require(name, "GPU-written ownership",
+                records == 0u || cache.HasGpuDirtyBytes(address, records * sizeof(u32)),
+                std::string(step) + ": the stores did not mark their bytes GPU-written");
+        cache.ReadMemory(address, 80u * sizeof(u32));
+        std::vector<u32> actual(80u);
+        Require(name, "readback", LibKernel::Memory::TryReadBacking(address, actual.data(), actual.size() * sizeof(u32)),
+                "output was unreadable");
+        for (u32 i = 0; i < actual.size(); ++i) {
+          const auto expected = memory[first / 4u + i];
+          Require(name, step, actual[i] == expected,
+                  "word " + std::to_string(i) + " expected " + Hex(expected) + ", got " + Hex(actual[i]));
+        }
+      };
+      constexpr u32 flagged = 0x100u + 16u * 32u;
+      dispatch(64u, 32u); // never-seen memory: the loads read the CPU values
+      model(flagged, 64u, 32u);
+      check("first dispatch", flagged, 64u);
+      dispatch(64u, 32u); // reads the first dispatch's writes
+      model(flagged, 64u, 32u);
+      check("second dispatch", flagged, 64u);
+      for (u32 i = 0; i < 64u; ++i) memory[flagged / 4u + i] = 0x20000000u + i;
+      LibKernel::Memory::WriteBacking(base + flagged, memory.data() + flagged / 4u, 64u * sizeof(u32));
+      Require(name, "CPU write", context.InvalidateMemory(base + flagged, 64u * sizeof(u32)),
+              "the CPU write was not taken");
+      dispatch(40u, 20u);
+      model(flagged, 40u, 20u);
+      check("after a CPU write", flagged, 40u);
+      // Without bit 4 the array starts at +0x100: 40 records, so lanes below 24 load a zero
+      // partner and drop their second store.
+      memory[24 / 4] = 0u;
+      LibKernel::Memory::WriteBacking(base + 24u, &memory[24 / 4], sizeof(u32));
+      Require(name, "header write", context.InvalidateMemory(base + 24u, sizeof(u32)),
+              "the header write was not taken");
+      dispatch(40u, 32u);
+      model(0x100u, 40u, 32u);
+      check("unflagged header", 0x100u, 40u);
+      dispatch(0u, 32u); // no record: nothing loads or stores
+      check("no record", 0x100u, 0u);
+      // A header the GPU wrote: the shader reads it, the host does not.
+      const auto [buffer, offset] = cache.ObtainBuffer(base + 24u, sizeof(u32), true, true);
+      buffer->Fill(offset, sizeof(u32), 0x10u);
+      memory[24 / 4] = 0x10u;
+      dispatch(64u, 32u);
+      Require(name, "header left on the GPU", cache.HasGpuDirtyBytes(base + 24u, sizeof(u32)),
+              "the host read back the header of the store address");
+      model(flagged, 64u, 32u);
+      check("GPU-written header", flagged, 64u);
+      context.UnmapMemory(base, size);
+      context.GetCommandScheduler().Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+            "release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -17920,6 +19649,23 @@ public:
         FillCase{.fill = 0x40404040u, .texel = {0, 0x3c000000u}, .eliminate_fast_clear = true},
         FillCase{.fill = 0x40404040u, .texel = {0, 0x3c000000u}, .reuse_mips = true,
                  .dcc_mips = true},
+        FillCase{.fill = 0xc0c0c0c0u, .texel = {UINT32_MAX},
+                 .layout = Prospero::ChannelLayout::k32, .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0xc0c0c0c0u, .texel = {0x7fffffffu},
+                 .layout = Prospero::ChannelLayout::k32, .type = Prospero::ChannelType::kSInt},
+        FillCase{.fill = 0x40404040u, .texel = {0, 0xffff0000u},
+                 .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x40404040u, .texel = {0xffff0000u},
+                 .layout = Prospero::ChannelLayout::k16_16, .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x80808080u, .texel = {0x3fffffffu},
+                 .layout = Prospero::ChannelLayout::k10_10_10_2,
+                 .type = Prospero::ChannelType::kUInt},
+        FillCase{.fill = 0x80808080u, .texel = {0x007f7f7fu},
+                 .layout = Prospero::ChannelLayout::k8_8_8_8,
+                 .type = Prospero::ChannelType::kSInt},
+        FillCase{.fill = 0x40404040u, .texel = {0x7f000000u},
+                 .layout = Prospero::ChannelLayout::k8_8_8_8,
+                 .type = Prospero::ChannelType::kSNorm},
     };
     EnsureRuntimeContext();
     // Astro's generic metadata fill, through S_ENDPGM; trailing debug data is omitted.
@@ -18134,9 +19880,15 @@ public:
                   "materialization retained a clear key or changed an unselected slice");
         };
 
+        const bool integer = type == Prospero::ChannelType::kUInt ||
+                             type == Prospero::ChannelType::kSInt;
         const auto paint = [&] {
           vk::ClearValue clear{};
-          clear.color.float32 = std::array{1.0f, 0.0f, 1.0f, 1.0f};
+          if (integer) {
+            clear.color.uint32 = std::array{1u, 0u, 1u, 1u};
+          } else {
+            clear.color.float32 = std::array{1.0f, 0.0f, 1.0f, 1.0f};
+          }
           TextureCacheTestAccess::ClearImage(
               texture_cache, scheduler.Current(), color.image_id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, selected_layer, 1}, clear);
@@ -18239,6 +19991,13 @@ public:
           painted = {0x0000ffffu, 0xffffffffu};
         } else if (fill_case.cmask) {
           painted = {0xffff00ffu};
+        } else if (layout == Prospero::ChannelLayout::k8_8_8_8) {
+          painted = {integer ? 0x01010001u : 0x7f7f007fu};
+        } else if (layout == Prospero::ChannelLayout::k10_10_10_2) {
+          painted = {0x40100001u};
+        } else if (integer) {
+          painted = {1u};
+          if (bytes_per_pixel == 8) painted.push_back(0x00010001u);
         } else if (bytes_per_pixel <= 4) {
           const uint32_t one = type == Prospero::ChannelType::kFloat ? 0x3c00u : 0xffffu;
           painted = {bytes_per_pixel == 2 ? one | (one << 16u) : one};
@@ -18304,7 +20063,7 @@ public:
         Require(name, "complete raw native fill after partial fill", read_texel() == expected,
                 "completing a GPU-written metadata fill did not restore its clear");
         if (layout == Prospero::ChannelLayout::k16_16_16_16 && !fill_case.cmask &&
-            !fill_case.reuse_unorm) {
+            !fill_case.reuse_unorm && !integer) {
           auto video = color.desc;
           video.type = BindingType::VideoOut;
           paint();
@@ -18510,6 +20269,26 @@ public:
     constexpr uint64_t htile_address = base + 0x10000;
     constexpr uint64_t copy_address = base + 0x20000;
     constexpr u32 depth_code = 0x2000u;
+    // A truncating driver (MoltenVK) stores floor(exact value * 65535): code / 65535.0f alone
+    // lands one unit low, so every D16 clear between 0 and 1 must survive both conversions.
+    Require(name, "D16 truncation model",
+            std::floor(static_cast<double>(0x4000u / 65535.0f) * 65535.0) == 0x3fffu,
+            "the float clear value no longer truncates below its code");
+    bool d16_clear = HostDepthClear(vk::Format::eD16Unorm, 0.0f) == 0.0f &&
+                     HostDepthClear(vk::Format::eD16Unorm, 1.0f) == 1.0f &&
+                     HostDepthClear(vk::Format::eD32Sfloat, 0.5f) == 0.5f;
+    for (u32 code = 1; d16_clear && code < 0xffffu; code++) {
+      // The exact code and a guest float between codes (nearest code wins).
+      for (const float offset : {0.0f, 0.3f, -0.3f}) {
+        const double stored =
+            static_cast<double>(HostDepthClear(vk::Format::eD16Unorm,
+                                               (static_cast<float>(code) + offset) / 65535.0f)) *
+            65535.0;
+        d16_clear = d16_clear && std::floor(stored) == code && std::round(stored) == code;
+      }
+    }
+    Require(name, "D16 clear value", d16_clear,
+            "a D16 depth clear did not store its nearest code when rounded and when truncated");
     std::vector<u32> copy{EncodeMimg0(0x00, 0x1), EncodeMimg1(4, 0, 2),
                           EncodeMimg0(0x08, 0x1), EncodeMimg1(4, 0, 0)};
     AppendEnd(&copy);
@@ -19779,6 +21558,263 @@ public:
     return written ? 0 : 1;
   }
 
+  void CheckTextureExtents() {
+    constexpr const char *name = "TextureExtents";
+    constexpr uintptr_t base = 0x0000000206c00000ull;
+    constexpr uint64_t allocation_size = 0x80000;
+    constexpr uint64_t alignment = 0x10000;
+    constexpr float paint = 0.375f;
+    constexpr float repaint = 0.625f;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                alignment, 0, &direct_offset) == 0,
+            "texture allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture mapping failed");
+    std::memset(mapped, 0, allocation_size);
+    struct Case {
+      vk::Extent3D large, reduced;
+    };
+    for (const auto &[large, reduced] :
+         {Case{{32, 32, 1}, {30, 32, 1}}, Case{{32, 32, 8}, {32, 32, 5}}}) {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      const auto find = [&](BindingType type, vk::Extent3D extent, bool heap = false,
+                            bool integer = false) {
+        const bool volume = extent.depth > 1;
+        TextureCache::ImageDesc desc{};
+        desc.type = type;
+        desc.heap = heap;
+        desc.info.data = {base, 0};
+        desc.info.pixel_format = integer ? vk::Format::eR32Uint : vk::Format::eR32Sfloat;
+        desc.info.guest_format =
+            integer ? Prospero::BufferFormat::k32UInt : Prospero::BufferFormat::k32Float;
+        desc.info.type = volume ? Prospero::ImageType::kColor3D : Prospero::ImageType::kColor2D;
+        desc.info.extent = extent;
+        desc.info.resources = {1, 1};
+        desc.info.samples = 1;
+        desc.info.tile_mode = Prospero::TileMode::kRenderTarget;
+        desc.info.UpdateSize();
+        desc.view_info.format = desc.info.pixel_format;
+        desc.view_info.type = volume ? vk::ImageViewType::e3D : vk::ImageViewType::e2D;
+        desc.view_info.usage = type == BindingType::Storage ? vk::ImageUsageFlagBits::eStorage
+                               : type == BindingType::Texture ? vk::ImageUsageFlagBits::eSampled
+                                                              : vk::ImageUsageFlagBits::eColorAttachment;
+        const auto id = cache.FindImage(desc);
+        if (type != BindingType::RenderTarget)
+          (void)cache.FindTexture(id, desc);
+        return id;
+      };
+      const auto holds = [&](ImageId id, vk::Extent3D extent) {
+        const vk::Offset3D last{static_cast<int32_t>(extent.width) - 1,
+                                static_cast<int32_t>(extent.height) - 1,
+                                static_cast<int32_t>(extent.depth) - 1};
+        return cache.GetImage(id).backing.extent == extent &&
+               ReadCachedTexel(name, context, id, last) ==
+                   std::vector<u32>{std::bit_cast<u32>(paint)};
+      };
+
+      const auto written = find(BindingType::Storage, large);
+      vk::ClearValue clear{};
+      clear.color.float32 = std::array{paint, 0.f, 0.f, 0.f};
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), written,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, large.depth}, clear);
+      Require(name, "shared image",
+              holds(written, large) && find(BindingType::RenderTarget, reduced) == written &&
+                  find(BindingType::Texture, reduced, true) == written,
+              "a render target or an image heap entry did not keep the larger image");
+      const auto smaller = find(BindingType::Texture, reduced);
+      Require(name, "smaller texture", holds(smaller, reduced),
+              "a smaller texture got a view of the larger image or lost its contents");
+      const auto restored = find(BindingType::RenderTarget, large);
+      Require(name, "larger render target", holds(restored, large),
+              "a larger render target did not grow the image or lost its contents");
+      auto &shared = cache.GetImage(restored);
+      shared.heap_refs = 1u;
+      Require(name, "image heap owner", find(BindingType::Texture, reduced) == restored,
+              "a smaller texture replaced an image that an image heap holds");
+      shared.heap_refs = 0u;
+      shared.binding.is_bound = true;
+      Require(name, "same draw", find(BindingType::Texture, reduced) == restored,
+              "a smaller texture replaced an image of the same draw");
+      shared.binding.is_bound = false;
+      shared.MarkGpuModified(false);
+      shared.MarkMaybeCpuDirty();
+      Require(name, "possible guest write",
+              find(BindingType::Texture, reduced) == restored && holds(restored, large),
+              "a possible guest write discarded the contents of the image");
+      for (const bool block : {false, true}) {
+        if (large.depth != 1)
+          break;
+        const uint64_t address = base + (block ? 0x50800u : 0x40800u);
+        const auto describe = [&](vk::Format format, Prospero::BufferFormat guest_format,
+                                  vk::Extent3D extent) {
+          auto desc = MakeLinearDesc(address, 0, format, guest_format,
+                                     Prospero::ImageType::kColor2D, extent, 1, 8, 1);
+          desc.info.pitch = 0;
+          desc.info.UpdateSize();
+          return desc;
+        };
+        auto wide = describe(vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt,
+                             {512, 1, 1});
+        const auto source = cache.FindImage(wide);
+        (void)cache.FindTexture(source, wide);
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), source,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        cache.InvalidateMemory(address - sizeof(u32), sizeof(u32));
+        const std::vector<u32> stored{0x11111111u, 0x22222222u};
+        LibKernel::Memory::WriteBacking(address, stored.data(), 2 * sizeof(u32));
+        auto narrow = block ? describe(vk::Format::eBc1RgbaUnormBlock,
+                                       Prospero::BufferFormat::kBc1UNorm, {2000, 4, 1})
+                            : describe(wide.info.pixel_format, wide.info.guest_format,
+                                       {500, 1, 1});
+        const auto replacement = cache.FindImage(narrow);
+        (void)cache.FindTexture(replacement, narrow);
+        auto first = ReadCachedTexel(name, context, replacement, {},
+                                     block ? vk::Extent3D{4, 4, 1} : vk::Extent3D{1, 1, 1});
+        first.resize(stored.size());
+        Require(name, block ? "guest write beside a block alias" : "guest write to an edge page",
+                !TextureCacheTestAccess::Contains(cache, source) && first == stored,
+                "a replaced image overwrote a guest write to its untracked edge page");
+      }
+      for (const bool integer : {false, true}) {
+        if (large.depth == 1)
+          break;
+        clear.color.float32[0] = paint;
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(),
+            find(BindingType::Storage, large),
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, large.depth}, clear);
+        const auto shallow = find(BindingType::Storage, reduced);
+        clear.color.float32[0] = repaint;
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), shallow,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, reduced.depth}, clear);
+        const vk::Extent3D deeper{large.width - 2u, large.height, large.depth};
+        const auto other = find(BindingType::Texture, deeper, false, integer);
+        const auto texel = [&](uint32_t depth) {
+          return ReadCachedTexel(name, context, other, {0, 0, static_cast<int32_t>(depth) - 1});
+        };
+        Require(name, integer ? "deeper texture of another format" : "deeper texture",
+                cache.GetImage(other).backing.extent == deeper &&
+                    texel(reduced.depth) == std::vector<u32>{std::bit_cast<u32>(repaint)} &&
+                    texel(large.depth) == std::vector<u32>{std::bit_cast<u32>(paint)},
+                "a deeper texture got a view of the smaller image or lost its contents");
+      }
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "texture unmap failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "texture release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckUnmappedColorMetadata() {
+    constexpr const char *name = "UnmappedColorMetadata";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t metadata_size = 0x48000;
+    constexpr uint64_t dcc_address = base + 0x3fc0000;
+    constexpr uint64_t tail_address = base + 0x4000000;
+    constexpr uint64_t allocation_size = 0x4010000;
+    constexpr uint64_t alignment = 0x10000;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                alignment, 0, &direct_offset) == 0,
+            "texture and metadata allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture and metadata mapping failed");
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      const ShaderTextureResource descriptor{{static_cast<uint32_t>(base >> 8u),
+          0xc4700000u, 0x021bc3bfu, 0x91b00facu, 0, 0x00700000u,
+          0x006b0000u | (static_cast<uint32_t>(dcc_address >> 8u) << 24u),
+          static_cast<uint32_t>(dcc_address >> 16u)}};
+      ShaderRecompiler::IR::DescriptorValue value{};
+      value.dword_count = 8;
+      std::copy_n(descriptor.fields, 8, value.dwords.begin());
+      ShaderRecompiler::IR::ImageResource resource{};
+      resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      resource.numeric_class = Prospero::TextureNumericClass::Float;
+      resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      resource.read = true;
+      const auto check_opaque_black = [&](const char *stage) {
+        const auto binding = RenderExecutorTestAccess::ResolveTexture(executor, resource, value);
+        Require(name, stage,
+                binding.desc.info.metadata.range == GuestRange{dcc_address, metadata_size} &&
+                    cache.FindTexture(binding.image_id, binding.desc) != nullptr &&
+                    ReadCachedTexel(name, context, binding.image_id, {3839, 2159, 0}) ==
+                        std::vector<u32>{0, 0x3c000000u},
+                "the texture does not hold its opaque black clear");
+      };
+
+      WriteMetadata(context, dcc_address, metadata_size, 0x40404040u);
+      check_opaque_black("mapped metadata");
+      const auto [metadata, metadata_offset] =
+          context.GetBufferCache().ObtainBuffer(dcc_address, metadata_size, true);
+      metadata->Fill(metadata_offset, metadata_size, 0);
+      Require(name, "metadata tail unmap",
+              Libs::LibKernel::Memory::KernelMunmap(tail_address, alignment) == 0,
+              "metadata tail unmap failed");
+      Require(name, "GPU-written metadata",
+              context.GetBufferCache().IsRegionGpuModified(
+                  dcc_address, tail_address - dcc_address),
+              "the unmap read back the mapped part of the metadata");
+      check_opaque_black("partly unmapped GPU-written metadata");
+      check_opaque_black("partly unmapped metadata");
+      Require(name, "metadata unmap",
+              Libs::LibKernel::Memory::KernelMunmap(dcc_address, tail_address - dcc_address) == 0,
+              "metadata unmap failed");
+      check_opaque_black("unmapped metadata");
+      RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, dcc_address - base);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+    Require(name, "unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, dcc_address - base) == 0,
+            "texture unmap failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "texture and metadata release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckSampledDccClear() {
     constexpr const char *name = "SampledDccClear";
     constexpr uintptr_t base = 0x0000000205000000ull;
@@ -20398,6 +22434,73 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // One repeating sampler on a 2D image and on a cube, each sampled on its left edge: the 2D
+  // image blends its opposite edge in, a cube face does not unless the sampler asks for it.
+  void CheckCubeEdgeSampler() {
+    constexpr const char *name = "CubeEdgeSampler";
+    auto &context = RuntimeRenderer();
+    std::vector<u32> face{0u, 0x3f800000u}, faces;
+    for (u32 layer = 0; layer < 6; ++layer) faces.insert(faces.end(), face.begin(), face.end());
+    const auto usage = vk::ImageUsageFlagBits::eSampled;
+    const auto layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+    std::array images{
+        CreateImage2D(name, 2, 1, vk::Format::eR32Sfloat, usage, face, 1, layout),
+        CreateImageMips(name, 2, 1, vk::Format::eR32Sfloat, usage, {faces}, 1, layout,
+                        vk::ImageType::e2D, vk::ImageViewType::e2DArray, 6)};
+    for (const bool disable_cube_wrap : {false, true}) {
+      ShaderSamplerResource descriptor{}; // repeats on every axis
+      descriptor.fields[0] = disable_cube_wrap ? 1u << 28u : 0u;
+      descriptor.fields[2] = (1u << 20u) | (1u << 22u);
+      TestCase test;
+      test.name = name;
+      test.has_user_data = true;
+      test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k32Float);
+      std::copy_n(descriptor.fields, 4, test.user_data.begin() + 8);
+      std::copy_n(test.user_data.begin(), 8, test.user_data.begin() + 12);
+      test.user_data[12] = 0x2000u;
+      test.user_data[15] = (static_cast<u32>(Prospero::ImageType::kCube) << 28u) | DstSel(4, 5, 6, 7);
+      test.user_data[16] = 5u;
+      test.user_data[50] = 2u * sizeof(u32);
+      test.user_data[51] = 3u << 28u;
+      test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                      ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+      for (const u32 cube : {0u, 1u}) {
+        // Cube face coordinates run from 1 to 2.
+        AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(cube ? 1.0f : 0.0f));
+        AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(cube ? 1.5f : 0.5f));
+        AppendVMovLiteral(&test.code, 22, std::bit_cast<u32>(3.0f));
+        test.code.push_back(EncodeMimg0(0x27, 0x1, 0, false, cube ? 3 : 1));
+        test.code.push_back(EncodeMimg1(0, 20, cube ? 3 : 0, 2));
+        AppendStoreVgpr(&test.code, 0, cube);
+      }
+      AppendEnd(&test.code);
+      test.expected = {0x3f000000u, disable_cube_wrap ? 0x3f000000u : 0u};
+      const auto compiled = CompileCase(test, SubgroupSize());
+
+      ShaderRecompiler::IR::CompiledShaderInfo program{};
+      program.stage = ShaderType::Compute;
+      program.info.samplers = compiled.program.info.samplers;
+      ShaderRecompiler::IR::ResourceSnapshot snapshot{};
+      snapshot.samplers = compiled.resources.samplers;
+      ShaderStageRuntime runtime{&program, &snapshot};
+      PreparedBindings prepared;
+      context.GetRenderExecutor().PrepareBindings(runtime, prepared);
+
+      auto output = CreateStorageBuffer(name, {}, test.expected.size());
+      Dispatch(test, compiled, output, nullptr, nullptr, nullptr, nullptr, nullptr, images,
+               prepared.samplers);
+      const auto actual = ReadBuffer(name, output, test.expected.size());
+      Require(name, "2D edge", actual[0] == test.expected[0],
+              "a 2D image lost the repeating address mode it shares with a cube");
+      Require(name, disable_cube_wrap ? "face-local edge" : "cube edge",
+              actual[1] == test.expected[1],
+              "a cube face edge took the wrong address mode");
+      DestroyBuffer(&output);
+    }
+    for (auto &image : images) DestroyImage(&image);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckSamplerFilterMode() {
     constexpr const char *name = "SamplerFilterMode";
     if (!m_sampler_filter_minmax) {
@@ -20715,6 +22818,148 @@ public:
               "depth");
       DestroyBuffer(&output);
       RenderExecutorTestAccess::ResetBindings(executor);
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    // A 2D sample or comparison of a 4x depth target or of its stencil plane reads sample 0, also
+    // while the target is the current attachment.
+    {
+      constexpr float stored = 0.4f;
+      constexpr uint32_t stored_stencil = 0x5a;
+      constexpr uint64_t stencil_address = base + 0x10000;
+      std::memset(mapped, 0, allocation_size);
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &cache = context.GetTextureCache();
+      auto &executor = context.GetRenderExecutor();
+      context.MapMemory(base, allocation_size);
+      HW::DepthRenderTarget target{};
+      target.z_info.format = Prospero::DepthFormat::kZ32F;
+      target.z_info.num_samples = 2;
+      target.stencil_info.format = Prospero::StencilFormat::k8UInt;
+      target.stencil_info.htile_stencil_disabled = true;
+      target.z_read_base_addr = target.z_write_base_addr = base;
+      target.stencil_read_base_addr = target.stencil_write_base_addr = stencil_address;
+      target.size = {3, 3, true};
+      registers.SetDepthRenderTarget(target);
+      HW::DepthControl control{};
+      control.z_enable = control.z_write_enable = true;
+      control.zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways);
+      registers.SetDepthControl(control);
+      RenderDepthInfo depth{};
+      RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+      Require(name, "multisampled depth target",
+              depth.image_id && cache.GetImage(depth.image_id).backing.samples == 4,
+              "the depth target is not multisampled");
+      (void)cache.FindDepthTarget(depth.image_id, depth.desc);
+      vk::ClearValue clear{};
+      clear.depthStencil = vk::ClearDepthStencilValue{stored, stored_stencil};
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
+          {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1}, clear);
+
+      enum class Read { Compare, Depth, Stencil };
+      for (const auto read : {Read::Compare, Read::Depth, Read::Stencil}) {
+        const uint64_t address = read == Read::Stencil ? stencil_address : uint64_t{base};
+        ShaderTextureResource descriptor{{static_cast<uint32_t>(address >> 8u),
+            (static_cast<uint32_t>(read == Read::Stencil ? Prospero::BufferFormat::k8UInt
+                                                         : Prospero::BufferFormat::k32Float) << 20u) |
+                (3u << 30u),
+            3u << 14u,
+            DstSel(4, 0, 0, 1) | (2u << 16u) |
+                (static_cast<uint32_t>(Prospero::TileMode::kDepth) << 20u) |
+                (static_cast<uint32_t>(Prospero::ImageType::kColor2DMsaa) << 28u),
+            0, 0x00700020u, 0, 0}};
+        ShaderSamplerResource sampler_descriptor{{read == Read::Compare ? 1u << 12u : 0u, 0,
+                                                  read == Read::Compare ? 1u << 24u : 0u, 0}};
+        TestCase test;
+        test.name = name;
+        test.has_user_data = true;
+        test.image_descriptor_swizzle = descriptor.DstSelXYZW();
+        std::copy_n(descriptor.fields, 8, test.user_data.begin());
+        std::copy_n(sampler_descriptor.fields, 4, test.user_data.begin() + 8);
+        test.opcodes = {ShaderOpcode::V_MOV_B32, ShaderOpcode::IMAGE_SAMPLE,
+                        ShaderOpcode::BUFFER_STORE_DWORD, ShaderOpcode::S_ENDPGM};
+        if (read == Read::Compare) {
+          for (const auto reference : references) {
+            AppendVMovLiteral(&test.code, 20, std::bit_cast<uint32_t>(reference));
+            AppendVMovLiteral(&test.code, 21, std::bit_cast<uint32_t>(0.5f));
+            AppendVMovLiteral(&test.code, 22, std::bit_cast<uint32_t>(0.5f));
+            test.code.push_back(EncodeMimg0(0x2f, 1, 0, false, 1));
+            test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+            AppendStoreVgpr(&test.code, 0, static_cast<uint32_t>(test.expected.size()));
+            test.expected.push_back(reference < stored ? 0x3f800000u : 0u);
+          }
+        } else {
+          AppendVMovLiteral(&test.code, 20, std::bit_cast<uint32_t>(0.5f));
+          AppendVMovLiteral(&test.code, 21, std::bit_cast<uint32_t>(0.5f));
+          test.code.push_back(EncodeMimg0(0x27, 1, 0, false, 1));
+          test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+          AppendStoreVgpr(&test.code, 0, 0);
+          test.expected.push_back(read == Read::Stencil ? stored_stencil
+                                                        : std::bit_cast<uint32_t>(stored));
+        }
+        test.user_data[50] = test.expected.size() * sizeof(uint32_t);
+        AppendEnd(&test.code);
+        const auto compiled = CompileCase(test, SubgroupSize());
+        const auto &resource = compiled.program.info.images.at(0);
+        Require(name, "multisampled depth sampled as 2D",
+                resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2D &&
+                    resource.depth_compare == (read == Read::Compare),
+                "a 2D sample of a multisampled depth texture was not specialized as its sample 0");
+        ShaderRecompiler::IR::ResourceSnapshot snapshot{};
+        snapshot.images.resize(1);
+        snapshot.images[0].dword_count = 8;
+        std::copy_n(descriptor.fields, 8, snapshot.images[0].dwords.begin());
+
+        // No descriptor bindings: only the image transitions of CommitBindings matter here.
+        ShaderRecompiler::IR::CompiledShaderInfo program{};
+        program.stage = ShaderType::Compute;
+        program.info.images.push_back(resource);
+        program.info.images[0].heap = true;
+        ShaderStageRuntime runtime{&program, &snapshot};
+        PreparedBindings prepared;
+        prepared.runtime = &runtime;
+        prepared.images.push_back(
+            RenderExecutorTestAccess::ResolveTexture(executor, resource, snapshot.images[0]));
+        auto &binding = prepared.images[0];
+        Require(name, "multisampled depth binding",
+                binding.image_id == depth.image_id && binding.first_sample,
+                "the depth target was not found, or its sample 0 is not read");
+        executor.RebindImages(prepared);
+        auto &source = cache.GetImage(depth.image_id);
+        const auto saved = source.binding;
+        source.binding.is_target = true;
+        source.binding.attachment_layout = vk::ImageLayout::eDepthStencilAttachmentOptimal;
+        source.binding.attachment_access = vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+        const auto pipeline = RenderExecutorTestAccess::CommitBindings(
+            executor, scheduler.Current(), prepared);
+        Require(name, "multisampled depth companion",
+                source.first_sample_id &&
+                    cache.GetImage(source.first_sample_id).backing.samples == 1 &&
+                    binding.layout == vk::ImageLayout::eDepthStencilReadOnlyOptimal &&
+                    source.backing.state.layout == vk::ImageLayout::eDepthStencilAttachmentOptimal,
+                "sample 0 was not read from a one-sample copy beside the attachment");
+        scheduler.Finish();
+        source.binding = saved;
+        RenderExecutorTestAccess::DestroyDescriptorPipelines(executor, std::span{&pipeline, 1});
+
+        auto output = CreateStorageBuffer(name, {}, test.expected.size());
+        const auto sampler = context.GetSamplerCache().GetSampler(
+            sampler_descriptor, compiled.program.info.samplers[0].integer_border);
+        Image sampled;
+        sampled.view = binding.image_view;
+        sampled.layout = binding.layout;
+        Dispatch(test, compiled, output, nullptr, &sampled, nullptr, nullptr, sampler);
+        Require(name, "sample 0 of a multisampled depth target",
+                ReadBuffer(name, output, test.expected.size()) == test.expected,
+                "the copy does not hold the depth or stencil values of the target");
+        DestroyBuffer(&output);
+        RenderExecutorTestAccess::ResetBindings(executor);
+      }
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
     }
@@ -21538,6 +23783,34 @@ public:
                       cache.FindTexture(binding.image_id, binding.desc) != nullptr,
                   std::string(storage ? "storage" : "sampled") + " view of face " +
                       std::to_string(face) + " did not select the packed array layer");
+        }
+      }
+      auto single_slice = packed_face;
+      single_slice.dwords[3] ^= (static_cast<uint32_t>(Prospero::ImageType::kColor2DArray) ^
+                                 static_cast<uint32_t>(Prospero::ImageType::kColor2D)) << 28u;
+      auto slice_resource = face_resource;
+      for (bool storage : {false, true}) {
+        slice_resource.resource_class = storage ? ShaderRecompiler::IR::ImageResourceClass::Storage
+                                                : ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        slice_resource.read = !storage;
+        slice_resource.written = storage;
+        for (const auto dimension : {ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+                                     ShaderRecompiler::Decoder::ImageDimension::Dim2DArray}) {
+          if (storage && dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2DArray) {
+            continue;
+          }
+          slice_resource.dimension = dimension;
+          for (const uint32_t base_array : {0u, 3u}) {
+            single_slice.dwords[4] = base_array << 16u;
+            const auto binding =
+                RenderExecutorTestAccess::ResolveTexture(executor, slice_resource, single_slice);
+            Require(name, "single-slice view", binding.image_id == owner.image_id &&
+                        binding.desc.view_info.base_layer == 0 &&
+                        binding.desc.view_info.layer_count == 1 &&
+                        cache.FindTexture(binding.image_id, binding.desc) != nullptr,
+                    std::string(storage ? "storage" : "sampled") + " view of a 2D T# with BASE_ARRAY " +
+                        std::to_string(base_array) + " did not select its only slice");
+          }
         }
       }
 
@@ -22999,14 +25272,31 @@ public:
       mipped_storage_resource.mip_mode =
           ShaderRecompiler::IR::ImageMipMode::Dynamic;
       mipped_storage_resource.mip_count = 3;
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-      ExpectFatal("MipViewPhysicalLayoutChange", [&] {
+      if (context.GetGraphics().null_descriptor_enabled) {
+        // Mips 1 to 4 of a linear chain that stores mips 0 to 3.
         auto linear_view = overwide_mipped_storage_descriptor;
+        linear_view.dwords[0] = static_cast<uint32_t>((base + 0x1c0000) >> 8u);
         linear_view.dwords[3] &= ~(0x1fu << 20u);
-        (void)RenderExecutorTestAccess::ResolveTexture(executor, mipped_storage_resource,
-                                                       linear_view);
-      });
-#endif
+        auto linear_resource = mipped_storage_resource;
+        linear_resource.mip_count = 4;
+        PreparedBindings prepared{};
+        ShaderRecompiler::IR::CompiledShaderInfo program{};
+        program.info.images.push_back(linear_resource);
+        ShaderRecompiler::IR::ResourceSnapshot snapshot{};
+        snapshot.images = {linear_view};
+        ShaderStageRuntime runtime{&program, &snapshot};
+        prepared.runtime = &runtime;
+        prepared.images.push_back(
+            RenderExecutorTestAccess::ResolveTexture(executor, linear_resource, linear_view));
+        executor.RebindImages(prepared);
+        auto &binding = prepared.images[0];
+        binding.layout = vk::ImageLayout::eGeneral;
+        Require(name, "dynamic mip view past the stored chain",
+                binding.desc.view_info.level_count == 3 && binding.mip_views.size() == 4 &&
+                    MakeImageInfo(binding, 0).imageView && MakeImageInfo(binding, 2).imageView &&
+                    !MakeImageInfo(binding, 3).imageView,
+                "stored mips were not bound, or the missing one was");
+      }
       auto sampled_overwide_resource = storage_resource;
       sampled_overwide_resource.resource_class =
           ShaderRecompiler::IR::ImageResourceClass::Sampled;
@@ -23084,13 +25374,38 @@ public:
                     store.desc.info.data.size == 0x20000 &&
                     store.desc.view_info.base_level == 0,
                 "a view past MAX_MIP did not rebase to its own 128x128 chain");
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-        ExpectFatal("TailMipViewPastMaxMip", [&] {
+        if (context.GetGraphics().null_descriptor_enabled) {
+          const auto binds_nothing = [&](const ShaderRecompiler::IR::DescriptorValue &value) {
+            const auto binding =
+                RenderExecutorTestAccess::ResolveTexture(executor, storage_resource, value);
+            return !binding.image_id && binding.layout == vk::ImageLayout::eGeneral;
+          };
           auto tail = descriptor;
           tail.dwords[3] = 0xd054402cu;
-          (void)RenderExecutorTestAccess::ResolveTexture(executor, storage_resource, tail);
-        });
-#endif
+          Require(name, "mip view with no storage", binds_nothing(tail),
+                  "a view of mips the texture does not store was bound");
+          auto misaligned = descriptor;
+          misaligned.dwords[0] += 1;
+          Require(name, "misaligned texture", binds_nothing(misaligned),
+                  "a texture was bound at an address its tiling cannot start at");
+          auto unknown = descriptor;
+          unknown.dwords[2] |= 1u << 12u;
+          Require(name, "storage texture with reserved fields", binds_nothing(unknown),
+                  "a storage T# with reserved fields was bound");
+          auto metadata = descriptor;
+          metadata.dwords[6] = 1u << 21u;
+          metadata.dwords[7] = 0xffffffffu;
+          Require(name, "metadata outside guest memory", binds_nothing(metadata),
+                  "a texture was bound with metadata outside guest memory");
+        }
+        // Fields that act on no 2D storage texture change nothing.
+        auto ignored = descriptor;
+        ignored.dwords[2] |= 1u << 31u;
+        ignored.dwords[5] |= 0x12305u | 1u << 23u | 1u << 26u;
+        Require(name, "storage texture with fields without effect",
+                RenderExecutorTestAccess::ResolveTexture(executor, storage_resource, ignored).image_id ==
+                    store.image_id,
+                "a T# was refused for fields its texture does not use");
       }
       {
         // A game samples a 512x32 R32 Standard256B chain, which ends at 1x1
@@ -23266,14 +25581,6 @@ public:
         AppendStoreVgpr(&lod_test.code, 0, 0);
         AppendEnd(&lod_test.code);
         const auto lod_program = CompileCase(lod_test, SubgroupSize());
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-        ExpectFatal("TextureMinLodBeyondView", [&] {
-          auto invalid_lod = lod_descriptor;
-          invalid_lod.dwords[1] |= 1024u << 8u;
-          (void)RenderExecutorTestAccess::ResolveTexture(
-              executor, lod_program.program.info.images[0], invalid_lod);
-        });
-#endif
         const auto lod_binding = RenderExecutorTestAccess::ResolveTexture(
             executor, lod_program.program.info.images[0], lod_descriptor);
         for (uint32_t mip = 0; mip < 4; ++mip) {
@@ -23296,6 +25603,8 @@ public:
             LodCase{0, 0, 1.0f, 1.0f},   LodCase{0, 256, 2.0f, 2.0f},
             LodCase{0, 384, 3.0f, 2.0f}, LodCase{1, 384, 3.0f, 2.0f},
             LodCase{1, 512, 4.0f, 4.0f}, LodCase{1, 0, 2.0f, 2.0f},
+            // Past the last level, the minimum LOD selects it.
+            LodCase{0, 1024, 8.0f, 8.0f}, LodCase{1, 4095, 8.0f, 8.0f},
             LodCase{0, 256, 2.0f, 2.0f}};
         std::array<vk::ImageView, lod_cases.size()> views{};
         for (size_t index = 0; index < lod_cases.size(); ++index) {
@@ -23968,6 +26277,14 @@ public:
         Require(name, "sampled standalone stencil",
                 sampled.image_id == stencil.image_id && texture_cache.FindTexture(sampled.image_id, sampled.desc),
                 "sampling a stencil target created a separate color image");
+        if (context.GetGraphics().null_descriptor_enabled) {
+          auto impossible = sampled_stencil;
+          impossible.dwords[6] = 1u << 21u; // compressed, with HTILE at address 0
+          const auto nothing = RenderExecutorTestAccess::ResolveTexture(executor, sampled_resource, impossible);
+          Require(name, "impossible depth texture",
+                  !nothing.image_id && nothing.layout == vk::ImageLayout::eGeneral,
+                  "a T# that encodes no depth texture was bound");
+        }
 
         auto combined_target = stencil_target;
         combined_target.z_info.format = Prospero::DepthFormat::kZ32F;
@@ -23990,6 +26307,50 @@ public:
         Require(name, "preserved standalone stencil writes", ReadBuffer(name, readback, 1)[0] == 0x5a5a5a5au,
                 "stencil rebinding replaced GPU-written texels with stale guest memory");
         DestroyBuffer(&readback);
+        RenderExecutorTestAccess::ResetBindings(executor);
+        registers.SetDepthControl(phased_depth_control);
+        registers.SetRenderControl(phased_render_control);
+      }
+
+      // The host reads and writes one depth image, the guest may name two.
+      {
+        auto split = phased_depth_target;
+        split.z_info.htile_acceleration = false;
+        split.stencil_info.format = Prospero::StencilFormat::kInvalid;
+        split.htile_data_base_addr = 0;
+        split.z_read_base_addr = base + 0xfa0000;
+        split.z_write_base_addr = base + 0xfb0000;
+        split.size = {3, 3, true};
+        registers.SetDepthRenderTarget(split);
+        registers.SetRenderControl({});
+        const auto resolve = [&](HW::DepthControl control) {
+          registers.SetDepthControl(control);
+          RenderDepthInfo target{};
+          RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), target);
+          return target;
+        };
+        constexpr auto always = static_cast<uint8_t>(vk::CompareOp::eAlways);
+        constexpr auto less = static_cast<uint8_t>(vk::CompareOp::eLess);
+        const auto reads = resolve({.z_enable = true, .zfunc = less});
+        const auto writes = resolve({.z_enable = true, .z_write_enable = true, .zfunc = always});
+        const auto both = resolve({.z_enable = true, .z_write_enable = true, .zfunc = less});
+        Require(name, "separate depth read and write planes",
+                reads.image_id && !reads.left_out &&
+                    reads.desc.info.data.address == split.z_read_base_addr &&
+                    writes.image_id && !writes.left_out &&
+                    writes.desc.info.data.address == split.z_write_base_addr &&
+                    !both.image_id && both.left_out,
+                "a draw bound the plane it does not use, or one that needs both was not left out");
+        split.z_write_base_addr = split.z_read_base_addr;
+        registers.SetDepthRenderTarget(split);
+        registers.SetRenderControl({.copy_stencil_to_color = true});
+        const auto copies = resolve({.z_enable = true, .zfunc = less});
+        registers.SetRenderControl({});
+        auto again = both;
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), again);
+        Require(name, "stencil to color copy",
+                !copies.image_id && copies.left_out && again.image_id && !again.left_out,
+                "a stencil to color copy was not left out, or the next draw was");
         RenderExecutorTestAccess::ResetBindings(executor);
         registers.SetDepthControl(phased_depth_control);
         registers.SetRenderControl(phased_render_control);
@@ -24408,6 +26769,76 @@ public:
                   std::bit_cast<uint32_t>(0.625f), std::bit_cast<uint32_t>(0.625f)},
               "layer86 clear missed, repeated, or changed adjacent layer85");
       DestroyBuffer(&high_slice_readback);
+
+      constexpr uint32_t layered_base = 85;
+      constexpr uint32_t layered_count = 2;
+      constexpr uint32_t layered_pending_masks = 1u << layered_count;
+      constexpr uint32_t layered_passes = layered_pending_masks + 1;
+      const auto layered_htile = high_slice_target.htile_data_base_addr;
+      const auto layered_extent = high_slice.desc.info.extent;
+      auto layered_target = high_slice_target;
+      layered_target.depth_view.slice_start = layered_base;
+      registers.SetDepthRenderTarget(layered_target);
+      RenderColorInfo single_layer_color{};
+      single_layer_color.desc = MakeLinearDesc(
+          base + 0x4c0000, layered_extent.width * layered_extent.height * sizeof(uint32_t),
+          vk::Format::eR8G8B8A8Unorm, Prospero::BufferFormat::k8_8_8_8UNorm,
+          Prospero::ImageType::kColor2D, layered_extent, 1, sizeof(uint32_t), 1);
+      single_layer_color.desc.type = BindingType::RenderTarget;
+      single_layer_color.desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      single_layer_color.image_id = texture_cache.FindImage(single_layer_color.desc);
+      auto layered_readback = CreateHostBuffer(
+          name, layered_passes * layered_count * sizeof(uint32_t),
+          vk::BufferUsageFlagBits::eTransferDst, {});
+      std::vector<uint32_t> layered_expected;
+      for (uint32_t pass = 0; pass < layered_passes; ++pass) {
+        const bool single_layer_pass = pass == layered_pending_masks;
+        const auto pending = single_layer_pass ? layered_pending_masks - 1 : pass;
+        const auto rendered_layers = single_layer_pass ? 1u : layered_count;
+        vk::ClearValue prior_depth{};
+        prior_depth.depthStencil.depth = 0.625f;
+        TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(),
+            high_slice.image_id, {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 87},
+            prior_depth);
+        bool marked = texture_cache.ClearMeta(layered_htile);
+        for (uint32_t layer = 0; layer < layered_count; ++layer) {
+          const bool cleared = (pending >> layer) & 1u;
+          marked &= texture_cache.TouchMeta(layered_htile, layered_base + layer, cleared);
+          layered_expected.push_back(std::bit_cast<uint32_t>(
+              cleared && layer < rendered_layers ? 0.375f : 0.625f));
+        }
+        RenderDepthInfo layered{};
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(
+            executor, scheduler.Current(), layered);
+        const auto rendering = RenderExecutorTestAccess::AcquireRenderTargets(
+            executor, scheduler.Current(), &single_layer_color, single_layer_pass ? 1 : 0,
+            layered);
+        Require(name, "layered HTile clear setup",
+                marked && layered.image_id == high_slice.image_id &&
+                    layered.desc.view_info.base_layer == layered_base &&
+                    layered.desc.view_info.layer_count == layered_count &&
+                    rendering.num_layers == rendered_layers,
+                "the layered depth view was not bound as requested");
+        Require(name, "layered HTile clear consumption",
+                !texture_cache.IsMetaCleared(layered_htile, layered_base) &&
+                    texture_cache.IsMetaCleared(layered_htile, layered_base + 1) ==
+                        single_layer_pass &&
+                    texture_cache.IsMetaCleared(layered_htile, layered_base - 1),
+                "a rendered layer kept its pending clear or an unrendered layer lost it");
+        scheduler.Current().BeginRendering(rendering);
+        scheduler.EndRendering();
+        RenderExecutorTestAccess::ResetBindings(executor);
+        const vk::BufferImageCopy copy{pass * layered_count * sizeof(uint32_t), 0, 0,
+            {vk::ImageAspectFlagBits::eDepth, 0, layered_base, layered_count}, {}, {1, 1, 1}};
+        texture_cache.GetImage(high_slice.image_id).Download(
+            std::span{&copy, 1}, layered_readback.buffer, 0, layered_readback.size);
+      }
+      scheduler.Current().Handle().pipelineBarrier2(readback_dependency);
+      scheduler.Finish();
+      Require(name, "layered HTile clear contents",
+              ReadBuffer(name, layered_readback, layered_expected.size()) == layered_expected,
+              "a pending layer was not cleared or a rendered layer was cleared again");
+      DestroyBuffer(&layered_readback);
       registers.SetDepthClearValue(0.0f);
 
       // DB override copies run with depth and stencil tests disabled.
@@ -26809,6 +29240,11 @@ public:
     constexpr uint64_t allocation_size = 0x40000;
     constexpr uint64_t rect_address = depth_address + 0x8000;
     constexpr uint64_t index_address = rect_address + 0x1000;
+    constexpr uint64_t fetch_vertex_address = index_address + 0x1000;
+    constexpr uint64_t fetch_instance_address = fetch_vertex_address + 0x1000;
+    constexpr uint64_t fetch_table_address = fetch_instance_address + 0x1000;
+    constexpr uint64_t fetch_marker_address = fetch_table_address + 0x1000;
+    constexpr uint64_t fetch_marker_table_address = fetch_marker_address + 0x100;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -26854,6 +29290,50 @@ public:
                   sizeof(rect_vertices));
       constexpr std::array<uint32_t, 3> indices{0, 1, 2};
       std::memcpy(reinterpret_cast<void *>(index_address), indices.data(), sizeof(indices));
+      for (uint32_t element = 0; element < 16; element++) {
+        const auto marker = [](bool selected) {
+          return selected ? 0x3f800000u : 0u;
+        };
+        const std::array<u32, 4> vertex_record{
+            marker(element >= 7 && element <= 9), 0, 0, 0};
+        const std::array<u32, 4> instance_record{marker(element == 6), 0, 0, 0};
+        std::memcpy(
+            reinterpret_cast<void *>(fetch_vertex_address + element * 16),
+            vertex_record.data(), sizeof(vertex_record));
+        std::memcpy(
+            reinterpret_cast<void *>(fetch_instance_address + element * 16),
+            instance_record.data(), sizeof(instance_record));
+      }
+      std::array<u32, 10> fetch_tables{};
+      for (const auto [slot, address] :
+           {std::pair<u32, uint64_t>{0, fetch_vertex_address},
+            {1, fetch_instance_address}}) {
+        ShaderBufferResource descriptor{
+            {0, 16u << 16u, 16,
+             DstSel(4, 5, 6, 7) |
+                 (static_cast<u32>(Prospero::BufferFormat::k32_32_32_32Float)
+                  << 12u)}};
+        descriptor.UpdateAddress48(address);
+        std::copy_n(descriptor.fields, 4, fetch_tables.begin() + slot * 4);
+      }
+      constexpr u32 second_buffer = 1u, instance_rate = 1u << 26u;
+      fetch_tables[9] = second_buffer | instance_rate;
+      std::memcpy(reinterpret_cast<void *>(fetch_table_address),
+                  fetch_tables.data(), sizeof(fetch_tables));
+      // Every element of this table's two buffers holds the marker.
+      for (uint32_t element = 0; element < 16; element++) {
+        const std::array<u32, 4> record{0x3f800000u, 0, 0, 0};
+        std::memcpy(reinterpret_cast<void *>(fetch_marker_address + element * 16),
+                    record.data(), sizeof(record));
+      }
+      for (u32 slot = 0; slot < 2; slot++) {
+        ShaderBufferResource descriptor{{0, 0, 0, 0}};
+        std::copy_n(fetch_tables.begin() + slot * 4, 4, descriptor.fields);
+        descriptor.UpdateAddress48(fetch_marker_address);
+        std::copy_n(descriptor.fields, 4, fetch_tables.begin() + slot * 4);
+      }
+      std::memcpy(reinterpret_cast<void *>(fetch_marker_table_address),
+                  fetch_tables.data(), sizeof(fetch_tables));
     }
     resources.MapMemory(depth_address, allocation_size);
     if (depth_feedback) {
@@ -26998,6 +29478,51 @@ public:
           scheduler.Current(), state, {state.color_info, state.color_count}, baked_feedback);
     };
     auto &filled = pipeline(true, 2, 2);
+    if (!depth_feedback && !packed_vertex_color && m_pipeline_cache_control) {
+      // KYTY_PIPELINE_PROBE_THREADS: a cached-only creation leaves nothing behind, or gives a pipeline.
+      vk::PipelineCache driver_cache;
+      const vk::PipelineCacheCreateInfo cache_info{};
+      Require(name, "probe cache",
+              m_device.createPipelineCache(&cache_info, nullptr, &driver_cache) == vk::Result::eSuccess,
+              "vkCreatePipelineCache failed");
+      PipelineRenderingState rendering{.color_count = 1};
+      rendering.color_formats[0] = color.desc.view_info.format;
+      PipelineVertexInputState vertex_input{};
+      vertex_input.binding_count = 1;
+      // A new stride each run: the driver's own disk cache does not hold it, so the first probe misses.
+      vertex_input.bindings[0].stride =
+          vertex.buffers[0].stride + 4 * static_cast<uint32_t>(std::chrono::system_clock::now().time_since_epoch().count() / 1000 % 500);
+      vertex_input.attribute_count = 2;
+      vertex_input.attributes[1].offset = 2 * sizeof(float);
+      PipelineStaticParameters params{.topology = vk::PrimitiveTopology::eTriangleList};
+      params.color_mask[0] = 0xf;
+      const std::array<const ShaderModule *, 1> stages{&vertex_shader};
+      const auto create = [&](PipelineCache::Pipeline &out, bool cached_only) {
+        return CreatePipelineInternal(m_runtime_context, out, rendering, vertex_input, params, stages,
+                                      &pixel_shader, driver_cache, cached_only);
+      };
+      const auto check = [&](const char *step, bool created, PipelineCache::Pipeline &out) {
+        Require(name, step,
+                created == static_cast<bool>(out.pipeline) && created == static_cast<bool>(out.pipeline_layout) &&
+                    created == static_cast<bool>(out.descriptor_set_layout),
+                "the result does not match the objects left in the pipeline");
+        m_device.destroyPipeline(out.pipeline, nullptr);
+        m_device.destroyPipelineLayout(out.pipeline_layout, nullptr);
+        m_device.destroyDescriptorSetLayout(out.descriptor_set_layout, nullptr);
+      };
+      PipelineCache::Pipeline probed{}, compiled{}, cached{};
+      // Not required to miss: another driver may still find it.
+      const bool early = create(probed, true);
+      std::printf("%s: probe with an empty cache: %s\n", name, early ? "created" : "compile required");
+      check("probe, empty cache", early, probed);
+      const bool full = create(compiled, false);
+      Require(name, "full creation", full, "a creation that may compile reported a cache miss");
+      check("full creation", full, compiled);
+      const bool hit = create(cached, true);
+      Require(name, "probe, filled cache", hit, "a pipeline of the cache was not created without compiling");
+      check("probe, filled cache", hit, cached);
+      m_device.destroyPipelineCache(driver_cache, nullptr);
+    }
     if (!depth_feedback && !packed_vertex_color) {
       auto msaa = color;
       auto &info = msaa.desc.info;
@@ -27175,6 +29700,14 @@ public:
                   line_pixels[interior] == 0 &&
                   std::ranges::any_of(line_pixels, [](u32 value) { return value == 0x3f800000u; }),
               "wireframe did not preserve triangle edges while leaving its interior empty");
+      // A GPU without provokingVertexLast (MoltenVK) draws the last-vertex state with the
+      // first-vertex pipeline instead of stopping.
+      const bool provoking_last_enabled = m_runtime_context.provoking_vertex_last_enabled;
+      m_runtime_context.provoking_vertex_last_enabled = false;
+      const auto fallback = pipeline(true, 2, 2, true).pipeline;
+      m_runtime_context.provoking_vertex_last_enabled = provoking_last_enabled;
+      Require(name, "provoking vertex fallback", fallback == filled.pipeline,
+              "a last-vertex draw without provokingVertexLast did not use the first-vertex pipeline");
       auto &last_vertex = pipeline(true, 2, 2, true);
       Require(name, "provoking vertex pipeline cache",
               last_vertex.pipeline != filled.pipeline &&
@@ -27347,6 +29880,122 @@ public:
       check_stencil("masked compare passes", false, 0xb8, 0xb9);
       check_stencil("masked compare fails", false, 0xb0, 0xb0);
 
+      {
+        using Prospero::StencilOp;
+        const auto resolve_stencil = [&](vk::CompareOp compare, std::array<StencilOp, 3> ops,
+                                         HW::StencilMask mask) {
+          stencil_control.stencilfunc = stencil_control.stencilfunc_bf =
+              static_cast<uint8_t>(compare);
+          registers.SetDepthControl(stencil_control);
+          const auto [fail, pass, depth_fail] = std::array{static_cast<uint8_t>(ops[0]),
+              static_cast<uint8_t>(ops[1]), static_cast<uint8_t>(ops[2])};
+          registers.SetStencilControl({fail, pass, depth_fail, fail, pass, depth_fail});
+          registers.SetStencilMask({mask.stencil_testval, mask.stencil_mask, mask.stencil_writemask,
+              mask.stencil_opval, mask.stencil_testval, mask.stencil_mask, mask.stencil_writemask,
+              mask.stencil_opval});
+          RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+        };
+        constexpr auto keep = StencilOp::kKeep;
+        // {test, compare mask, write mask, operation value}: Vulkan has none of these operations.
+        resolve_stencil(vk::CompareOp::eAlways, {keep, StencilOp::kXor, keep}, {0, 0, 0xff, 0x0f});
+        check_stencil("partial XOR", false, 0x35, 0x3a);
+        resolve_stencil(vk::CompareOp::eAlways, {keep, StencilOp::kAnd, keep}, {0, 0, 0xff, 0xf0});
+        check_stencil("AND", false, 0x35, 0x30);
+        resolve_stencil(vk::CompareOp::eEqual, {keep, StencilOp::kOr, keep}, {0x08, 0x08, 0xff, 0x0f});
+        check_stencil("OR where the comparison passes", false, 0xb8, 0xbf);
+        check_stencil("OR where the comparison fails", false, 0xb0, 0xb0);
+        resolve_stencil(vk::CompareOp::eAlways, {keep, StencilOp::kOnes, keep}, {0x12, 0xff, 0x3f, 0});
+        check_stencil("ones", false, 0x80, 0xbf);
+        // The compared value is known to be 1 here, so writing 3 only flips bit 1.
+        resolve_stencil(vk::CompareOp::eEqual, {keep, StencilOp::kReplaceOp, keep},
+                        {0x01, 0xff, 0xff, 0x03});
+        check_stencil("replacement of the compared value", false, 0x01, 0x03);
+        check_stencil("replacement where the comparison fails", false, 0x02, 0x02);
+
+        // Whatever the registers hold, the stencil test covers the guest's pixels, and a write is
+        // the guest's or none at all.
+        const auto guest_result = [](StencilOp op, uint8_t s, uint8_t test, uint8_t value) -> uint8_t {
+          switch (op) {
+            case StencilOp::kZero: return 0;
+            case StencilOp::kOnes: return 0xff;
+            case StencilOp::kReplaceTest: return test;
+            case StencilOp::kReplaceOp: return value;
+            case StencilOp::kInvert: return static_cast<uint8_t>(~s);
+            case StencilOp::kAnd: return s & value;
+            case StencilOp::kOr: return s | value;
+            case StencilOp::kXor: return s ^ value;
+            case StencilOp::kNand: return static_cast<uint8_t>(~(s & value));
+            case StencilOp::kNor: return static_cast<uint8_t>(~(s | value));
+            case StencilOp::kXnor: return static_cast<uint8_t>(~(s ^ value));
+            default: return s;
+          }
+        };
+        const auto compares = [](vk::CompareOp op, uint32_t reference, uint32_t s) {
+          switch (op) {
+            case vk::CompareOp::eNever: return false;
+            case vk::CompareOp::eLess: return reference < s;
+            case vk::CompareOp::eEqual: return reference == s;
+            case vk::CompareOp::eLessOrEqual: return reference <= s;
+            case vk::CompareOp::eGreater: return reference > s;
+            case vk::CompareOp::eNotEqual: return reference != s;
+            case vk::CompareOp::eGreaterOrEqual: return reference >= s;
+            default: return true;
+          }
+        };
+        constexpr std::array bitwise{StencilOp::kKeep, StencilOp::kZero, StencilOp::kOnes,
+            StencilOp::kReplaceTest, StencilOp::kReplaceOp, StencilOp::kInvert, StencilOp::kAnd,
+            StencilOp::kOr, StencilOp::kXor, StencilOp::kNand, StencilOp::kNor, StencilOp::kXnor};
+        constexpr std::array<uint8_t, 6> masks{0x00, 0x01, 0x0f, 0x80, 0xf0, 0xff};
+        uint32_t random = 1;
+        const auto next = [&](uint32_t bound) {
+          random = random * 1664525u + 1013904223u;
+          return (random >> 16u) % bound;
+        };
+        uint32_t dropped = 0;
+        constexpr uint32_t states = 4000;
+        for (uint32_t state = 0; state < states; ++state) {
+          const auto compare = static_cast<vk::CompareOp>(next(8));
+          // Half of the states use one operation, as games do.
+          std::array ops{keep, bitwise[next(bitwise.size())], keep};
+          if ((state & 1u) != 0) ops[0] = bitwise[next(bitwise.size())];
+          const HW::StencilMask mask{static_cast<uint8_t>(next(256)), masks[next(masks.size())],
+              masks[next(masks.size())], static_cast<uint8_t>(next(256))};
+          resolve_stencil(compare, ops, mask);
+          const auto &host = depth.stencil_front;
+          bool exact = true;
+          for (uint32_t value = 0; value < 256; ++value) {
+            const auto s = static_cast<uint8_t>(value);
+            const bool pass = compares(compare, mask.stencil_testval & mask.stencil_mask,
+                                       s & mask.stencil_mask);
+            Require(name, "converted stencil comparison",
+                    pass == compares(host.compareOp, host.reference & host.compareMask,
+                                     s & host.compareMask),
+                    "a converted stencil state covers other pixels");
+            const auto guest = guest_result(ops[pass ? 1 : 0], s, mask.stencil_testval,
+                                            mask.stencil_opval);
+            const auto wanted = static_cast<uint8_t>((s & ~mask.stencil_writemask) |
+                                                     (guest & mask.stencil_writemask));
+            uint8_t result = s;
+            switch (pass ? host.passOp : host.failOp) {
+              case vk::StencilOp::eKeep: break;
+              case vk::StencilOp::eZero: result = 0; break;
+              case vk::StencilOp::eReplace: result = static_cast<uint8_t>(host.reference); break;
+              case vk::StencilOp::eInvert: result = static_cast<uint8_t>(~s); break;
+              default: Require(name, "converted stencil operation", false, "unexpected operation");
+            }
+            result = static_cast<uint8_t>((s & ~host.writeMask) | (result & host.writeMask));
+            exact &= result == wanted;
+            Require(name, "converted stencil write",
+                    result == wanted || (pass ? host.passOp : host.failOp) == vk::StencilOp::eKeep,
+                    "a converted stencil state writes a value the guest does not");
+          }
+          dropped += exact ? 0u : 1u;
+        }
+        std::printf("[gpu] stencil states with dropped writes: %u of %u\n", dropped, states);
+        stencil_control.stencilfunc = stencil_control.stencilfunc_bf =
+            static_cast<uint8_t>(vk::CompareOp::eEqual);
+      }
+
       // SPI_PS_IN_CONTROL must select the native wave width through the actual
       // program cache. In wave32 a low-word compare preserves scalar VCC_HI.
       static const auto native_vertex = [] {
@@ -27434,6 +30083,15 @@ public:
                   writing.VertexStages().size() == 1 &&
                   writing.vertex_info[0].stage.handle != nullptr,
               "pixel activity or its MRT mask ignored the color outputs or depth side effects");
+      const auto shader_stages = registers.GetShaderStages();
+      registers.SetShaderStages(0x20);
+      registers.SetGsMaxVertOut(0);
+      const auto silent_geometry = refresh();
+      registers.SetShaderStages(shader_stages);
+      Require(name, "geometry shader without output vertices",
+              silent_geometry.vertex_info[0].logical_stage == ShaderType::Mesh &&
+                  !silent_geometry.vertex_info[0].stage,
+              "a geometry shader that emits no vertex compiled a program to draw with");
       std::array<uint64_t, 2> wave_ids{};
       std::array<std::vector<u32>, 2> wave_keys;
       struct PixelWaveCase { uint32_t control, width, color; };
@@ -27466,6 +30124,101 @@ public:
       Require(name, "pixel wave cache distinction",
               wave_ids[0] != wave_ids[1] && wave_keys[0] != wave_keys[1],
               "wave32 and wave64 pixel programs shared a cache key");
+
+      constexpr u32 exported_test_value = 0x5a;
+      constexpr u32 exported_operation_value = 0xa5;
+      static const auto stencil_pixel = [] {
+        std::vector<u32> code;
+        AppendVMovU32(&code, 0, 0);
+        AppendVMovLiteral(&code, 1, exported_operation_value << 8u | exported_test_value);
+        AppendVMovLiteral(&code, 2, 0x3f800000u);
+        code.push_back(EncodeExp0(0x08, 0x2, false));
+        code.push_back(EncodeExp1(0, 1, 0, 0));
+        code.push_back(EncodeExp0(0x00, 0xf));
+        code.push_back(EncodeExp1(2, 2, 2, 2));
+        AppendEnd(&code);
+        return code;
+      }();
+      const auto stencil_pixel_address = reinterpret_cast<uint64_t>(stencil_pixel.data());
+      ShaderMapUserData(stencil_pixel_address,
+          {.type = Prospero::ShaderBinaryType::kPs,
+           .code_size_bytes = static_cast<uint32_t>(stencil_pixel.size() * sizeof(u32))});
+      shaders.SetPsShaderBase(stencil_pixel_address);
+      struct StencilExportCase {
+        const char *label;
+        HW::DepthShaderControl control;
+        vk::CompareOp compare;
+        Prospero::StencilOp pass;
+        uint8_t test, compare_mask, write_mask, operation;
+        uint8_t initial, exported, from_registers;
+        ShaderStencilExport use;
+      };
+      using Prospero::StencilOp;
+      const std::array stencil_export_cases{
+          StencilExportCase{"operation value",
+              {.shader_z_behavior = 1, .shader_stencil_op_export_enable = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceOp, 0x11, 0xff, 0xff, 0x00,
+              0x35, 0xa5, 0x00, ShaderStencilExport::Operation},
+          StencilExportCase{"masked operation value", {.shader_stencil_op_export_enable = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceOp, 0x11, 0xff, 0x0f, 0x00,
+              0x3b, 0x35, 0x30, ShaderStencilExport::Operation},
+          StencilExportCase{"test value comparison", {.shader_stencil_test_export_enable = true},
+              vk::CompareOp::eEqual, StencilOp::kZero, 0x11, 0xff, 0xff, 0x00,
+              0x5a, 0x00, 0x5a, ShaderStencilExport::Test},
+          StencilExportCase{"test value replacement", {.shader_stencil_test_export_enable = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceTest, 0x11, 0xff, 0xff, 0x00,
+              0x35, 0x5a, 0x11, ShaderStencilExport::Test},
+          StencilExportCase{"operation value beside a register comparison",
+              {.shader_stencil_op_export_enable = true},
+              vk::CompareOp::eEqual, StencilOp::kReplaceOp, 0x08, 0x08, 0x01, 0x00,
+              0xb9, 0xb8, 0xb8, ShaderStencilExport::None},
+          StencilExportCase{"early tests",
+              {.shader_stencil_op_export_enable = true, .depth_before_shader = true},
+              vk::CompareOp::eAlways, StencilOp::kReplaceOp, 0x11, 0xff, 0xff, 0x42,
+              0x35, 0x42, 0x42, ShaderStencilExport::None},
+      };
+      const bool stencil_export_supported = m_runtime_context.stencil_export_enabled;
+      for (const auto &test : stencil_export_cases) {
+        const auto pass = static_cast<uint8_t>(test.pass);
+        auto control = stencil_control;
+        control.stencilfunc = control.stencilfunc_bf = static_cast<uint8_t>(test.compare);
+        registers.SetDepthControl(control);
+        registers.SetStencilControl({0, pass, 0, 0, pass, 0});
+        registers.SetStencilMask({test.test, test.compare_mask, test.write_mask, test.operation,
+                                  test.test, test.compare_mask, test.write_mask, test.operation});
+        registers.SetDepthShaderControl(test.control);
+        registers.SetTargetOutputMode(0, 0);
+        const bool uses_export = stencil_export_supported && test.use != ShaderStencilExport::None;
+        Require(name, "pixel stage activity for a stencil export", refresh().ps_active == uses_export,
+                test.label);
+        registers.SetTargetOutputMode(0, 4);
+        native_programs();
+        Require(name, "pixel stencil export selection",
+                pixel.ps_stencil_export ==
+                        (stencil_export_supported ? test.use : ShaderStencilExport::None) &&
+                    pixel.ps_early_z == (!uses_export && (test.control.depth_before_shader ||
+                                                          test.control.shader_z_behavior == 1)),
+                test.label);
+        RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+        vk::ClearValue clear{};
+        clear.depthStencil = vk::ClearDepthStencilValue{0.625f, test.initial};
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
+            {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
+             0, 1, 0, 1}, clear);
+        draw(pipeline(true, 2, 2));
+        const auto result = read_stencil();
+        const std::span stencil_bytes{reinterpret_cast<const uint8_t *>(result.data()),
+                                      extent * extent};
+        const auto expected = uses_export ? test.exported : test.from_registers;
+        Require(name, "pixel stencil export result",
+                std::ranges::all_of(stencil_bytes, [&](uint8_t value) { return value == expected; }),
+                test.label);
+      }
+      registers.SetDepthShaderControl({});
+      registers.SetDepthControl(stencil_control);
+      shaders.SetPsShaderBase(pixel_address);
+      native_programs();
+      depth.stencil_test_enable = false;
 
       static const auto waterfall_vertex = [&] {
         std::vector<u32> code;
@@ -27863,6 +30616,34 @@ public:
       Require(name, "disabled stale PS preserves fixed-function depth",
               std::ranges::all_of(depth_only_pixels, [](u32 v) { return v == 0; }),
               "disabled color exports invoked the stale PS or clipped fixed-function depth");
+      // PA_SC_AA_MASK holds 16 samples for each pixel of a quad: here a checkerboard.
+      const auto in_checkerboard = [&](size_t pixel) { return (pixel % extent + pixel / extent) % 2 == 0; };
+      const auto set_checkerboard = [&](bool enabled) {
+        registers.SetAaMask(0, enabled ? 0x0000ffffu : UINT32_MAX);
+        registers.SetAaMask(1, enabled ? 0xffff0000u : UINT32_MAX);
+      };
+      const auto clear_depth_to_one = [&] {
+        vk::ClearValue one{};
+        one.depthStencil.depth = 1.0f;
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth.image_id,
+            {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1}, one);
+      };
+      const auto depth_follows = [&](bool masked) {
+        const auto pixels = ReadCachedTexel(name, context, depth.image_id, {}, {extent, extent, 1});
+        for (size_t pixel = 0; pixel < pixels.size(); pixel++) {
+          if (pixels[pixel] != (masked && !in_checkerboard(pixel) ? 0x3f800000u : 0u)) return false;
+        }
+        return true;
+      };
+      for (const bool masked : {true, false}) {
+        set_checkerboard(masked);
+        clear_depth_to_one();
+        RenderExecutorTestAccess::DrawAuto(
+            executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+        Require("PixelSampleMask", masked ? "depth-only draw" : "depth-only draw after a masked one",
+                depth_follows(masked),
+                "a draw without a pixel shader did not follow PA_SC_AA_MASK");
+      }
       registers.SetPsInControl(0x8000);
       registers.SetTargetOutputMode(0, 4);
 
@@ -27904,6 +30685,31 @@ public:
                   "shader output routing used the write mask or clipped MRT3 with stale MRT0");
         }
       }
+      // The same shader with and without the mask, in the early-Z state: depth follows the mask too.
+      registers.SetDepthControl({.z_enable = true, .z_write_enable = true,
+                                .zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
+      registers.SetDepthShaderControl({.shader_z_behavior = 1});
+      for (const bool masked : {false, true, false}) {
+        set_checkerboard(masked);
+        clear_depth_to_one();
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+        RenderExecutorTestAccess::DrawAuto(
+            executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+        const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                            {}, {extent, extent, 1});
+        for (size_t component = 0; component < pixels.size(); component++) {
+          const bool covered = !masked || in_checkerboard(component / 4);
+          const auto expected = !covered ? 0u : component % 4 == 3 ? 0x3f800000u : 0x3e800000u;
+          Require("PixelSampleMask", masked ? "color" : "color without a mask",
+                  pixels[component] == expected, "color coverage did not follow PA_SC_AA_MASK");
+        }
+        Require("PixelSampleMask", masked ? "depth" : "depth without a mask", depth_follows(masked),
+                "depth coverage did not follow PA_SC_AA_MASK");
+      }
+      std::printf("[gpu]     %-32s ok\n", "PixelSampleMask");
+      registers.SetDepthControl({});
+      registers.SetDepthShaderControl({});
 
       static const auto snorm_pixel = [] {
         std::vector<u32> code;
@@ -28194,6 +31000,200 @@ public:
         }
       }
 
+      static const auto fetch_vertex = [] {
+        std::vector<u32> code;
+        AppendVop3(&code, 0x15du, 5, 12, InlineU32(0),
+                   Vgpr(5));
+        AppendVop3(&code, 0x15du, 8, 13, InlineU32(0),
+                   Vgpr(8));
+        code.push_back(EncodeSMovB32(0, InlineU32(0)));
+        code.push_back(EncodeSmem0(0x02u, 20, 4));
+        code.push_back(EncodeSmem1(0));
+        code.push_back(EncodeSmem0(0x02u, 24, 4));
+        code.push_back(EncodeSmem1(16));
+        code.push_back(EncodeVop2(0x01u, 0, Vgpr(8), 5));
+        code.push_back(EncodeMubuf0(0x03u, 0, true));
+        code.push_back(EncodeMubuf1(9, 5, 0));
+        code.push_back(EncodeMubuf0(0x03u, 0, true));
+        code.push_back(EncodeMubuf1(13, 6, 0));
+        AppendVMovLiteral(&code, 1, 0xbf800000u);
+        AppendVMovLiteral(&code, 2, 0x40400000u);
+        code.push_back(EncodeVopc(0xc2, InlineU32(8), 5));
+        code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+        code.push_back(EncodeVopc(0xc2, InlineU32(9), 5));
+        code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+        code.push_back(EncodeVopc(0xc2, InlineU32(6), 8));
+        code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 3));
+        code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 4));
+        AppendVMovU32(&code, 0, 0);
+        code.push_back(EncodeVop2(0x08, 6, Vgpr(9), 13));
+        code.push_back(EncodeExp0(0x0c, 0xf));
+        code.push_back(EncodeExp1(3, 4, 0, 6));
+        for (u32 parameter = 0; parameter < 8; parameter++) {
+          code.push_back(EncodeExp0(0x20 + parameter, 0xf));
+          code.push_back(EncodeExp1(0, 0, 0, 0));
+        }
+        AppendEnd(&code);
+        return code;
+      }();
+      static auto fetch_offsets = [] {
+        std::array<uint16_t,
+                   static_cast<size_t>(DirectResourceType::Last) + 1>
+            offsets{};
+        offsets.fill(ILLEGAL_DIRECT_OFFSET);
+        offsets[static_cast<size_t>(
+            DirectResourceType::PtrVertexBufferTable)] = 0;
+        offsets[static_cast<size_t>(
+            DirectResourceType::PtrVertexAttribDescTable)] = 2;
+        return offsets;
+      }();
+      static ShaderUserData fetch_user_data{};
+      fetch_user_data.direct_resource_offset = fetch_offsets.data();
+      fetch_user_data.direct_resource_count =
+          static_cast<uint16_t>(fetch_offsets.size());
+      static std::array<ShaderSemantic, 2> fetch_semantics{};
+      for (u32 semantic = 0; semantic < fetch_semantics.size(); semantic++) {
+        fetch_semantics[semantic].semantic = semantic;
+        fetch_semantics[semantic].hardware_mapping = semantic;
+        fetch_semantics[semantic].size_in_elements = 4;
+      }
+      const auto fetch_vs = reinterpret_cast<uint64_t>(fetch_vertex.data());
+      ShaderMapUserData(
+          fetch_vs,
+          {.type = Prospero::ShaderBinaryType::kGs,
+           .user_data = &fetch_user_data,
+           .input_semantics = fetch_semantics.data(),
+           .num_input_semantics = static_cast<uint32_t>(fetch_semantics.size()),
+           .code_size_bytes =
+               static_cast<uint32_t>(fetch_vertex.size() * sizeof(u32))});
+      shaders.SetEsShaderBase(fetch_vs);
+      shaders.SetGsShaderResource2({.user_sgpr = 6});
+      for (const auto [sgpr, value] :
+           {std::pair<u32, u32>{0, static_cast<u32>(fetch_table_address)},
+            {1, static_cast<u32>(fetch_table_address >> 32u)},
+            {2, static_cast<u32>(fetch_table_address + 32)},
+            {3, static_cast<u32>((fetch_table_address + 32) >> 32u)},
+            {5, 5}}) {
+        shaders.SetGsUserSgpr(sgpr, value);
+      }
+      struct FetchDrawCase {
+        const char *label;
+        bool indexed;
+        DrawOffsetSource source;
+        uint32_t index_offset;
+        uint32_t vertex_sgpr;
+      };
+      for (const auto test :
+           {FetchDrawCase{"indirect indexed", true,
+                          DrawOffsetSource::IndirectArgs, 0, 7},
+            FetchDrawCase{"indirect auto", false,
+                          DrawOffsetSource::IndirectArgs, 0, 7},
+            FetchDrawCase{"direct indexed", true, DrawOffsetSource::DrawState,
+                          0, 7},
+            FetchDrawCase{"direct auto", false, DrawOffsetSource::DrawState, 0,
+                          7},
+            FetchDrawCase{"direct index offset", true,
+                          DrawOffsetSource::DrawState, 3, 4}}) {
+        const bool indirect = test.source == DrawOffsetSource::IndirectArgs;
+        shaders.SetGsUserSgpr(4, test.vertex_sgpr);
+        user_config.SetIndexOffset(test.index_offset);
+        TextureCacheTestAccess::ClearImage(
+            cache, scheduler.Current(), sparse_color.image_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+        if (test.indexed) {
+          RenderExecutorTestAccess::DrawIndex(
+              executor, scheduler.Current(),
+              {.index_count = 3,
+               .index_addr = reinterpret_cast<const void *>(index_address),
+               .instance_count = 2,
+               .index_type_and_size = 1,
+               .base_vertex = indirect ? 7 : 0,
+               .first_instance = indirect ? 5u : 0u,
+               .offset_source = test.source});
+        } else {
+          RenderExecutorTestAccess::DrawAuto(
+              executor, scheduler.Current(),
+              {.vertex_count = 3,
+               .instance_count = 2,
+               .first_vertex = indirect ? 7u : 0u,
+               .first_instance = indirect ? 5u : 0u,
+               .offset_source = test.source});
+        }
+        const auto pixels = ReadCachedTexel(
+            name, context, sparse_color.image_id, {}, {extent, extent, 1});
+        for (size_t component = 0; component < pixels.size(); component++) {
+          Require("EmbeddedFetchDrawOffsets", test.label,
+                  pixels[component] ==
+                      (component % 4 == 3 ? 0x3f800000u : 0x3e800000u),
+                  "a rewritten fetch missed its offset or VertexID/InstanceID "
+                  "counted it twice");
+        }
+      }
+      user_config.SetIndexOffset(0);
+
+      // Records the GPU reads without a patched SGPR: the hardware ignores their bases, and the
+      // prolog adds the SGPRs the title set (vertex 7, instance 5) to indices that start at 0.
+      // Every fetched element holds the marker, so VertexID 8/9 with InstanceID 6 alone decide
+      // coverage, whatever the bases.
+      if (!m_draw_parameters_enabled) {
+        std::printf("EmbeddedFetchGpuRecords: skipped, no shaderDrawParameters\n");
+        m_skipped_cases++;
+      } else {
+        LibKernel::Memory::InstallGpuResources(&context);
+        constexpr uint64_t gpu_records_page = depth_address + 0x38000;
+        constexpr uint64_t gpu_records_address = gpu_records_page + 0x100;
+        constexpr uint32_t stride = 32;
+        const vk::DrawIndexedIndirectCommand gpu_records[]{
+            {3, 2, 0, 0, 0}, {3, 2, 0, 7, 5}, {3, 2, 0, 3, 2}};
+        for (u32 i = 0; i < 3; i++) {
+          std::memcpy(reinterpret_cast<void *>(gpu_records_address + i * stride),
+                      &gpu_records[i], sizeof(gpu_records[i]));
+        }
+        (void)context.GetBufferCache().ObtainBuffer(
+            gpu_records_page, BufferCache::CACHING_PAGESIZE * 2, false);
+        const std::array<u32, 3 * stride / 4> zeros{};
+        Require("EmbeddedFetchGpuRecords", "CPU backing",
+                LibKernel::Memory::TryWriteBacking(gpu_records_address, zeros.data(),
+                                                   sizeof(zeros)),
+                "the CPU copy of the arguments could not be cleared");
+        const auto set_tables = [&](uint64_t table) {
+          for (const auto [sgpr, value] :
+               {std::pair<u32, u32>{0, static_cast<u32>(table)},
+                {1, static_cast<u32>(table >> 32u)},
+                {2, static_cast<u32>(table + 32)},
+                {3, static_cast<u32>((table + 32) >> 32u)}}) {
+            shaders.SetGsUserSgpr(sgpr, value);
+          }
+        };
+        set_tables(fetch_marker_table_address);
+        shaders.SetGsUserSgpr(4, 7);
+        shaders.SetGsUserSgpr(5, 5);
+        for (const auto [label, record] :
+             {std::pair<const char *, u32>{"bases 0", 0}, {"bases equal to the SGPRs", 1},
+              {"other bases", 2}}) {
+          TextureCacheTestAccess::ClearImage(
+              cache, scheduler.Current(), sparse_color.image_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+          const bool drawn = RenderExecutorTestAccess::DrawIndex(
+              executor, scheduler.Current(),
+              {.index_count = 3,
+               .index_addr = reinterpret_cast<const void *>(index_address),
+               .index_type_and_size = 1,
+               .indirect = {gpu_records_address + record * stride, 1, stride}});
+          const auto pixels = ReadCachedTexel(
+              name, context, sparse_color.image_id, {}, {extent, extent, 1});
+          for (size_t component = 0; component < pixels.size(); component++) {
+            Require("EmbeddedFetchGpuRecords", label,
+                    drawn && pixels[component] ==
+                                 (component % 4 == 3 ? 0x3f800000u : 0x3e800000u),
+                    "VertexID/InstanceID of GPU-read records kept their bases or lost the "
+                    "SGPRs their prolog adds");
+          }
+        }
+        set_tables(fetch_table_address);
+        LibKernel::Memory::InstallGpuResources(nullptr);
+      }
+
       // Mesh (NGG) indirect draws take their records from the GPU copy; the CPU backing holds
       // zeros. Subgroups carry two triangles, and only vertex ids 8/9 with instance id 5 cover
       // the target, after the shader adds the bases in s8/s9. Needs task shaders
@@ -28202,12 +31202,14 @@ public:
         std::printf("GpuMeshIndirectDraw: skipped, no mesh and task shaders\n");
         m_skipped_cases++;
       } else {
-        static const auto mesh_code = [] {
+        static const auto mesh_program = [](std::optional<u32> layer) {
           std::vector<u32> code{
               // m0 = subgroup vertices | primitives << 12, from s2.
               EncodeSop2(0x20, 0, 2, InlineU32(12)), EncodeSop2(0x0e, 0, 0, 255), 0x3ffu,
               EncodeSop2(0x20, 1, 2, InlineU32(22)), EncodeSop2(0x1e, 1, 1, InlineU32(12)),
               EncodeSop2(0x10, 124, 0, 1), EncodeSopp(0x10, 9),
+              // As an NGG program: only the lanes of this wave's vertices run (count in s3[7:0]).
+              EncodeSop2(0x25, 126, 3, InlineU32(0)),
               // The primitive's local vertices sit in v0[10:2], v0[26:18] and v1[10:2].
               EncodeVop2(0x16, 10, InlineU32(2), 0), EncodeVop2(0x1b, 10, 255, 10), 0x1ffu,
               EncodeVop2(0x16, 11, InlineU32(18), 0), EncodeVop2(0x1a, 11, InlineU32(10), 11),
@@ -28226,12 +31228,17 @@ public:
           AppendVMovU32(&code, 0, 0);
           AppendVMovLiteral(&code, 6, 0x3f800000u);
           code.insert(code.end(), {EncodeExp0(0x0c, 0xf), EncodeExp1(3, 4, 0, 6)});
+          if (layer) {
+            AppendVMovLiteral(&code, 7, *layer);
+            code.insert(code.end(), {EncodeExp0(0x0d, 0x4), EncodeExp1(0, 0, 7, 0)});
+          }
           for (u32 parameter = 0; parameter < 8; parameter++) {
             code.insert(code.end(), {EncodeExp0(0x20 + parameter, 0xf), EncodeExp1(0, 0, 0, 0)});
           }
           AppendEnd(&code);
           return code;
-        }();
+        };
+        static const auto mesh_code = mesh_program(std::nullopt);
         const auto mesh_address = reinterpret_cast<uint64_t>(mesh_code.data());
         ShaderMapUserData(mesh_address,
             {.type = Prospero::ShaderBinaryType::kGs, .user_data = &native_user_data,
@@ -28306,6 +31313,160 @@ public:
             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
         read_covered("direct draw", RenderExecutorTestAccess::DrawAuto(
             executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1}));
+        // A layered mesh draw above maxMeshOutputLayers (capped at 8 here) runs once per window.
+        {
+          auto &limit = m_runtime_context.mesh_shader_properties.maxMeshOutputLayers;
+          const auto host_limit = limit;
+          limit = std::min(host_limit, 8u);
+          const auto saved_registers = registers;
+          const auto saved_shaders = shaders;
+          constexpr uint64_t layers_address = 0x0000000208000000ull;
+          constexpr uint64_t layers_size = 0x200000;
+          constexpr u32 layers = 12; // the last window holds four layers
+          int64_t layers_offset = -1;
+          void *layers_mapped = reinterpret_cast<void *>(layers_address);
+          Require("GpuMeshLayeredDraw", "memory",
+                  Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                      0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), layers_size,
+                      0x10000, 0, &layers_offset) == 0 &&
+                      Libs::LibKernel::Memory::KernelMapDirectMemory(
+                          &layers_mapped, layers_size, 0x3, 0x10, layers_offset, 0x10000) == 0 &&
+                      layers_mapped == reinterpret_cast<void *>(layers_address),
+                  "layered target mapping failed");
+          std::memset(layers_mapped, 0, layers_size);
+          context.MapMemory(layers_address, layers_size);
+          registers.SetColorBase(3, {.addr = layers_address});
+          registers.SetColorView(3, {.last_array_slice_index = layers - 1});
+          registers.SetClVsOutCntl((1u << 21u) | (1u << 18u)); // pos1.z is the layer
+          static const std::array<std::vector<u32>, 3> layer_codes{
+              mesh_program(0u), mesh_program(9u), mesh_program(13u)};
+          struct LayerCase {
+            const char *step;
+            const std::vector<u32> *code;
+            u32 written;
+          };
+          const LayerCase cases[]{{"first window", &layer_codes[0], 0},
+                                  {"second window", &layer_codes[1], 9},
+                                  {"past the last layer", &layer_codes[2], 0},
+                                  {"no layer export", &mesh_code, 0}};
+          bool broken = false; // every case runs, so the log names all that fail
+          for (const auto &item : cases) {
+            const auto address = reinterpret_cast<uint64_t>(item.code->data());
+            ShaderMapUserData(address,
+                {.type = Prospero::ShaderBinaryType::kGs, .user_data = &native_user_data,
+                 .code_size_bytes = static_cast<uint32_t>(item.code->size() * sizeof(u32))});
+            shaders.SetEsShaderBase(address);
+            RenderColorInfo target{};
+            RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(),
+                                                               target, 3);
+            TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), target.image_id,
+                {vk::ImageAspectFlagBits::eColor, 0, 1, 0, layers}, {});
+            RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
+                                               {.vertex_count = 3, .instance_count = 1});
+            for (u32 layer = 0; layer < layers; layer++) {
+              const auto pixels = ReadCachedTexel(name, context, target.image_id, {},
+                                                  {extent, extent, 1}, layer);
+              for (size_t component = 0; component < pixels.size(); component++) {
+                const u32 color = component % 4 == 3 ? 0x3f800000u : 0x3e800000u;
+                if (pixels[component] != (layer == item.written ? color : 0u)) {
+                  std::printf("[gpu]     GpuMeshLayeredDraw %s: layer %u holds 0x%08x\n",
+                              item.step, layer, pixels[component]);
+                  broken = true;
+                  break;
+                }
+              }
+            }
+          }
+          Require("GpuMeshLayeredDraw", "layers", !broken,
+                  "a layer window drew into the wrong layers");
+          context.UnmapMemory(layers_address, layers_size);
+          scheduler.Finish();
+          Require("GpuMeshLayeredDraw", "release memory",
+                  Libs::LibKernel::Memory::KernelMunmap(layers_address, layers_size) == 0 &&
+                      Libs::LibKernel::Memory::KernelReleaseDirectMemory(layers_offset,
+                                                                         layers_size) == 0,
+                  "layered target release failed");
+          registers = saved_registers;
+          shaders = saved_shaders;
+          limit = host_limit;
+          std::printf("[gpu]     %-32s ok\n", "GpuMeshLayeredDraw");
+        }
+        // A layer past the last one bound goes to layer 0. The same shader then draws to a target
+        // with fewer layers, which must not take the pipeline of the first.
+        {
+          constexpr const char *layer_name = "ExportedLayerLimit";
+          const auto saved_registers = registers;
+          const auto saved_shaders = shaders;
+          constexpr uint64_t layers_address = 0x0000000208000000ull;
+          constexpr uint64_t layers_size = 0x200000;
+          int64_t layers_offset = -1;
+          void *layers_mapped = reinterpret_cast<void *>(layers_address);
+          Require(layer_name, "memory",
+                  Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                      0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), layers_size,
+                      0x10000, 0, &layers_offset) == 0 &&
+                      Libs::LibKernel::Memory::KernelMapDirectMemory(
+                          &layers_mapped, layers_size, 0x3, 0x10, layers_offset, 0x10000) == 0 &&
+                      layers_mapped == reinterpret_cast<void *>(layers_address),
+                  "layered target mapping failed");
+          std::memset(layers_mapped, 0, layers_size);
+          context.MapMemory(layers_address, layers_size);
+          registers.SetColorBase(3, {.addr = layers_address});
+          registers.SetClVsOutCntl((1u << 21u) | (1u << 18u)); // pos1.z is the layer
+          static const std::array<std::vector<u32>, 3> layer_codes{
+              mesh_program(2u), mesh_program(5u), mesh_program(0x7ffu)};
+          struct LayerCase {
+            const char *step;
+            const std::vector<u32> *code;
+            u32 layers;
+            u32 written;
+          };
+          const LayerCase cases[]{{"bound layer", &layer_codes[0], 4, 2},
+                                  {"past the last layer", &layer_codes[1], 4, 0},
+                                  {"highest layer", &layer_codes[2], 4, 0},
+                                  {"fewer layers", &layer_codes[0], 2, 0},
+                                  {"no layer export", &mesh_code, 4, 0}};
+          bool broken = false; // every case runs, so the log names all that fail
+          for (const auto &item : cases) {
+            const auto address = reinterpret_cast<uint64_t>(item.code->data());
+            ShaderMapUserData(address,
+                {.type = Prospero::ShaderBinaryType::kGs, .user_data = &native_user_data,
+                 .code_size_bytes = static_cast<uint32_t>(item.code->size() * sizeof(u32))});
+            shaders.SetEsShaderBase(address);
+            registers.SetColorView(3, {.last_array_slice_index = item.layers - 1});
+            RenderColorInfo target{};
+            RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(),
+                                                               target, 3);
+            TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), target.image_id,
+                {vk::ImageAspectFlagBits::eColor, 0, 1, 0, item.layers}, {});
+            const bool drawn = RenderExecutorTestAccess::DrawAuto(
+                executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1});
+            for (u32 layer = 0; layer < item.layers; layer++) {
+              const auto pixels = ReadCachedTexel(name, context, target.image_id, {},
+                                                  {extent, extent, 1}, layer);
+              for (size_t component = 0; component < pixels.size(); component++) {
+                const u32 color = component % 4 == 3 ? 0x3f800000u : 0x3e800000u;
+                if (!drawn || pixels[component] != (layer == item.written ? color : 0u)) {
+                  std::printf("[gpu]     %s, %s: layer %u holds 0x%08x\n", layer_name, item.step,
+                              layer, pixels[component]);
+                  broken = true;
+                  break;
+                }
+              }
+            }
+          }
+          Require(layer_name, "layers", !broken, "an exported layer reached the wrong layer");
+          context.UnmapMemory(layers_address, layers_size);
+          scheduler.Finish();
+          Require(layer_name, "release memory",
+                  Libs::LibKernel::Memory::KernelMunmap(layers_address, layers_size) == 0 &&
+                      Libs::LibKernel::Memory::KernelReleaseDirectMemory(layers_offset,
+                                                                         layers_size) == 0,
+                  "layered target release failed");
+          registers = saved_registers;
+          shaders = saved_shaders;
+          std::printf("[gpu]     %-32s ok\n", layer_name);
+        }
         check("unpatched bases", true, 3, 1, {});
         // The patched SGPRs replace user data 0/0 with the records' bases.
         shaders.SetGsUserSgpr(0, 0);
@@ -30845,6 +34006,7 @@ private:
   bool m_barycentric_supported = false;
   bool m_resource_min_lod_enabled = false;
   bool m_maintenance8_enabled = false; // Only the full mode enables the extension.
+  bool m_pipeline_cache_control = false;
   // Full mode feature switches; all true there unless KYTY_HARNESS_RELAXED_FULL=1 and the device lacks them.
   bool m_null_descriptor_enabled = false;
   bool m_image_int64_atomics_enabled = false;
@@ -30913,6 +34075,7 @@ private:
     context.shader_image_int64_atomics_enabled = m_image_int64_atomics_enabled;
     context.null_descriptor_enabled = m_null_descriptor_enabled;
     context.maintenance8_enabled = m_maintenance8_enabled;
+    context.pipeline_cache_control_enabled = m_pipeline_cache_control;
     context.r8_srgb_views = context.SamplesFiltered(vk::Format::eR8Srgb);
     context.r8g8_srgb_views = context.SamplesFiltered(vk::Format::eR8G8Srgb);
     context.stencil_copy_via_buffer =
@@ -30951,6 +34114,7 @@ private:
         m_physical_device.getImageFormatProperties2(block_texel_view_info);
     context.supports_block_texel_view =
         block_texel_view_props.result == vk::Result::eSuccess;
+    m_runtime_context.stencil_export_enabled = m_stencil_export_supported;
 
     vk::PhysicalDeviceDriverProperties driver{};
     vk::PhysicalDeviceProperties2 driver_query{};
@@ -31124,9 +34288,12 @@ private:
     bool f16_native_controls = false;
     {
       vk::PhysicalDeviceFloatControlsProperties float_controls{};
+      vk::PhysicalDeviceDriverProperties driver{};
+      float_controls.pNext = &driver;
       vk::PhysicalDeviceProperties2 properties{};
       properties.pNext = &float_controls;
       m_physical_device.getProperties2(&properties);
+      g_host_fence_joins_workgroup = FenceJoinsWorkgroup(driver);
       g_host_denorm_preserve_f32 =
           float_controls.shaderDenormPreserveFloat32 == VK_TRUE &&
           float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
@@ -31440,6 +34607,8 @@ private:
              : static_cast<void *>(&device_features12);
     device_features13.dynamicRendering = full || portable_graphics || min_lod_fallback;
     device_features13.synchronization2 = full || portable_graphics || min_lod_fallback;
+    m_pipeline_cache_control = full && available_features13.pipelineCreationCacheControl == VK_TRUE;
+    device_features13.pipelineCreationCacheControl = m_pipeline_cache_control;
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{};
     derivatives.pNext = &device_features13;
     derivatives.computeDerivativeGroupQuads = full && want_derivative_quads;
@@ -31563,6 +34732,16 @@ private:
       device_extensions.push_back(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
     }
     if (m_barycentric_supported) device_extensions.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+    const auto available_extensions =
+        m_physical_device.enumerateDeviceExtensionProperties().value;
+    m_stencil_export_supported = std::ranges::any_of(
+        available_extensions, [](const vk::ExtensionProperties &extension) {
+          return std::strcmp(extension.extensionName.data(),
+                             VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME) == 0;
+        });
+    if (m_stencil_export_supported) {
+      device_extensions.push_back(VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME);
+    }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.data();
@@ -31896,6 +35075,7 @@ private:
   Buffer m_bda_pagetable_buffer;
   Buffer m_fault_buffer;
   GraphicContext m_runtime_context{};
+  bool m_stencil_export_supported = false;
   std::unique_ptr<RenderContext> m_renderer;
 };
 
@@ -40019,6 +43199,21 @@ TestCase Vop1MoveRelSourceRuntimeIndex(const char *name, u32 m0, u32 expected) {
   return test;
 }
 
+// The same read of element M0 = (lane 0's thread id + element) * 4 of an array of vectors. Only
+// every fourth register can be read, so the others leave the selection (max_spirv_words), with v0
+// for an M0 past the window.
+TestCase Vop1MoveRelSourceVectorArray(const char *name, u32 element, u32 expected) {
+  using O = ShaderOpcode;
+
+  auto test = Vop1MoveRelSourceRuntimeIndex(name, element, expected);
+  const auto add = std::ranges::find(test.code, EncodeSop2(0x00, 124, 124, 255));
+  Require(name, "test setup", add != test.code.end(), "no S_ADD_U32 to M0");
+  test.code.insert(add + 2, EncodeSop2(0x1e, 124, 124, InlineU32(2)));
+  test.opcodes.push_back(O::S_LSHL_B32);
+  test.max_spirv_words = 1050;
+  return test;
+}
+
 // A buffer fill with a four-dword pattern, as games compile it: a waterfall loop takes each
 // lane's pattern index (lane & 3) into M0 with V_READFIRSTLANE_B32, narrows EXEC to the lanes
 // with that index and reads v[0 + M0]. The window is v0-v6 (seven candidates).
@@ -40081,6 +43276,16 @@ constexpr MoveRelRuntimeCase MoveRelRuntimeCases[] = {
     {"Vop1MoveRelSourceRuntimeIndex261", 261, 0x50000000u},
 };
 
+// Window v12-v55: element 10 is its last whole vector, 11 lies past it.
+constexpr MoveRelRuntimeCase MoveRelVectorArrayCases[] = {
+    {"Vop1MoveRelSourceVectorArray0", 0, 0x5100000cu},
+    {"Vop1MoveRelSourceVectorArray1", 1, 0x51000010u},
+    {"Vop1MoveRelSourceVectorArray7", 7, 0x51000028u},
+    {"Vop1MoveRelSourceVectorArray10", 10, 0x51000034u},
+    {"Vop1MoveRelSourceVectorArray11", 11, 0x50000000u},
+    {"Vop1MoveRelSourceVectorArray64", 64, 0x50000000u},
+};
+
 enum class FirstLaneIndex { Bounded, MaskedBounded, RetainsOld, Escapes };
 constexpr FirstLaneIndex first_lane_indexes[] = {FirstLaneIndex::Bounded, FirstLaneIndex::MaskedBounded,
                                                  FirstLaneIndex::RetainsOld, FirstLaneIndex::Escapes};
@@ -40139,6 +43344,52 @@ TestCase Vop1MoveRelFirstLaneIndex(FirstLaneIndex variant) {
   if (!restore_lane_zero && !escapes) test.max_spirv_words = 2600;
   test.opcodes = {O::V_BFE_U32, O::V_MUL_U32_U24, O::V_READFIRSTLANE_B32,
                   O::V_MOVRELS_B32, O::V_MOVRELD_B32};
+  return test;
+}
+
+// Eight V_MOVRELS over v12-v75 in a loop of five turns, each in its own waterfall: enough for the
+// register array. M0 starts at 0 and odd lanes add one per turn, so v12-v16 are all it can reach and
+// the array goes; lanes from 48 up never enter the loop and keep an index of 40. A loop limit read
+// from memory leaves the whole window, and the array.
+TestCase Vop1MoveRelCountedLoop(bool constant_limit) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = constant_limit ? "Vop1MoveRelCountedLoop" : "Vop1MoveRelUncountedLoop";
+  test.compute_info.wave_size = test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  test.initial.assign(64, 5);
+  auto &code = test.code;
+  for (u32 reg = 12; reg < 76; ++reg) AppendVMovU32(&code, reg, reg);
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 0));
+  AppendBufferLoadDword(&code, 6, 2);
+  code.push_back(EncodeVop2(0x1b, 1, InlineU32(1), 0));
+  AppendVMovU32(&code, 3, 0);
+  AppendVMovU32(&code, 5, 40);
+  code.push_back(EncodeSop1(0x04, 14, 126));
+  AppendVop3(&code, 0xd1, 126, Vgpr(0), InlineU32(48), 0); // V_CMPX_LT_U32
+  AppendVMovU32(&code, 5, 0);
+  code.push_back(EncodeSMovB32(10, InlineU32(0)));
+  const auto turn = code.size();
+  AppendVop3(&code, 0x91, 126, 10, constant_limit ? InlineU32(5) : Vgpr(6), 0); // V_CMPX_LT_I32
+  code.insert(code.end(), {EncodeSop1(0x04, 6, 126), EncodeSop1(0x04, 12, 126)});
+  for (u32 read = 0; read < 8; ++read) {
+    const auto lane = code.size();
+    code.insert(code.end(), {EncodeVop1(0x02, 8, Vgpr(5)), EncodeVopc(0xd2, 8, 5), EncodeSMovB32(124, 8),
+                             EncodeVop1(0x43, 4, Vgpr(12)), EncodeSop2(0x15, 6, 6, 126), EncodeSop1(0x04, 126, 6)});
+    code.push_back(EncodeSopp(0x05, static_cast<int16_t>(lane - code.size() - 1u)));
+    code.insert(code.end(), {EncodeSop1(0x04, 126, 12), EncodeSop1(0x04, 6, 12), EncodeVop2(0x25, 3, Vgpr(4), 3)});
+  }
+  code.insert(code.end(), {EncodeVop2(0x25, 5, Vgpr(1), 5), EncodeSop2(0x00, 10, 10, InlineU32(1))});
+  code.push_back(EncodeSopp(0x09, static_cast<int16_t>(turn - code.size() - 1u)));
+  code.push_back(EncodeSop1(0x04, 126, 14));
+  AppendBufferStoreDword(&code, 3, 2);
+  AppendEnd(&code);
+  for (u32 id = 0; id < 64; ++id)
+    test.expected.push_back(id >= 48 ? 0u : 8 * (id % 2 == 0 ? 5 * 12u : 12u + 13 + 14 + 15 + 16));
+  (constant_limit ? test.forbidden_spirv : test.required_spirv) = {"vgpr_array"};
+  test.opcodes = {O::V_MOVRELS_B32, O::V_READFIRSTLANE_B32, O::S_CBRANCH_EXECNZ};
   return test;
 }
 
@@ -40443,6 +43694,38 @@ TestCase VectorFloatSpecialOps() {
            O::V_CVT_PKNORM_U16_F32, O::V_MAD_MIXLO_F16, O::V_MAD_MIXHI_F16,
            O::V_CUBEID_F32, O::V_CUBESC_F32, O::V_CUBETC_F32, O::V_CUBEMA_F32,
            O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
+}
+
+TestCase PackedNormOfNanIsZero() {
+  using O = ShaderOpcode;
+
+  constexpr u32 one = 0x3f800000u, minus_one = 0xbf800000u, quiet_nan = 0x7fc12345u,
+                signaling_nan = 0x7fa00000u, negative_nan = 0xffc00001u,
+                infinity = 0x7f800000u, minus_infinity = 0xff800000u;
+  constexpr std::array pairs = {
+      std::array{quiet_nan, one},          std::array{minus_one, quiet_nan},
+      std::array{signaling_nan, one},      std::array{negative_nan, quiet_nan},
+      std::array{infinity, minus_infinity}};
+  TestCase test;
+  test.name = "PackedNormOfNanIsZero";
+  for (u32 i = 0; i < pairs.size(); i++) {
+    for (u32 component = 0; component < 2u; component++) {
+      test.initial.push_back(pairs[i][component]);
+      AppendVMovU32(&test.code, 30, (i * 2u + component) * 4u);
+      AppendBufferLoadDword(&test.code, 1 + component, 30);
+    }
+    AppendVop3(&test.code, 0x368, 3, Vgpr(1), Vgpr(2));
+    AppendVop3(&test.code, 0x369, 4, Vgpr(1), Vgpr(2));
+    AppendStoreVgpr(&test.code, 3, i * 2u);
+    AppendStoreVgpr(&test.code, 4, i * 2u + 1u);
+  }
+  AppendEnd(&test.code);
+  test.expected = {0x7fff0000u, 0xffff0000u, 0x00008001u, 0x00000000u,
+                   0x7fff0000u, 0xffff0000u, 0x00000000u, 0x00000000u,
+                   0x80017fffu, 0x0000ffffu};
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORD, O::V_CVT_PKNORM_I16_F32,
+                  O::V_CVT_PKNORM_U16_F32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
 }
 
 TestCase MadMixF16LiteralHalfSourceUsesOpsel() {
@@ -42383,14 +45666,17 @@ std::vector<TestCase> ExecBranchCases() {
   }
   {
     // The region votes on a compare of a MOVREL register array element: the only lane that sets it
-    // (20) is one the branch would not run. Eight MOVRELs take the array (KYTY_MOVREL_ARRAY).
+    // (20) is one the branch would not run. Eight MOVRELs take the array (KYTY_MOVREL_ARRAY):
+    // nothing bounds M0, and distinct registers keep every test of it.
     TestCase test;
     test.name = "ExecBranchMoveRelVoteKeepsSelects";
     auto &code = test.code;
     prologue(&code);
+    for (u32 reg = 30; reg < 48; ++reg) AppendVMovU32(&code, reg, 100 + reg);
     code.push_back(EncodeVop1(0x01, 32, Vgpr(20)));               // v32 = lane
-    AppendVMovU32(&code, 47, 0);                                  // window v30-v47
-    code.push_back(EncodeSMovB32(124, InlineU32(2)));
+    code.push_back(EncodeVop2(0x25, 21, InlineU32(2), 20));       // v21 = lane + 2
+    code.push_back(EncodeVop1(0x02, 11, Vgpr(21)));               // s11 = 2, from lane 0
+    code.push_back(EncodeSMovB32(124, 11));
     for (int read = 0; read < 8; read++)
       code.push_back(EncodeVop1(0x43, 5, Vgpr(30)));              // v5 = v[30 + 2]
     code.push_back(EncodeVopc(0xc2, InlineU32(20), 5));           // vcc = lane 20
@@ -42406,10 +45692,13 @@ std::vector<TestCase> ExecBranchCases() {
     finish(&test, 1);
     test.expected = test.initial;
     for (u32 lane = 0; lane < 32; ++lane) test.expected[lane] = lane < 3 ? 1007u : 1000u;
-    test.ir_counts = {{" = SelectU32 ", 1}};
     const char *array = std::getenv("KYTY_MOVREL_ARRAY");
-    if (array == nullptr || std::strcmp(array, "0") != 0) test.required_spirv = {"vgpr_array"};
-    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::S_MOV_B32, O::V_MOVRELS_B32,
+    if (array == nullptr || std::strcmp(array, "0") != 0) {
+      test.required_spirv = {"vgpr_array"};
+      // The region's select and the two clamps of the live array read.
+      test.ir_counts = {{" = SelectU32 ", 3}};
+    }
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::S_MOV_B32, O::V_READFIRSTLANE_B32, O::V_MOVRELS_B32,
                     O::V_CMP_EQ_U32, O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B32, O::S_CBRANCH_EXECZ,
                     O::S_CBRANCH_VCCZ, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
     cases.push_back(std::move(test));
@@ -52402,6 +55691,46 @@ TestCase ImageLoadDepthBits() {
   return test;
 }
 
+TestCase ImageGatherPacked111110UNorm() {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = "ImageGatherPacked111110UNorm";
+  AppendVMovLiteral(&test.code, 20, std::bit_cast<u32>(0.5f));
+  AppendVMovLiteral(&test.code, 21, std::bit_cast<u32>(0.5f));
+  // One gather4_lz per channel; the swizzle covers a red field, a blue field, one and zero.
+  for (u32 channel = 0; channel < 4; ++channel) {
+    test.code.push_back(EncodeMimg0(0x47, 1u << channel));
+    test.code.push_back(EncodeMimg1(0, 20, 0, 2));
+    for (u32 component = 0; component < 4; ++component) {
+      AppendStoreVgpr(&test.code, component, channel * 4 + component);
+    }
+  }
+  AppendEnd(&test.code);
+  test.image_width = test.image_height = 2;
+  constexpr u32 packed = 1024u | (257u << 22u);
+  test.sampled_image_rgba = {packed, packed, packed, packed};
+  test.sampled_image_format = vk::Format::eR32Uint;
+  test.sampled_image_dwords_per_pixel = 1;
+  test.user_data = MakeSampledTextureData(Prospero::BufferFormat::k11_11_10UNorm);
+  test.user_data[1] |= 1u << 30u;
+  test.user_data[2] = 1u << 14u;
+  test.user_data[8] = 0x92u;
+  test.user_data[9] = 0x00fff000u;
+  test.user_data[10] = 0x0a500000u;
+  test.user_data[50] = 16u * sizeof(u32);
+  test.user_data[51] = 3u << 28u;
+  test.has_user_data = true;
+  test.image_descriptor_swizzle = DstSel(4, 6, 1, 0);
+  test.expected_force_point_sampler = true;
+  for (const float value : {1024.0f / 2047.0f, 257.0f / 1023.0f, 1.0f, 0.0f}) {
+    for (u32 i = 0; i < 4; ++i) test.expected.push_back(std::bit_cast<u32>(value));
+  }
+  test.expected_float_tolerance = 0.000005f;
+  test.opcodes = {O::V_MOV_B32, O::IMAGE_GATHER4, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.required_spirv = {"OpImageGather", "OpBitFieldUExtract", "OpConvertUToF", "OpFDiv"};
+  return test;
+}
+
 TestCase ImageLoadR128IgnoresAdjacentMaskSgprs() {
   using O = ShaderOpcode;
 
@@ -60165,6 +63494,64 @@ TestCase DispatcherIrreducibleControlFlow() {
   return test;
 }
 
+// The first of four waves takes a ticket, reads and writes back a coherent pair, adds to LDS and
+// waits for its stores twice between two workgroup barriers. Every thread must then read the value
+// that wave left in LDS: a barrier hidden in one of those accesses pairs with the other waves' S_BARRIER.
+TestCase FencesInOneWaveKeepWorkgroupBarriersPaired(u32 wave_size, bool lds_storage) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = wave_size == 64 ? (lds_storage ? "OneWaveFencesStorageWave64" : "OneWaveFencesWave64")
+                              : (lds_storage ? "OneWaveFencesStorageWave32" : "OneWaveFencesWave32");
+  const u32 threads = wave_size * 4u;
+  auto &code = test.code;
+  AppendVMovU32(&code, 1, 0);
+  AppendVMovLiteral(&code, 2, 0xdeadbeefu);
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 2, 1), EncodeSopp(0x0c, 0),
+                           EncodeSopp(0x0a)});
+  const u32 keep_first_thread = EncodeVopc(0xd2, InlineU32(0), 0);
+  code.push_back(keep_first_thread);
+  const auto skip = code.size();
+  code.push_back(0);
+  AppendVMovLiteral(&code, 20, threads * 4u);
+  constexpr u32 wait_for_stores = 0xbbfd0000u;
+  constexpr std::array invalidate_gl0_gl1 = {0xe1c40000u, 0u, 0xe1c80000u, 0u};
+  constexpr u32 dlc = 1u << 15u;
+  constexpr u32 rounds = 2;
+  for (u32 round = 0; round < rounds; ++round) {
+    AppendVMovU32(&code, 3, 1);
+    AppendBufferStoreOpcode(&code, 0x32, 3, 20, true); // BUFFER_ATOMIC_ADD
+    code.insert(code.end(), {EncodeMubuf0(0x0d, 0, false, true, true) | dlc, EncodeMubuf1(4, 0, 20),
+                             EncodeSopp(0x0c, 0),
+                             EncodeMubuf0(0x1d, 8, false, true, true), EncodeMubuf1(4, 12, 20),
+                             EncodeDs0(0x00, 4), EncodeDs1(0, 3, 1),
+                             EncodeDs0(0x40, 8), EncodeDs1(0, 4, 1), wait_for_stores});
+    code.insert(code.end(), invalidate_gl0_gl1.begin(), invalidate_gl0_gl1.end());
+  }
+  AppendVMovU32(&code, 5, 7);
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 5, 1)});
+  code[skip] = EncodeSopp(0x08, static_cast<u32>(code.size() - skip - 1));
+  code.insert(code.end(), {EncodeSop1(0x04, 126, 193u), EncodeSopp(0x0c, 0), EncodeSopp(0x0a),
+                           EncodeDs0(0x36), EncodeDs1(6, 0, 1), EncodeSopp(0x0c, 0)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 6, 0, 0);
+  AppendEnd(&code);
+  test.initial.assign(threads + 4u, 0);
+  test.expected.assign(threads, 7);
+  test.expected.insert(test.expected.end(), {rounds, 0, rounds, 0});
+  test.opcodes = {O::V_MOV_B32, O::DS_WRITE_B32, O::S_WAITCNT, O::S_BARRIER, O::V_CMPX_EQ_U32,
+                  O::S_CBRANCH_EXECZ, O::BUFFER_ATOMIC_ADD, O::BUFFER_LOAD_DWORDX2,
+                  O::BUFFER_STORE_DWORDX2, O::DS_ADD_U32, O::DS_ADD_U64, O::S_WAITCNT_VSCNT,
+                  O::BUFFER_GL0_INV, O::BUFFER_GL1_INV, O::S_MOV_B64, O::DS_READ_B32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = wave_size;
+  test.compute_info.lds_size_dwords = 16;
+  test.compute_info.lds_storage = lds_storage;
+  test.has_compute_info = true;
+  return test;
+}
+
 #include "ShaderRayTracingGpuTests.inc"
 
 std::vector<TestCase> MakeCases() {
@@ -60173,6 +63560,10 @@ std::vector<TestCase> MakeCases() {
   auto AddCase = [&cases](TestCase (*factory)()) {
     cases.push_back(factory());
   };
+  for (const bool lds_storage : {false, true}) {
+    cases.push_back(FencesInOneWaveKeepWorkgroupBarriersPaired(32, lds_storage));
+    cases.push_back(FencesInOneWaveKeepWorkgroupBarriersPaired(64, lds_storage));
+  }
   cases.push_back(BufferWorkgroupPublication(32));
   cases.push_back(BufferWorkgroupPublication(64));
   cases.push_back(BufferWorkgroupPublication(32, true));
@@ -60401,14 +63792,18 @@ std::vector<TestCase> MakeCases() {
   cases.push_back(Vop1MoveRelSourceIndex("Vop1MoveRelSourceIndex40", 40));
   for (const auto &c : MoveRelRuntimeCases)
     cases.push_back(Vop1MoveRelSourceRuntimeIndex(c.name, c.m0, c.expected));
+  for (const auto &c : MoveRelVectorArrayCases)
+    cases.push_back(Vop1MoveRelSourceVectorArray(c.name, c.m0, c.expected));
   AddCase(Vop1MoveRelSourceWaterfall);
   for (const auto variant : first_lane_indexes) cases.push_back(Vop1MoveRelFirstLaneIndex(variant));
+  for (const bool constant : {true, false}) cases.push_back(Vop1MoveRelCountedLoop(constant));
   AddCase(Vop1MoveRelDestination);
   AddCase(Vop1SwapAllLanes);
   AddCase(Vop1SwapPartialExec);
   AddCase(Vop1SwapBaselineMove);
   AddCase(Vop1MoveRelDestinationSkipsLaneSpill);
   AddCase(VectorFloatSpecialOps);
+  AddCase(PackedNormOfNanIsZero);
   AddCase(CubeIdCapturedNegationAndOutputScale);
   AddCase(MadMixF16LiteralHalfSourceUsesOpsel);
   AddCase(MadMixF16NegHiIsAbsAndNegIsIndependent);
@@ -60778,6 +64173,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(ImageSamplePacked8<false>);
   AddCase(ImageSamplePacked8<true>);
   AddCase(ImageSamplePacked8<false, true>);
+  AddCase(ImageGatherPacked111110UNorm);
   AddCase(ImageSampleSrgb8_8<0>);
   AddCase(ImageSampleSrgb8_8<1>);
   AddCase(ImageSampleSrgb8_8<2>);
@@ -62023,7 +65419,8 @@ void CheckEmbeddedFetchVertexOffset() {
 
   const auto Compile = [&](const char *name, const std::vector<u32> &code,
                            u32 slot10, ShaderType stage = ShaderType::Vertex,
-                           Prospero::BufferFormat format = Prospero::BufferFormat::k32_32_32_32Float) {
+                           Prospero::BufferFormat format = Prospero::BufferFormat::k32_32_32_32Float,
+                           bool constant = false) {
     std::array<u32, 11> user_data{};
     user_data[10] = slot10;
     ShaderVertexInputInfo vertex{};
@@ -62036,7 +65433,7 @@ void CheckEmbeddedFetchVertexOffset() {
     vertex.fetch_attrib_reg = 2;
     vertex.resources_num = 1;
     vertex.resources[0].fields[3] =
-        BufferFormat(format) << 12u | DstSel(4, 5, 6, 7);
+        BufferFormat(format) << 12u | (constant ? DstSel(0, 0, 0, 1) : DstSel(4, 5, 6, 7));
     vertex.resources_dst[0].attr_id = 0;
     vertex.resources_dst[0].registers_num = 4;
 
@@ -62062,34 +65459,36 @@ void CheckEmbeddedFetchVertexOffset() {
     auto result = ShaderRecompiler::CompileProgram(
         std::move(translated), options, specialization);
     Require(name, "fetch rewrite",
-            result.program.info.vertex_fetch_components[0] == 4,
+            result.program.info.vertex_fetch_components[0] == (constant ? 0 : 4),
             "encoded fetch sequence was not recognized and rewritten");
     return CompiledShader{std::move(result.spirv), std::move(result.program),
                           std::move(resources), {}};
   };
 
-  const auto Resolve = [](const CompiledShader &result,
-                          u32 index_offset) {
+  const auto ResolveBoth = [](const CompiledShader &result, u32 index_offset,
+                              int32_t first_vertex, u32 first_instance,
+                              bool rewritten = true) {
     ShaderVertexInputInfo vertex{};
     vertex.fetch_embedded = true;
     ShaderRecompiler::IR::CompiledShaderInfo program{};
     program.user_data_base = result.program.user_data_base;
     program.info.vertex_offset_sgpr = result.program.info.vertex_offset_sgpr;
-    vertex.stage.program = &program;
-    vertex.stage.resources = &result.resources;
-    return ResolveDrawOffsets(index_offset, vertex).first;
-  };
-
-  const auto ResolveInstance = [](const CompiledShader &result) {
-    ShaderVertexInputInfo vertex{};
-    vertex.fetch_embedded = true;
-    ShaderRecompiler::IR::CompiledShaderInfo program{};
-    program.user_data_base = result.program.user_data_base;
     program.info.instance_offset_sgpr =
         result.program.info.instance_offset_sgpr;
+    if (rewritten) {
+      program.info.vertex_fetch_components =
+          result.program.info.vertex_fetch_components;
+    }
     vertex.stage.program = &program;
     vertex.stage.resources = &result.resources;
-    return ResolveDrawOffsets(0, vertex).second;
+    return ResolveDrawOffsets(index_offset, vertex, first_vertex,
+                              first_instance);
+  };
+  const auto Resolve = [&](const CompiledShader &result, u32 index_offset) {
+    return ResolveBoth(result, index_offset, 0, 0).first;
+  };
+  const auto ResolveInstance = [&](const CompiledShader &result) {
+    return ResolveBoth(result, 0, 0, 0).second;
   };
 
   // Packed integer formats load integers too.
@@ -62116,13 +65515,27 @@ void CheckEmbeddedFetchVertexOffset() {
     }
   }
 
+  for (const u32 index_vgpr : {2u, 5u}) {
+    auto code = MakeFetch({{18, index_vgpr}}, {}, index_vgpr, true, true);
+    *std::ranges::find(code, EncodeDs1Ex(0, 10, 9, 20)) =
+        EncodeDs1Ex(0, index_vgpr, 9, 20);
+    const auto local = Compile("LocalEmbeddedFetchOffset", code, 7, ShaderType::Local);
+    spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_2);
+    std::string assembly;
+    Require("LocalEmbeddedFetchOffset", "disassembly",
+            tools.Disassemble(local.spirv, &assembly),
+            "failed to disassemble an LS fetch with an offset");
+    Require("LocalEmbeddedFetchOffset", index_vgpr == 2u ? "vertex" : "instance",
+            assembly.find("OpISub") < assembly.find("UMin"),
+            "an LS index kept the offset that its fetch prolog adds");
+  }
+
   const auto valid =
       Compile("EmbeddedFetchVertexOffset", MakeFetch({{18, 0}}), 7);
-  Require(
-      "EmbeddedFetchVertexOffset", "parse",
-      valid.program.info.vertex_offset_sgpr == 18 && Resolve(valid, 0) == 7 &&
-          Resolve(valid, 5) == 5,
-      "canonical fetch offset or register index-offset precedence is wrong");
+  Require("EmbeddedFetchVertexOffset", "parse",
+          valid.program.info.vertex_offset_sgpr == 18 &&
+              Resolve(valid, 0) == 7 && Resolve(valid, 5) == 12,
+          "canonical fetch offset did not add to the register index offset");
 
   const auto ngg_code = MakeFetch({{18, 5}}, {}, 5, true);
   Require("EmbeddedFetchNggVertexOffset", "encoding",
@@ -62131,9 +65544,9 @@ void CheckEmbeddedFetchVertexOffset() {
   const auto ngg = Compile("EmbeddedFetchNggVertexOffset", ngg_code, 8);
   Require("EmbeddedFetchNggVertexOffset", "parse",
           ngg.program.info.vertex_offset_sgpr == 18 && Resolve(ngg, 0) == 8 &&
-              Resolve(ngg, 5) == 5,
-          "PS5 NGG vertex-index offset or register index-offset precedence is "
-          "wrong");
+              Resolve(ngg, 5) == 13,
+          "PS5 NGG vertex-index offset did not add to the register index "
+          "offset");
 
   const auto ngg_instance =
       Compile("EmbeddedFetchNggInstanceOffset",
@@ -62179,24 +65592,24 @@ void CheckEmbeddedFetchVertexOffset() {
             "classified");
   }
 
-  // A CPU-decoded indirect record also patches its bases into the user SGPRs. Rewritten fetches
-  // read host attributes, so the host draw carries the bases; a fetch table the translation did
-  // not rewrite stays native buffer loads that add the patched SGPRs, so the host draw starts at 0.
-  const auto indirect_offsets = [](const ShaderRecompiler::IR::ShaderInfo &info) {
-    ShaderVertexInputInfo vertex{};
-    vertex.fetch_embedded = true;
-    ShaderRecompiler::IR::CompiledShaderInfo program{};
-    program.info = info;
-    vertex.stage.program = &program;
-    return ResolveIndirectArgsOffsets(7, 5, vertex);
-  };
-  Require("EmbeddedFetchIndirectArgsOffsets", "rewritten fetch",
-          indirect_offsets(valid.program.info) == std::pair<int32_t, uint32_t>{7, 5} &&
-              indirect_offsets(conflict.program.info) == std::pair<int32_t, uint32_t>{7, 5},
-          "a rewritten fetch lost the indirect record's bases");
-  Require("EmbeddedFetchIndirectArgsOffsets", "native fetch",
-          indirect_offsets({}) == std::pair<int32_t, uint32_t>{0, 0},
-          "a fetch table that was not rewritten applied the record's bases twice");
+  // A CPU-decoded indirect record also patches its bases into the user SGPRs. A recognized
+  // prolog SGPR carries them; rewritten fetches without one take the record's bases; a fetch
+  // table the translation did not rewrite stays native buffer loads that add the patched SGPRs,
+  // so the host draw starts at 0.
+  using Offsets = std::pair<int32_t, uint32_t>;
+  const auto constant = Compile("EmbeddedFetchConstant", MakeFetch({{18, 0}}), 7, ShaderType::Vertex,
+                                Prospero::BufferFormat::k32_32_32_32Float, true);
+  Require("EmbeddedFetchConstant", "vertex offset",
+          constant.program.info.vertex_offset_sgpr == 18 &&
+              ResolveBoth(constant, 5, 3, 4) == Offsets{12, 0},
+          "a fetch of constants lost the prolog's offset");
+  Require("EmbeddedFetchVertexOffset", "indirect offsets",
+          ResolveBoth(conflict, 0, 3, 4) == Offsets{3, 4} &&
+              ResolveBoth(valid, 0, 3, 4) == Offsets{7, 4} &&
+              ResolveBoth(ngg_instance, 0, 3, 4) == Offsets{3, 81} &&
+              ResolveBoth(conflict, 0, 3, 4, false) == Offsets{0, 0},
+          "indirect packet offsets replaced a recognized prolog SGPR or "
+          "reached a program that loads its own vertex data");
   std::printf("[host]    %-32s ok\n", "EmbeddedFetchVertexOffset");
 }
 
@@ -63218,6 +66631,14 @@ void CheckDepthTextureEncoding() {
               IsSupportedDepthTextureEncoding(all_dcc_settings) &&
               IsSupportedDepthTextureEncoding(msaa_depth_flag),
           "uncompressed depth rejected inactive metadata settings");
+  auto unused_fields = compressed_descriptor;
+  unused_fields.fields[5] |= 0x12305u; // array pitch, minimum LOD warning
+  auto single_sample_msaa_depth = disabled_metadata;
+  single_sample_msaa_depth.fields[6] |= 1u << 10u;
+  Require("DepthTextureEncoding", "fields without effect",
+          IsSupportedDepthTextureEncoding(unused_fields) &&
+              IsSupportedDepthTextureEncoding(single_sample_msaa_depth),
+          "a depth descriptor was refused for fields its texture does not use");
 
   const ShaderTextureResource first_use_depth{{
       0x0225fc00u, 0x01600000u, 0x00000000u, 0x91800924u,
@@ -65084,10 +68505,12 @@ void CheckDepthTargetFootprints() {
               IsSupportedDepthPlaneReadback(compressed_stencil),
           "stencil metadata incorrectly blocked independent depth-plane "
           "readback");
-  Require("DepthTargetFootprints", "lexicographic subresource comparison",
-          ImageSubresources{2, 1} > ImageSubresources{1, 4} &&
-              ImageSubresources{1, 4} < ImageSubresources{2, 1},
-          "subresource ordering diverged from required overlap semantics");
+  Require("DepthTargetFootprints", "subresource containment",
+          ImageSubresources{2, 4}.Contains(ImageSubresources{2, 1}) &&
+              ImageSubresources{2, 4}.Contains(ImageSubresources{1, 4}) &&
+              !ImageSubresources{2, 1}.Contains(ImageSubresources{1, 4}) &&
+              !ImageSubresources{1, 4}.Contains(ImageSubresources{2, 1}),
+          "a backing must cover both the requested levels and layers");
   struct TransferPlaneCase {
     const char *name;
     vk::Format attachment;
@@ -65805,8 +69228,6 @@ void CheckPm4IgnoredContextRegisters(RenderContext &renderer) {
                                 Pm4::FSR_RECURSIONS0,
                                 Pm4::FSR_RECURSIONS1,
                                 Pm4::PA_SC_MODE_CNTL_1,
-                                Pm4::PA_SC_AA_MASK_X0Y0_X1Y0,
-                                Pm4::PA_SC_AA_MASK_X0Y1_X1Y1,
                                 Pm4::PA_SU_VTX_CNTL,
                                 Pm4::PS_SHADER_SAMPLE_EXCLUSION_MASK,
                                 Pm4::PA_SC_BINNER_CNTL_0,
@@ -65825,6 +69246,13 @@ void CheckPm4IgnoredContextRegisters(RenderContext &renderer) {
                  g_hw_ctx_indirect_func[offset] != nullptr),
             "an ignored context register write did not complete");
   }
+  std::array<uint32_t, 4> masks{KYTY_PM4(4, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO),
+                                Pm4::PA_SC_AA_MASK_X0Y0_X1Y0, 0xfffffffeu, 0xfffeffffu};
+  Pm4Execution execution;
+  Require("Pm4IgnoredContextRegisters", "sample masks",
+          processor.Process(execution, masks) == Pm4ProcessResult::Complete &&
+              processor.GetCtx().GetExcludedSamples() == std::array<uint32_t, 2>{1u, 0x10000u},
+          "the sample masks of the two rows were dropped or swapped");
   std::printf("[host]    %-32s ok\n", "Pm4IgnoredContextRegisters");
 }
 
@@ -67424,6 +70852,86 @@ void CheckWaitUntilSafeForRendering() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// KYTY_GPU_CLOCK=host: a guest timestamp holds the time the host GPU reached the packet, not the
+// time the packet was read, and later packets never get an earlier time.
+void CheckHostGpuClock() {
+  constexpr const char *name = "HostGpuClock";
+  // 100 MHz, 1 GHz and a 36-bit counter that wraps between the calibration and the sample.
+  constexpr uint64_t mask36 = (uint64_t{1} << 36u) - 1;
+  Require(name, "conversion",
+          DeviceToReferenceClock(150, 100, 1000, UINT64_MAX, 1.0) == 1050 &&
+              DeviceToReferenceClock(1100, 100, 1000, UINT64_MAX, 0.1) == 1100 &&
+              DeviceToReferenceClock(40, mask36 - 59, 1000, mask36, 1.0) == 1100,
+          "a device time after the calibration was converted wrongly");
+  Require(name, "older sample",
+          DeviceToReferenceClock(50, 100, 1000, UINT64_MAX, 1.0) == 950 &&
+              DeviceToReferenceClock(mask36 - 59, 40, 1000, mask36, 1.0) == 900,
+          "a device time before the calibration was converted wrongly");
+
+  Config::Load({.printf_direction = Config::LogDirection::Silent});
+  Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO), "SDL video init failed");
+  WindowContext window;
+  window.graphic_ctx.screen_width = 64;
+  window.graphic_ctx.screen_height = 64;
+  window.window = SDL_CreateWindow(name, 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+  Require(name, "window", window.window != nullptr, "hidden Vulkan window failed");
+  window.CreateVulkan();
+  auto &context = *window.render_context;
+  if (!context.GetHostGpuClock().Enabled()) {
+    std::printf("[host]    %-32s skipped: no host GPU clock\n", name);
+    return;
+  }
+  context.InitializeGpu(nullptr);
+  auto &gpu = context.GetGpu();
+  auto &scheduler = context.GetCommandScheduler();
+
+  vk::SemaphoreTypeCreateInfo type{};
+  type.semaphoreType = vk::SemaphoreType::eTimeline;
+  vk::SemaphoreCreateInfo create{};
+  create.pNext = &type;
+  vk::Semaphore gate = nullptr;
+  const auto device = window.graphic_ctx.device;
+  Require(name, "gate", device.createSemaphore(&create, nullptr, &gate) == vk::Result::eSuccess,
+          "failed to create the blocked GPU timeline");
+
+  // Two RELEASE_MEM clocks around a COPY_DATA one, read while the GPU is held.
+  alignas(uint64_t) std::array<uint64_t, 3> clocks{};
+  auto processor = std::make_unique<CommandProcessor>(context, 0);
+  gpu.SendCommandSync([&] {
+    processor->BufferInit();
+    SubmitInfo blocked;
+    blocked.AddWait(gate, 1);
+    scheduler.Flush(blocked);
+    processor->ReleaseMem(3, 0, &clocks[0], 0, 0, false);
+    processor->WriteReferenceClock(reinterpret_cast<uint64_t>(&clocks[1]), sizeof(uint64_t));
+    processor->ReleaseMem(3, 0, &clocks[2], 0, 0, false);
+    scheduler.Flush();
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  Require(name, "delivery", clocks == std::array<uint64_t, 3>{},
+          "a timestamp was written before the host GPU reached it");
+  const auto released = Sync::ReadReferenceClock();
+  vk::SemaphoreSignalInfo signal{};
+  signal.semaphore = gate;
+  signal.value = 1;
+  Require(name, "release", device.signalSemaphore(&signal) == vk::Result::eSuccess,
+          "failed to release the blocked GPU timeline");
+  gpu.SendCommandSync([&] {
+    scheduler.Finish();
+    scheduler.WaitPriorityOperations(scheduler.CurrentTick() - 1);
+  });
+  // The two clocks are read a few microseconds apart (100 ticks = 1 us).
+  constexpr uint64_t tolerance = 10'000;
+  Require(name, "host time",
+          clocks[0] + tolerance >= released && clocks[0] <= clocks[1] && clocks[1] <= clocks[2] &&
+              clocks[2] <= Sync::ReadReferenceClock(),
+          "a timestamp does not hold the host GPU's time, or runs backwards");
+  processor.reset();
+  context.ShutdownGpu();
+  device.destroySemaphore(gate, nullptr);
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 // A flip block copies GPU-written storage images back, publishes the dumped
 // occlusion counters, then flips; a wait for a shown buffer names it by its
 // label and returns once its flip is presented, and a blank one waits for
@@ -68905,6 +72413,19 @@ int main(int argc, char **argv) {
   EnsureConfigInitialized();
   CheckLeastRecentlyUsedCacheOrdering();
   CheckDrawStateInPlaceReset();
+  if (argc == 3 && std::strcmp(argv[1], "--fatal-shader-only") == 0) {
+    // Ends the process (exit code 321) on purpose, to show the fatal-stop report of a shader: a
+    // console line naming <argv[2]>/fatal/shader_0123456789abcdef.txt, which holds the listing.
+    Config::ConfigOptions config;
+    config.printf_direction  = Config::LogDirection::Silent;
+    config.shader_log_folder = argv[2];
+    Config::Load(config);
+    const uint32_t code[] = {0xbe800380u /* s_mov_b32 s0, 0 */, 0xbf810000u /* s_endpgm */};
+    const ShaderRecompiler::FatalShader shader {
+        .stage = ShaderType::Pixel, .hash = 0x0123456789abcdefull, .code = code};
+    const Common::DbgReportContext context(WriteFatalShader, &shader);
+    EXIT("fatal shader report test stop\n");
+  }
   if (argc == 2 && std::strcmp(argv[1], "--aliased-mrt-control-only") == 0) {
     VulkanHarness vulkan(VulkanHarness::Mode::PortableGraphics);
     vulkan.CheckAliasedRenderTargets(VulkanHarness::AliasedMrtCase::Control);
@@ -69065,6 +72586,8 @@ int main(int argc, char **argv) {
       RunCase(&vulkan, Vop1MoveRelSourceIndex(name, m0));
     for (const auto &c : MoveRelRuntimeCases)
       RunCase(&vulkan, Vop1MoveRelSourceRuntimeIndex(c.name, c.m0, c.expected));
+    for (const auto &c : MoveRelVectorArrayCases)
+      RunCase(&vulkan, Vop1MoveRelSourceVectorArray(c.name, c.m0, c.expected));
     RunCase(&vulkan, Vop1MoveRelSourceWaterfall());
     CheckMoveRelWaterfallFill();
     RunCase(&vulkan, Vop1MoveRelDestination());
@@ -69072,6 +72595,7 @@ int main(int argc, char **argv) {
     for (bool array : {false, true}) RunCase(&vulkan, Vop1MoveRelWideWindow(array));
     RunCase(&vulkan, Vop1MoveRelWindowDescriptor());
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
+    for (const bool constant : {true, false}) RunCase(&vulkan, Vop1MoveRelCountedLoop(constant));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--flat-page-once-only") == 0) {
@@ -69173,6 +72697,10 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     for (const auto &test : ConstReadAliasCases()) RunCase(&vulkan, test);
     CheckConstReadAliasGate();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--host-gpu-clock-only") == 0) {
+    CheckHostGpuClock();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--exec-branches-only") == 0) {
@@ -69596,6 +73124,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageSamplePacked8<false>());
     RunCase(&vulkan, ImageSamplePacked8<true>());
     RunCase(&vulkan, ImageSamplePacked8<false, true>());
+    RunCase(&vulkan, ImageGatherPacked111110UNorm());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--unmapped-texture-only") == 0) {
@@ -70204,6 +73733,16 @@ int main(int argc, char **argv) {
     vulkan.CheckStreamBufferRing();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--stencil-association-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckStencilAssociationOwner();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--htile-depth-formats-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckHtileClearAcrossDepthFormats();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--image-layout-only") == 0) {
     CheckStorageTextureLinearUploadLayout();
     CheckStorageTextureDepthTileUploadLayout();
@@ -70373,6 +73912,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunCase(&vulkan, CubeIdCapturedNegationAndOutputScale());
     RunCase(&vulkan, VectorFloatSpecialOps());
+    RunCase(&vulkan, PackedNormOfNanIsZero());
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--zero-stride-oob-only") == 0) {
@@ -70536,6 +74076,7 @@ int main(int argc, char **argv) {
       vulkan.CheckRasterization(false);
     vulkan.CheckRenderExecutorColorDiscovery();
     vulkan.CheckRenderExecutorColor1DArrayDiscovery();
+    vulkan.CheckColorResolveKeepsGuestSubresources();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckVolumeShapeReuse();
     vulkan.CheckRenderExecutorColorMetadataClear();
@@ -70602,9 +74143,15 @@ int main(int argc, char **argv) {
     vulkan.CheckVolumeShapeReuse();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--texture-extent-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckTextureExtents();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--dcc-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRenderExecutorColorMetadataClear();
+    vulkan.CheckUnmappedColorMetadata();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--compute-meta-clear-only") == 0) {
@@ -70616,6 +74163,8 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
+    vulkan.CheckTextureExtents();
+    vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
@@ -70632,6 +74181,13 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--zero-stride-binding-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckZeroStrideBufferBinding();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--runtime-records-store-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckRuntimeRecordsStore();
+    vulkan.CheckRuntimeRecordsHostLoads();
+    for (const int variant : {1, 0, 2}) vulkan.CheckHostHeaderOverwrite(variant);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--layered-image-only") == 0) {
@@ -70677,6 +74233,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
     vulkan.CheckBdaSyncUploads();
+    vulkan.CheckGuestProtectionWriteTracking();
     vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", TRACKER_PAGE_SIZE, {});
     vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", TRACKER_PAGE_SIZE * 3 / 2, {0, 2, 8, 9, 11});
     vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", TRACKER_PAGE_SIZE * 3 / 2, {0, 1});
@@ -70698,6 +74255,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-gc-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBufferCacheDirtyGarbageCollection();
+    vulkan.CheckEagerReadbackBarriers();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--sampler-border-only") == 0) {
@@ -70705,6 +74263,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckSamplerBorderColors();
     vulkan.CheckSamplerFilterMode();
+    vulkan.CheckCubeEdgeSampler();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--depth-compare-color-only") == 0) {
@@ -70751,6 +74310,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--readlane-key-guard-only") == 0) {
     VulkanHarness vulkan;
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
+    for (const bool constant : {true, false}) RunCase(&vulkan, Vop1MoveRelCountedLoop(constant));
     RunCase(&vulkan, VectorReadlaneSelectsTwoKeysWithinWave());
     return 0;
   }
@@ -70974,6 +74534,8 @@ int main(int argc, char **argv) {
   vulkan.CheckDescriptorHeapLargeSet();
   vulkan.CheckGpuMappedRangeLifecycle();
   vulkan.CheckStreamBufferRing();
+  vulkan.CheckStencilAssociationOwner();
+  vulkan.CheckHtileClearAcrossDepthFormats();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);
@@ -70981,14 +74543,19 @@ int main(int argc, char **argv) {
   CheckTessellationIndirectBases();
   vulkan.CheckOrderedDispatch();
   vulkan.CheckZeroStrideBufferBinding();
+  vulkan.CheckRuntimeRecordsStore();
+  vulkan.CheckRuntimeRecordsHostLoads();
+  for (const int variant : {1, 0, 2}) vulkan.CheckHostHeaderOverwrite(variant);
   RunStorageBoundsTests(vulkan);
   CheckCoherentPairStoreUnalignedBase(vulkan);
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();
+  vulkan.CheckGuestProtectionWriteTracking();
   vulkan.CheckStagingRingUploadCopies("StagingRingUploadCopies", TRACKER_PAGE_SIZE, {});
   vulkan.CheckStagingRingUploadCopies("StagingRingMixedBatches", TRACKER_PAGE_SIZE * 3 / 2, {0, 2, 8, 9, 11});
   vulkan.CheckStagingRingUploadCopies("StagingRingOneBuffer", TRACKER_PAGE_SIZE * 3 / 2, {0, 1});
+  vulkan.CheckEagerReadbackBarriers();
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();
   vulkan.CheckFaultBufferScan();
@@ -71007,9 +74574,12 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorColorDiscovery();
     vulkan.CheckRenderExecutorColor1DArrayDiscovery();
     vulkan.CheckColorResolvePlacedTarget();
+    vulkan.CheckColorResolveKeepsGuestSubresources();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
     vulkan.CheckSampledDccClear();
+    vulkan.CheckTextureExtents();
+    vulkan.CheckUnmappedColorMetadata();
     vulkan.CheckDepthBitsCopy();
     vulkan.CheckImageEdgeWrites();
     vulkan.CheckSampledSrgbViews();

@@ -47,6 +47,13 @@ struct ImageUsage {
 // a dispatch chain, and the same General transition twice in one binding commit).
 [[nodiscard]] bool SkipRepeatedImageBarriers() noexcept;
 
+// KYTY_STORAGE_IMAGES_STAY_GENERAL=0 disables (in-session A/B flag storage_images_stay_general): a
+// sampled binding of an image that a storage binding left in General samples it in General instead
+// of moving it to the read layout and back, and inside a dispatch chain a General -> General barrier
+// that only changes the access is left to the chain like a repeated one (needs
+// SkipRepeatedImageBarriers).
+[[nodiscard]] bool StorageImagesStayGeneral() noexcept;
+
 class Image;
 
 // KYTY_SKIP_REPEATED_IMAGE_BARRIERS_VERIFY=1 (default 0; its "PERF imgskip" line needs
@@ -61,6 +68,7 @@ struct ChainSkip {
 	uint64_t     generation = 0;
 	uint64_t     buffer     = 0;
 	bool         covered    = false;
+	bool         older      = false;
 };
 // This thread's chain skips since the last dispatch check.
 [[nodiscard]] std::vector<ChainSkip>& PendingChainSkips() noexcept;
@@ -97,6 +105,10 @@ public:
 	                                   std::optional<ImageSubresourceRange> range);
 	void Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
 	             std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer);
+	// A color storage image outside the resident heaps with every subresource in General: a sampled
+	// binding can read it there (StorageImagesStayGeneral). Decided on the whole image, so every
+	// sampled binding of the image in one binding commit picks the same layout.
+	[[nodiscard]] bool SampleInGeneral() const;
 	void Upload(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
 	            uint64_t size);
 	void Download(std::span<const vk::BufferImageCopy> copies, vk::Buffer buffer, uint64_t offset,
@@ -250,6 +262,8 @@ public:
 	uint64_t         tick_accessed_last = 0;
 	// Order of the last MarkGpuModified among all images: overlapping images are written back oldest first.
 	uint64_t         gpu_write_seq      = 0;
+	// A depth target: its gpu_write_seq when a draw last cleared its depth.
+	uint64_t         depth_clear_seq    = 0;
 	// Per level: order of the last GPU write that covered every layer of it (0: none, or guest bytes).
 	// shortcut: a write over part of a level (scissor, partial dispatch) counts as all of it; track
 	// rectangles if a stale block shows again.

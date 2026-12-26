@@ -80,6 +80,9 @@ struct MemoryInfo {
 	bool                    offen                                                 = false;
 	bool                    coherent                                              = false;
 	bool                    planning_only                                         = false;
+	// A store whose V# NUM_RECORDS only the shader computes: the binding takes 0xffffffff and the
+	// shader checks the store against its own count (ResourceTracking, EmitStoreMemory).
+	bool                    runtime_records                                       = false;
 
 	[[nodiscard]] bool IsCoherentBufferPairLoad(ValueOpcode opcode) const {
 		return kind == ResourceKind::Buffer && opcode == ValueOpcode::LoadBufferU32x2 && coherent &&
@@ -140,6 +143,12 @@ struct BufferResource {
 	// Accessed through an 8- or 16-bit view: the descriptor keeps the exact range
 	// (Spirv::StorageDeviceRange).
 	bool                   subword            = false;
+	// A runtime-records store V# whose address words come from host buffer loads (ResourceTracking
+	// RuntimeRecordsStoreSource): its sentinel write range may not start on a table the host read.
+	bool                   host_load_words    = false;
+	// A runtime-records store V# bound at the user-data base of its address (ResourceTracking
+	// PlanUserBase): the shader adds the rest, so no table read ends the range before it.
+	bool                   user_base          = false;
 
 	bool operator==(const BufferResource& other) const = default;
 };
@@ -251,9 +260,16 @@ struct SamplerResource {
 	bool     depth_compare         = false;
 	bool     integer_border        = false;
 	bool     gather_lod            = false;
+	// Every image it samples is a cube, bound as a 2D array of faces.
+	bool     cube_faces            = false;
 
 	bool operator==(const SamplerResource& other) const = default;
 };
+
+// Specialization constant holding the layer count of the pass (BoundLayerBits).
+inline constexpr uint32_t LayerLimitSpecId = 0;
+// Specialization constants of a fragment shader: HW::Context::GetExcludedSamples, even and odd rows.
+inline constexpr std::array<uint32_t, 2> ExcludedSamplesSpecId {0, 1};
 
 struct SampledResourcePair {
 	uint32_t image        = 0;
@@ -307,6 +323,7 @@ enum class StageOutputKind {
 	ObjectPrimitiveId,
 	Depth,
 	SampleMask,
+	StencilRef,
 	PointSize,
 	ClipDistance,
 	CullDistance,
@@ -426,6 +443,8 @@ struct PushData {
 	// opposite end so both stages can use their draw data in the same pipeline.
 	static constexpr uint32_t UserClipPlaneDword = MeshDrawDwordCount;
 	static constexpr uint32_t ObjectIdDword      = DwordCount - 1;
+	// First layer of the drawn window (low 16 bits) and its layer count (high 16 bits).
+	static constexpr uint32_t MeshLayerBaseDword = ObjectIdDword - 1;
 
 	// The dwords [begin, end) no stage has taken. The pixel stage takes the end, so where the
 	// other stages start does not depend on its size.
@@ -434,15 +453,18 @@ struct PushData {
 		uint32_t end   = DwordCount;
 
 		[[nodiscard]] constexpr uint32_t StartFor(uint32_t size, ShaderType stage) const {
-			if (size == 0 || size > end - begin) return NoStart;
+			if (size == 0 || begin >= end || size > end - begin) return NoStart;
 			return stage == ShaderType::Pixel ? end - size : begin;
 		}
 	};
 
 	[[nodiscard]] static constexpr Window GraphicsWindow(bool mesh, bool object_id,
-	                                                     uint32_t user_clip_planes = 0) {
+	                                                     uint32_t user_clip_planes  = 0,
+	                                                     bool     mesh_layer_window = false) {
 		Window window {.begin = mesh ? MeshDrawDwordCount : 0u,
-		               .end = object_id ? ObjectIdDword : DwordCount};
+		               .end   = mesh_layer_window ? MeshLayerBaseDword
+		                        : object_id       ? ObjectIdDword
+		                                          : DwordCount};
 		if (user_clip_planes != 0) {
 			window.begin = UserClipPlaneDword + 4u * std::bit_width(user_clip_planes);
 		}
@@ -762,6 +784,23 @@ struct CompiledShaderInfo {
 	uint32_t   subgroup_size = 64;
 };
 
+[[nodiscard]] inline bool WritesGuestMemory(const CompiledShaderInfo& compiled) {
+	if (compiled.has_address_writes || compiled.info.uses_gds) {
+		return true;
+	}
+	for (const auto& buffer: compiled.info.buffers) {
+		if (buffer.written || buffer.atomic) {
+			return true;
+		}
+	}
+	for (const auto& image: compiled.info.images) {
+		if (image.written || image.atomic) {
+			return true;
+		}
+	}
+	return false;
+}
+
 struct UniformFillPlan {
 	UniformFill          fill;
 	// Values the store can write. An analyzed fill lists every candidate (value_count) and is
@@ -841,7 +880,10 @@ struct ResourcePlan {
 	UniformFillPlan                     uniform_fill;
 	// x86 walker over the retained SRT, descriptor and condition values.
 	std::unique_ptr<Xbyak::CodeGenerator> srt_code;
+	// KYTY_SRT_INLINE_THUNKS=2 (verify): the walker with every value out of line, run after srt_code.
+	std::unique_ptr<Xbyak::CodeGenerator> srt_code_check;
 	uint32_t                              srt_user_data = 0; // User-data DWORDs the walker reads.
+	uint32_t                              srt_outputs   = 0; // Scratch bytes holding the walk's results.
 	uint32_t                              srt_captures  = 0; // Scratch offset of loaded addresses.
 	uint32_t                              srt_restart   = 0; // Scratch byte set when a walk restarted.
 	// GPU-thread scratch for walker results and material keys.

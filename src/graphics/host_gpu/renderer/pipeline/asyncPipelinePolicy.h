@@ -1,8 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_ASYNCPIPELINEPOLICY_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PIPELINE_ASYNCPIPELINEPOLICY_H_
 
-#include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <utility>
 
 namespace Libs::Graphics {
@@ -25,6 +25,17 @@ inline constexpr uint64_t ASYNC_PIPELINE_NOT_SKIPPED = UINT64_MAX;
 	return uncapped || frame - first_skip < ASYNC_PIPELINE_SKIP_FRAMES;
 }
 
+// Past the cap, whether the draw of a still queued key waits now: one key per guest frame does, the others stay
+// skipped until a later frame or until a worker has created theirs. After a scene change dozens expire together,
+// and creating them all in one frame froze it for seconds. `last_wait`: guest frame of the last such wait.
+[[nodiscard]] constexpr bool AsyncPipelineWaitAtCap(uint64_t& last_wait, uint64_t frame) {
+	if (last_wait == frame) {
+		return false;
+	}
+	last_wait = frame;
+	return true;
+}
+
 // KYTY_ASYNC_PIPELINE: guest frames after which a target not drawn since is taken as new: its
 // memory may hold another target of the same format now (a level reusing a menu's memory).
 inline constexpr uint64_t ASYNC_TARGET_STALE_FRAMES = 60;
@@ -34,6 +45,8 @@ inline constexpr uint64_t ASYNC_TARGET_STALE_FRAMES = 60;
 struct AsyncTargetHistory {
 	uint64_t first_drawn = ASYNC_PIPELINE_NOT_SKIPPED;
 	uint64_t last_drawn  = 0;
+	// Guest frame of the last skipped draw into it (ASYNC_PIPELINE_NOT_SKIPPED: none).
+	uint64_t last_skipped = ASYNC_PIPELINE_NOT_SKIPPED;
 };
 
 // A draw into the target may be skipped while its pipeline is created only once the target holds a
@@ -51,6 +64,31 @@ constexpr void AsyncTargetNoteDrawn(AsyncTargetHistory& history, uint64_t frame)
 		history.first_drawn = frame;
 	}
 	history.last_drawn = frame;
+}
+
+// KYTY_ASYNC_CLEAR_STALE: a draw into the target was skipped in this guest frame or the one before.
+[[nodiscard]] constexpr bool AsyncTargetSkippedLately(const AsyncTargetHistory& history, uint64_t frame) {
+	return history.last_skipped != ASYNC_PIPELINE_NOT_SKIPPED && frame - history.last_skipped <= 1;
+}
+
+// KYTY_ASYNC_CLEAR_STALE: a color target of a running 3D pass still holds the previous frame's picture: its depth was
+// cleared in this guest frame, and nothing wrote the color since the frame began. A game that redraws every pixel
+// does not clear its colors; where skipped draws leave a hole, the old picture (at a view switch, another view)
+// would show in it. Arguments: orders of GPU image writes (Image::gpu_write_seq, 0: not recorded).
+[[nodiscard]] constexpr bool AsyncColorIsStale(uint64_t color_write, uint64_t depth_clear, uint64_t frame_start) {
+	return color_write != 0 && color_write <= frame_start && depth_clear > frame_start;
+}
+
+// KYTY_ASYNC_GEOMETRY_PASS: a draw into a new target may be skipped too when it belongs to a 3D pass that
+// already runs: at least two color targets of 256 or more on both sides, a depth write behind a depth test that
+// can fail, and the depth target and one color target drawn before (AsyncTargetDrawnBefore). The game then adds a
+// target to a pass it redraws; waiting for each pipeline of that pass in one frame froze it for seconds. A pass
+// with only new targets still waits: the game may draw it once and keep the picture.
+inline constexpr uint32_t ASYNC_GEOMETRY_PASS_MIN_SIDE = 256;
+[[nodiscard]] constexpr bool AsyncGeometryPassRuns(uint32_t colors, uint32_t colors_drawn_before, bool depth_drawn_before,
+                                                   uint32_t smallest_side, bool depth_tested_and_written) {
+	return depth_tested_and_written && colors >= 2 && smallest_side >= ASYNC_GEOMETRY_PASS_MIN_SIDE &&
+	       depth_drawn_before && colors_drawn_before != 0;
 }
 
 // KYTY_PS_EMIT_ASYNC: what a draw does with the pixel permutation a worker is emitting for it.
@@ -105,18 +143,43 @@ inline constexpr uint64_t PsPrepUntakenPlansPerTake = 10;
 	       plans < plans_taken + PsPrepUntakenPlanFloor + PsPrepUntakenPlansPerTake * programs_taken;
 }
 
-// The next job for a pipeline worker: the skipped keys first, in first-skip order (the nearest cap
-// first), then the predicted ones. LIFO among skipped keys left the oldest queued until their cap,
-// and the draw then created it inline. `uncapped(job)` (KYTY_ASYNC_TESS, tessellation): such skipped
-// keys go after the capped ones, as they have no cap to miss; ahead of them, their creations of
-// seconds held every worker while capped keys reached their cap. One of the queues is not empty.
-template <class Queue, class Uncapped>
-[[nodiscard]] constexpr typename Queue::value_type AsyncPipelinePop(Queue& skipped, Queue& predicted,
-                                                                    Uncapped uncapped) {
-	const auto capped = std::find_if_not(skipped.begin(), skipped.end(), uncapped);
-	auto&      from   = skipped.empty() ? predicted : skipped;
-	const auto next   = capped != skipped.end() ? capped : from.begin();
-	auto       job    = std::move(*next);
+// KYTY_ASYNC_SHOWN_FIRST: guest frames without a skipped draw after which a key counts as no longer shown (the view
+// moved on): nothing on screen misses its pipeline, so the others go first.
+inline constexpr uint64_t ASYNC_PIPELINE_SHOWN_FRAMES = 10;
+
+// Turn of a skipped key among the skipped ones (lowest first; the first skip decides within a turn). `uncapped`
+// (KYTY_ASYNC_TESS, tessellation): no cap to miss, so it goes after the capped keys still shown; ahead of them, its
+// creations of seconds held every worker while capped keys reached their cap. `overdue`: its draw was still skipped
+// ASYNC_PIPELINE_SKIP_FRAMES after the first skip; it then waits no longer than they do (it stayed missing for up to
+// 47 s while hundreds of keys went ahead, many no longer shown). `last_skip`: guest frame of the last skipped draw
+// (ASYNC_PIPELINE_NOT_SKIPPED: just handed out, shown).
+[[nodiscard]] constexpr uint32_t AsyncPipelineTurn(bool uncapped, bool overdue, uint64_t last_skip, uint64_t frame) {
+	const bool shown =
+	    last_skip == ASYNC_PIPELINE_NOT_SKIPPED || frame <= last_skip + ASYNC_PIPELINE_SHOWN_FRAMES;
+	if (shown) return uncapped && !overdue ? 1 : 0;
+	return uncapped ? 3 : 2;
+}
+
+// The next job for a pipeline worker: the blocking keys first (predicted for a draw that may not be skipped: the
+// draw thread stops at it, and creates it itself while it is still queued), then the skipped keys, by `turn(job)`
+// (AsyncPipelineTurn, 0 first) and in first-skip order within a turn (the nearest cap first), then the other
+// predicted ones. LIFO among skipped keys left the oldest queued until their cap, and the draw then created it
+// inline. One of the queues is not empty.
+template <class Queue, class Turn>
+[[nodiscard]] constexpr typename Queue::value_type AsyncPipelinePop(Queue& blocking, Queue& skipped, Queue& predicted,
+                                                                    Turn turn) {
+	auto& from = !blocking.empty() ? blocking : !skipped.empty() ? skipped : predicted;
+	auto  next = from.begin();
+	if (&from == &skipped) {
+		uint32_t first = turn(*next);
+		for (auto it = std::next(next); first != 0 && it != skipped.end(); ++it) {
+			if (const uint32_t value = turn(*it); value < first) {
+				first = value;
+				next  = it;
+			}
+		}
+	}
+	auto job = std::move(*next);
 	from.erase(next);
 	return job;
 }

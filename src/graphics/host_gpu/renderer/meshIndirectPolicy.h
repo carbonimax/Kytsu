@@ -7,7 +7,7 @@
 // Whether an indirect mesh-emulated draw over records reads them on the GPU, from a task shader,
 // instead of the CPU waiting for the records and drawing each one
 // (CommandProcessor::DrawIndirectMulti). KYTY_MESH_INDIRECT_GPU=1: always; any other value: never;
-// unset: while presented frames are at least KYTY_MESH_INDIRECT_GPU_MIN_FRAME_MS (default 25)
+// unset: while presented frames are at least KYTY_MESH_INDIRECT_GPU_MIN_FRAME_MS (default 19)
 // apart on average. A slow game is held back by the command processor, which the task shader
 // spares the wait; at the display rate the task shader's GPU work (one workgroup per record) costs
 // frames instead.

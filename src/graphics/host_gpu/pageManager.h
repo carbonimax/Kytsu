@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_PAGEMANAGER_H_
 
 #include "common/common.h"
+#include "common/virtualMemory.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
 #include <memory>
@@ -24,10 +25,14 @@ public:
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask);
-	// Re-applies the watch protections of [vaddr, vaddr+size) to the host pages, after the
-	// mapping was recreated with plain guest permissions. Takes no tracker lock: the caller
-	// holds the address-space lock that concurrent watcher updates wait for before protecting.
-	void RestoreProtection(uint64_t vaddr, uint64_t size) noexcept;
+	// Re-applies the watch protections of [vaddr, vaddr+size) to the host pages, after they were
+	// set to the plain guest protection `guest` (a recreated mapping, or a guest mprotect): watched
+	// pages lose write (write watch) or all access (access watch), others keep `guest`. Returns the
+	// pages protected. Without `lock_regions` it takes no tracker lock: the caller holds the
+	// address-space lock that concurrent watcher updates wait for before protecting.
+	uint64_t RestoreProtection(uint64_t vaddr, uint64_t size,
+	                           Common::VirtualMemory::Mode guest = Common::VirtualMemory::Mode::ReadWrite,
+	                           bool lock_regions = false) noexcept;
 
 	// KYTY_PROTECT_COALESCE / KYTY_REPROTECT_BATCH (BufferCache::BeginDeferredUploads). After
 	// Begin, the protections this thread would add (read-only / no-access) inside a DeferCapture

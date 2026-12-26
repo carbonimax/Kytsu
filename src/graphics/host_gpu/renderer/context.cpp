@@ -158,7 +158,7 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 		const auto& attachment = state.color_attachments[i];
 		colors[i].imageView    = attachment.image_view;
 		colors[i].imageLayout  = attachment.image_layout;
-		colors[i].loadOp       = vk::AttachmentLoadOp::eLoad;
+		colors[i].loadOp       = attachment.color_clear ? vk::AttachmentLoadOp::eClear : vk::AttachmentLoadOp::eLoad;
 		colors[i].storeOp      = vk::AttachmentStoreOp::eStore;
 	}
 
@@ -191,6 +191,9 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	// The open pass holds the cleared contents, so a later clear begins a new pass.
 	m_render_state.depth_stencil_attachment.depth_clear   = false;
 	m_render_state.depth_stencil_attachment.stencil_clear = false;
+	for (auto& color: m_render_state.color_attachments) {
+		color.color_clear = false;
+	}
 	m_rendering                                           = true;
 }
 

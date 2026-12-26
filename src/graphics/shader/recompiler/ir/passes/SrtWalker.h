@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <span>
+#include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
@@ -64,8 +65,14 @@ private:
 
 enum class RuntimeValueType { Any, Integer, ImmutableInteger };
 
+struct HostLoad {
+	const Inst*        load = nullptr;
+	std::vector<Value> lane_masks;
+};
+
 bool ValidateRuntimeValue(const ResourcePlan& program, Value value,
-                          RuntimeValueType type = RuntimeValueType::Any);
+                          RuntimeValueType       type       = RuntimeValueType::Any,
+                          std::vector<HostLoad>* host_loads = nullptr);
 // Uniform across a compute wave, including values derived from its workgroup ID.
 // This does not imply that the host can evaluate the value.
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value);
@@ -90,7 +97,15 @@ struct WalkStats {
 	// KYTY_SRT_WALK_REUSE: walks whose inputs matched the plan's last walk (checks), of which every
 	// guest load still read the same value (hits); validation time; verify-mode mismatches.
 	uint64_t reuse_checks = 0, reuse_hits = 0, reuse_ns = 0, reuse_diffs = 0;
+	// KYTY_SRT_INLINE_THUNKS: values of the walkers compiled, and those evaluated in place; verify-mode walks
+	// run twice and mismatches.
+	uint64_t thunks = 0, inlined = 0, inline_checks = 0, inline_diffs = 0;
 };
+// KYTY_SRT_INLINE_THUNKS (default 1; x86-64 walker): the walker evaluates a value at its first
+// reference and tests its state again only where the value may be unknown, with rare paths out of
+// line. 0 = every value is a function called at each reference; 2 = verify (run both walkers on every
+// walk from the same scratch and compare results, flat buffer and loads; mismatches counted and logged).
+[[nodiscard]] uint32_t InlineThunksMode() noexcept;
 // KYTY_SRT_WALK_REUSE (default 1; x86-64 walker; 0 = off): a walk whose user data and shader base equal the
 // plan's last walk, and whose recorded guest loads all still read the recorded values (loaded the
 // way the walker loads them: protected-page list, backing reads, fault handling), is not run again:

@@ -68,6 +68,10 @@ struct PipelineStaticParameters {
 	uint8_t                    alpha_destblend[RENDER_COLOR_ATTACHMENTS_MAX]      = {};
 	bool                       separate_alpha_blend[RENDER_COLOR_ATTACHMENTS_MAX] = {};
 	bool                       blend_enable[RENDER_COLOR_ATTACHMENTS_MAX]         = {};
+	// Layers of the bound targets when the shader selects one, else 0.
+	uint16_t                   layer_limit                                        = 0;
+	// HW::Context::GetExcludedSamples: the fragment shader leaves these samples uncovered.
+	uint32_t                   excluded_samples[2]                                = {};
 
 	bool operator==(const PipelineStaticParameters& other) const noexcept;
 };
@@ -77,7 +81,7 @@ struct PipelineStaticParameters {
 static_assert(std::is_trivially_copyable_v<PipelineStaticParameters>);
 static_assert(std::is_standard_layout_v<PipelineStaticParameters>);
 static_assert(alignof(PipelineStaticParameters) == 1);
-static_assert(sizeof(PipelineStaticParameters) == 115);
+static_assert(sizeof(PipelineStaticParameters) == 125);
 
 struct PipelineRenderingState {
 	std::array<vk::Format, RENDER_COLOR_ATTACHMENTS_MAX> color_formats {};
@@ -183,6 +187,12 @@ void              ResetDrawStateForLookup(DrawRenderState& state, vk::PrimitiveT
 [[nodiscard]] const char* DrawStateLookupDiff(const DrawRenderState& state,
                                               const DrawRenderState& reference, size_t& offset);
 
+// Common::DbgReportContext writer for a ShaderRecompiler::FatalShader: a fatal stop while a shader is
+// translated, specialized or compiled writes its decoded listing to <shader log folder>/fatal/, next
+// to the other shader dumps; the console and log get its stage, hash and file name (or the whole
+// listing if the file cannot be created).
+void WriteFatalShader(const void* context);
+
 struct PipelineCacheFeedback {
 	bool valid = false;
 	bool hit   = false;
@@ -246,7 +256,9 @@ public:
 	// A missing pipeline: hands it to the workers (ahead of the predicted ones, in first-skip order;
 	// a predicted key moves there at its first skip) and returns true while the draw
 	// may still be skipped; false once it is created, or once its skip cap is reached while it is
-	// still queued (the draw waits and creates it).
+	// still queued (the draw waits and creates it; one key per guest frame, KYTY_PIPELINE_BLOCKING_FIRST=0: all).
+	// KYTY_PIPELINE_PROBE_THREADS=N (default 1..4, macOS 0 = off): N threads first ask the driver to create it from its cache only, so that a cached pipeline does not
+	// wait behind the workers' compiles.
 	[[nodiscard]] bool SkipMissing(const CommandBuffer& command, const DrawRenderState& state,
 	                               std::span<const RenderColorInfo> colors, bool depth_feedback);
 	// Guest frames so far (the skip cap's clock).
@@ -266,9 +278,11 @@ public:
 	}
 	[[nodiscard]] bool ParallelEnabled() const { return m_pool != nullptr; }
 	// Starts creating the pipeline of a queued draw (predicted targets) if it is missing.
+	// `blocking`: the draw may not be skipped, so its key goes ahead of every other job
+	// (KYTY_PIPELINE_BLOCKING_FIRST, default on, "0": behind the skipped ones, as the other predictions).
 	// `record`: the CP record index, for the compile log (F line).
 	void Prefetch(const HW::Context& ctx, const HW::UserConfig& ucfg, const DrawRenderState& state,
-	              std::span<const RenderColorInfo> colors, uint64_t record = 0);
+	              std::span<const RenderColorInfo> colors, bool blocking, uint64_t record = 0);
 
 private:
 	struct ProgramCache;
@@ -339,7 +353,10 @@ private:
 	                              m_pending;
 	std::unique_ptr<ParallelPool> m_pool;
 	bool                          m_async = false;
+	bool                          m_blocking_first = false; // KYTY_PIPELINE_BLOCKING_FIRST (Prefetch, SkipMissing)
+	uint64_t                      m_cap_wait_frame = ASYNC_PIPELINE_NOT_SKIPPED; // AsyncPipelineWaitAtCap
 	bool                          m_async_tess = false; // KYTY_ASYNC_TESS (default on, =0 off): no skip cap for tessellation
+	bool                          m_shown_first = false; // KYTY_ASYNC_SHOWN_FIRST (default on, =0 off): AsyncPipelineTurn
 	// KYTY_PS_EMIT_ASYNC (default on, "0" turns it off; needs async pipelines and pixel pretranslation): new pre-translated
 	// pixel permutations are emitted by pretranslation workers while their draws are skipped.
 	bool                          m_ps_emit_async = false;
@@ -364,14 +381,20 @@ private:
 	// The writer thread, or Save() once the writer has stopped.
 	void WriteDriverCache();
 	// Worker or the thread that needs it: creates a pending pipeline.
-	void CreatePending(PendingPipeline& job, bool worker);
-	// Hands a missing key to the workers (`first`: a skip miss, AsyncPipelinePop); nullptr if a stage
-	// has no module.
-	PendingPipeline* StartPending(const GraphicsPipelineKey& key, const DrawRenderState& state, bool first);
+	// `cached_only`: false without a pipeline when the driver would have to compile it.
+	bool CreatePending(PendingPipeline& job, bool worker, bool cached_only = false);
+	// A probe thread (KYTY_PIPELINE_PROBE_THREADS).
+	void ProbeSkipped();
+	// Hands a missing key to the workers (`first`: a skip miss, `blocking`: predicted for a draw that will wait,
+	// AsyncPipelinePop); nullptr if a stage has no module.
+	PendingPipeline* StartPending(const GraphicsPipelineKey& key, const DrawRenderState& state, bool first,
+	                              bool blocking = false);
 	// KYTY_COMPILE_LOG: a skipped key's age and queue position (A/Q/X lines).
 	void LogSkip(PendingPipeline& job, bool may_skip);
 	// KYTY_ASYNC_TESS: a tessellation key, skipped without cap and queued after the capped ones.
 	[[nodiscard]] bool AsyncUncapped(const PendingPipeline& job) const;
+	// Its turn among the skipped keys (AsyncPipelineTurn). Called by the workers too.
+	[[nodiscard]] uint32_t AsyncTurn(const PendingPipeline& job) const;
 	// The pipeline of a pending key: created inline if no worker took it yet, else waited for.
 	void TakePending(PendingPipeline& job);
 	// KYTY_PIPELINE_WAIT_SCAN: hands `key` to a worker and prefetches the queued draws until it is
@@ -395,13 +418,15 @@ void LogPipelineTrace(const char* phase, uint64_t vertex_program_id, uint64_t pi
 [[nodiscard]] PipelineCacheFeedback LastPipelineCacheFeedback() noexcept;
 // Pipelines created by this thread are left out of the performance counters (shader store warm-up).
 void SetPipelineCreationQuiet(bool quiet) noexcept;
-// `vertex_stages`: VS, mesh or LS/HS/TES; `pixel` is null without a pixel stage.
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+// `vertex_stages`: VS, mesh or LS/HS/TES; `pixel` is null without a pixel stage. `cached_only` (needs
+// pipeline_cache_control_enabled): false, with `pipeline` left empty, when the driver would have to compile.
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const PipelineRenderingState&        rendering,
                             const PipelineVertexInputState&      vertex_input,
                             const PipelineStaticParameters&      static_params,
                             std::span<const ShaderModule* const> vertex_stages,
-                            const ShaderModule* pixel, vk::PipelineCache driver_cache);
+                            const ShaderModule* pixel, vk::PipelineCache driver_cache,
+                            bool cached_only = false);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const ShaderModule& compute, vk::PipelineCache driver_cache);
 // Appends the native descriptor bindings of `program` for `stage`, as pipeline layouts list them.

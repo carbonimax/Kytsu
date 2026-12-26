@@ -9,6 +9,7 @@
 #include "graphics/guest_gpu/gpuCapture.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionManager.h"
+#include "graphics/host_gpu/renderer/cache/imagePresence.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/refreshProf.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
@@ -16,6 +17,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bitset>
 #include <map>
 #include <mutex>
@@ -83,6 +85,10 @@ public:
 	// KYTY_FIND_IMAGE_MEMO: 1 (default) reuse a FindImageMemo, 0 off, 2 search anyway and exit if
 	// the search does not give the kept image.
 	[[nodiscard]] static uint32_t FindImageMemoMode() noexcept;
+	// Image::gpu_write_seq of the last image write before the current guest frame.
+	[[nodiscard]] uint64_t FrameStartWriteSeq() const noexcept {
+		return m_frame_start_write_seq.load(std::memory_order_relaxed);
+	}
 	// The epoch FindImageMemo entries are kept at (bumped when an image is (un)registered).
 	[[nodiscard]] uint64_t ImageIndexEpoch() {
 		std::scoped_lock lock {m_lock};
@@ -121,7 +127,9 @@ public:
 		TouchImage(image);
 		return image;
 	}
-	void MarkGpuWritten(ImageId id);
+	// `written`: the GPU writes only these levels and layers of a color image; the rest is brought up
+	// to date from guest memory first. Null: the whole image.
+	void MarkGpuWritten(ImageId id, const ImageSubresourceRange* written = nullptr);
 	// Caller has updated both images and validated the copy geometry/format.
 	void CopyImageThroughBuffer(ImageId destination, ImageId source);
 
@@ -145,12 +153,24 @@ public:
 	// One bound buffer of a compute dispatch that may be a metadata clear.
 	struct MetaClearTarget {
 		uint64_t address = 0;
+		uint64_t size    = 0; // bytes the binding reaches
 		bool     written = false;
 	};
 	// Marks every written target's metadata cleared only if every written target is metadata and
-	// no read-only one is, and at least one is written; otherwise changes nothing.
+	// no read-only one is, and at least one is written; otherwise changes nothing. Returns true
+	// (the dispatch can be dropped) only when, in addition, every written target covers whole
+	// HTile layers of the depth image that owns it: the recorded range is the last bound view's,
+	// so a real clear may be larger or smaller, and a write past the layers reaches reused memory.
 	[[nodiscard]] bool ClearMetaSurfaces(std::span<const MetaClearTarget> targets);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	// Applies the pending HTile clears of layers [base_layer, base_layer + layer_count) of a depth
+	// target and forgets them. True when every layer was pending: the caller clears the whole view
+	// at load. Otherwise the pending layers are cleared here, with `aspects` (none: only forgotten).
+	// `load_clear` false (the pass renders fewer layers than the view): never a load clear, which
+	// could reach the layers the pass does not render; pending layers are always cleared here.
+	[[nodiscard]] bool ConsumeMetaClears(CommandBuffer& command, ImageId id, uint32_t base_layer,
+	                                     uint32_t layer_count, vk::ImageAspectFlags aspects,
+	                                     const vk::ClearDepthStencilValue& clear, bool load_clear);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	void ProcessDownloadImages();
@@ -336,7 +356,8 @@ private:
 	void                         CountAliasClass(const ImageInfo& info, int32_t delta) noexcept;
 	[[nodiscard]] bool           NoAliasPossible(const ImageInfo& requested) const noexcept;
 	[[nodiscard]] OverlapResult ResolveOverlap(const ImageInfo& requested, BindingType binding,
-	                                           ImageId cached, ImageId merged, bool exact_format);
+	                                           ImageId cached, ImageId merged, bool exact_format,
+	                                           bool heap);
 	// Sets keep_both instead of recreating when the new description may sit beside the cached one.
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
 	                                                ImageId cached, bool& keep_both);
@@ -348,6 +369,12 @@ private:
 	// KYTY_IMAGE_CHURN_OPT=2: compares image's native contents with its guest bytes on the GPU.
 	void                        VerifyGuestMirror(Image& image, const char* where);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
+	// A replacement that does not contain the retired image's subresources starts from guest
+	// memory after the retired image's GPU bytes are published there; false keeps the copy path.
+	[[nodiscard]] bool          RetireThroughGuestMemory(ImageId replacement, ImageId retired);
+	// Writes the GPU-written stencil planes of depth back to guest memory where possible.
+	void                        PublishStencil(const Image& depth);
+	[[nodiscard]] bool          HasGpuModifiedStencil(const Image& depth) const;
 	// `view` (texture lookups): KYTY_REFRESH_SKIP_SAME may keep the native image (DeferRefresh).
 	void                        RefreshImage(ImageId id, const ImageViewInfo* view = nullptr);
 	[[nodiscard]] bool          DeferRefresh(Image& image, const ImageViewInfo& view);
@@ -400,6 +427,12 @@ private:
 	// `trap`: guest accesses to the image pages wait until the data lands (always with storage readback).
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, Buffer* staging = nullptr, bool capture = false,
 	                                       bool trap = false);
+	// ClearMetaSurfaces, under m_lock.
+	[[nodiscard]] bool IsHtileLayerWrite(uint64_t address, uint64_t depth_address, uint64_t size);
+	static void        NoteComputeMetaClear(bool accepted, std::span<const MetaClearTarget> targets);
+	// Write-back of an image about to be freed: nothing watches its pages after the free, so guest
+	// accesses wait (trapped) until the older image bytes land instead of being replaced by them.
+	[[nodiscard]] bool DownloadEvictedImage(ImageId id);
 	// `written_back_only`: only the images whose shader writes a GL2 writeback writes back, trapped.
 	[[nodiscard]] bool DownloadQueuedImages(bool written_back_only = false);
 	// Shader writes reach guest memory at GL2 writebacks for guest-linear images, which the CPU reads
@@ -419,6 +452,7 @@ private:
 	BufferCache&                                      m_buffer_cache;
 	Common::SlotVector<Image>                         m_slot_images;
 	ImagePageTable                                    m_image_page_table;
+	ImagePresence                                     m_image_presence; // the images of m_image_page_table
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_lru_cache;
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
@@ -429,6 +463,7 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;
 	uint64_t         m_gc_tick                = 0;
+	std::atomic<uint64_t> m_frame_start_write_seq {0};
 	uint64_t         m_image_index_epoch      = 1;
 	struct CandidateCacheEntry {
 		uint64_t             address = 0;

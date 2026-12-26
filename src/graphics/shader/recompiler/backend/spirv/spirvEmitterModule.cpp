@@ -288,7 +288,9 @@ void DefineDescriptors(EmitterState& state) {
 	counts[static_cast<size_t>(Kind::ShaderData)] =
 	    bindings.ShaderDataDwords() != 0 && !bindings.UsesPushData();
 	if (state.program.bindings.UsesPushData() || state.program.stage == ShaderType::Mesh ||
-	    state.object_primitive_id_variable != 0 || state.user_clip_planes != 0) {
+	    state.object_primitive_id_variable != 0 || state.user_clip_planes != 0 ||
+	    (state.program.stage == ShaderType::Pixel && state.input_info.pixel->mesh_layer_window &&
+	     InputVariableForKind(state, IR::StageInputKind::Layer) != 0)) {
 		const auto type              = PushConstantBlockType(state);
 		state.push_constant_variable = state.builder.DefineGlobalVariable(
 		    TypePointer(state, spv::StorageClassPushConstant, type), spv::StorageClassPushConstant);
@@ -318,12 +320,18 @@ void DefineDescriptors(EmitterState& state) {
 			case IR::DescriptorBindingKind::Buffers: {
 				const std::array used {info.buffer_u8, info.buffer_u16, true, info.buffer_int64_atomics};
 				constexpr std::array names {"buffers_u8", "buffers_u16", "buffers", "buffers_u64"};
+				// Runtime-records stores (ResourceTracking) share their V# with loads through its
+				// device address: the bound view must not be assumed apart from that pointer.
+				const bool aliased = info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics ||
+				                     (info.uses_dma && std::ranges::any_of(state.program.memory_info, [](const IR::MemoryInfo& memory) {
+					                     return memory.runtime_records;
+				                     }));
 				for (uint32_t alias = 0; alias < used.size(); ++alias) {
 					if (!used[alias]) continue;
 					auto& buffer = state.storage_buffers[alias];
 					const auto type = StorageBufferType(state, buffer, 8u << alias);
 					buffer.variable = Define(ArrayType(type), names[alias]);
-					if (info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics) {
+					if (aliased) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
 					}
 					// RDNA2 stores publish to L2 even without GLC; every alias of the buffer
@@ -338,7 +346,7 @@ void DefineDescriptors(EmitterState& state) {
 					state.builder.AddAnnotation(spv::OpDecorate, state.const_read_variable, spv::DecorationNonWritable);
 					state.builder.AddAnnotation(spv::OpDecorate, state.const_read_variable, spv::DecorationAliased);
 					for (const auto& buffer: state.storage_buffers) {
-						if (buffer.variable != 0 && !(info.buffer_u8 || info.buffer_u16 || info.buffer_int64_atomics)) {
+						if (buffer.variable != 0 && !aliased) {
 							state.builder.AddAnnotation(spv::OpDecorate, buffer.variable, spv::DecorationAliased);
 						}
 					}
@@ -724,6 +732,12 @@ void DefineOutputs(EmitterState& state) {
 				    BuiltIn(state.sample_mask_variable, SampleMaskArrayType(state), "gl_SampleMask",
 				            spv::BuiltInSampleMask);
 				break;
+			case IR::StageOutputKind::StencilRef:
+				state.builder.RequireCapability(spv::CapabilityStencilExportEXT);
+				state.builder.RequireExtension("SPV_EXT_shader_stencil_export");
+				binding.variable_id = BuiltIn(state.stencil_ref_variable, TypeU32(state),
+				                              "gl_FragStencilRef", spv::BuiltInFragStencilRefEXT);
+				break;
 			case IR::StageOutputKind::ObjectPrimitiveId:
 				binding.variable_id = DefineInterfaceVariable(
 				    state, TypeU32(state), spv::StorageClassOutput, binding.debug_name.c_str());
@@ -969,6 +983,10 @@ void DefineModule(EmitterState& state) {
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeOriginUpperLeft);
 		if (state.depth_variable != 0) {
 			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDepthReplacing);
+		}
+		if (state.stencil_ref_variable != 0) {
+			state.builder.AddExecutionMode(state.main_func,
+			                               spv::ExecutionModeStencilRefReplacingEXT);
 		}
 		if (state.input_info.pixel->ps_early_z) {
 			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeEarlyFragmentTests);

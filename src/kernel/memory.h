@@ -137,6 +137,8 @@ int RemapIntoPrtMemory(uint64_t prt_vaddr, uint64_t old_vaddr, size_t size, int 
 int UnmapAmmMemory(uint64_t vaddr, size_t size);
 bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size);
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
+// Every byte of [vaddr, vaddr + size) is mapped from the backing (TryReadBacking would succeed).
+[[nodiscard]] bool     IsBacked(uint64_t vaddr, uint64_t size);
 // KYTY_SPARSE_COPY_CACHE totals since start. checked (lock-free copies) and locked (misses, of
 // which stale_bytes/stale_maps hit a slot flushed by a byte write / a mapping change) count in
 // mode 2 only; map_bumps and byte_bumps (generation bumps by kind) count in modes 1 and 2.

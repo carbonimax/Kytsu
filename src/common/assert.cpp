@@ -11,6 +11,7 @@
 #include <fmt/format.h>
 #include <string>
 #include <thread>
+#include <utility>
 
 namespace Common {
 
@@ -53,11 +54,35 @@ static void RetireThreadIfSpeculative(const char* title, std::string_view text, 
 	}
 }
 
+static thread_local DbgReportContextWriter t_context_writer = nullptr;
+static thread_local const void*            t_context        = nullptr;
+static thread_local const std::string*     t_pending_report = nullptr;
+
+DbgReportContext::DbgReportContext(DbgReportContextWriter writer, const void* context) noexcept
+    : m_previous_writer(std::exchange(t_context_writer, writer)),
+      m_previous_context(std::exchange(t_context, context)) {}
+
+DbgReportContext::~DbgReportContext() {
+	t_context_writer = m_previous_writer;
+	t_context        = m_previous_context;
+}
+
 [[noreturn]] static void DbgReport(const char* title, std::string_view text, const char* file,
                                    int line) {
 	RetireThreadIfSpeculative(title, text, file, line);
 	ArmExitWatchdog(321);
-	Log::WriteToConsoleAndLog(BuildFatalReport(title, text, file, line));
+	const auto report = BuildFatalReport(title, text, file, line);
+	if (t_pending_report != nullptr) {
+		// The context writer stopped: the first error is written before its own.
+		if (*t_pending_report != report) {
+			Log::WriteToConsoleAndLog(*t_pending_report);
+		}
+	} else if (const auto writer = std::exchange(t_context_writer, nullptr); writer != nullptr) {
+		t_pending_report = &report;
+		writer(t_context);
+		t_pending_report = nullptr;
+	}
+	Log::WriteToConsoleAndLog(report);
 	Subsystems::EmergencyShutdownActive();
 	std::fflush(nullptr);
 	std::_Exit(321);

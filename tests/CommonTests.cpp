@@ -15,12 +15,20 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <string>
 #include <string_view>
 #include <thread>
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -80,6 +88,68 @@ TEST(HostException, TheFirstHandlerStaysInstalledAndResolvesFaults) {
 	    },
 	    testing::ExitedWithCode(0), "");
 }
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+constexpr uint8_t LOAD_EAX_FROM_RCX[] = {0x8b, 0x01};
+constexpr uint8_t RETURN[]            = {0xc3};
+
+bool CompleteLoadWithZero(const Common::HostException::ExceptionInfo& info) {
+	if (info.type != Common::HostException::ExceptionType::AccessViolation ||
+	    info.access_violation_type != Common::HostException::AccessViolationType::Read ||
+	    info.access_violation_vaddr != BASE) {
+		return false;
+	}
+	auto* context = static_cast<CONTEXT*>(info.native_context);
+	context->Rip += sizeof(LOAD_EAX_FROM_RCX);
+	context->Rax = 0;
+	return true;
+}
+
+TEST(HostException, LoadFromAGuardPageIsResolvedAndKeepsTheGuard) {
+	EXPECT_EXIT(
+	    {
+		    auto*      data = reinterpret_cast<uint32_t*>(BASE);
+		    auto*      code = reinterpret_cast<uint8_t*>(BASE + PAGE);
+		    const bool ready =
+		        Common::HostException::InstallHandler(CompleteLoadWithZero) &&
+		        VirtualMemory::AllocFixed(BASE, PAGE, VirtualMemory::Mode::ReadWrite) &&
+		        VirtualMemory::AllocFixed(BASE + PAGE, PAGE, VirtualMemory::Mode::ExecuteReadWrite);
+		    *data = 7;
+		    std::memcpy(code, LOAD_EAX_FROM_RCX, sizeof(LOAD_EAX_FROM_RCX));
+		    std::memcpy(code + sizeof(LOAD_EAX_FROM_RCX), RETURN, sizeof(RETURN));
+		    const auto load     = reinterpret_cast<uint32_t (*)(const uint32_t*)>(code);
+		    const bool plain    = load(data) == 7;
+		    DWORD      previous = 0;
+		    const bool guarded = VirtualProtect(data, 1, PAGE_READWRITE | PAGE_GUARD, &previous) != 0;
+		    const bool zero    = load(data) == 0 && load(data) == 0;
+		    std::_Exit(ready && plain && guarded && zero ? 0 : 1);
+	    },
+	    testing::ExitedWithCode(0), "");
+}
+
+bool DumpThenMakeBaseWritable(const Common::HostException::ExceptionInfo& info) {
+	return Common::HostException::WriteMinidump(info) && MakeBaseWritable(info);
+}
+
+TEST(HostException, AFaultWritesAMinidump) {
+	EXPECT_EXIT(
+	    {
+		    const auto path = "kyty-fault-" + std::to_string(GetCurrentProcessId()) + ".dmp";
+		    const bool ready =
+		        Common::HostException::InstallHandler(DumpThenMakeBaseWritable) &&
+		        VirtualMemory::AllocFixed(BASE, PAGE, VirtualMemory::Mode::Read);
+		    if (ready) {
+			    *reinterpret_cast<volatile uint32_t*>(BASE) = 7;
+		    }
+		    std::error_code error;
+		    const auto      size = std::filesystem::file_size(path, error);
+		    const bool      full = !error && size > 0;
+		    std::filesystem::remove(path, error);
+		    std::_Exit(ready && full ? 0 : 1);
+	    },
+	    testing::ExitedWithCode(0), "");
+}
+#endif
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 volatile sig_atomic_t g_dispatched = 0;
@@ -249,11 +319,111 @@ TEST(Log, FileGetsPlainTextAndTheConsoleGetsEachLineOnce) {
 	    testing::ExitedWithCode(0), "");
 }
 
+void LogFatalReportToFile(const std::filesystem::path& dir) {
+	std::filesystem::create_directories(dir);
+	std::freopen((dir / "console.txt").string().c_str(), "wb", stdout);
+	Config::Initialize();
+	Config::ConfigOptions options;
+	options.printf_direction   = Config::LogDirection::File;
+	options.printf_output_file = dir / "log.txt";
+	Config::Load(options);
+	Log::Initialize();
+}
+
+void WriteContext(const void* context) {
+	Log::WriteToConsoleAndLog(*static_cast<const std::string*>(context));
+}
+
+void FailToWriteContext(const void*) {
+	Log::WriteToConsoleAndLog("context written before its failure\n");
+	EXIT("context failed\n");
+}
+
+TEST(Assert, FatalReportWritesTheCurrentContextBeforeTheError) {
+	const auto dir = std::filesystem::temp_directory_path() / "kyty_fatal_report_context_test";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	EXPECT_EXIT(
+	    {
+		    LogFatalReportToFile(dir);
+		    const std::string              outer_text = "outer context\n";
+		    const std::string              inner_text = "inner context\n";
+		    const Common::DbgReportContext outer(WriteContext, &outer_text);
+		    {
+			    const Common::DbgReportContext inner(WriteContext, &inner_text);
+		    }
+		    EXIT("stop\n");
+	    },
+	    testing::ExitedWithCode(FATAL_EXIT_STATUS), "");
+	const auto log = ReadAll(dir / "log.txt");
+	EXPECT_TRUE(log.starts_with("outer context\n--- Build ---\n")) << log;
+	EXPECT_NE(log.find("--- Error ---\nstop\n in "), std::string::npos) << log;
+	EXPECT_EQ(log.find("inner context"), std::string::npos) << log;
+	EXPECT_EQ(ReadAll(dir / "console.txt"), log);
+	std::filesystem::remove_all(dir, ec);
+}
+
+TEST(Assert, FatalReportKeepsTheErrorWhenItsContextFails) {
+	const auto dir = std::filesystem::temp_directory_path() / "kyty_fatal_report_failed_context_test";
+	std::error_code ec;
+	std::filesystem::remove_all(dir, ec);
+	EXPECT_EXIT(
+	    {
+		    LogFatalReportToFile(dir);
+		    const Common::DbgReportContext context(FailToWriteContext, nullptr);
+		    EXIT("stop\n");
+	    },
+	    testing::ExitedWithCode(FATAL_EXIT_STATUS), "");
+	const auto log    = ReadAll(dir / "log.txt");
+	const auto stop   = log.find("--- Error ---\nstop\n in ");
+	const auto failed = log.find("--- Error ---\ncontext failed\n in ");
+	EXPECT_TRUE(log.starts_with("context written before its failure\n--- Build ---\n")) << log;
+	EXPECT_NE(stop, std::string::npos) << log;
+	EXPECT_NE(failed, std::string::npos) << log;
+	EXPECT_LT(stop, failed) << log;
+	EXPECT_EQ(ReadAll(dir / "console.txt"), log);
+	std::filesystem::remove_all(dir, ec);
+}
+
+TEST(StringUtils, JoinArgumentsQuotesEmptyArgumentsAndArgumentsWithSpaces) {
+	EXPECT_EQ(Common::JoinArguments({}, {"--user-name"}), "");
+	EXPECT_EQ(Common::JoinArguments({"--playgo-hack", "", "a\tb", "--present-mode", "Mailbox"},
+	                                {"--user-name"}),
+	          "--playgo-hack \"\" \"a\tb\" --present-mode Mailbox");
+}
+
+TEST(StringUtils, JoinArgumentsHidesTheValuesAfterHiddenOptionsAndPaths) {
+	EXPECT_EQ(Common::JoinArguments({"--user-name", "Player One", "--redzone"}, {"--user-name"}),
+	          "--user-name <hidden> --redzone");
+	EXPECT_EQ(Common::JoinArguments({"--redzone", "--user-name"}, {"--user-name"}),
+	          "--redzone --user-name");
+	EXPECT_EQ(Common::JoinArguments({"Player One"}, {"--user-name"}), "\"Player One\"");
+	EXPECT_EQ(Common::JoinArguments({"--game", "ABCD12345", "--gpu", "0"}, {"--user-name", "--game"}),
+	          "--game <hidden> --gpu 0");
+	EXPECT_EQ(Common::JoinArguments({"--printf-output-file", "logs\\run.txt", "--x", "D:/My Games/t"},
+	                                {}),
+	          "--printf-output-file <hidden> --x <hidden>");
+	EXPECT_EQ(Common::JoinArguments({"--mic", "My Headset", "--guest-exec", "a.elf", "Player", "-v"},
+	                                {"--mic", "--guest-exec"}, "--guest-exec"),
+	          "--mic <hidden> --guest-exec <hidden> <hidden> <hidden>");}
+
 TEST(StringUtils, PathRoundTripsUtf8) {
 	constexpr std::string_view Utf8 = "dir/\xc3\xa9-\xe6\x97\xa5.bin";
 	EXPECT_EQ(Common::PathToString(Common::PathFromUtf8(Utf8)), Utf8);
 	EXPECT_EQ(Common::PathToGenericString(Common::PathFromUtf8(Utf8)), Utf8);
 }
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+TEST(Thread, DisablePowerThrottlingOptsTheProcessOut) {
+	ASSERT_TRUE(Common::DisablePowerThrottling());
+	PROCESS_POWER_THROTTLING_STATE state {};
+	state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+	ASSERT_TRUE(GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state,
+	                                  sizeof(state)));
+	EXPECT_NE(state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0u);
+	EXPECT_EQ(state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0u);
+}
+#endif
 
 TEST(Thread, MutexIsRecursiveAndCondVarTimesOutOrWakes) {
 	Common::Mutex   mutex;

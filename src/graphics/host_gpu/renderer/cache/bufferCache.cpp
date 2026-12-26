@@ -837,9 +837,7 @@ void BufferCache::EagerNoteWrite(uint64_t vaddr, uint64_t size) {
 				}
 			}
 		}
-		m_eager_pages.ForEachInRange(first, bytes, [&](uint64_t begin, uint64_t end) {
-			m_eager_writes.push_back({begin, end, work});
-		});
+		EagerNote(m_eager_writes, m_eager_pages, first, first + bytes, work);
 	}
 	for (const auto& done: wait) {
 		EagerReadback::S().waits.fetch_add(1, std::memory_order_relaxed);
@@ -851,9 +849,9 @@ void BufferCache::EagerNoteWrite(uint64_t vaddr, uint64_t size) {
 }
 
 // Pre-submit (GPU thread, the CP pipeline drained): downloads the read-back pages written by this
-// command buffer, one copy per buffer. A write binding counts only once a draw or dispatch started
-// after it (PerfStats::NoteWork): a submission while a draw is prepared (a stream-buffer wrap, a
-// synchronous readback) comes before that draw's writes are recorded.
+// command buffer, one copy per buffer inside one pair of barriers. A write binding counts only once a
+// draw or dispatch started after it (PerfStats::NoteWork): a submission while a draw is prepared (a
+// stream-buffer wrap, a synchronous readback) comes before that draw's writes are recorded.
 void BufferCache::EagerRecord() {
 	if (m_sync_download != 0) {
 		// A synchronous download is submitting: its bytes left the dirty set, unpublished. Next submission.
@@ -871,7 +869,7 @@ void BufferCache::EagerRecord() {
 	RangeSet ready;
 	{
 		std::lock_guard lock(m_eager_mutex);
-		ready = EagerReadyPages(m_eager_writes, work, in_flight);
+		ready = EagerReadyPages(m_eager_writes, m_eager_pages, work, in_flight);
 	}
 	if (ready.Empty()) {
 		return;
@@ -890,6 +888,7 @@ void BufferCache::EagerRecord() {
 			}
 		}
 	});
+	bool copied = false;
 	for (const auto id: ids) {
 		auto&                       buffer = m_slot_buffers[id];
 		auto                        entry  = std::make_shared<EagerPublish>();
@@ -916,9 +915,13 @@ void BufferCache::EagerRecord() {
 		}
 		EagerReadback::S().bytes.fetch_add(total_size, std::memory_order_relaxed);
 		EagerReadback::S().copies.fetch_add(1, std::memory_order_relaxed);
+		if (!copied) {
+			DownloadBarrier(true);
+			copied = true;
+		}
 		Common::UniqueFunction<void> publish;
 		// No wait: a stream-buffer wait for this command buffer would submit it again.
-		RecordCollected(buffer, std::move(copies), total_size, publish, false);
+		RecordCollected(buffer, std::move(copies), total_size, publish, false, false);
 		entry->done = std::make_shared<ReadbackCompletion>();
 		{
 			std::lock_guard lock(m_eager_mutex);
@@ -929,6 +932,9 @@ void BufferCache::EagerRecord() {
 		m_scheduler.DeferPriorityOperation([this, entry, publish = std::move(publish)]() mutable {
 			EagerPublishRun(*entry, publish);
 		}, first, last);
+	}
+	if (copied) {
+		DownloadBarrier(false);
 	}
 }
 
@@ -1444,9 +1450,31 @@ void BufferCache::CollectDownload(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	}
 }
 
+// Around copies from cached buffers to host memory: every earlier write is visible to them and later
+// writes of the copied bytes run after them (before), then the host may read the copies (after).
+void BufferCache::DownloadBarrier(bool before) {
+	auto&             command = m_scheduler.Current();
+	vk::MemoryBarrier barrier {};
+	if (before) {
+		command.EndRendering();
+		barrier.srcAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eTransferRead;
+		command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+		                                 vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0, nullptr, 0,
+		                                 nullptr);
+	} else {
+		barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+		barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+		command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+		                                 vk::PipelineStageFlagBits::eAllCommands |
+		                                     vk::PipelineStageFlagBits::eHost,
+		                                 {}, 1, &barrier, 0, nullptr, 0, nullptr);
+	}
+}
+
 void BufferCache::RecordCollected(Buffer& buffer, std::vector<vk::BufferCopy> copies,
                                   uint64_t total_size, Common::UniqueFunction<void>& publish_out,
-                                  bool may_wait) {
+                                  bool may_wait, bool barriers) {
 	const auto buffer_address = buffer.CpuAddress();
 	auto [mapped, offset] = m_download_buffer.Map(total_size, 64, may_wait);
 	std::unique_ptr<Buffer> temporary;
@@ -1465,33 +1493,14 @@ void BufferCache::RecordCollected(Buffer& buffer, std::vector<vk::BufferCopy> co
 		copy.dstOffset += offset;
 	}
 
-	auto& command = m_scheduler.Current();
-	command.EndRendering();
-	const auto              native = command.Handle();
-	vk::BufferMemoryBarrier before {};
-	before.srcAccessMask       = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
-	before.dstAccessMask       = vk::AccessFlagBits::eTransferRead;
-	before.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-	before.buffer              = buffer.Handle();
-	before.offset              = 0;
-	before.size                = buffer.Size();
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
-	                       vk::PipelineStageFlagBits::eTransfer, {}, 0, nullptr, 1, &before, 0,
-	                       nullptr);
-	native.copyBuffer(buffer.Handle(), download.Handle(),
-	                  static_cast<uint32_t>(copies.size()), copies.data());
-
-	auto after          = before;
-	after.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
-	after.dstAccessMask = vk::AccessFlagBits::eHostRead;
-	after.buffer        = download.Handle();
-	after.offset        = offset;
-	after.size          = total_size;
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands |
-	                           vk::PipelineStageFlagBits::eHost,
-	                       {}, 0, nullptr, 1, &after, 0, nullptr);
+	if (barriers) {
+		DownloadBarrier(true);
+	}
+	m_scheduler.Current().Handle().copyBuffer(buffer.Handle(), download.Handle(),
+	                                          static_cast<uint32_t>(copies.size()), copies.data());
+	if (barriers) {
+		DownloadBarrier(false);
+	}
 	if (temporary) {
 		m_scheduler.DeferRelease([owner = std::move(temporary)]() mutable { owner.reset(); });
 	}

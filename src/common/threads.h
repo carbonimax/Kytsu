@@ -11,6 +11,9 @@
 namespace Common {
 
 void InitializeThreads();
+// Asks the OS to run this process at full speed even when its window is not in front.
+// False if the OS refused; true where there is nothing to ask.
+bool DisablePowerThrottling();
 
 using wait_poll_func_t = void (*)();
 

@@ -464,6 +464,7 @@ add_gpu_blit_shader(gpu_blit_color_to_ms_depth gpu_blit_color_to_ms_depth.frag)
 add_gpu_blit_shader(gpu_blit_first_sample_float gpu_blit_first_sample.frag)
 add_gpu_blit_shader(gpu_blit_first_sample_uint gpu_blit_first_sample.frag -DFIRST_SAMPLE_UINT)
 add_gpu_blit_shader(gpu_blit_first_sample_sint gpu_blit_first_sample.frag -DFIRST_SAMPLE_SINT)
+add_gpu_blit_shader(gpu_sample_mask gpu_sample_mask.frag)
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
@@ -539,7 +540,7 @@ function(add_kyty_full_emulator_test target source)
 		target_link_libraries(${target} kyty_emulator_core)
 	endif()
 	if (WIN32)
-		target_link_libraries(${target} iphlpapi dxgi)
+		target_link_libraries(${target} iphlpapi dxgi winusb cfgmgr32 setupapi)
 	endif()
 	if (KYTY_CLANG_CL)
 		target_link_libraries(${target} onecore)
@@ -700,6 +701,16 @@ add_executable(stream_reuse_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/StreamReusePolicyTests.cpp"
 )
 target_include_directories(stream_reuse_policy_tests PRIVATE ${inc_headers})
+
+add_executable(image_presence_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ImagePresenceTests.cpp"
+)
+target_include_directories(image_presence_tests PRIVATE ${inc_headers})
+
+add_executable(adaptive_spin_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/AdaptiveSpinTests.cpp"
+)
+target_include_directories(adaptive_spin_tests PRIVATE ${inc_headers})
 
 add_executable(unmap_wait_policy_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/UnmapWaitPolicyTests.cpp"
@@ -875,6 +886,30 @@ add_executable(host_input_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostInputTes
 target_link_libraries(host_input_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(host_input_tests PRIVATE ${inc_headers})
 
+add_executable(wheel_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/WheelTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/window/wheel.cpp")
+target_link_libraries(wheel_tests common fmt::fmt SDL3::SDL3-static)
+target_include_directories(wheel_tests PRIVATE ${inc_headers})
+
+# Opens a connected wheel through the KYTY_WHEEL code path; needs the device, so not a ctest case.
+add_executable(wheel_check EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/WheelCheck.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/presentation/window/wheel.cpp")
+target_link_libraries(wheel_check common fmt::fmt SDL3::SDL3-static)
+target_include_directories(wheel_check PRIVATE ${inc_headers})
+
+add_executable(usb_host_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UsbHostTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/usbHost.cpp")
+target_include_directories(usb_host_tests PRIVATE ${inc_headers})
+
+# Reads a KYTY_USB_PASSTHRU device through the WinUSB backend; needs the device, so not a ctest case.
+add_executable(usb_check EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/UsbCheck.cpp"
+	"${KYTY_SOURCE_DIR}/libs/usbHost.cpp")
+target_include_directories(usb_check PRIVATE ${inc_headers})
+if (WIN32)
+	target_link_libraries(usb_host_tests winusb setupapi cfgmgr32)
+	target_link_libraries(usb_check winusb setupapi cfgmgr32)
+endif()
+
 add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SaveDataMemoryTests.cpp"
 )
@@ -965,6 +1000,15 @@ if(KYTY_NOTO_SANS_DIR)
 	target_include_directories(font_tests PRIVATE ${inc_headers})
 	target_compile_definitions(font_tests PRIVATE KYTY_NOTO_SANS_DIR="${KYTY_NOTO_SANS_DIR}")
 endif()
+
+add_executable(hle_import_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/HleImportTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libJson2.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libTextToSpeech2.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(hle_import_tests common nlohmann_json::nlohmann_json kyty_test_gtest)
+target_include_directories(hle_import_tests PRIVATE ${inc_headers})
 
 add_executable(splash_animation_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/SplashAnimationTests.cpp")
 target_link_libraries(splash_animation_tests kyty_test_gtest)
@@ -1099,10 +1143,15 @@ add_kyty_full_emulator_test(kernel_thread_tests "${KYTY_TESTS_DIR}/KernelThreadT
 target_link_libraries(kernel_thread_tests kyty_test_gtest)
 
 add_kyty_full_emulator_test(kernel_event_flag_tests "${KYTY_TESTS_DIR}/KernelEventFlagTests.cpp")
+target_sources(kernel_event_flag_tests PRIVATE "${KYTY_TESTS_DIR}/KernelSemaphoreTests.cpp")
 target_link_libraries(kernel_event_flag_tests kyty_test_gtest)
+
+add_kyty_full_emulator_test(video_dec2_tests "${KYTY_TESTS_DIR}/VideoDec2Tests.cpp")
+target_link_libraries(video_dec2_tests kyty_test_gtest)
 
 add_kyty_full_emulator_test(user_service_tests "${KYTY_TESTS_DIR}/UserServiceTests.cpp")
 target_link_libraries(user_service_tests kyty_test_gtest)
+target_sources(user_service_tests PRIVATE "${KYTY_TESTS_DIR}/TimeZoneTests.cpp")
 
 # These tests use exceptions.
 if(NOT KYTY_CLANG_CL)
@@ -1186,11 +1235,14 @@ if(BUILD_TESTING)
 	# These count the walker's guest reads: KYTY_SRT_WALK_REUSE validation would add reads.
 	set_tests_properties(shader_cfg resource_materialization resource_tracking PROPERTIES
 	                     ENVIRONMENT "KYTY_SRT_WALK_REUSE=0")
+	add_test(NAME srt_random_walkers COMMAND ${CMAKE_COMMAND} -E env KYTY_SRT_INLINE_THUNKS=2 $<TARGET_FILE:resource_materialization_tests> --random-walkers)
 	add_test(NAME srt_walk_reuse COMMAND ${CMAKE_COMMAND} -E env KYTY_SRT_WALK_REUSE=1 $<TARGET_FILE:resource_tracking_tests> --walk-reuse-only)
 	add_test(NAME aliased_color_pass_policy COMMAND $<TARGET_FILE:aliased_color_pass_policy_tests>)
 	add_test(NAME buffer_cache_policy COMMAND $<TARGET_FILE:buffer_cache_policy_tests>)
 	add_test(NAME dispatch_chain_policy COMMAND $<TARGET_FILE:dispatch_chain_policy_tests>)
 	add_test(NAME stream_reuse_policy COMMAND $<TARGET_FILE:stream_reuse_policy_tests>)
+	add_test(NAME image_presence COMMAND $<TARGET_FILE:image_presence_tests>)
+	add_test(NAME adaptive_spin COMMAND $<TARGET_FILE:adaptive_spin_tests>)
 	add_test(NAME unmap_wait_policy COMMAND $<TARGET_FILE:unmap_wait_policy_tests>)
 	add_test(NAME mesh_indirect_policy COMMAND $<TARGET_FILE:mesh_indirect_policy_tests>)
 	add_test(NAME image_heap_policy COMMAND $<TARGET_FILE:image_heap_policy_tests>)
@@ -1221,6 +1273,8 @@ if(BUILD_TESTING)
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
 	add_test(NAME host_input_touch_pad_swipes COMMAND $<TARGET_FILE:host_input_tests> --touch-pad-swipes)
+	add_test(NAME wheel COMMAND $<TARGET_FILE:wheel_tests>)
+	add_test(NAME usb_host COMMAND $<TARGET_FILE:usb_host_tests>)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME jpeg_dec COMMAND $<TARGET_FILE:jpeg_dec_tests>)
@@ -1235,11 +1289,14 @@ if(BUILD_TESTING)
 	add_test(NAME voice COMMAND $<TARGET_FILE:voice_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
 	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
+	add_test(NAME hle_import COMMAND $<TARGET_FILE:hle_import_tests>)
+	add_test(NAME kernel_event_flag COMMAND $<TARGET_FILE:kernel_event_flag_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
 	# Its buffer-cache GC cases set the memory thresholds themselves (see buffer_cache_dirty_gc).
 	set_tests_properties(shader_recompiler_compute PROPERTIES ENVIRONMENT KYTY_BUFFER_IDLE_FRAMES=0)
 	add_test(NAME shader_recompiler_mad_f32 COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --mad-f32-only)
+	add_test(NAME shader_recompiler_runtime_records_store COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --runtime-records-store-only)
 	add_test(NAME shader_recompiler_movrel COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --movrel-only)
 	add_test(NAME shader_recompiler_movrel_array COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --movrel-only)
 	add_test(NAME shader_recompiler_dpp_row_xor COMMAND ${CMAKE_COMMAND} -E env KYTY_DPP_ROW_XOR=1 $<TARGET_FILE:shader_recompiler_compute_tests> --dpp-row-only)
@@ -1274,6 +1331,7 @@ if(BUILD_TESTING)
 	set_tests_properties(shader_recompiler_f16_store_rtz PROPERTIES ENVIRONMENT KYTY_F16_STORE_RTZ=1)
 	add_test(NAME shader_recompiler_hw_sincos COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --hw-table-only sincos)
 	add_test(NAME shader_recompiler_omod_negative_zero COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --fork-correctness-only omod-negative-zero)
+	add_test(NAME host_gpu_clock COMMAND ${CMAKE_COMMAND} -E env KYTY_GPU_CLOCK=host KYTY_EOP_AT_GPU=1 $<TARGET_FILE:shader_recompiler_compute_tests> --host-gpu-clock-only)
 	add_test(NAME shader_recompiler_helper_quad
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --ds-append-helper-quad-only)
 	add_test(NAME shader_recompiler_tessellation
@@ -1309,6 +1367,8 @@ if(BUILD_TESTING)
 	add_test(NAME graphics_depth_attachment_feedback
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --sampled-depth-resource-only)
 	set_tests_properties(graphics_depth_attachment_feedback PROPERTIES SKIP_RETURN_CODE 77)
+	add_test(NAME shader_recompiler_sampler_modes
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --sampler-border-only)
 	add_test(NAME shader_recompiler_depth_compare_color
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-compare-color-only)
 	add_test(NAME shader_store
@@ -1504,6 +1564,8 @@ if(BUILD_TESTING)
 		buffer_cache_policy_tests
 		dispatch_chain_policy_tests
 		stream_reuse_policy_tests
+		image_presence_tests
+		adaptive_spin_tests
 		unmap_wait_policy_tests
 		mesh_indirect_policy_tests
 		image_heap_policy_tests
@@ -1528,6 +1590,8 @@ if(BUILD_TESTING)
 		pad_haptics_tests
 		controller_settings_tests
 		host_input_tests
+		wheel_tests
+		usb_host_tests
 		save_data_memory_tests
 		png_enc_tests
 		jpeg_dec_tests
@@ -1542,6 +1606,8 @@ if(BUILD_TESTING)
 		voice_tests
 		playgo_tests
 		vr_tracker2_tests
+		hle_import_tests
+		kernel_event_flag_tests
 		psml_tests
 		user_service_tests
 	)
@@ -1602,6 +1668,7 @@ if (WIN32)
 	target_link_libraries(kyty_emulator opengl32)
 	target_link_libraries(kyty_emulator iphlpapi)
 	target_link_libraries(kyty_emulator setupapi)
+	target_link_libraries(kyty_emulator winusb cfgmgr32)
 	target_link_libraries(kyty_emulator ws2_32)
 	target_link_libraries(kyty_emulator dxgi)
 endif()

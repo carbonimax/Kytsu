@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/cpEngagePolicy.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -58,52 +59,37 @@
 #include <span>
 #include <type_traits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
 
-std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t index_offset,
-	                                           const ShaderVertexInputInfo& vs_input_info) {
-	auto     vertex_offset   = static_cast<int32_t>(index_offset);
-	uint32_t instance_offset = 0;
+std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t                     index_offset,
+                                                const ShaderVertexInputInfo& vs_input_info,
+                                                int32_t first_vertex, uint32_t first_instance) {
+	// A table that stayed native reads memory itself and adds the patched SGPRs: passing the
+	// bases as well would apply them twice.
 	if (!vs_input_info.fetch_embedded) {
-		return {vertex_offset, instance_offset};
+		return {static_cast<int32_t>(index_offset), 0};
 	}
 
 	EXIT_IF(!vs_input_info.stage);
 	const auto& program   = *vs_input_info.stage.program;
 	const auto& resources = *vs_input_info.stage.resources;
-	if (index_offset == 0 &&
-	    program.info.vertex_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
-		const auto index =
-		    static_cast<uint32_t>(program.info.vertex_offset_sgpr) - program.user_data_base;
-		if (index < resources.user_data.size()) {
-			vertex_offset = static_cast<int32_t>(resources.user_data[index]);
-		}
-	}
-	if (program.info.instance_offset_sgpr >= static_cast<int32_t>(program.user_data_base)) {
-		const auto index =
-		    static_cast<uint32_t>(program.info.instance_offset_sgpr) - program.user_data_base;
-		if (index < resources.user_data.size()) {
-			instance_offset = resources.user_data[index];
-		}
-	}
-
-	return {vertex_offset, instance_offset};
-}
-
-std::pair<int32_t, uint32_t> ResolveIndirectArgsOffsets(int32_t first_vertex, uint32_t first_instance,
-                                                        const ShaderVertexInputInfo& vs_input_info) {
-	// Only rewritten fetches read host vertex attributes, whose index includes the Vulkan bases.
-	// A table that stayed native reads memory itself and adds the patched SGPRs: passing the
-	// bases as well would apply them twice.
-	const bool rewritten = vs_input_info.fetch_embedded && vs_input_info.stage.program != nullptr &&
-	                       std::ranges::any_of(vs_input_info.stage.program->info.vertex_fetch_components,
-	                                           [](uint8_t components) { return components != 0; });
-	if (!rewritten) {
-		return {0, 0};
-	}
-	return {first_vertex, first_instance};
+	// The translator takes a recognized prolog SGPR off the index VGPRs, so the host index must
+	// carry it, also when the fetch yields only constants. Rewritten fetches read host attributes,
+	// whose index includes the Vulkan bases.
+	const auto rewritten    = std::ranges::any_of(program.info.vertex_fetch_components,
+	                                              [](uint8_t components) { return components != 0; });
+	const auto fetch_offset = [&](int32_t sgpr, uint32_t first) {
+		const auto index = static_cast<uint32_t>(sgpr) - program.user_data_base;
+		return index < resources.user_data.size() ? resources.user_data[index]
+		       : rewritten                        ? first
+		                                          : 0u;
+	};
+	return {static_cast<int32_t>(index_offset + fetch_offset(program.info.vertex_offset_sgpr,
+	                                                         static_cast<uint32_t>(first_vertex))),
+	        fetch_offset(program.info.instance_offset_sgpr, first_instance)};
 }
 
 static std::atomic<uint32_t> g_draw_state_log_count   = 0;
@@ -500,7 +486,7 @@ bool MeshIndirectGpuDue() {
 	const auto min_frame_us = static_cast<uint64_t>(Common::Once(min_frame_us_once, [] {
 		const char* value = std::getenv("KYTY_MESH_INDIRECT_GPU_MIN_FRAME_MS");
 		return static_cast<int64_t>(value != nullptr ? std::strtoull(value, nullptr, 10) * 1000ull
-		                                             : 25000ull);
+		                                             : CpPipeline::SlowFrameUs);
 	}));
 	return MeshIndirect::GpuDue(MeshIndirectGpuMode(), PerfStats::RecentFrameUs(), min_frame_us) &&
 	       !PerfStats::AbOff("mesh_indirect_gpu");
@@ -662,28 +648,37 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		depth.desc.info.metadata.clear_word = std::bit_cast<uint32_t>(depth.depth_clear_value);
 		// The image keeps the clear value for pending HTile clears applied outside a depth bind.
 		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
-		const auto& metadata   = depth.desc.info.metadata;
-		const auto  aspects    = depth.desc.view_info.aspect;
-		const bool meta_clear =
-		    metadata.kind == ImageMetadataKind::Htile &&
-		    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
-		depth.load_clear_aspects = {};
-		if (depth.depth_clear_enable || (meta_clear && (aspects & vk::ImageAspectFlagBits::eDepth)))
-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
-		// Apply pending clears to compressed stencil as well as depth.
-		if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
-			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
-		if (meta_clear &&
-		    !cache.TouchMeta(metadata.range.address, depth.desc.view_info.base_layer, false)) {
-			EXIT("failed to consume HTile clear state\n");
+		// Apply pending clears to compressed stencil as well as depth, on every layer the view
+		// renders: all pending clear at load, only some are cleared here.
+		const auto aspects      = depth.desc.view_info.aspect;
+		auto       meta_aspects = aspects;
+		if (!depth.desc.info.metadata.stencil_compressed) {
+			meta_aspects &= ~vk::ImageAspectFlags {vk::ImageAspectFlagBits::eStencil};
 		}
+		depth.load_clear_aspects = {};
+		const auto meta_layers = std::min(state.num_layers, depth.desc.view_info.layer_count);
+		// A load clear in a pass rendering fewer layers than the view also cleared the other
+		// layers (seen on AMD): use it only when the pass renders the whole view.
+		if (cache.ConsumeMetaClears(buffer, depth.image_id, depth.desc.view_info.base_layer, meta_layers,
+		                            meta_aspects, {depth.depth_clear_value, depth.stencil_clear_value},
+		                            meta_layers == depth.desc.view_info.layer_count)) {
+			depth.load_clear_aspects = meta_aspects;
+		}
+		if (depth.depth_clear_enable)
+			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
+		if (depth.stencil_clear_enable)
+			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eStencil;
 		auto& image = cache.GetImage(depth.image_id);
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
+		if (depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) {
+			image.depth_clear_seq = image.gpu_write_seq;
+		}
 		const auto draw_writes = depth.AttachmentWriteAspects();
 		vk::ImageAspectFlags sampled_aspects;
 		for (const auto* stage: stages) {
 			for (const auto& binding: stage->images) {
-				if (binding.image_id != depth.image_id ||
+				// A first-sample binding reads a copy.
+				if (binding.image_id != depth.image_id || binding.first_sample ||
 				    binding.desc.type != TextureCache::BindingType::Texture) continue;
 				const auto native =
 				    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
@@ -739,7 +734,8 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		auto&      attachment     = state.depth_stencil_attachment;
 		attachment.image_view     = image_view;
 		attachment.image_layout   = layout;
-		attachment.clear_value[0] = std::bit_cast<uint32_t>(depth.depth_clear_value);
+		attachment.clear_value[0] =
+		    std::bit_cast<uint32_t>(HostDepthClear(image.backing.format, depth.depth_clear_value));
 		attachment.clear_value[1] = depth.stencil_clear_value;
 		attachment.has_depth      = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eDepth);
 		attachment.depth_clear =
@@ -1259,6 +1255,8 @@ struct TargetInputs {
 	HW::StencilMask                                            sm {};
 	float                                                      depth_clear   = 0.0f;
 	uint8_t                                                    stencil_clear = 0;
+	// ResolveStencilExport: the depth state also depends on DB_SHADER_CONTROL's stencil exports.
+	ShaderStencilExport                                        stencil_export = ShaderStencilExport::None;
 };
 
 template <typename T>
@@ -1273,8 +1271,11 @@ static void CopyBytes(T& kept, const T& current) {
 	std::memcpy(&kept, &current, sizeof(T));
 }
 
-static bool SameTargetInputs(const TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask) {
-	if (in.mrt_mask != mrt_mask || in.rt_mask != hw.GetRenderTargetMask()) return false;
+static bool SameTargetInputs(const TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask,
+                             ShaderStencilExport stencil_export) {
+	if (in.mrt_mask != mrt_mask || in.rt_mask != hw.GetRenderTargetMask() ||
+	    in.stencil_export != stencil_export)
+		return false;
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((mrt_mask & (1u << slot)) != 0 && !SameBytes(in.rt[slot], hw.GetRenderTarget(slot))) return false;
 	}
@@ -1286,8 +1287,10 @@ static bool SameTargetInputs(const TargetInputs& in, const HW::Context& hw, uint
 	       in.stencil_clear == stencil_clear;
 }
 
-static void CaptureTargetInputs(TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask) {
-	in.mrt_mask = mrt_mask;
+static void CaptureTargetInputs(TargetInputs& in, const HW::Context& hw, uint32_t mrt_mask,
+                                ShaderStencilExport stencil_export) {
+	in.mrt_mask       = mrt_mask;
+	in.stencil_export = stencil_export;
 	in.rt_mask  = hw.GetRenderTargetMask();
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((mrt_mask & (1u << slot)) != 0) CopyBytes(in.rt[slot], hw.GetRenderTarget(slot));
@@ -1438,7 +1441,7 @@ static bool PredictTargets(const CpPipeline::DrawRecord& record, DrawRenderState
 		if (found->second.image_id) state.color_info[state.color_count++] = found->second;
 	}
 	const auto depth = g_depth_targets.find(DepthTargetKey(hw));
-	if (depth == g_depth_targets.end()) return false;
+	if (depth == g_depth_targets.end() || depth->second.left_out) return false;
 	state.depth_info = depth->second;
 	const auto colors       = std::span {state.color_info, state.color_count};
 	const auto pass_samples = state.depth_info.image_id ? state.depth_info.desc.info.samples
@@ -1455,6 +1458,12 @@ static bool PredictTargets(const CpPipeline::DrawRecord& record, DrawRenderState
 
 static void CheckResolvedDrawState(const DrawRenderState& state);
 
+// KYTY_PERF_STATS ("PERF cpindirect"), GPU thread: the class PipelineDraw gave the draw it left to the
+// GPU thread for its arguments, and the program lookup time of its body (RunArgsFallback).
+static thread_local CpPipeline::ArgsClass t_args_class     = CpPipeline::ArgsClass::Count;
+static thread_local bool                  t_args_timing    = false;
+static thread_local uint64_t              t_args_lookup_ns = 0;
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                        DrawRenderState& state, CpPipeline::DrawRecord* record,
                                             DrawPrepared prepared) {
@@ -1464,7 +1473,12 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	const auto ps_address = buffer.GetShaders().GetPs().ps_regs.data_addr;
 	if (prepared == DrawPrepared::No) {
 		CpSplitProf::LookupScope lookup;
+		const auto t0 = t_args_timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 		RefreshShaders(buffer, state, GuessSingleSample(ps_address), true);
+		if (t_args_timing) {
+			t_args_lookup_ns += static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+		}
 	}
 	// Vertex programs the host cannot run are not compiled.
 	if (!state.vertex_info[0].stage) {
@@ -1514,7 +1528,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		if (track) {
 			PerfStats::ScopedTimer key_timer(PerfStats::Counter::TgtKeyNs, prof);
 			if (split) mark[0] = Clock::now();
-			same = previous.valid && SameTargetInputs(previous.inputs, hw, state.mrt_mask);
+			same = previous.valid &&
+			       SameTargetInputs(previous.inputs, hw, state.mrt_mask,
+			                        ResolveStencilExport(hw, buffer.GetGraphics().stencil_export_enabled));
 			if (split) mark[1] = Clock::now();
 			// Mode 1: the replay checks the epoch under its own lock.
 			reusable = same && previous.kept && (reuse_mode == 1 || previous.epoch == cache.ImageIndexEpoch());
@@ -1653,7 +1669,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 		if (track && !reused) {
 			PerfStats::ScopedTimer key_timer(PerfStats::Counter::TgtKeyNs, prof);
-			CaptureTargetInputs(next.inputs, hw, state.mrt_mask);
+			CaptureTargetInputs(next.inputs, hw, state.mrt_mask,
+			                    ResolveStencilExport(hw, buffer.GetGraphics().stencil_export_enabled));
 		}
 		if (prof) {
 			const auto ns = static_cast<uint64_t>(
@@ -1713,6 +1730,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	}
 	if (prepared != DrawPrepared::No && DrawStateInPlaceMode() == 2) {
 		CheckResolvedDrawState(state);
+	}
+	if (state.depth_info.left_out) {
+		return false;
 	}
 	// TODO(PPSA09243): Vulkan passes take one sample count. Where PS5 attachments mix counts,
 	// keep those matching the raster count instead of resolving multisampled shadows.
@@ -1832,6 +1852,31 @@ static void CommitIndexBuffer(vk::CommandBuffer vk_buffer, const PreparedIndexBu
 	vk_buffer.bindIndexBuffer(prepared.buffer, prepared.offset, prepared.type);
 }
 
+// One rendering per window of `layer_window` layers, each on its own views of the attachments.
+static std::vector<RenderState> SplitLayers(TextureCache& cache, std::span<const RenderColorInfo> colors,
+                                            const RenderDepthInfo& depth, const RenderState& rendering,
+                                            uint32_t layer_window) {
+	std::vector<RenderState> windows;
+	windows.reserve((rendering.num_layers + layer_window - 1) / layer_window);
+	for (uint32_t base = 0; base < rendering.num_layers; base += layer_window) {
+		auto& window      = windows.emplace_back(rendering);
+		window.num_layers = std::min(layer_window, rendering.num_layers - base);
+		const auto find_view = [&](ImageId id, ImageViewInfo view) {
+			view.base_layer += base;
+			view.layer_count = window.num_layers;
+			return cache.GetImage(id).FindView(view);
+		};
+		for (const auto& color: colors) {
+			window.color_attachments[color.target_slot].image_view =
+			    find_view(color.image_id, color.desc.view_info);
+		}
+		if (depth.image_id) {
+			window.depth_stencil_attachment.image_view = find_view(depth.image_id, depth.desc.view_info);
+		}
+	}
+	return windows;
+}
+
 static void LogDrawStateIfNeeded(const CommandBuffer& buffer, const DrawCallInfo& draw,
 	                             const DrawRenderState& state, uint32_t index_type_and_size,
                                  const void* index_addr) {
@@ -1907,7 +1952,8 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	    depth.desc.view_info.layer_count != 1 || color.desc.view_info.layer_count != 1 ||
 	    hw.GetBlendControl(0).enable || state.ps_input_info.ps_pixel_kill_enable ||
 	    state.ps_input_info.ps_depth_export_enable ||
-	    state.ps_input_info.ps_sample_mask_export_enable);
+	    state.ps_input_info.ps_sample_mask_export_enable ||
+	    state.ps_input_info.ps_stencil_export != ShaderStencilExport::None);
 	// In place: the guest converts its depth buffer into a color view of the same memory. Finding
 	// the color image replaces the depth image with a copy of its data, which is the whole copy.
 	if (color.desc.info.data.address == depth.desc.info.data.address) {
@@ -1969,13 +2015,18 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	return true;
 }
 
-static void ColorAttachmentPassBarrier(vk::CommandBuffer vk_buffer) {
+static void AttachmentPassBarrier(vk::CommandBuffer vk_buffer) {
 	vk::MemoryBarrier2 barrier {};
-	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
-	barrier.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite;
-	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput;
-	barrier.dstAccessMask =
-	    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+	barrier.srcStageMask  = vk::PipelineStageFlagBits2::eColorAttachmentOutput |
+	                        vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+	                        vk::PipelineStageFlagBits2::eLateFragmentTests;
+	barrier.srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite |
+	                        vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+	// A feedback draw also samples its attachments.
+	barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllGraphics;
+	barrier.dstAccessMask = barrier.srcAccessMask | vk::AccessFlagBits2::eColorAttachmentRead |
+	                        vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+	                        vk::AccessFlagBits2::eShaderRead;
 	vk::DependencyInfo dependency {};
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &barrier;
@@ -2029,18 +2080,103 @@ bool RenderExecutor::AsyncTargetsDrawnBefore(const DrawRenderState& state, uint6
 	return drawn;
 }
 
-void RenderExecutor::NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame) {
-	if (AsyncAnyTarget()) return;
+// KYTY_ASYNC_GEOMETRY_PASS (default on, "0": such a draw waits, as any draw into a new target). Idea of
+// skipping multi-target depth-tested passes from their first frame: usa-ratt (a5a933c6, GPL-2.0).
+bool RenderExecutor::AsyncGeometryPass(const DrawRenderState& state, uint64_t frame) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_ASYNC_GEOMETRY_PASS");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	const auto& depth = state.depth_info;
+	if (!enabled || !depth.image_id) return false;
+	uint32_t targets       = 0;
+	uint32_t colors_before = 0;
+	uint32_t smallest_side = UINT32_MAX;
+	bool     depth_before  = false;
+	ForEachAsyncTarget(state, [&](uint64_t key, const TextureCache::ImageDesc& desc, uint32_t level, uint32_t) {
+		const auto found  = m_async_targets.find(key);
+		const bool before = found != m_async_targets.end() && AsyncTargetDrawnBefore(found->second, frame);
+		if (targets++ < state.color_count) {
+			colors_before += before ? 1u : 0u;
+		} else {
+			depth_before = before;
+		}
+		smallest_side = std::min({smallest_side, desc.info.extent.width >> level, desc.info.extent.height >> level});
+	});
+	return AsyncGeometryPassRuns(state.color_count, colors_before, depth_before, smallest_side,
+	                             depth.depth_test_enable && depth.depth_write_enable &&
+	                                 depth.depth_compare_op != vk::CompareOp::eAlways);
+}
+
+// KYTY_ASYNC_PIPELINE: only a draw whose effects are this frame's colors may be skipped while its pipeline is
+// created; any other miss waits, counted by reason.
+// KYTY_ASYNC_TESS: a depth-only tessellation draw is skipped too (its creation froze the draw thread); later
+// passes then miss its depth for the frames it waits.
+PerfStats::Counter RenderExecutor::AsyncBlockReason(const DrawRenderState& state, bool passes) {
+	using PerfStats::Counter;
+	const auto& pipeline_cache = m_context.GetPipelineCache();
+	const bool  tess_skip      = pipeline_cache.AsyncTess() && state.VertexStages().size() == 3;
+	const auto  frame          = pipeline_cache.Frame();
+	return passes                                       ? Counter::AsyncBlockPasses
+	       : DrawWritesAnything(state)                  ? Counter::AsyncBlockWrites
+	       : state.color_count == 0 && !tess_skip       ? Counter::AsyncBlockDepthOnly
+	       : m_context.GetOcclusionQueries().Counting() ? Counter::AsyncBlockQuery
+	       : !AsyncTargetsDrawnBefore(state, frame) && !AsyncGeometryPass(state, frame)
+	           ? Counter::AsyncBlockNotRedrawn
+	           : Counter::Count;
+}
+
+bool RenderExecutor::NoteAsyncTargetsDrawn(const DrawRenderState& state, uint64_t frame) {
+	if (AsyncAnyTarget()) return false;
+	bool skipped = false;
 	// shortcut: one entry per target subresource the session ever drew, never pruned (a few thousand).
 	ForEachAsyncTarget(state, [&](uint64_t key, const auto&, uint32_t, uint32_t) {
-		AsyncTargetNoteDrawn(m_async_targets[key], frame);
+		auto& history = m_async_targets[key];
+		skipped       = skipped || AsyncTargetSkippedLately(history, frame);
+		AsyncTargetNoteDrawn(history, frame);
+	});
+	return skipped;
+}
+
+void RenderExecutor::NoteAsyncTargetsSkipped(const DrawRenderState& state, uint64_t frame) {
+	if (AsyncAnyTarget()) return;
+	ForEachAsyncTarget(state, [&](uint64_t key, const auto&, uint32_t, uint32_t) {
+		m_async_targets[key].last_skipped = frame;
+	});
+}
+
+// KYTY_ASYNC_CLEAR_STALE (default on, "0": the old picture stays in the holes).
+static bool AsyncClearStale() {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_ASYNC_CLEAR_STALE");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	return enabled;
+}
+
+// Whether the draw's viewport and scissor cover its whole color targets: not one tile of an atlas, whose other
+// tiles must stay.
+static bool DrawCoversTargets(const CommandBuffer& buffer, const DrawRenderState& state) {
+	const auto& ctx      = buffer.GetRegisters();
+	const auto& vp       = ctx.GetScreenViewport();
+	const auto& viewport = vp.viewports[0];
+	return std::ranges::all_of(std::span {state.color_info, state.color_count}, [&](const auto& color) {
+		const auto extent  = color.Extent();
+		const auto scissor = calc_final_scissor(vp, ctx.GetScanModeControl(), extent, 0);
+		const auto spans   = [](float offset, float scale, uint32_t size) {
+			return offset - std::abs(scale) <= 0.5f && offset + std::abs(scale) >= static_cast<float>(size) - 0.5f;
+		};
+		return scissor.left <= 0 && scissor.top <= 0 && scissor.right >= static_cast<int>(extent.width) &&
+		       scissor.bottom >= static_cast<int>(extent.height) &&
+		       (ctx.GetClipControl().clip_disable || (spans(viewport.xoffset, viewport.xscale, extent.width) &&
+		                                              spans(viewport.yoffset, viewport.yscale, extent.height)));
 	});
 }
 
 void RenderExecutor::LogAsyncTargets(char kind, const DrawRenderState& state, uint64_t frame) {
 	ForEachAsyncTarget(state, [&](uint64_t key, const TextureCache::ImageDesc& desc, uint32_t level, uint32_t layer) {
 		int64_t age = -1;
-		if (kind == 'S') {
+		if (kind == 'S' || kind == 'G') {
 			m_async_skipped_targets.try_emplace(key, frame);
 		} else if (kind == 'R') {
 			const auto skipped = m_async_skipped_targets.find(key);
@@ -2049,7 +2185,8 @@ void RenderExecutor::LogAsyncTargets(char kind, const DrawRenderState& state, ui
 			m_async_skipped_targets.erase(skipped);
 		}
 		const auto found = m_async_targets.find(key);
-		// T kind(S skipped, N waits: not drawn before, R first drawn after a skip) time frame address
+		// T kind(S skipped, G skipped with a new target: AsyncGeometryPass, N waits: not drawn before, R first drawn
+		//   after a skip, C drawn after clearing a stale color: AsyncColorIsStale) time frame address
 		//   level layer guest_format width height last_drawn_frame(-1: never) frames_since_skip(R)
 		//   color_count depth_written
 		PerfStats::CompileLogLine("T %c %" PRIu64 " %" PRIu64 " %010" PRIx64 " %u %u %u %ux%u %" PRId64 " %" PRId64 " %u %d",
@@ -2209,6 +2346,30 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 	std::array<vk::ImageAspectFlags, RENDER_COLOR_ATTACHMENTS_MAX>     feedback {};
 	auto& pipeline_cache = m_context.GetPipelineCache();
 	const bool back_prof  = PerfStats::BackProfEnabled();
+	// Orders of the last write to each color target, when one may hold a stale picture (AsyncColorIsStale).
+	std::array<uint64_t, RENDER_COLOR_ATTACHMENTS_MAX> color_writes {};
+	const bool may_clear   = pipeline_cache.AsyncEnabled() && !passes && state.color_count >= 2 &&
+	                         state.depth_info.image_id && AsyncClearStale();
+	bool       maybe_stale = false;
+	const auto note_writes = [&] {
+		for (uint32_t i = 0; i < state.color_count; i++) {
+			const auto& image = m_context.GetTextureCache().GetImage(state.color_info[i].image_id);
+			color_writes[i]   = image.IsBufferModified() ? 0 : image.gpu_write_seq;
+		}
+	};
+	const auto stale = [&](uint64_t write) {
+		auto& cache = m_context.GetTextureCache();
+		return AsyncColorIsStale(write, cache.GetImage(state.depth_info.image_id).depth_clear_seq,
+		                         cache.FrameStartWriteSeq());
+	};
+	const auto clear_stale = [&](RenderState& rendering) {
+		for (uint32_t i = 0; i < state.color_count; i++) {
+			rendering.color_attachments[state.color_info[i].target_slot].color_clear = stale(color_writes[i]);
+		}
+		if (PerfStats::CompileLogEnabled()) [[unlikely]] {
+			LogAsyncTargets('C', state, pipeline_cache.Frame());
+		}
+	};
 	if (pipeline_cache.AsyncEnabled()) {
 		const auto colors = std::span {state.color_info, passes ? 1u : state.color_count};
 		{
@@ -2216,18 +2377,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			pipelines[0] = pipeline_cache.FindGraphicsPipeline(buffer, state, colors, depth_feedback);
 		}
 		if (pipelines[0] == nullptr) {
-			// KYTY_ASYNC_PIPELINE: only a draw whose effects are this frame's colors may be skipped while
-			// its pipeline is created; any other miss waits (below), counted by reason.
-			// KYTY_ASYNC_TESS: a depth-only tessellation draw is skipped too (its creation froze the draw
-			// thread); later passes then miss its depth for the frames it waits.
 			using PerfStats::Counter;
-			const bool tess_skip = pipeline_cache.AsyncTess() && state.VertexStages().size() == 3;
-			const auto block = passes                                       ? Counter::AsyncBlockPasses
-			                   : DrawWritesAnything(state)                  ? Counter::AsyncBlockWrites
-			                   : state.color_count == 0 && !tess_skip       ? Counter::AsyncBlockDepthOnly
-			                   : m_context.GetOcclusionQueries().Counting() ? Counter::AsyncBlockQuery
-			                   : !AsyncTargetsDrawnBefore(state, pipeline_cache.Frame()) ? Counter::AsyncBlockNotRedrawn
-			                                                                : Counter::Count;
+			const auto block = AsyncBlockReason(state, passes);
 			if (block != Counter::Count) {
 				PerfStats::Add(block, 1);
 				if (block == Counter::AsyncBlockNotRedrawn && PerfStats::CompileLogEnabled()) [[unlikely]] {
@@ -2235,7 +2386,19 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 				}
 			} else if (pipeline_cache.SkipMissing(buffer, state, colors, depth_feedback)) {
 				if (PerfStats::CompileLogEnabled()) [[unlikely]] {
-					LogAsyncTargets('S', state, pipeline_cache.Frame());
+					const auto frame = pipeline_cache.Frame();
+					LogAsyncTargets(AsyncTargetsDrawnBefore(state, frame) ? 'S' : 'G', state, frame);
+				}
+				NoteAsyncTargetsSkipped(state, pipeline_cache.Frame());
+				// Clear here, not only at the pass's first real draw: a compute pass may rewrite the target in place
+				// before that draw, old picture included.
+				if (may_clear) note_writes();
+				if (may_clear && std::ranges::any_of(color_writes, stale) && DrawCoversTargets(buffer, state)) {
+					RenderDepthInfo no_depth {};
+					auto rendering = AcquireRenderTargets(buffer, state.color_info, state.color_count, no_depth,
+					                                      feedback[0], stages);
+					clear_stale(rendering);
+					buffer.BeginRendering(rendering);
 				}
 				PerfStats::Add(Counter::AsyncSkipped, 1);
 				static uint64_t last_frame = UINT64_MAX;
@@ -2249,8 +2412,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		if (PerfStats::CompileLogEnabled() && !m_async_skipped_targets.empty()) [[unlikely]] {
 			LogAsyncTargets('R', state, pipeline_cache.Frame());
 		}
-		NoteAsyncTargetsDrawn(state, pipeline_cache.Frame());
+		maybe_stale = NoteAsyncTargetsDrawn(state, pipeline_cache.Frame()) && may_clear;
+		if (maybe_stale) note_writes();
 	}
+	const uint32_t layer_window = mesh_active ? state.vertex_info[0].mesh.layer_window : 0u;
+	std::array<std::vector<RenderState>, RENDER_COLOR_ATTACHMENTS_MAX> layer_windows;
 	for (uint32_t pass = 0; pass < pass_count; pass++) {
 		auto* colors = passes ? state.color_info + pass : state.color_info;
 		const auto count = passes ? 1u : state.color_count;
@@ -2261,6 +2427,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		}
 		PerfStats::ScopedTimer back_timer(PerfStats::Counter::BackTargetsNs, back_prof);
 		renderings[pass] = AcquireRenderTargets(buffer, colors, count, state.depth_info, feedback[pass], stages);
+		if (layer_window != 0 && renderings[pass].num_layers > layer_window) {
+			layer_windows[pass] = SplitLayers(m_context.GetTextureCache(), {colors, count}, state.depth_info,
+			                                  renderings[pass], layer_window);
+		}
+	}
+	if (maybe_stale && std::ranges::any_of(color_writes, stale) && DrawCoversTargets(buffer, state)) {
+		clear_stale(renderings[0]);
 	}
 	vk::DeviceAddress task_params = 0;
 	if (mesh_task) {
@@ -2306,7 +2479,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 	// barriers, as their shader writes are unordered on the guest GPU too: the first draw waits
 	// for earlier accesses, the pass end makes all the writes visible to later work.
 	const auto sync_epoch   = GuestSyncEpoch();
-	const bool chain_writes = shader_write_stages && pass_count == 1 && DrawWriteChaining();
+	const bool chain_writes = shader_write_stages && pass_count == 1 && layer_windows[0].empty() && DrawWriteChaining();
 	const bool chained      = chain_writes && buffer.DrawWritesChained(sync_epoch);
 	if (buffer.DrawWritesStale(sync_epoch)) {
 		m_context.GetCommandScheduler().EndRendering();
@@ -2358,9 +2531,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 		}
 
-		if (pass != 0) {
+		// The windows of a split draw are renderings of their own, on attachments whose layout and access
+		// stay the same: nothing else orders them with the draws before and after, or with each other
+		// when they sample an attachment.
+		const bool split_layers = !layer_windows[pass].empty();
+		if (pass != 0 || split_layers) {
 			m_context.GetCommandScheduler().EndRendering();
-			ColorAttachmentPassBarrier(vk_buffer);
+			AttachmentPassBarrier(vk_buffer);
 		}
 		if (shader_write_stages && !chained) {
 			// As for dispatches, buffer writes wait for earlier accesses to the memory. Each
@@ -2372,35 +2549,61 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			                                        : shader_write_stages;
 			ShaderWriteHazardBarrier(vk_buffer, hazard_stages);
 		}
-		buffer.BeginRendering(renderings[pass]);
-		vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
-		// Every aliased-target pass rasterizes the same samples: only the first one counts them.
-		auto&         occlusion_queries = m_context.GetOcclusionQueries();
-		const int32_t occlusion_query   = pass == 0 ? occlusion_queries.Begin(vk_buffer) : -1;
-		if (mesh_task) {
-			vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
-		} else if (mesh_active) {
-			const MeshGridLimits grid {limits.maxMeshWorkGroupCount[0], limits.maxMeshWorkGroupCount[1],
-			                           limits.maxMeshWorkGroupTotalCount};
-			ForEachMeshSlice(mesh_groups, draw.instance_count, grid, [&](const MeshSlice& slice) {
-				if (slice.base_group != 0 || slice.base_instance != 0) {
-					const std::array<uint32_t, 2> bases {slice.base_group, slice.base_instance};
-					vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
-					                        PushData::MeshBaseGroupDword * sizeof(uint32_t),
-					                        sizeof(bases), bases.data());
-				}
-				vk_buffer.drawMeshTasksEXT(slice.groups, slice.instances, 1);
-			});
-		} else if (args_buffer.first == nullptr) {
-			EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
-		} else if (draw.indexed) {
-			vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
-			                              emit.indirect.count, emit.indirect.stride);
-		} else {
-			vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
-			                       emit.indirect.count, emit.indirect.stride);
+		// A layered mesh draw above maxMeshOutputLayers runs once per window of layers.
+		const std::span<const RenderState> targets = split_layers
+		                                                 ? std::span<const RenderState> {layer_windows[pass]}
+		                                                 : std::span<const RenderState> {&renderings[pass], 1};
+		auto&   occlusion_queries = m_context.GetOcclusionQueries();
+		int32_t first_query       = -1;
+		for (uint32_t window = 0; window < targets.size(); window++) {
+			if (layer_window != 0) {
+				const uint32_t layers = window * layer_window | targets[window].num_layers << 16u;
+				vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+				                        PushData::MeshLayerBaseDword * sizeof(uint32_t), sizeof(layers),
+				                        &layers);
+			}
+			buffer.BeginRendering(targets[window]);
+			if (window == 0) {
+				vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
+			}
+			// Every aliased-target pass rasterizes the same samples: only the first one counts them. The
+			// first window reserves the queries of the others.
+			const int32_t occlusion_query =
+			    pass != 0 || (window != 0 && first_query < 0)
+			        ? -1
+			        : occlusion_queries.Begin(vk_buffer, static_cast<uint32_t>(targets.size()) - window);
+			if (window == 0) {
+				first_query = occlusion_query;
+			}
+			if (mesh_task) {
+				vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
+			} else if (mesh_active) {
+				const MeshGridLimits grid {limits.maxMeshWorkGroupCount[0], limits.maxMeshWorkGroupCount[1],
+				                           limits.maxMeshWorkGroupTotalCount};
+				ForEachMeshSlice(mesh_groups, draw.instance_count, grid, [&](const MeshSlice& slice) {
+					if (slice.base_group != 0 || slice.base_instance != 0 || targets.size() > 1) {
+						const std::array<uint32_t, 2> bases {slice.base_group, slice.base_instance};
+						vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages,
+						                        PushData::MeshBaseGroupDword * sizeof(uint32_t),
+						                        sizeof(bases), bases.data());
+					}
+					vk_buffer.drawMeshTasksEXT(slice.groups, slice.instances, 1);
+				});
+			} else if (args_buffer.first == nullptr) {
+				EmitDrawPrimitives(ucfg, vk_buffer, draw, emit);
+			} else if (draw.indexed) {
+				vk_buffer.drawIndexedIndirect(args_buffer.first->Handle(), args_buffer.second,
+				                              emit.indirect.count, emit.indirect.stride);
+			} else {
+				vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
+				                       emit.indirect.count, emit.indirect.stride);
+			}
+			occlusion_queries.End(vk_buffer, occlusion_query);
+			if (split_layers) {
+				m_context.GetCommandScheduler().EndRendering();
+				AttachmentPassBarrier(vk_buffer);
+			}
 		}
-		occlusion_queries.End(vk_buffer, occlusion_query);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
@@ -2444,13 +2647,44 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig& ucfg,
 		}
 		return DrawEmitInfo {.indirect = indirect};
 	}
-	if (source == DrawOffsetSource::IndirectArgs) {
-		const auto [vertex_offset, instance_offset] =
-		    ResolveIndirectArgsOffsets(first_vertex, first_instance, vs);
-		return DrawEmitInfo {vertex_offset, instance_offset};
+	const auto index_offset = source == DrawOffsetSource::IndirectArgs ? 0u : ucfg.GetIndexOffset();
+	const auto [vertex_offset, instance_offset] =
+	    ResolveDrawOffsets(index_offset, vs, first_vertex, first_instance);
+	return DrawEmitInfo {vertex_offset, instance_offset};
+}
+
+// KYTY_PERF_STATS ("PERF cpindirect"): drain and body of a draw PipelineDraw left to the GPU thread
+// for its arguments, counted by class (timed with KYTY_CP_INDIRECT_PROF).
+template <typename Body>
+static bool RunArgsFallback(Body&& body) {
+	const auto c = std::exchange(t_args_class, CpPipeline::ArgsClass::Count);
+	if (c == CpPipeline::ArgsClass::Count || !PerfStats::Enabled()) {
+		CpPipeline::Drain();
+		return body();
 	}
-	const auto [vertex_offset, instance_offset] = ResolveDrawOffsets(ucfg.GetIndexOffset(), vs);
-	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
+	if (!CpPipeline::IndirectProfEnabled()) {
+		CpPipeline::Drain();
+		const bool done = body();
+		CpPipeline::NoteArgsFallback(c == CpPipeline::ArgsClass::GpuRecords && !done ? CpPipeline::ArgsClass::GpuRefused : c,
+		                             0, 0, 0);
+		return done;
+	}
+	const auto now = [] { return std::chrono::steady_clock::now(); };
+	const auto ns  = [](auto d) {
+		return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+	};
+	const auto t0 = now();
+	CpPipeline::Drain();
+	const auto t1    = now();
+	t_args_lookup_ns = 0;
+	t_args_timing    = true;
+	const bool done  = body();
+	t_args_timing    = false;
+	const auto whole = ns(now() - t1);
+	const bool refused = c == CpPipeline::ArgsClass::GpuRecords && !done; // the CPU walk follows
+	CpPipeline::NoteArgsFallback(refused ? CpPipeline::ArgsClass::GpuRefused : c, ns(t1 - t0), t_args_lookup_ns,
+	                             whole - std::min(whole, t_args_lookup_ns));
+	return done;
 }
 
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer,
@@ -2459,8 +2693,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer,
 	if (CpPipeline::FrontActive() && PipelineDraw(buffer, &args, nullptr)) {
 		return true;
 	}
-	CpPipeline::Drain();
-	return DrawIndexBody(buffer, args, nullptr, nullptr, DrawPrepared::No);
+	return RunArgsFallback([&] { return DrawIndexBody(buffer, args, nullptr, nullptr, DrawPrepared::No); });
 }
 
 // `prepared`, or a value-initialized local state, which KYTY_DRAW_STATE_IN_PLACE=0 builds in both cases.
@@ -2586,8 +2819,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args) {
 	if (CpPipeline::FrontActive() && PipelineDraw(buffer, nullptr, &args)) {
 		return true;
 	}
-	CpPipeline::Drain();
-	return DrawAutoBody(buffer, args, nullptr, nullptr, DrawPrepared::No);
+	return RunArgsFallback([&] { return DrawAutoBody(buffer, args, nullptr, nullptr, DrawPrepared::No); });
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
@@ -2953,8 +3185,22 @@ bool RenderExecutor::PipelineDraw(CommandBuffer& buffer,
 	const auto indirect = indexed ? index_args->indirect.address : auto_args->indirect.address;
 	const bool empty    = indexed ? index_args->index_count == 0 || index_args->instance_count == 0
 	                              : auto_args->vertex_count == 0 || auto_args->instance_count == 0;
-	if (source != DrawOffsetSource::DrawState || indirect != 0 || empty ||
-	    graphics_debug_dump_enabled()) {
+	// KYTY_QUEUE_INDIRECT_DRAWS: a record the GPU thread read; its patched SGPRs are in the shader
+	// registers, copied into the record like the SET_SH_REG values of a direct draw.
+	const bool walk  = source == DrawOffsetSource::IndirectArgs;
+	const bool dump  = graphics_debug_dump_enabled();
+	const bool queue_walk = walk && CpPipeline::QueueIndirectDraws();
+	if (queue_walk && empty && !dump) {
+		// Draws nothing: no drain (its body would only run the scheduler's pending operations, which the
+		// next draw runs).
+		if (PerfStats::Enabled()) {
+			CpPipeline::NoteArgsFallback(CpPipeline::ArgsClass::WalkEmpty, 0, 0, 0);
+		}
+		return true;
+	}
+	if ((walk && !queue_walk) || indirect != 0 || empty || dump) {
+		using C          = CpPipeline::ArgsClass;
+		t_args_class     = dump ? C::Dump : indirect != 0 ? C::GpuRecords : walk ? (empty ? C::WalkEmpty : C::Walk) : C::Empty;
 		CpPipeline::Note(CpPipeline::Stat::FallbackArgs);
 		return false;
 	}
@@ -3066,6 +3312,9 @@ bool RenderExecutor::PipelineDraw(CommandBuffer& buffer,
 	record.shaders               = buffer.GetShaders();
 	record.guessed_single_sample = guessed;
 	record.packet_epoch          = StreamPacketEpoch();
+	if (CpPipeline::VerifyIndirectDraws()) {
+		record.walk_patch = walk ? std::exchange(CpPipeline::FrontWalkPatch(), {}) : CpPipeline::WalkPatch {};
+	}
 	CopySnapshots(record);
 	CpPipeline::Note(CpPipeline::Stat::Queued);
 	CpPipeline::Publish();
@@ -3083,6 +3332,9 @@ void RenderExecutor::PipelineExecute(void* context, CpPipeline::DrawRecord& reco
 		// reaches its own miss, not only at the miss (records published since are looked at once).
 		Common::LockGuard lock(self->m_context.GetMutex());
 		PipelinePrefetch(self);
+	}
+	if (CpPipeline::VerifyIndirectDraws()) {
+		CpPipeline::CheckWalkPatch(record.walk_patch, buffer.GetShaders());
 	}
 	if (record.indexed) {
 		self->DrawIndexBody(buffer, record.index_args, &record.state, &record,
@@ -3130,7 +3382,8 @@ void RenderExecutor::PipelineFeedback(void* /*context*/, const CpPipeline::DrawR
 }
 
 void RenderExecutor::PipelinePrefetch(void* context) {
-	auto& cache = static_cast<RenderExecutor*>(context)->m_context.GetPipelineCache();
+	auto* self  = static_cast<RenderExecutor*>(context);
+	auto& cache = self->m_context.GetPipelineCache();
 	// Back thread only: each queued record is looked at once.
 	static uint64_t        scanned = 0;
 	static DrawRenderState state;
@@ -3142,7 +3395,8 @@ void RenderExecutor::PipelinePrefetch(void* context) {
 		PerfStats::Add(PerfStats::Counter::PrefetchRecords, 1);
 		if (state.vertex_info[0].stage && PredictTargets(record, state)) {
 			cache.Prefetch(record.registers, record.user_config, state,
-			               {state.color_info, state.color_count}, index);
+			               {state.color_info, state.color_count},
+			               self->AsyncBlockReason(state, false) != PerfStats::Counter::Count, index);
 		} else {
 			PerfStats::Add(PerfStats::Counter::PrefetchNoTargets, 1);
 			if (PerfStats::CompileLogEnabled()) [[unlikely]] {
@@ -3183,12 +3437,14 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 	}
 
 	auto& cache = m_context.GetTextureCache();
-	cache.MarkGpuWritten(dst.image_id);
+	const ImageSubresourceRange written {dst.desc.view_info.base_level, 1,
+	                                     dst.desc.view_info.base_layer, 1};
+	cache.MarkGpuWritten(dst.image_id, &written);
 	auto& source      = cache.GetImage(src.image_id);
 	auto& destination = cache.GetImage(dst.image_id);
 	destination.Resolve(source,
 	                    {src.desc.view_info.base_level, 1, src.desc.view_info.base_layer, 1},
-	                    {dst.desc.view_info.base_level, 1, dst.desc.view_info.base_layer, 1});
+	                    written);
 	return true;
 }
 

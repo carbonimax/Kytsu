@@ -43,6 +43,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -128,6 +129,9 @@ vk::DescriptorImageInfo MakeImageInfo(const TextureBinding& texture, uint32_t el
 		}
 	} else if (element < texture.mip_views.size()) {
 		view = texture.mip_views[element];
+		if (view == nullptr) {
+			return {nullptr, nullptr, vk::ImageLayout::eGeneral};
+		}
 	}
 	EXIT_IF(view == nullptr || texture.layout == vk::ImageLayout::eUndefined);
 	return {nullptr, view, texture.layout};
@@ -202,11 +206,11 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	return result;
 }
 
-// Reserved and unsupported T# fields must be zero; perf_mod only scales sampler state and the
+// Reserved T# fields must be zero; perf_mod only scales sampler state and the
 // mip-stats counter only counts sampling.
 static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, bool r128) {
 	constexpr uint32_t field1_reserved_mask = 1u << 29u;
-	constexpr uint32_t field2_reserved_mask = 0xf0003000u;
+	constexpr uint32_t field2_reserved_mask = 0x70003000u; // bit 31 is RESOURCE_LEVEL
 	const uint32_t     field3_expected = descriptor.DstSelXYZW() |
 	                                     (static_cast<uint32_t>(descriptor.BaseLevel()) << 12u) |
 	                                     (static_cast<uint32_t>(descriptor.LastLevel()) << 16u) |
@@ -224,7 +228,16 @@ static bool IsCanonicalTextureEncoding(const ShaderTextureResource& descriptor, 
 		return descriptor.fields[4] == 0 && descriptor.fields[5] == 0 && descriptor.fields[6] == 0 &&
 		       descriptor.fields[7] == 0;
 	}
-	return descriptor.fields[4] == field4_expected && descriptor.fields[5] == field5_expected;
+	// ARRAY_PITCH acts on volumes only and MIN_LOD_WARN reports to the texture streamer. As for color
+	// textures, CORNER_SAMPLE and PRT_DEFAULT_COLOR are not applied.
+	constexpr uint32_t array_pitch_mask  = 0xfu;
+	constexpr uint32_t min_lod_warn_mask = 0xfffu << 8u;
+	constexpr uint32_t sampling_mask     = 1u << 23u | 1u << 26u;
+	const uint32_t     field5_ignored =
+	    min_lod_warn_mask | sampling_mask |
+	    (descriptor.Type() != Prospero::ImageType::kColor3D ? array_pitch_mask : 0u);
+	return descriptor.fields[4] == field4_expected &&
+	       (descriptor.fields[5] & ~field5_ignored) == field5_expected;
 }
 
 bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bool r128) {
@@ -234,9 +247,6 @@ bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bo
 	if (r128) {
 		return true;
 	}
-	if (descriptor.MsaaDepth() && !IsMultisampledTexture(descriptor.Type())) {
-		return false;
-	}
 	// Bits 0-7 name the mip-stats counter. A clear COMPRESSION_EN disables the metadata and its
 	// settings. MaxUncompBlkSize/MaxCompBlkSize (bits 15-18) size DCC blocks; HTILE depth ignores them.
 	constexpr uint32_t dcc_block_size_mask = 0x00078000u;
@@ -244,6 +254,9 @@ bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bo
 	constexpr uint32_t pipe_aligned     = 1u << 19u;
 	if (!descriptor.MetaCompress()) {
 		return true;
+	}
+	if (descriptor.MsaaDepth() && !IsMultisampledTexture(descriptor.Type())) {
+		return false;
 	}
 	constexpr uint32_t htile_control = pipe_aligned | 1u << 21u;
 	const uint32_t expected_control  = htile_control | (descriptor.MsaaDepth() ? (1u << 10u) : 0u);
@@ -253,9 +266,36 @@ bool IsSupportedDepthTextureEncoding(const ShaderTextureResource& descriptor, bo
 	       descriptor.TileMode() == Prospero::TileMode::kDepth;
 }
 
-static void ValidateSampledDepthBinding(const ShaderRecompiler::IR::ImageResource& resource,
-                                        const ShaderTextureResource& descriptor, const Image& image,
-                                        vk::Format view_format, uint64_t size) {
+// A T# no texture can have, such as a stale one a shader reads and does not use, binds nothing and
+// reads zero. Without null descriptors a null binding cannot be written (MoltenVK).
+static void NoteImpossibleTexture(const RenderContext& context, std::atomic<uint32_t>& binds,
+                                  const char* reason, const ShaderTextureResource& descriptor) {
+	const auto count  = binds.fetch_add(1, std::memory_order_relaxed) + 1;
+	const auto report = [&] {
+		return fmt::format("texture {}: base={} last={} max={} extent={}x{}x{} type={} format={} "
+		                   "tile={} dwords={:08x}",
+		                   reason, descriptor.BaseLevel(), descriptor.LastLevel(), descriptor.MaxMip(),
+		                   descriptor.Width5() + 1u, descriptor.Height5() + 1u,
+		                   descriptor.Depth() + 1u, static_cast<uint32_t>(descriptor.Type()),
+		                   static_cast<uint32_t>(descriptor.Format()),
+		                   static_cast<uint32_t>(descriptor.TileMode()),
+		                   fmt::join(descriptor.fields, ","));
+	};
+	if (!context.GetGraphics().null_descriptor_enabled) {
+		EXIT("%s\n", report().c_str());
+	}
+	if (std::has_single_bit(count)) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Warning: binding nothing for a {} ({} binds so far).\n", report(), count));
+	}
+}
+
+// False when the T# encodes no depth texture and nothing is bound.
+[[nodiscard]] static bool
+ValidateSampledDepthBinding(const RenderContext&                       context,
+                            const ShaderRecompiler::IR::ImageResource& resource,
+                            const ShaderTextureResource& descriptor, const Image& image,
+                            vk::Format view_format, uint64_t size) {
 	const bool resource_ok = IsSupportedSampledDepthResource(resource);
 	// Comparison sampling changes the host format, not the guest metadata encoding.
 	const bool encoding_ok = descriptor.TileMode() != Prospero::TileMode::kDepth ||
@@ -263,7 +303,12 @@ static void ValidateSampledDepthBinding(const ShaderRecompiler::IR::ImageResourc
 	const bool view_ok =
 	    IsSupportedSampledDepthView(image.info.pixel_format, view_format, descriptor.DstSelXYZW());
 	if (resource_ok && encoding_ok && view_ok) {
-		return;
+		return true;
+	}
+	if (!encoding_ok) {
+		static std::atomic<uint32_t> binds {0};
+		NoteImpossibleTexture(context, binds, "whose words encode no depth texture", descriptor);
+		return false;
 	}
 	const auto descriptor_pitch =
 	    TileGetTexturePitch(descriptor.Format(), static_cast<uint32_t>(descriptor.Width5()) + 1u,
@@ -293,7 +338,7 @@ static bool IsSupportedStorageTextureDescriptor(const ShaderRecompiler::IR::Imag
 	const bool is_color_1d       = descriptor.Type() == Prospero::ImageType::kColor1D;
 	const bool is_color_1d_array = descriptor.Type() == Prospero::ImageType::kColor1DArray;
 	const bool valid_1d_slice =
-	    (is_color_1d && descriptor.Depth() == 0 && descriptor.BaseArray5() == 0) ||
+	    (is_color_1d && descriptor.Depth() == 0) ||
 	    (is_color_1d_array && descriptor.BaseArray5() <= descriptor.Depth());
 	const bool is_1d = resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim1D &&
 	                   descriptor.Height5() == 0 && valid_1d_slice;
@@ -304,7 +349,7 @@ static bool IsSupportedStorageTextureDescriptor(const ShaderRecompiler::IR::Imag
 	const bool is_color_2d       = descriptor.Type() == Prospero::ImageType::kColor2D;
 	const bool is_color_2d_array = descriptor.Type() == Prospero::ImageType::kColor2DArray;
 	const bool valid_2d_slice =
-	    (is_color_2d && descriptor.Depth() == 0 && descriptor.BaseArray5() == 0) ||
+	    (is_color_2d && descriptor.Depth() == 0) ||
 	    (is_color_2d_array && descriptor.BaseArray5() <= descriptor.Depth());
 	const bool is_2d =
 	    resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2D && valid_2d_slice;
@@ -425,13 +470,11 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 	view.aspect      = vk::ImageAspectFlagBits::eColor;
 	view.base_level  = descriptor.BaseLevel();
 	view.level_count = view_levels;
-	if (descriptor.MinLod() > descriptor.LastLevel() * 256u) {
-		EXIT("texture minimum LOD exceeds last mip level: min_lod=%u last_level=%u\n",
-		     descriptor.MinLod(), descriptor.LastLevel());
-	}
+	// Past the last level, the minimum LOD selects the last level.
 	const auto base_lod = view.base_level * 256u;
-	if (descriptor.MinLod() > base_lod) {
-		view.min_lod = descriptor.MinLod() - base_lod;
+	const auto min_lod  = std::min(uint32_t {descriptor.MinLod()}, descriptor.LastLevel() * 256u);
+	if (min_lod > base_lod) {
+		view.min_lod = min_lod - base_lod;
 	}
 	if (resource.sample_min_lod != 0u) {
 		// The shader clamps the LOD, so the view must not need VK_EXT_image_view_min_lod.
@@ -446,13 +489,16 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 		view.level_count -= resource.view_min_level;
 		view.min_lod = 0;
 	}
+	// A view cut at MAX_MIP ends before LAST_LEVEL.
+	view.min_lod = std::min(view.min_lod, (view.level_count - 1u) * 256u);
 	view.usage = storage ? vk::ImageUsageFlagBits::eStorage : vk::ImageUsageFlagBits::eSampled;
 	view.mapping =
 	    storage || resource.conversion_format != Prospero::BufferFormat::kInvalid
 	        ? vk::ComponentMapping {}
 	        : TextureGetComponentMapping(descriptor.DstSelXYZW(), surface_format.host_to_storage);
 	const auto base_layer = descriptor.Type() == Prospero::ImageType::kColor1D ||
-	                                descriptor.Type() == Prospero::ImageType::kColor2D
+	                                descriptor.Type() == Prospero::ImageType::kColor2D ||
+	                                descriptor.Type() == Prospero::ImageType::kColor2DMsaa
 	                            ? 0u
 	                            : descriptor.BaseArray5();
 	switch (resource.dimension) {
@@ -465,7 +511,7 @@ static ImageViewInfo TextureViewInfo(const ShaderRecompiler::IR::ImageResource& 
 		case ShaderRecompiler::Decoder::ImageDimension::Dim2DArray:
 		case ShaderRecompiler::Decoder::ImageDimension::Dim2DMsaaArray:
 			view.type       = vk::ImageViewType::e2DArray;
-			view.base_layer = descriptor.BaseArray5();
+			view.base_layer = base_layer;
 			if (view.base_layer >= image_layers) {
 				EXIT("texture array base layer is out of bounds\n");
 			}
@@ -665,6 +711,23 @@ static bool ResolveTextureDesc(const RenderContext& context,
                                const ShaderRecompiler::IR::ImageResource& resource,
                                const ShaderTextureResource& descriptor, ResolvedTextureDesc& out);
 
+// The shader reads a multisampled image as 2D: it samples a single-sample copy of sample 0.
+static bool ReadsFirstSample(const ShaderRecompiler::IR::ImageResource& resource,
+                             const TextureCache::ImageDesc&             desc) {
+	return !resource.written && desc.info.samples > 1 &&
+	       resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+}
+
+static void NoteDepthFirstSample() {
+	static std::atomic<uint32_t> binds {0};
+	if (const auto count = binds.fetch_add(1, std::memory_order_relaxed) + 1;
+	    std::has_single_bit(count)) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Note: sampling sample 0 of a multisampled depth or stencil image ({} binds so far).\n",
+		    count));
+	}
+}
+
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                               const ShaderRecompiler::IR::DescriptorValue& value) {
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
@@ -757,8 +820,10 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		if (storage) {
 			EXIT("depth target cannot be bound as a storage image\n");
 		}
-		ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format,
-		                            desc.info.data.size);
+		if (!ValidateSampledDepthBinding(m_context, resource, descriptor, *image, pixel_format,
+		                                 desc.info.data.size)) {
+			return {.layout = vk::ImageLayout::eGeneral};
+		}
 	} else if (storage) {
 		ValidateStorageColorView(image->info.pixel_format, view_format, descriptor.DstSelXYZW());
 	} else {
@@ -768,11 +833,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		(void)SelectSampledColorView(image->info.pixel_format, desc.view_info.format,
 		                             descriptor.DstSelXYZW());
 	}
-	// The shader reads a multisampled image as 2D: it samples a single-sample copy of sample 0.
-	const bool first_sample = !storage && desc.info.samples > 1 &&
-	                          resource.dimension == ShaderRecompiler::Decoder::ImageDimension::Dim2D;
-	if (first_sample && (stencil_association || image->info.IsDepth())) {
-		EXIT("sample 0 of a multisampled depth or stencil texture is not supported\n");
+	const bool first_sample = ReadsFirstSample(resource, desc);
+	if (first_sample && image->info.IsDepth()) {
+		NoteDepthFirstSample();
 	}
 	TextureBinding binding {id, nullptr, std::move(desc)};
 	binding.first_sample = first_sample;
@@ -897,7 +960,11 @@ bool RenderExecutor::ResolveKeptTexture(const ShaderRecompiler::IR::ImageResourc
 		if (storage) {
 			EXIT("depth target cannot be bound as a storage image\n");
 		}
-		ValidateSampledDepthBinding(resource, descriptor, *image, pixel_format, out.desc.info.data.size);
+		if (!ValidateSampledDepthBinding(m_context, resource, descriptor, *image, pixel_format,
+		                                 out.desc.info.data.size)) {
+			out = {.layout = vk::ImageLayout::eGeneral};
+			return true;
+		}
 	} else if (storage) {
 		ValidateStorageColorView(image->info.pixel_format, view_format, descriptor.DstSelXYZW());
 	} else {
@@ -905,6 +972,11 @@ bool RenderExecutor::ResolveKeptTexture(const ShaderRecompiler::IR::ImageResourc
 		                                              pixel_format, resource.skip_degamma);
 		(void)SelectSampledColorView(image->info.pixel_format, out.desc.view_info.format,
 		                             descriptor.DstSelXYZW());
+	}
+	// The slot keeps the value of the texture it held before.
+	out.first_sample = ReadsFirstSample(resource, out.desc);
+	if (out.first_sample && image->info.IsDepth()) {
+		NoteDepthFirstSample();
 	}
 	out.image_id = id;
 	return true;
@@ -934,12 +1006,10 @@ static bool ResolveTextureDesc(const RenderContext& context,
 	const auto tile       = descriptor.TileMode();
 	const bool depth_tile = tile == Prospero::TileMode::kDepth;
 	const bool msaa_tile  = depth_tile || tile == Prospero::TileMode::kRenderTarget;
-	const bool msaa_array = type == Prospero::ImageType::kColor2DMsaaArray;
 	if ((!multisampled && base_level > last_level) ||
 	    (multisampled &&
 	     (base_level != 0 || last_level == 0 || last_level > 3 || max_mip != last_level ||
-	      !msaa_tile || (descriptor.MsaaDepth() && !depth_tile) ||
-	      (!msaa_array && (descriptor.Depth() != 0 || descriptor.BaseArray5() != 0))))) {
+	      !msaa_tile || (descriptor.MsaaDepth() && !depth_tile)))) {
 		EXIT("unsupported texture mip view: base=%u last=%u levels=%u max=%u type=%u tile=%u "
 		     "class=%u numeric=%u dimension=%u mip_mode=%u read=%d written=%d "
 		     "dwords=%08x,%08x,%08x,%08x,%08x,%08x,%08x,%08x\n",
@@ -1009,10 +1079,15 @@ static bool ResolveTextureDesc(const RenderContext& context,
 		if (!ResolveTextureMipView(desc.info, physical_levels,
 		                           meta_compress, view_levels,
 		                           view_base)) {
+			if (base_level >= physical_levels) {
+				static std::atomic<uint32_t> binds {0};
+				NoteImpossibleTexture(context, binds, "whose mips have no storage", descriptor);
+				return false;
+			}
 			// The layout stores no mip past MAX_MIP here, so a view starting in the chain ends at
-			// MAX_MIP; dynamic-mip shaders still count mips up to LAST_LEVEL.
-			if (base_level >= physical_levels ||
-			    resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
+			// MAX_MIP; dynamic-mip shaders still count mips up to LAST_LEVEL and get null views there.
+			if (resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic &&
+			    !context.GetGraphics().null_descriptor_enabled) {
 				EXIT("unsupported texture mip view changes physical layout: base=%u last=%u "
 				     "max=%u extent=%ux%ux%u tile=%u\n",
 				     base_level, last_level, max_mip, width, height, depth,
@@ -1040,9 +1115,18 @@ static bool ResolveTextureDesc(const RenderContext& context,
 		return false;
 	}
 	const auto alignment = desc.info.DataAlignment();
-	EXIT_NOT_IMPLEMENTED(desc.info.data.size == 0 || alignment == 0 ||
-	                     (address & (static_cast<uint64_t>(alignment) - 1u)) != 0);
+	EXIT_NOT_IMPLEMENTED(desc.info.data.size == 0 || alignment == 0);
+	if ((address & (static_cast<uint64_t>(alignment) - 1u)) != 0) {
+		static std::atomic<uint32_t> binds {0};
+		NoteImpossibleTexture(context, binds, "at an address its tiling cannot start at", descriptor);
+		return false;
+	}
 	if (storage) {
+		if (!IsCanonicalTextureEncoding(descriptor, resource.r128)) {
+			static std::atomic<uint32_t> binds {0};
+			NoteImpossibleTexture(context, binds, "whose words encode no storage texture", descriptor);
+			return false;
+		}
 		ValidateStorageTexture(resource, descriptor, desc.info.data.size);
 	}
 	if (meta_compress && tile != Prospero::TileMode::kDepth) {
@@ -1053,7 +1137,12 @@ static bool ResolveTextureDesc(const RenderContext& context,
 		desc.info.metadata.range         = {descriptor.MetaAddr() << 8u, metadata_size.size};
 		desc.info.metadata.dcc_alpha_msb = descriptor.DccAlphaPos();
 		// As with unmapped texels, a heap entry with an unusable DCC range stays null.
-		if (resource.heap && !desc.info.metadata.ValidColorRange()) {
+		if (!desc.info.metadata.ValidColorRange()) {
+			if (!resource.heap) {
+				static std::atomic<uint32_t> binds {0};
+				NoteImpossibleTexture(context, binds, "whose metadata lies outside guest memory",
+				                      descriptor);
+			}
 			return false;
 		}
 	}
@@ -1075,6 +1164,13 @@ static vk::Sampler NativeSampler(RenderContext& context, const ShaderRecompiler:
 	}
 	if (sampler.force_point_filtering) {
 		descriptor.SetPointFiltering();
+	}
+	// The console never wraps within a cube face unless told to: repeating would blend in the
+	// opposite edge. shortcut: clamping does not blend in the neighbouring face either; bind native
+	// cube views when a title shows face seams.
+	if (sampler.cube_faces && !descriptor.DisableCubeWrap()) {
+		constexpr auto Clamp = static_cast<uint32_t>(Prospero::SamplerClampMode::kClampLastTexel);
+		descriptor.fields[0] = (descriptor.fields[0] & ~0x3fu) | Clamp | (Clamp << 3u);
 	}
 	return context.GetSamplerCache().GetSampler(descriptor, sampler.integer_border);
 }
@@ -1158,7 +1254,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				if (inplace == 2) {
 					const auto check = ResolveTexture(program.info.images[i], snapshot.images[i]);
 					const bool same_rest = check.image_view == out.image_view && check.layout == out.layout &&
-					                       check.mip_views.empty() && SameImageDescExact(check.desc, out.desc);
+					                       check.mip_views.empty() && check.first_sample == out.first_sample &&
+					                       SameImageDescExact(check.desc, out.desc);
 					PerfStats::Add(PerfStats::Counter::RiChecked, 1);
 					if (!same_rest || check.image_id != out.image_id) {
 						const bool raced = same_rest &&
@@ -1471,12 +1568,16 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 					// is not coherent with the dispatch's vector writes, so the values captured at
 					// dispatch start are a valid result), so a table at the start of its own range
 					// is allowed; later tables still end the range so it never grows past the
-					// existing limits.
+					// existing limits. A V# whose address words come from host buffer loads gets no
+					// such exception: the dispatch's vector loads see its own writes. A V# bound at the
+					// base of its address (user_base) is not ended by them: a table between the base
+					// and the address would cut the stores off.
 					for (const auto* reader: stages) {
-						const bool own_compute_reads =
-						    reader == stage && program.stage == ShaderType::Compute;
+						const bool own_compute_reads = reader == stage && program.stage == ShaderType::Compute &&
+						                               !metadata.host_load_words;
 						for (const auto [read_address, read_size]: reader->runtime->resources->specialization_reads) {
 							if (read_size == 0) continue;
+							if (metadata.user_base && own_compute_reads) continue;
 							if (read_address > address) {
 								size = std::min(size, read_address - address);
 							} else if (address - read_address < read_size && !own_compute_reads) {
@@ -1663,10 +1764,10 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 		binding.mip_views.clear();
 		const auto& resource = program.info.images[i];
 		if (resource.mip_mode == ShaderRecompiler::IR::ImageMipMode::Dynamic) {
-			EXIT_IF(resource.mip_count == 0u ||
-			        resource.mip_count != binding.desc.view_info.level_count);
+			const auto levels = binding.desc.view_info.level_count;
+			EXIT_IF(resource.mip_count == 0u || resource.mip_count < levels);
 			binding.mip_views.reserve(resource.mip_count);
-			for (uint32_t mip = 0; mip < resource.mip_count; mip++) {
+			for (uint32_t mip = 0; mip < levels; mip++) {
 				auto desc = binding.desc;
 				desc.view_info.base_level += mip;
 				desc.view_info.level_count = 1;
@@ -1674,6 +1775,8 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 				desc.view_info.min_lod = 0;
 				binding.mip_views.push_back(texture_cache.FindTexture(binding.image_id, desc));
 			}
+			// Only a view cut at MAX_MIP has fewer levels (ResolveTextureDesc): these have no storage.
+			binding.mip_views.resize(resource.mip_count);
 			binding.image_view = binding.mip_views.front();
 		} else {
 			PerfStats::ScopedTimer view_timer(PerfStats::Counter::BindViewNs, PerfStats::SrtProfEnabled());
@@ -1785,7 +1888,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 			if (image.binding.is_target) {
 				const auto layout = image.binding.attachment_layout;
 				EXIT_IF(layout == vk::ImageLayout::eUndefined);
-				if (image.info.IsDepth()) {
+				if (image.info.IsDepth() && !binding.first_sample) {
 					const auto host_view =
 					    std::ranges::find(image.views, binding.image_view, &CachedImageView::view);
 					EXIT_IF(storage || host_view == image.views.end());
@@ -1829,13 +1932,18 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				              vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite,
 				              range, vk_buffer);
 			} else {
-				image.Transit(image.ReadLayout(), vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
+				// An image a storage binding left in General is read there: leaving General costs a
+				// layout change now and another one at its next storage binding.
+				const auto layout = StorageImagesStayGeneral() && image.SampleInGeneral()
+				                        ? vk::ImageLayout::eGeneral
+				                        : image.ReadLayout();
+				image.Transit(layout, vk::AccessFlagBits2::eShaderRead, range, vk_buffer);
 			}
 			binding.layout = image.backing.state.layout;
 			if (binding.first_sample) {
 				auto& companion = m_context.GetTextureCache().GetImage(image.first_sample_id);
-				companion.Transit(vk::ImageLayout::eShaderReadOnlyOptimal,
-				                  vk::AccessFlagBits2::eShaderRead, {}, vk_buffer);
+				companion.Transit(companion.ReadLayout(), vk::AccessFlagBits2::eShaderRead, {},
+				                  vk_buffer);
 				binding.layout = companion.backing.state.layout;
 			}
 		}

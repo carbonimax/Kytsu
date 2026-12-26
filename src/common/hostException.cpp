@@ -6,6 +6,7 @@
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
+#include <dbghelp.h>
 #else
 #include <algorithm>
 #include <csignal>
@@ -89,6 +90,15 @@ int GuestSignalDispatchSignal() {
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 
+static void RestoreGuardPage(uint64_t vaddr) {
+	auto*                    address = reinterpret_cast<void*>(vaddr);
+	MEMORY_BASIC_INFORMATION page {};
+	if (VirtualQuery(address, &page, sizeof(page)) != 0 && page.State == MEM_COMMIT) {
+		DWORD previous = 0;
+		VirtualProtect(address, 1, page.Protect | PAGE_GUARD, &previous);
+	}
+}
+
 static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	auto* exception_record = exception->ExceptionRecord;
 
@@ -112,7 +122,8 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 	}
 
 	ExceptionInfo info {};
-	if (exception_record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+	const bool    guard_page = exception_record->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION;
+	if (exception_record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION || guard_page) {
 		info.type = ExceptionType::AccessViolation;
 		switch (exception_record->ExceptionInformation[0]) {
 			case 0: info.access_violation_type = AccessViolationType::Read; break;
@@ -150,6 +161,9 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 
 	const auto handler = g_handler.load(std::memory_order_acquire);
 	if (handler != nullptr && handler(info)) {
+		if (guard_page) {
+			RestoreGuardPage(info.access_violation_vaddr);
+		}
 		return EXCEPTION_CONTINUE_EXECUTION;
 	}
 	return EXCEPTION_CONTINUE_SEARCH;
@@ -333,11 +347,10 @@ bool WriteMinidump(const ExceptionInfo& info) {
 	if (info.native_context == nullptr) {
 		return false;
 	}
-	using WriteDump = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
-	auto* dbghelp   = LoadLibraryA("dbghelp.dll");
-	auto  write     = dbghelp != nullptr ? reinterpret_cast<WriteDump>(
-                                          reinterpret_cast<void*>(GetProcAddress(dbghelp, "MiniDumpWriteDump")))
-	                                     : nullptr;
+	auto* dbghelp = LoadLibraryA("dbghelp.dll");
+	auto  write   = dbghelp != nullptr ? reinterpret_cast<decltype(&MiniDumpWriteDump)>(
+                                           reinterpret_cast<void*>(GetProcAddress(dbghelp, "MiniDumpWriteDump")))
+	                                   : nullptr;
 	if (write == nullptr) {
 		printf("minidump: dbghelp.dll unavailable\n");
 		return false;
@@ -358,15 +371,11 @@ bool WriteMinidump(const ExceptionInfo& info) {
 		record.ExceptionInformation[1] = info.access_violation_vaddr;
 	}
 	EXCEPTION_POINTERS pointers {&record, static_cast<CONTEXT*>(info.native_context)};
-	struct {
-		DWORD               thread_id;
-		EXCEPTION_POINTERS* pointers;
-		BOOL                client_pointers;
-	} exception {GetCurrentThreadId(), &pointers, FALSE};
-	// MiniDumpWithDataSegs | MiniDumpWithUnloadedModules | MiniDumpWithIndirectlyReferencedMemory |
-	// MiniDumpWithThreadInfo
-	constexpr int type = 0x1 | 0x20 | 0x40 | 0x1000;
-	const BOOL    ok   = write(GetCurrentProcess(), GetCurrentProcessId(), file, type, &exception, nullptr, nullptr);
+	MINIDUMP_EXCEPTION_INFORMATION exception {GetCurrentThreadId(), &pointers, FALSE};
+	constexpr auto type = static_cast<MINIDUMP_TYPE>(MiniDumpWithDataSegs | MiniDumpWithUnloadedModules |
+	                                                 MiniDumpWithIndirectlyReferencedMemory |
+	                                                 MiniDumpWithThreadInfo);
+	const BOOL     ok   = write(GetCurrentProcess(), GetCurrentProcessId(), file, type, &exception, nullptr, nullptr);
 	CloseHandle(file);
 	printf("minidump: %s %s\n", path, ok ? "written" : "failed");
 	fflush(stdout);

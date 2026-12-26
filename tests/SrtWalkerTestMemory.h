@@ -141,16 +141,22 @@ inline bool EvaluateSrtValue(Libs::Graphics::ShaderRecompiler::IR::ResourcePlan 
   const auto *inst = value.Resolve().TryInstruction();
   const auto output = inst != nullptr ? inst->WalkOutput() : UINT32_MAX;
   auto code = std::move(plan.srt_code);
+  auto code_check = std::move(plan.srt_code_check);
   auto scratch = std::move(plan.srt_scratch);
   const auto user_data = plan.srt_user_data;
   const auto captures = plan.srt_captures;
+  const auto outputs = plan.srt_outputs;
+  const auto restart = plan.srt_restart;
   CompileSrtWalker(plan, {&value, 1});
   std::vector<uint32_t> flat;
   const bool known = WalkSrt(plan, runtime, flat, nullptr) && WalkedValue(plan, value, result);
   plan.srt_code = std::move(code);
+  plan.srt_code_check = std::move(code_check);
   plan.srt_scratch = std::move(scratch);
   plan.srt_user_data = user_data;
   plan.srt_captures = captures;
+  plan.srt_outputs = outputs;
+  plan.srt_restart = restart;
   if (inst != nullptr) inst->SetWalkOutput(output);
   return known;
 }
