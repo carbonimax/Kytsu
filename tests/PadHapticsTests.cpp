@@ -35,6 +35,7 @@ std::vector<SDL_AudioStream*>         streams;
 Rumble                                rumble {};
 Uint64                                now        = 1000;
 int                                   audio_refs = 0, opens = 0, rumble_calls = 0;
+bool                                  fail_thread = false;
 bool                                  fail_open = false, fail_resume = false;
 int                                   actual_channels = 4;
 SDL_AudioDeviceID                     opened_device   = 0;
@@ -53,6 +54,8 @@ std::atomic_bool                      block_opus_encode {false}, block_hid_write
 std::atomic_int                       hid_closes {0};
 std::binary_semaphore                 encode_started {0}, allow_encode {0};
 std::binary_semaphore                 write_started {0}, allow_write {0};
+std::atomic_bool                      block_open {false};
+std::binary_semaphore                 open_started {0}, allow_open {0};
 SDL_AudioStream*                      default_stream      = nullptr;
 bool                                  fail_default_resume = false;
 int                                   active_controller   = 1;
@@ -112,6 +115,11 @@ SDL_AudioStream* OpenAudioDeviceStream(SDL_AudioDeviceID id, const SDL_AudioSpec
 	opens++;
 	opened_device = id;
 	opened_spec   = *spec;
+	if (block_open.exchange(false)) { // A CoreAudio endpoint that takes long to start.
+		open_started.release();
+		// Bounded, so a Queue that opens the device itself fails the case instead of hanging.
+		(void)allow_open.try_acquire_for(std::chrono::seconds(2));
+	}
 	if (fail_open) {
 		return nullptr;
 	}
@@ -167,7 +175,7 @@ Uint64 GetTicksNS() {
 	return now * 1000000;
 }
 SDL_Thread* CreateThread(SDL_ThreadFunction, const char*, void*) {
-	return reinterpret_cast<SDL_Thread*>(1);
+	return fail_thread ? nullptr : reinterpret_cast<SDL_Thread*>(1);
 }
 void                 WaitThread(SDL_Thread*, int*) {}
 SDL_hid_device_info* HidEnumerate(unsigned short, unsigned short) {
@@ -663,6 +671,96 @@ void TestSwitchStopsOldRumble() {
 	Check(pad_rumble[1].large == 0 && pad_rumble[1].small == 0,
 	      "switching controllers restarted the old pad's rumble");
 	Check(pad_rumble[3].large == 10 * 0x101, "new pad did not rumble");
+}
+
+uint64_t QueueDeferred(const Port& port) {
+	return Haptics::Queue(port.get(), 1, pcm.data(), 2, 2, true, unity.data(), 1.0f, nullptr, true);
+}
+
+void TestDeferredWithoutDeviceThread() {
+	Fixture f;
+	fail_thread = true;
+	Haptics::Start();
+	fail_thread = false;
+	Check(audio_refs == 0, "a refused device thread kept its audio reference");
+	auto port = Open();
+	Check(QueueDeferred(port) == 0 && opens == 0 && !Haptics::RunDeviceJob(),
+	      "without a device thread a deferred Queue must not open the device itself");
+	now += 2001;
+	Check(QueueDeferred(port) == 0 && opens == 0, "the fallback must not open the device later either");
+	Haptics::Start();
+	now += 2001;
+	Check(QueueDeferred(port) == 0 && Haptics::RunDeviceJob() && opens == 1 && QueueDeferred(port) > 0,
+	      "a started device thread must open the device on the next retry");
+}
+
+void TestDeferredDeviceOpenAndRetry() {
+	Fixture f;
+	Haptics::Start();
+	auto    port = Open();
+	// A slow open runs on the device thread; Queue keeps returning at once and falls back meanwhile.
+	block_open = true;
+	Check(QueueDeferred(port) == 0 && opens == 0, "a deferred Queue must not open the device itself");
+	std::thread device([] { Check(Haptics::RunDeviceJob(), "no device open was queued"); });
+	open_started.acquire();
+	const auto start = std::chrono::steady_clock::now();
+	for (int i = 0; i < 100; i++) {
+		Check(QueueDeferred(port) == 0, "Queue must fall back while the device opens");
+	}
+	Check(std::chrono::steady_clock::now() - start < std::chrono::milliseconds(500),
+	      "Queue waited for the slow device open");
+	allow_open.release();
+	device.join();
+	Check(opens == 1 && QueueDeferred(port) > 0 && streams.size() == 1,
+	      "Queue must resume on the controller once its device is open");
+	// A failed open (CoreAudio refusing to start) is retried after 2 s, never at once.
+	auto failing = Open();
+	fail_open    = true;
+	Check(QueueDeferred(failing) == 0 && Haptics::RunDeviceJob() && opens == 2,
+	      "a failed open must run on the device thread");
+	Check(QueueDeferred(failing) == 0 && !Haptics::RunDeviceJob(),
+	      "a failed open must not be retried at once");
+	now += 1000;
+	Check(QueueDeferred(failing) == 0 && !Haptics::RunDeviceJob(),
+	      "a failed open must not be retried before 2 s");
+	now += 1001;
+	fail_open = false;
+	Check(QueueDeferred(failing) == 0 && Haptics::RunDeviceJob() && opens == 3,
+	      "a failed open must be retried after 2 s");
+	Check(QueueDeferred(failing) > 0 && streams.size() == 2, "the retried open must resume playback");
+	// Unplugging releases the device on the device thread too.
+	connected_pads.clear();
+	Check(QueueDeferred(failing) == 0 && streams.size() == 2, "Queue must not destroy the device itself");
+	Check(Haptics::RunDeviceJob() && streams.size() == 1,
+	      "the device thread must release the unplugged device");
+	// A port closed before its device opens: the device thread opens nothing.
+	connected_pads = {1};
+	auto closing   = Open();
+	Check(QueueDeferred(closing) == 0, "a new port must wait for its device");
+	closing.reset();
+	Check(Haptics::RunDeviceJob() && opens == 3 && streams.size() == 1,
+	      "a cancelled open must not open the device");
+}
+
+void TestDeferredBluetoothDevice() {
+	Fixture f;
+	Haptics::Start();
+	wireless = hid_available = true;
+	auto port                = Open();
+	Check(QueueDeferred(port) == 0 && hid_opens == 0,
+	      "a deferred Queue must not open the Bluetooth HID device itself");
+	Check(Haptics::RunDeviceJob() && hid_opens == 1,
+	      "the device thread must open the Bluetooth HID device");
+	Check(QueueDeferred(port) > 0 && Haptics::UsesBluetooth(port.get()),
+	      "Queue must resume over Bluetooth once the HID device is open");
+	// The pad is plugged in by USB: Bluetooth closes and USB opens, both off the Queue.
+	wireless = false;
+	Check(QueueDeferred(port) == 0 && hid_closes == 0 && opens == 0,
+	      "Queue must not switch the controller device itself");
+	Check(Haptics::RunDeviceJob() && hid_closes == 1, "the device thread must close the HID device");
+	Check(Haptics::RunDeviceJob() && opens == 1, "the device thread must open the USB endpoint");
+	Check(QueueDeferred(port) > 0 && !Haptics::UsesBluetooth(port.get()) && streams.size() == 1,
+	      "Queue must resume over USB once its endpoint is open");
 }
 
 void TestCloseRestoresRumble() {
@@ -1354,5 +1452,8 @@ int main() {
 	TestScaledRumbleDuration();
 	TestSwitchStopsOldRumble();
 	TestCloseRestoresRumble();
+	TestDeferredWithoutDeviceThread();
+	TestDeferredDeviceOpenAndRetry();
+	TestDeferredBluetoothDevice();
 	std::printf("PadHapticsTests: all cases passed\n");
 }

@@ -8,11 +8,34 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstdlib>
+#include <deque>
+#include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace Libs::Controller::DualSenseHaptics {
+
+struct Device {
+	SDL_AudioDeviceID           id        = 0;
+	SDL_AudioStream*            sdl       = nullptr;
+	DualSenseBluetooth::Stream* bluetooth = nullptr;
+};
+
+// One device lookup and open, run on the device thread for a stream with deferred devices.
+struct OpenJob {
+	uint32_t          freq;
+	bool              speaker;
+	int               controller;
+	bool              wireless;
+	SDL_AudioDeviceID current; // Attached USB endpoint, 0 when none.
+	// Under g_jobs_mutex.
+	bool   done = false, cancelled = false, unchanged = false;
+	Device result;
+};
 
 struct Stream {
 	uint32_t                    freq       = 0;
@@ -25,6 +48,8 @@ struct Stream {
 	std::vector<float>          buffer;
 	std::array<uint16_t, 2>     rumble {};
 	uint64_t                    rumble_sent = 0;
+	bool                        deferred    = false;
+	std::shared_ptr<OpenJob>    job;
 };
 
 namespace {
@@ -52,6 +77,15 @@ uint8_t            g_large_motor = 0, g_small_motor = 0;
 uint64_t           g_rumble_until = 0, g_haptics_until = 0;
 int                g_speaker_controller = -1;
 std::map<int, int> g_speaker_streams;
+// Device thread: opening or closing a CoreAudio endpoint or a Bluetooth HID device can block for
+// seconds, so streams with deferred devices never do it on the caller's (audio) thread.
+std::mutex                        g_jobs_mutex;
+std::condition_variable           g_jobs_wake;
+std::deque<std::function<void()>> g_jobs;
+SDL_Thread*                       g_jobs_thread   = nullptr;
+bool                              g_jobs_stopping = false;
+bool                              g_jobs_audio    = false;
+int                               g_unusable_controller = -1, g_unusable_state = 0;
 
 void ApplyRumble(bool force = false) { // Caller holds g_mutex; no calls into Audio or Controller.
 	SDL_LockJoysticks();
@@ -131,30 +165,94 @@ void UpdateBluetoothRumble() {
 	UpdateRumble(nullptr, nullptr, 0, 0);
 }
 
+void ReleaseDevice(const Device& device, bool speaker, int controller) {
+	if (device.sdl == nullptr && device.bluetooth == nullptr) {
+		return;
+	}
+	DualSenseBluetooth::Close(device.bluetooth);
+	// Destroy outside g_mutex: SDL waits for any running get callback.
+	SDL_DestroyAudioStream(device.sdl);
+	Common::LockGuard lock(g_mutex);
+	if (!speaker && --g_haptics_streams == 0 && g_haptics_until != 0) {
+		g_haptics_until = 0;
+		ApplyRumble();
+	}
+	// Route back to the headphones once no speaker port plays on the controller.
+	if (speaker && --g_speaker_streams.at(controller) == 0) {
+		g_speaker_streams.erase(controller);
+		if (g_speaker_controller == controller) {
+			SelectSpeaker(-1);
+		}
+	}
+}
+
+bool RunDeviceJob() { // Runs one queued job on the calling thread; the fixture steps with it.
+	std::function<void()> job;
+	{
+		std::lock_guard lock(g_jobs_mutex);
+		if (g_jobs.empty()) {
+			return false;
+		}
+		job = std::move(g_jobs.front());
+		g_jobs.pop_front();
+	}
+	job();
+	return true;
+}
+
+int SDLCALL DeviceThread(void*) {
+	std::unique_lock lock(g_jobs_mutex);
+	for (;;) {
+		g_jobs_wake.wait(lock, [] { return g_jobs_stopping || !g_jobs.empty(); });
+		if (g_jobs.empty()) {
+			return 0; // Stopping, after every queued job ran.
+		}
+		lock.unlock();
+		RunDeviceJob();
+		lock.lock();
+	}
+}
+
+// Returns false, without running it, for an open job when no device thread takes it.
+bool PostDeviceJob(std::function<void()> job, bool open = false) {
+	{
+		std::lock_guard lock(g_jobs_mutex);
+		if (g_jobs_thread != nullptr && !g_jobs_stopping) {
+			g_jobs.push_back(std::move(job));
+			g_jobs_wake.notify_one();
+			return true;
+		}
+	}
+	if (open) {
+		return false; // Never open a device on the caller's thread: the stream falls back and retries.
+	}
+	job(); // A release already due: run it here, as without deferred devices.
+	return true;
+}
+
 void CloseDevice(Stream* stream) {
-	const bool had_device = stream->sdl != nullptr || stream->bluetooth != nullptr;
-	if (stream->bluetooth != nullptr) {
-		DualSenseBluetooth::Close(stream->bluetooth);
-		stream->bluetooth = nullptr;
-	}
-	if (stream->sdl != nullptr) {
-		// Destroy outside g_mutex: SDL waits for any running get callback.
-		SDL_DestroyAudioStream(stream->sdl);
-		stream->sdl = nullptr;
-	}
-	if (had_device) {
-		Common::LockGuard lock(g_mutex);
-		if (!stream->speaker && --g_haptics_streams == 0 && g_haptics_until != 0) {
-			g_haptics_until = 0;
-			ApplyRumble();
+	if (stream->job != nullptr) {
+		std::unique_lock lock(g_jobs_mutex);
+		const auto job  = std::move(stream->job);
+		const bool done = job->done;
+		job->cancelled  = !done; // The device thread releases what a cancelled job opens.
+		lock.unlock();
+		if (done && !job->unchanged &&
+		    (job->result.sdl != nullptr || job->result.bluetooth != nullptr)) {
+			PostDeviceJob([result = job->result, speaker = stream->speaker, controller = job->controller] {
+				ReleaseDevice(result, speaker, controller);
+			});
 		}
-		// Route back to the headphones once no speaker port plays on the controller.
-		if (stream->speaker && --g_speaker_streams.at(stream->controller) == 0) {
-			g_speaker_streams.erase(stream->controller);
-			if (g_speaker_controller == stream->controller) {
-				SelectSpeaker(-1);
-			}
-		}
+	}
+	const Device device {stream->device, stream->sdl, stream->bluetooth};
+	stream->sdl       = nullptr;
+	stream->bluetooth = nullptr;
+	if (stream->deferred && (device.sdl != nullptr || device.bluetooth != nullptr)) {
+		PostDeviceJob([device, speaker = stream->speaker, controller = stream->controller] {
+			ReleaseDevice(device, speaker, controller);
+		});
+	} else {
+		ReleaseDevice(device, stream->speaker, stream->controller);
 	}
 }
 
@@ -165,6 +263,21 @@ bool IsWireless(int controller) {
 	    pad != nullptr && SDL_GetGamepadConnectionState(pad) == SDL_JOYSTICK_CONNECTION_WIRELESS;
 	SDL_UnlockJoysticks();
 	return wireless;
+}
+
+void LogUnusable(int controller) { // Once per controller and state: why a DualSense gets no audio.
+	SDL_LockJoysticks();
+	auto*     pad   = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(controller));
+	const int state = pad != nullptr ? static_cast<int>(SDL_GetGamepadConnectionState(pad)) : -2;
+	SDL_UnlockJoysticks();
+	Common::LockGuard lock(g_mutex);
+	if (controller != g_unusable_controller || state != g_unusable_state) {
+		g_unusable_controller = controller;
+		g_unusable_state      = state;
+		LOGF("DualSenseHaptics: no controller audio for controller %d: connection state %d is not "
+		     "wireless, and USB needs exactly one wired DualSense\n",
+		     controller, state);
+	}
 }
 
 bool CanUseDevice(int controller) {
@@ -212,45 +325,26 @@ SDL_AudioDeviceID FindDevice() {
 	return device;
 }
 
-void RefreshDevice(Stream* stream, int controller, bool wireless) {
-	if (stream->controller != controller || (wireless && stream->sdl != nullptr) ||
-	    (!wireless && stream->bluetooth != nullptr)) {
-		CloseDevice(stream);
-		stream->controller = controller;
-		stream->next_check = 0;
-	}
-	const auto now = SDL_GetTicks();
-	if (stream->bluetooth != nullptr || now < stream->next_check) {
-		return;
-	}
-	stream->next_check = now + 2000;
-	const auto device  = wireless ? 0 : FindDevice();
-	if (stream->device == device && stream->sdl != nullptr) {
-		return;
-	}
-	CloseDevice(stream);
-	stream->device = device;
-	if (!wireless && device == 0) {
-		return;
-	}
-	SDL_AudioStream*            sdl       = nullptr;
-	DualSenseBluetooth::Stream* bluetooth = nullptr;
-	bool                        ready;
+// Opens the USB endpoint or the Bluetooth session, then counts it and routes the speaker to it.
+Device OpenController(uint32_t freq, bool speaker, int controller, bool wireless,
+                      SDL_AudioDeviceID id) {
+	Device device {id};
+	bool   ready;
 	if (wireless) {
-		bluetooth = DualSenseBluetooth::Open(stream->freq, stream->speaker, controller,
-		                                     UpdateBluetoothRumble);
-		ready     = bluetooth != nullptr;
+		device.bluetooth =
+		    DualSenseBluetooth::Open(freq, speaker, controller, UpdateBluetoothRumble);
+		ready = device.bluetooth != nullptr;
 	} else {
-		const SDL_AudioSpec desired {SDL_AUDIO_F32, 4, static_cast<int>(stream->freq)};
+		const SDL_AudioSpec desired {SDL_AUDIO_F32, 4, static_cast<int>(freq)};
 		SDL_AudioSpec       actual {};
-		sdl   = SDL_OpenAudioDeviceStream(device, &desired, UpdateRumble, nullptr);
-		ready = sdl != nullptr &&
-		        SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(sdl), &actual, nullptr) &&
-		        actual.channels == 4 && SDL_ResumeAudioStreamDevice(sdl);
+		device.sdl = SDL_OpenAudioDeviceStream(id, &desired, UpdateRumble, nullptr);
+		ready      = device.sdl != nullptr &&
+		        SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(device.sdl), &actual, nullptr) &&
+		        actual.channels == 4 && SDL_ResumeAudioStreamDevice(device.sdl);
 	}
 	if (ready) {
 		Common::LockGuard lock(g_mutex);
-		if (stream->speaker) {
+		if (speaker) {
 			ready = SelectSpeaker(controller);
 			if (ready) {
 				g_speaker_streams[controller]++;
@@ -260,18 +354,94 @@ void RefreshDevice(Stream* stream, int controller, bool wireless) {
 		}
 	}
 	if (ready) {
-		stream->sdl       = sdl;
-		stream->bluetooth = bluetooth;
-		if (!wireless) {
-			LOGF("DualSenseHaptics: playing on '%s'\n", SDL_GetAudioDeviceName(device));
-		}
-	} else {
-		DualSenseBluetooth::Close(bluetooth);
-		SDL_DestroyAudioStream(sdl);
-		if (!wireless) {
-			LOGF("DualSenseHaptics: cannot open quad output: %s\n", SDL_GetError());
+		return device;
+	}
+	DualSenseBluetooth::Close(device.bluetooth);
+	SDL_DestroyAudioStream(device.sdl);
+	if (!wireless) {
+		LOGF("DualSenseHaptics: cannot open quad output: %s\n", SDL_GetError());
+	} else if (speaker && device.bluetooth != nullptr) {
+		LOGF("DualSenseHaptics: cannot route the speaker of Bluetooth controller %d\n", controller);
+	}
+	return {id};
+}
+
+void RunOpenJob(const std::shared_ptr<OpenJob>& job) { // On the device thread, without audio locks.
+	{
+		// A job cancelled before it runs opens nothing, so it never moves the speaker routing.
+		std::lock_guard lock(g_jobs_mutex);
+		if (job->cancelled) {
+			return;
 		}
 	}
+	Device result {job->wireless ? 0 : FindDevice()};
+	const bool unchanged = job->current != 0 && result.id == job->current;
+	if (!unchanged && (job->wireless || result.id != 0)) {
+		result = OpenController(job->freq, job->speaker, job->controller, job->wireless, result.id);
+	}
+	std::unique_lock lock(g_jobs_mutex);
+	if (job->cancelled) {
+		lock.unlock();
+		ReleaseDevice(result, job->speaker, job->controller);
+		return;
+	}
+	job->done      = true;
+	job->unchanged = unchanged;
+	job->result    = result;
+}
+
+void RefreshDevice(Stream* stream, int controller, bool wireless) {
+	if (stream->controller != controller || (wireless && stream->sdl != nullptr) ||
+	    (!wireless && stream->bluetooth != nullptr) ||
+	    (stream->job != nullptr && stream->job->wireless != wireless)) {
+		CloseDevice(stream);
+		stream->controller = controller;
+		stream->next_check = 0;
+	}
+	if (stream->job != nullptr) {
+		std::unique_lock lock(g_jobs_mutex);
+		if (!stream->job->done) {
+			return; // Still opening: the caller falls back meanwhile.
+		}
+		const auto job = std::move(stream->job);
+		lock.unlock();
+		if (!job->unchanged) {
+			CloseDevice(stream);
+			stream->device    = job->result.id;
+			stream->sdl       = job->result.sdl;
+			stream->bluetooth = job->result.bluetooth;
+			if (stream->sdl == nullptr && stream->bluetooth == nullptr) {
+				stream->next_check = SDL_GetTicks() + 2000; // Retry a failed open later.
+			}
+		}
+		return;
+	}
+	const auto now = SDL_GetTicks();
+	if (stream->bluetooth != nullptr || now < stream->next_check) {
+		return;
+	}
+	stream->next_check = now + 2000;
+	if (stream->deferred) {
+		stream->job = std::make_shared<OpenJob>(OpenJob {stream->freq, stream->speaker, controller,
+		                                                 wireless,
+		                                                 stream->sdl != nullptr ? stream->device : 0});
+		if (!PostDeviceJob([job = stream->job] { RunOpenJob(job); }, true)) {
+			stream->job = nullptr; // No device thread: retried after 2 s, falling back meanwhile.
+		}
+		return;
+	}
+	const auto device = wireless ? 0 : FindDevice();
+	if (stream->device == device && stream->sdl != nullptr) {
+		return;
+	}
+	CloseDevice(stream);
+	stream->device = device;
+	if (!wireless && device == 0) {
+		return;
+	}
+	const auto opened = OpenController(stream->freq, stream->speaker, controller, wireless, device);
+	stream->sdl       = opened.sdl;
+	stream->bluetooth = opened.bluetooth;
 }
 
 uint64_t QueueUsbAudio(Stream* stream, uint32_t frames) {
@@ -327,15 +497,24 @@ void Close(Stream* stream) {
 	}
 }
 
+void Detach(Stream* stream) {
+	if (stream != nullptr) {
+		CloseDevice(stream); // No-op once nothing is attached.
+		stream->next_check = 0;
+	}
+}
+
 bool UsesBluetooth(const Stream* stream) {
 	return stream != nullptr && stream->bluetooth != nullptr;
 }
 
 uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames, uint32_t channels,
-               bool is_float, const int* volume, float gain, const float* gains) {
+               bool is_float, const int* volume, float gain, const float* gains,
+               bool deferred_devices) {
 	if (stream == nullptr || data == nullptr || frames == 0 || channels == 0 || volume == nullptr) {
 		return 0;
 	}
+	stream->deferred |= deferred_devices;
 	const auto max_frames =
 	    static_cast<uint32_t>(static_cast<uint64_t>(stream->freq) * MAX_QUEUE_MS / 1000);
 	const auto first_frame = frames > max_frames ? frames - max_frames : 0;
@@ -384,6 +563,7 @@ uint64_t Queue(Stream* stream, int controller, const void* data, uint32_t frames
 	}
 	const bool wireless = IsWireless(controller);
 	if (!wireless && !CanUseDevice(controller)) {
+		LogUnusable(controller);
 		CloseDevice(stream);
 		stream->next_check = 0; // Look for the device as soon as a DualSense is active again.
 		return 0;
@@ -455,7 +635,48 @@ bool SetVibration(int controller, uint8_t large_motor, uint8_t small_motor, uint
 	return true;
 }
 
+void Start() {
+	std::lock_guard lock(g_jobs_mutex);
+	if (g_jobs_thread != nullptr || g_jobs_stopping) {
+		return;
+	}
+	// One audio subsystem reference until Shutdown, so a stream the thread releases outlives a port
+	// Close. Taken here on the main thread: SDL's reference counts are not thread safe.
+	g_jobs_audio = SDL_InitSubSystem(SDL_INIT_AUDIO);
+	if (!g_jobs_audio) {
+		return; // No device thread: deferred streams keep falling back.
+	}
+	g_jobs_thread = SDL_CreateThread(DeviceThread, "DualSense audio devices", nullptr);
+	if (g_jobs_thread == nullptr) {
+		SDL_QuitSubSystem(SDL_INIT_AUDIO);
+		g_jobs_audio = false;
+	}
+}
+
 void Shutdown() {
+	SDL_Thread* thread;
+	{
+		std::lock_guard lock(g_jobs_mutex);
+		g_jobs_stopping = true;
+		thread          = g_jobs_thread;
+		g_jobs_wake.notify_one();
+	}
+	if (thread != nullptr) {
+		SDL_WaitThread(thread, nullptr);
+	}
+	while (RunDeviceJob()) {
+	}
+	bool audio;
+	{
+		std::lock_guard lock(g_jobs_mutex);
+		audio           = g_jobs_audio;
+		g_jobs_audio    = false;
+		g_jobs_thread   = nullptr;
+		g_jobs_stopping = false;
+	}
+	if (audio) {
+		SDL_QuitSubSystem(SDL_INIT_AUDIO);
+	}
 	DualSenseBluetooth::Shutdown();
 	Common::LockGuard lock(g_mutex);
 	SelectController(-1);

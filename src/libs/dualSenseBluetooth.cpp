@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -45,6 +46,24 @@ std::map<int, std::shared_ptr<Session>> g_sessions;
 SDL_Thread*                             g_thread   = nullptr;
 bool                                    g_stopping = false;
 void (*g_tick)()                                   = nullptr;
+std::mutex                              g_log_mutex;
+std::string                             g_last_failure;
+
+// Open is retried every 2 s while it fails: log each distinct reason once.
+void LogFailure(const std::string& reason) {
+	std::lock_guard lock(g_log_mutex);
+	if (reason != g_last_failure) {
+		g_last_failure = reason;
+		LOGF("DualSenseBluetooth: cannot open controller audio: %s\n", reason.c_str());
+	}
+}
+
+template <typename... Args>
+std::string Format(const char* format, Args... args) {
+	std::array<char, 512> text {};
+	(void)std::snprintf(text.data(), text.size(), format, args...);
+	return text.data();
+}
 
 template <typename Char>
 std::string Address(const Char* serial) {
@@ -73,15 +92,25 @@ SDL_hid_device* OpenDevice(int controller) {
 	                      SDL_GetGamepadConnectionState(pad) == SDL_JOYSTICK_CONNECTION_WIRELESS;
 	const auto vendor  = wireless ? SDL_GetGamepadVendor(pad) : 0;
 	const auto product = wireless ? SDL_GetGamepadProduct(pad) : 0;
-	const auto address = wireless ? Address(SDL_GetGamepadSerial(pad)) : std::string {};
-	SDL_UnlockJoysticks();
+	const char* serial  = wireless ? SDL_GetGamepadSerial(pad) : nullptr;
+	const auto  address = Address(serial);
 	if (vendor != 0x054c || (product != 0x0ce6 && product != 0x0df2) || address.empty()) {
+		SDL_UnlockJoysticks();
+		LogFailure(!wireless ? Format("controller %d is not a wireless DualSense", controller)
+		           : address.empty()
+		               ? Format("controller %d has no Bluetooth address in its serial", controller)
+		               : Format("controller %d is an unsupported %04x:%04x", controller, vendor,
+		                        product));
 		return nullptr;
 	}
+	// SDL's HIDAPI joystick discovery enumerates with other filters on the same macOS HID manager
+	// under the joystick lock, so enumerate under it too; the open below stays outside.
 	auto*       devices = SDL_hid_enumerate(vendor, product);
 	std::string path;
 	bool        ambiguous = false;
+	int         seen      = 0;
 	for (auto* device = devices; device != nullptr; device = device->next) {
+		++seen;
 		if (device->bus_type == SDL_HID_API_BUS_BLUETOOTH && device->path != nullptr &&
 		    Address(device->serial_number) == address &&
 		    (device->usage_page == 0 || (device->usage_page == 1 && device->usage == 5))) {
@@ -93,7 +122,18 @@ SDL_hid_device* OpenDevice(int controller) {
 		}
 	}
 	SDL_hid_free_enumeration(devices);
-	return !ambiguous && !path.empty() ? SDL_hid_open_path(path.c_str()) : nullptr;
+	SDL_UnlockJoysticks();
+	if (ambiguous || path.empty()) {
+		// No serial, address or path in the log: only the cause and the number of interfaces seen.
+		LogFailure(Format("%s Bluetooth HID interface for the controller among %d",
+		                  ambiguous ? "more than one" : "no", seen));
+		return nullptr;
+	}
+	auto* hid = SDL_hid_open_path(path.c_str());
+	if (hid == nullptr) {
+		LogFailure(Format("SDL_hid_open_path failed: %s", SDL_GetError()));
+	}
+	return hid;
 }
 
 void FinishReport(std::array<uint8_t, REPORT_BYTES>& report) {
@@ -309,8 +349,8 @@ int SDLCALL Sender(void*) {
 	while (!g_stopping) {
 		auto tick = g_tick;
 		lock.unlock();
-		auto pending = Prepare(SDL_GetTicksNS());
-		Send(pending);
+		// The batch is a temporary so its session references are released before the wait below.
+		Send(Prepare(SDL_GetTicksNS()));
 		if (tick != nullptr) {
 			tick();
 		}
@@ -339,36 +379,58 @@ Stream* Open(uint32_t freq, bool speaker, int controller, void (*tick)()) {
 	if (freq == 0 || freq > 192000) {
 		return nullptr;
 	}
+	std::shared_ptr<Session> session, opened;
+	{
+		std::lock_guard lock(g_mutex);
+		if (g_stopping) {
+			return nullptr;
+		}
+		if (auto it = g_sessions.find(controller); it != g_sessions.end() && !it->second->failed) {
+			session = it->second;
+		}
+	}
+	if (session == nullptr) {
+		// The HID lookup and open can block: Queue and the sender must not wait for them.
+		opened      = std::make_shared<Session>();
+		opened->hid = OpenDevice(controller);
+		if (opened->hid == nullptr) {
+			return nullptr;
+		}
+		session = opened;
+	}
+	// Declared after `opened`, so an unused new session closes its HID after the unlock.
 	std::lock_guard lock(g_mutex);
 	if (g_stopping) {
 		return nullptr;
 	}
-	auto                     it = g_sessions.find(controller);
-	std::shared_ptr<Session> session;
-	if (it != g_sessions.end() && !it->second->failed) {
-		session = it->second;
-	} else {
-		session      = std::make_shared<Session>();
-		session->hid = OpenDevice(controller);
-		if (session->hid == nullptr) {
-			return nullptr;
-		}
+	if (auto it = g_sessions.find(controller); it != g_sessions.end() && !it->second->failed) {
+		session = it->second; // Another Open won the race, or the session is still live.
+	} else if (!session->active) {
+		return nullptr; // Closed meanwhile; the next attempt opens a new session.
 	}
 	if (speaker && !session->CreateEncoder()) {
+		LogFailure(Format("controller %d: cannot create the Opus encoder", controller));
 		return nullptr;
 	}
 	const SDL_AudioSpec source {SDL_AUDIO_F32, 2, static_cast<int>(freq)};
 	const SDL_AudioSpec target {SDL_AUDIO_F32, 2, speaker ? SPEAKER_RATE : HAPTIC_RATE};
 	auto*               audio = SDL_CreateAudioStream(&source, &target);
 	if (audio == nullptr) {
+		LogFailure(Format("controller %d: SDL_CreateAudioStream failed: %s", controller, SDL_GetError()));
 		return nullptr;
 	}
 	if (g_thread == nullptr) {
 		g_thread = SDL_CreateThread(Sender, "DualSense Bluetooth audio", nullptr);
 		if (g_thread == nullptr) {
 			SDL_DestroyAudioStream(audio);
+			LogFailure(Format("cannot start the sender thread: %s", SDL_GetError()));
 			return nullptr;
 		}
+	}
+	if (session == opened) {
+		std::lock_guard log_lock(g_log_mutex);
+		g_last_failure.clear();
+		LOGF("DualSenseBluetooth: opened controller %d over Bluetooth HID\n", controller);
 	}
 	g_tick       = tick;
 	auto* stream = new Stream {session, audio, freq, speaker};
