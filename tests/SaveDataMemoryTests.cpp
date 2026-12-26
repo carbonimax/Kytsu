@@ -1,3 +1,8 @@
+#if defined(__APPLE__) && defined(__aarch64__)
+#define KYTY_SAVE_DATA_PRIVATE_TEST 1
+#define KYTY_FEX_GUEST 1
+#endif
+
 // Exercise the guest ABI without linking unrelated emulator subsystems.
 #include "libs/libSaveData.cpp"
 
@@ -18,6 +23,9 @@ namespace {
 std::string           g_test_title = "PPSA21564";
 std::filesystem::path g_mounted_directory;
 std::map<std::string, std::filesystem::path> g_test_mounts;
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+std::map<std::string, int> g_test_private_roots;
+#endif
 } // namespace
 
 namespace Loader {
@@ -38,10 +46,32 @@ void Mount(const std::filesystem::path& directory, const std::string& point, boo
 	g_mounted_directory = directory;
 	g_test_mounts[point] = directory;
 }
-void Umount(const std::string& point) { g_test_mounts.erase(point); }
+void Umount(const std::string& point) {
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+	const auto it = g_test_private_roots.find(point);
+	if (it != g_test_private_roots.end()) {
+		::close(it->second);
+		g_test_private_roots.erase(it);
+	}
+#endif
+	g_test_mounts.erase(point);
+}
 std::filesystem::path GetRealFilename(const std::string& point) {
 	return g_test_mounts.at(point);
 }
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+bool MountPrivateSave(const std::filesystem::path& directory, const std::string& point, int verified_fd) {
+	const int fd = ::fcntl(verified_fd, F_DUPFD_CLOEXEC, 0);
+	if (fd < 0) return false;
+	Mount(directory, point);
+	g_test_private_roots.emplace(point, fd);
+	return true;
+}
+bool WithPrivateSaveRoot(const std::string& point, const std::function<bool(int)>& operation) {
+	const auto it = g_test_private_roots.find(point);
+	return it != g_test_private_roots.end() && operation(it->second);
+}
+#endif
 } // namespace Libs::LibKernel::FileSystem
 
 namespace {
@@ -213,7 +243,8 @@ void TestIsolationAndSync() {
 	mount.dir_name = &name;
 	SaveDataMountResult result {};
 	CHECK(SaveDataTransferringMount(&mount, &result) == OK);
-	CHECK(g_mounted_directory == fs::path("_SaveData/ISOLATE/sce_sdmemory/2"));
+	// The private transfer mounts the absolute path.
+	CHECK(fs::absolute(g_mounted_directory) == fs::absolute("_SaveData/ISOLATE/sce_sdmemory/2"));
 	CHECK(std::ifstream(g_mounted_directory / "memory.dat", std::ios::binary).get() == 22);
 	CHECK(SaveDataUmount2(0, &result.mount_point) == OK);
 	struct SaveDataDelete del {};
@@ -563,7 +594,7 @@ void TestGuestSaveIsolation() {
 		transfer.dir_name = &name;
 		SaveDataMountResult result {};
 		CHECK(SaveDataTransferringMount(&transfer, &result) == OK);
-		CHECK(g_mounted_directory == paths[i]);
+		CHECK(fs::absolute(g_mounted_directory) == fs::absolute(paths[i]));
 		std::ifstream progress(paths[i] / "progress");
 		int saved_user = -1;
 		progress >> saved_user;
@@ -754,6 +785,19 @@ void TestClassicSaveParams() {
 	CHECK(std::string(loaded.title) == "Updated save");
 	CHECK(SaveDataUmount2(0, &other.mount_point) == OK);
 	CHECK(SaveDataUmount2(0, &transferred.mount_point) == OK);
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+	// The transfer reads its parameters above through the private root; a linked title directory is refused before any slot.
+	std::error_code link_error;
+	fs::create_directory_symlink("PARAMS", "_SaveData/P_LINK", link_error);
+	CHECK(!link_error);
+	SceSaveDataTitleId linked_title {};
+	std::strcpy(linked_title.data, "P_LINK");
+	transfer.title_id = &linked_title;
+	SaveDataMountResult linked {};
+	CHECK(SaveDataTransferringMount(&transfer, &linked) == SAVE_DATA_ERROR_INTERNAL && g_mount_slots.Empty());
+	transfer.title_id = &source_title;
+	CHECK(fs::remove("_SaveData/P_LINK"));
+#endif
 
 	std::array<SceSaveDataDirName, 1> names {};
 	std::array<SaveDataParam, 1> params {};
@@ -827,12 +871,169 @@ void RunChild(const fs::path& executable, const char* mode) {
 	CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 #endif
 }
+void TestTransactionCalls() {
+	const int resource = SaveDataCreateTransactionResource(0);
+	CHECK(resource > 0 && SaveDataCreateTransactionResource(1) == resource + 1);
+	SaveDataMountPoint point {"/savedata0"};
+	struct SaveDataPrepareParam prepare {resource, 0, {}};
+	struct SaveDataCommitParam commit {resource, SAVE_DATA_COMMIT_MODE_BACKUP_ASYNC, {}};
+	CHECK(SaveDataPrepare(nullptr, &prepare) == SAVE_DATA_ERROR_PARAMETER);
+	CHECK(SaveDataPrepare(&point, &prepare) == OK);
+	CHECK(SaveDataCommit(nullptr) == SAVE_DATA_ERROR_PARAMETER);
+	CHECK(SaveDataCommit(&commit) == OK);
+	CHECK(SaveDataUmount2(0, nullptr) == SAVE_DATA_ERROR_PARAMETER);
+	CHECK(SaveDataUmount2(0, &point) == SAVE_DATA_ERROR_NOT_FOUND);
+	g_mount_slots.Mount(0, "_SaveData/private");
+	Libs::LibKernel::FileSystem::Mount("_SaveData/private", point.data);
+	CHECK(SaveDataUmount2(SAVE_DATA_UMOUNT_MODE_BACKUP_ASYNC, &point) == OK);
+	CHECK(g_mount_slots.Empty() && !g_test_mounts.contains(point.data));
+	CHECK(SaveDataDeleteTransactionResource(resource) == OK);
+	SaveDataEvent event {};
+	CHECK(SaveDataGetEventResult(nullptr, &event) == OK && event.type == SAVE_DATA_EVENT_TYPE_COMMIT_BACKUP_END);
+	CHECK(SaveDataGetEventResult(nullptr, &event) == OK && event.type == SAVE_DATA_EVENT_TYPE_UMOUNT_BACKUP_END);
+	CHECK(SaveDataGetEventResult(nullptr, &event) == SAVE_DATA_ERROR_NOT_FOUND);
+}
+
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+void TestPrivateSaveMount() {
+	const auto previous = fs::current_path();
+	auto path = (fs::temp_directory_path() / "kyty-private-save-XXXXXX").string();
+	CHECK(::mkdtemp(path.data()) != nullptr);
+	fs::current_path(path);
+	g_test_title = "PRIVATE";
+	auto name = DirName("slot");
+	struct SaveDataMount3 mount {1, 0, &name, 48, 0, 33, 0, -1, {}};
+	SaveDataMountResult mounted {};
+	const char* refusal = nullptr;
+	uint64_t generation = 0;
+	const auto expected = fs::current_path() / "_SaveData" / "PRIVATE" / "slot";
+	const auto metadata = expected / "sce_sys";
+	const auto refused = [&](std::string_view reason) { return refusal && std::string_view(refusal) == reason; };
+
+	g_private_save_test_hook = +[](PrivateSaveTestStep step, int fd, const char* name) {
+		if (step == PrivateSaveTestStep::BlocksWritten) CHECK(::mkdirat(fd, name, 0700) == 0);
+	};
+	CHECK(SaveDataMount3Private(&mount, &mounted, &refusal, &generation) == SAVE_DATA_ERROR_INTERNAL);
+	CHECK(refused("SAVE_DATA_PRIVATE_WRITE") && !fs::exists(expected) && g_mount_slots.Empty());
+	g_private_save_test_hook = nullptr;
+	const auto residue = fs::directory_iterator(expected.parent_path())->path();
+	CHECK(fs::is_regular_file(residue / "sce_sys/blocks.bin") && fs::is_directory(residue / "sce_sys/param.bin"));
+	mount.mount_mode = 1;
+	CHECK(SaveDataMount3Private(&mount, &mounted, &refusal, &generation) == SAVE_DATA_ERROR_NOT_FOUND && !refusal);
+	mount.mount_mode = 33;
+	CHECK(SaveDataMount3Private(&mount, &mounted, &refusal, &generation) == OK && !refusal);
+	CHECK(generation != 0 && mounted.mount_status == 1 && std::string_view(mounted.mount_point.data) == "/savedata0");
+	CHECK(g_mounted_directory == expected);
+	uint64_t blocks = 0;
+	SaveDataParam param {};
+	CHECK(read_save_blocks(expected, &blocks) == OK && blocks == 48);
+	CHECK(read_save_param(metadata / "param.bin", &param) == OK && param.user_param == 0);
+	param.user_param = 42;
+	std::strcpy(param.title, "saved");
+	CHECK(SaveDataSetParamPrivate(&mounted.mount_point, 0, &param, sizeof(param), &refusal) == OK && !refusal);
+	const uint32_t updated = 62;
+	CHECK(SaveDataSetParamPrivate(&mounted.mount_point, 4, &updated, sizeof(updated), &refusal) == OK && !refusal);
+	CHECK(read_save_param(metadata / "param.bin", &param) == OK && param.user_param == updated && std::string_view(param.title) == "saved");
+
+	fs::create_directory("outside");
+	fs::rename(expected, "outside/slot");
+	param.user_param = updated + 1;
+	CHECK(SaveDataSetParamPrivate(&mounted.mount_point, 0, &param, sizeof(param), &refusal) == SAVE_DATA_ERROR_INTERNAL);
+	CHECK(refused("SAVE_DATA_PRIVATE_SET_PARAM") && std::distance(fs::directory_iterator("outside/slot/sce_sys"), fs::directory_iterator()) == 2);
+	SaveDataParam displaced {};
+	CHECK(read_save_param("outside/slot/sce_sys/param.bin", &displaced) == OK && displaced.user_param == updated);
+	fs::rename("outside/slot", expected);
+	g_private_save_test_hook = +[](PrivateSaveTestStep step, int fd, const char* name) {
+		if (step != PrivateSaveTestStep::MetadataOpened) return;
+		CHECK(::renameat(fd, name, fd, "original-sce_sys") == 0);
+		CHECK(::symlinkat("../../../outside", fd, name) == 0);
+	};
+	CHECK(SaveDataSetParamPrivate(&mounted.mount_point, 0, &param, sizeof(param), &refusal) == SAVE_DATA_ERROR_INTERNAL);
+	CHECK(refused("SAVE_DATA_PRIVATE_SET_PARAM") && fs::is_empty("outside") && fs::is_symlink(metadata));
+	CHECK(fs::remove(metadata));
+	fs::rename(expected / "original-sce_sys", metadata);
+
+	// A param.bin restored by someone else during the update is kept under its name; only our new file is removed.
+	g_private_save_test_hook = +[](PrivateSaveTestStep step, int fd, const char* /*name*/) {
+		if (step != PrivateSaveTestStep::ParamRename) return;
+		CHECK(::renameat(fd, "param.bin", fd, "[previous-param]") == 0);
+		const int restored = ::openat(fd, "param.bin", O_WRONLY | O_CREAT | O_EXCL, 0600);
+		CHECK(restored >= 0);
+		SaveDataParam other {};
+		other.user_param = 777;
+		CHECK(::write(restored, &other, sizeof(other)) == sizeof(other) && ::close(restored) == 0);
+	};
+	CHECK(SaveDataSetParamPrivate(&mounted.mount_point, 4, &param.user_param, sizeof(param.user_param), &refusal) == SAVE_DATA_ERROR_INTERNAL);
+	CHECK(refused("SAVE_DATA_PRIVATE_SET_PARAM") && fs::is_regular_file(metadata / "[previous-param]"));
+	CHECK(read_save_param(metadata / "param.bin", &displaced) == OK && displaced.user_param == 777);
+	CHECK(std::distance(fs::directory_iterator(metadata), fs::directory_iterator()) == 3);
+	CHECK(fs::remove(metadata / "param.bin"));
+	fs::rename(metadata / "[previous-param]", metadata / "param.bin");
+
+	g_private_save_test_hook = +[](PrivateSaveTestStep step, int fd, const char* name) {
+		if (step != PrivateSaveTestStep::ParamRename) return;
+		CHECK(::renameat(fd, name, fd, "[retained-param]") == 0);
+		const int replacement = ::openat(fd, name, O_WRONLY | O_CREAT | O_EXCL, 0600);
+		CHECK(replacement >= 0);
+		const SaveDataParam other {};
+		CHECK(::write(replacement, &other, sizeof(other)) == sizeof(other) && ::close(replacement) == 0);
+	};
+	CHECK(SaveDataSetParamPrivate(&mounted.mount_point, 0, &param, sizeof(param), &refusal) == SAVE_DATA_ERROR_INTERNAL);
+	CHECK(refused("SAVE_DATA_PRIVATE_SET_PARAM") && fs::is_regular_file(metadata / "[retained-param]"));
+	CHECK(read_save_param(metadata / "param.bin", &displaced) == OK && displaced.user_param == updated);
+	g_private_save_test_hook = nullptr;
+	CHECK(SaveDataUmount2(0, &mounted.mount_point) == OK);
+	CHECK(fs::remove(metadata / "param.bin"));
+	CHECK(SaveDataMount3Private(&mount, &mounted, &refusal, &generation) == SAVE_DATA_ERROR_BROKEN);
+	CHECK(refused("SAVE_DATA_PRIVATE_METADATA") && g_mount_slots.Empty());
+
+	name = DirName("replaced");
+	g_private_save_test_hook = +[](PrivateSaveTestStep step, int fd, const char* name) {
+		if (step != PrivateSaveTestStep::MountedRename) return;
+		CHECK(::renameat(fd, name, fd, "[retained-save]") == 0);
+		CHECK(::mkdirat(fd, name, 0700) == 0);
+		const int replacement = ::openat(fd, name, O_RDONLY | O_DIRECTORY);
+		const int witness     = replacement >= 0 ? ::openat(replacement, "witness", O_WRONLY | O_CREAT | O_EXCL, 0600) : -1;
+		CHECK(witness >= 0 && ::close(witness) == 0 && ::close(replacement) == 0);
+	};
+	// The directory that replaced the published one keeps its public name and its content.
+	CHECK(SaveDataMount3Private(&mount, &mounted, &refusal, &generation) == SAVE_DATA_ERROR_INTERNAL);
+	CHECK(refused("SAVE_DATA_PRIVATE_PUBLISH") && fs::is_regular_file(expected.parent_path() / "replaced" / "witness") && g_mount_slots.Empty());
+	CHECK(read_save_blocks(expected.parent_path() / "[retained-save]", &blocks) == OK && blocks == 48);
+	g_private_save_test_hook = nullptr;
+
+	name = DirName("..");
+	CHECK(SaveDataMount3Private(&mount, &mounted, &refusal, &generation) == SAVE_DATA_ERROR_PARAMETER);
+	CHECK(refusal && std::string_view(refusal) == "SAVE_DATA_MOUNT3_DIR_NAME" && g_mount_slots.Empty());
+	CHECK(!fs::exists("_SaveData/sce_sys"));
+
+	fs::create_directory_symlink(fs::current_path() / "outside", "_SaveData/PRIVATE/redirect");
+	name = DirName("redirect");
+	CHECK(SaveDataMount3Private(&mount, &mounted, &refusal, &generation) == SAVE_DATA_ERROR_PARAMETER);
+	CHECK(refusal && std::string_view(refusal) == "SAVE_DATA_PRIVATE_SYMLINK" && fs::is_empty("outside"));
+
+	fs::current_path(previous);
+	CHECK(fs::remove_all(path) > 0);
+}
+#endif
+
 } // namespace
 
 int main(int argc, char** argv) {
 	Config::Initialize();
 	if (argc == 2) {
-		if (std::string_view(argv[1]) == "write") {
+#if defined(KYTY_SAVE_DATA_PRIVATE_TEST)
+		if (std::string_view(argv[1]) == "--private-mount-only") {
+			TestPrivateSaveMount();
+			std::printf("SaveDataMemoryTests: private mount passed\n");
+			Config::Shutdown();
+			return 0;
+		}
+#endif
+		if (std::string_view(argv[1]) == "--transaction-only") {
+			TestTransactionCalls();
+			std::printf("SaveDataMemoryTests: transaction calls passed\n");
+		} else if (std::string_view(argv[1]) == "write") {
 			WriteRestartFixture();
 		} else {
 			CHECK(std::string_view(argv[1]) == "read");

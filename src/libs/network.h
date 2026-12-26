@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include <functional>
 namespace Libs::Network {
 
 void Initialize();
@@ -124,6 +125,12 @@ struct HttpEpoll;
 struct HttpNBEvent;
 
 using HttpEpollHandle = HttpEpoll*;
+// Internal guest bridge ownership; never needs a live Network or context to delete.
+struct HttpEpollDeleter { void operator()(HttpEpoll* handle) const noexcept; };
+const char* WithHttpEpollContext(int id, const std::function<const char*()>& effect);
+#if defined(KYTY_FEX_TEST_HOOKS)
+uint64_t HttpEpollDeletesForTest();
+#endif
 
 using HttpsCallback = KYTY_SYSV_ABI int (*)(int, unsigned int, void* const*, int, void*);
 

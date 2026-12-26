@@ -142,6 +142,36 @@ void TestEmbeddedNul() {
 	Check(cut.UntouchedFrom(3) && cut.GuardsIntact(), "truncation after a NUL stays inside n");
 }
 
+/// The most negative int and long long print their magnitude without a signed overflow.
+void TestMostNegative() {
+	GuardedBuffer buffer;
+	Check(Snprintf(buffer.data, BUFFER_SIZE, "%d", static_cast<uint64_t>(INT32_MIN)) == 11 &&
+	          std::strcmp(buffer.data, "-2147483648") == 0,
+	      "INT_MIN prints in full");
+	char wide[32] {};
+	Check(Snprintf(wide, sizeof(wide), "%lld", static_cast<uint64_t>(INT64_MIN)) == 20 &&
+	          std::strcmp(wide, "-9223372036854775808") == 0,
+	      "INT64_MIN prints in full");
+}
+
+/// A halfway fraction that rounds up carries into the integer part: 0.95 * 10 rounds to 9.5 in binary64, so %.1f gives
+/// 1.0 (it gave the malformed 0.10 before). An exact decimal printf would give 0.9; the product rounding is unchanged.
+void TestHalfwayCarry() {
+	alignas(16) VaContext ctx {};
+	uint64_t              overflow_area = 0;
+	char                  out[16] {};
+	const double          value = 0.95;
+	ctx.reg_save_area.gp[0]       = reinterpret_cast<uint64_t>(out);
+	ctx.reg_save_area.gp[1]       = sizeof(out);
+	ctx.reg_save_area.gp[2]       = reinterpret_cast<uint64_t>("%.1f");
+	std::memcpy(&ctx.reg_save_area.fp[0], &value, sizeof(value));
+	ctx.va_list.reg_save_area     = &ctx.reg_save_area;
+	ctx.va_list.gp_offset         = offsetof(Libs::VaRegSave, gp);
+	ctx.va_list.fp_offset         = offsetof(Libs::VaRegSave, fp);
+	ctx.va_list.overflow_arg_area = &overflow_area;
+	Check(Libs::GetGuestSnprintfCtxFunc()(&ctx) == 3 && std::strcmp(out, "1.0") == 0, "halfway rounding carries into the integer part");
+}
+
 } // namespace
 
 int main() {
@@ -151,6 +181,8 @@ int main() {
 	TestSizeZero();
 	TestSizeOne();
 	TestEmbeddedNul();
+	TestMostNegative();
+	TestHalfwayCarry();
 	std::puts("GuestSnprintfTests: ok");
 	return 0;
 }

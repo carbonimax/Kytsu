@@ -8,7 +8,9 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <string>
+#include <memory>
 #include <string_view>
 
 namespace Libs::LibKernel::FileSystem {
@@ -69,6 +71,55 @@ bool IsUnrealCommandLinePath(const std::string& guest_path);
 // That command line with r.ScreenPercentage=<percentage> appended, its trailing line ends and NULs
 // removed. With --unreal-screen-percentage, the game reads this text instead of the file's.
 std::string AppendUnrealScreenPercentage(std::string command_line, uint32_t percentage);
+#if defined(KYTY_FEX_GUEST)
+struct OpenResult { int descriptor=-1; int error=0; const char* refusal=nullptr; };
+struct GuestRoot;
+struct KernelResult {
+	int result = 0;
+	const char* refusal = nullptr;
+	std::shared_ptr<const GuestRoot> save_root {};
+	[[nodiscard]] bool SaveRootCurrent() const;
+};
+bool MountPrivateSave(const std::filesystem::path& folder, const std::string& point, int verified_fd = -1);
+bool WithPrivateSaveRoot(const std::string& point, const std::function<bool(int)>& operation);
+bool IsSaveDataPath(std::string_view path);
+KernelResult OpenSaveData(const std::string& path, int flags);
+KernelResult WriteSaveData(int descriptor, const void* bytes, size_t count, const int64_t* position = nullptr);
+KernelResult RenameSaveData(const std::string& from, const std::string& to);
+OpenResult OpenReadOnly(const std::string& path,int flags,bool fiber_active=false,bool legacy_regular=false);
+int64_t SeekGuest(int descriptor,int64_t offset,int whence);
+KernelResult StatGuest(const std::string& path, FileStat* sb);
+KernelResult MkdirGuest(const std::string& path);
+KernelResult UnlinkTemp(const std::string& path);
+KernelResult UnlinkSaveData(const std::string& path);
+KernelResult RmdirSaveData(const std::string& path);
+KernelResult TruncateSaveData(const std::string& path, int64_t length);
+KernelResult FtruncateSaveData(int descriptor, int64_t length);
+KernelResult OpenDirectory(const std::string& path);
+KernelResult FsyncGuest(int descriptor, bool save_allowed = true);
+KernelResult Fstat(int descriptor, FileStat* sb);
+static_assert(sizeof(FileStat)==120 && alignof(FileStat)==8 && offsetof(FileStat,st_size)==0x48 && offsetof(FileStat,st_blksize)==0x58 && offsetof(FileStat,st_birthtim)==0x68);
+#endif
+struct ReadResult { int64_t bytes=-1; int error=0; const char* refusal=nullptr; };
+using PrepareGuest = void (*)(uint64_t,uint64_t,void*);
+using GuestValidate = const char* (*)(void*);
+using GuestCopy = const char* (*)(const void*,uint64_t,void*);
+#if defined(KYTY_FEX_GUEST)
+KernelResult ReadDirectoryGuest(int descriptor, int nbytes, GuestCopy copy, void* context, bool* save_snapshot = nullptr);
+#endif
+// APR keeps this opaque owner, never a host pathname or a raw descriptor.
+struct ReadOnlyFile;
+struct RetainedFile { std::shared_ptr<const ReadOnlyFile> file; uint64_t size=0; int error=0; const char* refusal=nullptr; };
+RetainedFile RetainReadOnly(const std::string& path);
+bool IsRetainedReadOnly(const std::shared_ptr<const ReadOnlyFile>& file);
+ReadResult ReadAtGuest(std::shared_ptr<const ReadOnlyFile> file, uint64_t offset, uint64_t count, GuestValidate validate, GuestCopy copy, void* context);
+#if defined(KYTY_FEX_GUEST)
+ReadResult ReadFex(int descriptor, uint64_t count, GuestValidate validate, GuestCopy copy, void* context,const uint64_t* position=nullptr,PrepareGuest prepare=nullptr,bool fiber_active=false);
+#endif
+#if defined(KYTY_FEX_GUEST)
+struct CloseResult { int value=-1; int error=0; const char* refusal=nullptr; };
+CloseResult CloseGuest(int descriptor,bool fiber_active=false,bool legacy_regular=false);
+#endif
 
 // Guest names may contain characters that Windows rejects in filenames (for example ':') or
 // strips (a trailing '.' or ' ' in a path component). Those are stored on the host as %XX, and a
