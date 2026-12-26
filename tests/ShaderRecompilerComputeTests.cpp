@@ -36380,6 +36380,10 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::FLAT_LOAD_SBYTE:
   case Opcode::FLAT_LOAD_USHORT:
   case Opcode::FLAT_LOAD_SSHORT:
+  case Opcode::FLAT_LOAD_UBYTE_D16:
+  case Opcode::FLAT_LOAD_UBYTE_D16_HI:
+  case Opcode::FLAT_LOAD_SBYTE_D16:
+  case Opcode::FLAT_LOAD_SBYTE_D16_HI:
   case Opcode::FLAT_LOAD_SHORT_D16:
   case Opcode::FLAT_LOAD_SHORT_D16_HI:
   case Opcode::FLAT_LOAD_DWORD:
@@ -36388,6 +36392,8 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::FLAT_LOAD_DWORDX4:
   case Opcode::FLAT_STORE_BYTE:
   case Opcode::FLAT_STORE_SHORT:
+  case Opcode::FLAT_STORE_BYTE_D16_HI:
+  case Opcode::FLAT_STORE_SHORT_D16_HI:
   case Opcode::FLAT_STORE_DWORD:
   case Opcode::FLAT_STORE_DWORDX2:
   case Opcode::FLAT_STORE_DWORDX3:

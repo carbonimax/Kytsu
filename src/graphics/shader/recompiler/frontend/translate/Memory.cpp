@@ -163,6 +163,8 @@ Decoder::Operand MemorySourceAt(const Decoder::Instruction& decoded, uint32_t in
 	if (decoded.family == Decoder::Family::FLAT) {
 		const bool store = decoded.opcode == Decoder::Opcode::FLAT_STORE_BYTE ||
 		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_SHORT ||
+		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_BYTE_D16_HI ||
+		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_SHORT_D16_HI ||
 		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_DWORD ||
 		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_DWORDX2 ||
 		                   decoded.opcode == Decoder::Opcode::FLAT_STORE_DWORDX3 ||
@@ -1159,6 +1161,10 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 		case Decoder::Opcode::FLAT_LOAD_SBYTE:
 		case Decoder::Opcode::FLAT_LOAD_USHORT:
 		case Decoder::Opcode::FLAT_LOAD_SSHORT:
+		case Decoder::Opcode::FLAT_LOAD_UBYTE_D16:
+		case Decoder::Opcode::FLAT_LOAD_UBYTE_D16_HI:
+		case Decoder::Opcode::FLAT_LOAD_SBYTE_D16:
+		case Decoder::Opcode::FLAT_LOAD_SBYTE_D16_HI:
 		case Decoder::Opcode::FLAT_LOAD_SHORT_D16:
 		case Decoder::Opcode::FLAT_LOAD_SHORT_D16_HI:
 		case Decoder::Opcode::FLAT_LOAD_DWORD:
@@ -1168,6 +1174,8 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 
 		case Decoder::Opcode::FLAT_STORE_BYTE:
 		case Decoder::Opcode::FLAT_STORE_SHORT:
+		case Decoder::Opcode::FLAT_STORE_BYTE_D16_HI:
+		case Decoder::Opcode::FLAT_STORE_SHORT_D16_HI:
 		case Decoder::Opcode::FLAT_STORE_DWORD:
 		case Decoder::Opcode::FLAT_STORE_DWORDX2:
 		case Decoder::Opcode::FLAT_STORE_DWORDX3:

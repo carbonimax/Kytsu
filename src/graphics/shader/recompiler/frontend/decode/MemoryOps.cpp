@@ -117,6 +117,12 @@ constexpr MemoryOpcodeInfo FLAT_OPCODE_LIST[] = {
     {0x18u, Opcode::FLAT_STORE_BYTE, 1, 8},      {0x1au, Opcode::FLAT_STORE_SHORT, 1, 16},
     {0x1cu, Opcode::FLAT_STORE_DWORD, 1, 32},    {0x1du, Opcode::FLAT_STORE_DWORDX2, 2, 32},
     {0x1eu, Opcode::FLAT_STORE_DWORDX4, 4, 32},  {0x1fu, Opcode::FLAT_STORE_DWORDX3, 3, 32},
+    {0x19u, Opcode::FLAT_STORE_BYTE_D16_HI, 1, 8},
+    {0x1bu, Opcode::FLAT_STORE_SHORT_D16_HI, 1, 16},
+    {0x20u, Opcode::FLAT_LOAD_UBYTE_D16, 1, 8},
+    {0x21u, Opcode::FLAT_LOAD_UBYTE_D16_HI, 1, 8},
+    {0x22u, Opcode::FLAT_LOAD_SBYTE_D16, 1, 8, true},
+    {0x23u, Opcode::FLAT_LOAD_SBYTE_D16_HI, 1, 8, true},
     {0x24u, Opcode::FLAT_LOAD_SHORT_D16, 1, 16}, {0x25u, Opcode::FLAT_LOAD_SHORT_D16_HI, 1, 16},
 };
 
@@ -265,6 +271,10 @@ bool InstructionMayWriteMemory(const Instruction& inst) {
 		case Opcode::FLAT_LOAD_SBYTE:
 		case Opcode::FLAT_LOAD_USHORT:
 		case Opcode::FLAT_LOAD_SSHORT:
+		case Opcode::FLAT_LOAD_UBYTE_D16:
+		case Opcode::FLAT_LOAD_UBYTE_D16_HI:
+		case Opcode::FLAT_LOAD_SBYTE_D16:
+		case Opcode::FLAT_LOAD_SBYTE_D16_HI:
 		case Opcode::FLAT_LOAD_SHORT_D16:
 		case Opcode::FLAT_LOAD_SHORT_D16_HI:
 		case Opcode::FLAT_LOAD_DWORD:
@@ -384,6 +394,8 @@ bool IsFlatStoreOpcode(Opcode opcode) {
 	switch (opcode) {
 		case Opcode::FLAT_STORE_BYTE:
 		case Opcode::FLAT_STORE_SHORT:
+		case Opcode::FLAT_STORE_BYTE_D16_HI:
+		case Opcode::FLAT_STORE_SHORT_D16_HI:
 		case Opcode::FLAT_STORE_DWORD:
 		case Opcode::FLAT_STORE_DWORDX2:
 		case Opcode::FLAT_STORE_DWORDX3:
@@ -556,10 +568,17 @@ void DecodeFlat(uint32_t pc, std::span<const uint32_t> code, uint32_t word_index
 	}
 
 	DecodeVectorGpr(IsFlatStoreOpcode(inst.opcode) ? data : vdst, inst.dst);
-	if (inst.opcode == Opcode::FLAT_LOAD_SHORT_D16 ||
-	    inst.opcode == Opcode::FLAT_LOAD_SHORT_D16_HI) {
+	switch (inst.opcode) {
 		// D16 loads reuse partial destinations to preserve the untouched half.
-		inst.dst.sdwa_sel = inst.opcode == Opcode::FLAT_LOAD_SHORT_D16_HI ? 5u : 4u;
+		case Opcode::FLAT_LOAD_UBYTE_D16:
+		case Opcode::FLAT_LOAD_SBYTE_D16:
+		case Opcode::FLAT_LOAD_SHORT_D16: inst.dst.sdwa_sel = 4u; break;
+		case Opcode::FLAT_LOAD_UBYTE_D16_HI:
+		case Opcode::FLAT_LOAD_SBYTE_D16_HI:
+		case Opcode::FLAT_LOAD_SHORT_D16_HI:
+		case Opcode::FLAT_STORE_SHORT_D16_HI: inst.dst.sdwa_sel = 5u; break;
+		case Opcode::FLAT_STORE_BYTE_D16_HI: inst.dst.sdwa_sel = 2u; break;
+		default: break;
 	}
 	DecodeVectorGpr(addr, inst.src0);
 	inst.src_count = 1;

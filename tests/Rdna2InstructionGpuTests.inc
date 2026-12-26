@@ -18,6 +18,8 @@ struct LaneTable {
   std::function<void(std::vector<u32> *)> after;
   // Updates the destinations of one lane.
   std::function<void(const u32 *source, u32 *dest, bool active, u32 lane)> reference;
+  // Optional changes to the finished test.
+  std::function<void(TestCase *)> finish;
 };
 
 void AppendSetExec(std::vector<u32> *code, uint64_t mask) {
@@ -100,6 +102,9 @@ TestCase MakeLaneTable(const LaneTable &table) {
   test.compute_info.wave_size = 64;
   test.compute_info.float_mode = table.float_mode;
   test.has_compute_info = true;
+  if (table.finish) {
+    table.finish(&test);
+  }
   return test;
 }
 
@@ -445,6 +450,83 @@ std::vector<TestCase> Rdna2TypedD16Cases() {
   return tests;
 }
 
+// Byte loads into one half of a VGPR and stores from its high half, through scratch and global memory.
+std::vector<TestCase> Rdna2FlatD16Cases() {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  const auto merge = [](u32 old, u32 value, bool high) {
+    return high ? (old & 0xffffu) | (value << 16u) : (old & 0xffff0000u) | (value & 0xffffu);
+  };
+  std::vector<TestCase> tests;
+  LaneTable load;
+  load.name = "Rdna2FlatLoadByteD16";
+  load.opcodes = {O::FLAT_LOAD_UBYTE_D16, O::FLAT_LOAD_UBYTE_D16_HI, O::FLAT_LOAD_SBYTE_D16,
+                  O::FLAT_LOAD_SBYTE_D16_HI, O::FLAT_STORE_DWORD};
+  load.sources = 2;
+  for (const u32 word : {0x807f01ffu, 0x00fe8000u, 0x12345678u}) {
+    for (u32 offset = 0; offset < 4; ++offset) {
+      load.rows.push_back({word, offset, 0xaaaa5555u, 0xaaaa5555u, 0xaaaa5555u, 0xaaaa5555u,
+                           0x12345678u, 0x12345678u, 0x12345678u, 0x12345678u});
+    }
+  }
+  load.emit = [](std::vector<u32> *code) {
+    // v[10:11] = the guest address of this lane's first source word, plus the byte offset.
+    code->push_back(EncodeVop2(0x1a, 10, InlineU32(2), 0));
+    AppendVMovLiteral(code, 11, static_cast<u32>(GuestBase));
+    code->push_back(EncodeVop2(0x25, 10, Vgpr(11), 10));
+    code->push_back(EncodeVop2(0x25, 10, Vgpr(2), 10));
+    AppendVMovLiteral(code, 11, static_cast<u32>(GuestBase >> 32u));
+    AppendVMovU32(code, 12, 0);
+    code->insert(code->end(), {EncodeFlat0(0x1c, 1, 4), EncodeFlat1(0, 0x7d, 1, 12)});
+    for (u32 i = 0; i < 4; ++i) {
+      code->insert(code->end(), {EncodeFlat0(0x20 + i, 1, 4), EncodeFlat1(20 + i, 0x7d, 0, 2)});
+      code->insert(code->end(), {EncodeFlat0(0x20 + i, 2), EncodeFlat1(24 + i, 0x7d, 0, 10)});
+    }
+  };
+  load.reference = [merge](const u32 *source, u32 *dest, bool active, u32) {
+    const u32 byte = (source[0] >> (source[1] * 8u)) & 0xffu;
+    const u32 extended = (byte & 0x80u) != 0 ? 0xff00u | byte : byte;
+    for (u32 i = 0; active && i < 8; ++i) {
+      dest[i] = merge(dest[i], (i & 2u) != 0 ? extended : byte, (i & 1u) != 0);
+    }
+  };
+  load.finish = [](TestCase *test) {
+    test->bda_mappings = {{GuestBase, 0}};
+    test->compute_info.scratch_size_dwords = 2;
+  };
+  tests.push_back(MakeLaneTable(load));
+
+  LaneTable store;
+  store.name = "Rdna2FlatStoreD16Hi";
+  store.opcodes = {O::FLAT_STORE_BYTE_D16_HI, O::FLAT_STORE_SHORT_D16_HI, O::FLAT_STORE_DWORD,
+                   O::FLAT_LOAD_DWORD};
+  store.sources = 3;
+  for (const u32 word : {0x807f01ffu, 0x00fe8000u, 0xff345678u}) {
+    for (u32 offset = 0; offset < 4; ++offset) {
+      store.rows.push_back({word, offset, offset & 2u, 0xaaaa5555u, 0x12345678u});
+    }
+  }
+  store.emit = [](std::vector<u32> *code) {
+    AppendVMovU32(code, 12, 0);
+    code->insert(code->end(), {EncodeFlat0(0x1c, 1, 0), EncodeFlat1(0, 0x7d, 20, 12)});
+    code->insert(code->end(), {EncodeFlat0(0x1c, 1, 4), EncodeFlat1(0, 0x7d, 21, 12)});
+    code->insert(code->end(), {EncodeFlat0(0x19, 1, 0), EncodeFlat1(0, 0x7d, 1, 2)});
+    code->insert(code->end(), {EncodeFlat0(0x1b, 1, 4), EncodeFlat1(0, 0x7d, 1, 3)});
+    code->insert(code->end(), {EncodeFlat0(0x0c, 1, 0), EncodeFlat1(20, 0x7d, 0, 12)});
+    code->insert(code->end(), {EncodeFlat0(0x0c, 1, 4), EncodeFlat1(21, 0x7d, 0, 12)});
+  };
+  store.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+    if (active) {
+      const u32 byte = source[1] * 8u, half = source[2] * 8u;
+      dest[0] = (dest[0] & ~(0xffu << byte)) | (((source[0] >> 16u) & 0xffu) << byte);
+      dest[1] = (dest[1] & ~(0xffffu << half)) | ((source[0] >> 16u) << half);
+    }
+  };
+  store.finish = [](TestCase *test) { test->compute_info.scratch_size_dwords = 2; };
+  tests.push_back(MakeLaneTable(store));
+  return tests;
+}
+
 // Encodings that must keep stopping with a message.
 void CheckRdna2Unsupported(const char *name, const std::vector<u32> &words) {
   namespace D = ShaderRecompiler::Decoder;
@@ -460,6 +542,7 @@ using Rdna2Family = std::pair<const char *, std::vector<TestCase> (*)()>;
 constexpr Rdna2Family Rdna2Families[] = {
     {"compare", Rdna2CompareCases},
     {"typed-d16", Rdna2TypedD16Cases},
+    {"flat-d16", Rdna2FlatD16Cases},
 };
 
 void CheckRdna2Limits() {
