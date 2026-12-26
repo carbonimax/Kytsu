@@ -4,6 +4,8 @@
 #include "common/abi.h"
 #include "common/common.h"
 
+#include <memory>
+
 // IWYU pragma: no_include <pthread.h>
 
 namespace Loader {
@@ -83,6 +85,25 @@ using pthread_entry_func_t          = KYTY_SYSV_ABI void* (*)(void*);
 using thread_dtors_func_t           = KYTY_SYSV_ABI void (*)();
 using pthread_key_destructor_func_t = KYTY_SYSV_ABI void (*)(void*);
 
+// Guest handle words that are not object pointers.
+constexpr uintptr_t STATIC_ADAPTIVE_MUTEX    = 1;
+constexpr uintptr_t DESTROYED_MUTEX          = 2;
+constexpr uintptr_t DESTROYED_COND_OR_RWLOCK = 1;
+
+#if defined(KYTY_FEX_GUEST)
+void PthreadInitSelfForFex(PthreadAttr attr);
+void PthreadDestroySelfForFex();
+int PthreadAttrCopyForFex(PthreadAttr* dst, const PthreadAttr* src);
+// Holds the native condition through a call that another thread may overlap with its destruction.
+std::shared_ptr<PthreadCondPrivate> PthreadCondKeepAlive(PthreadCond cond);
+#endif
+#if defined(KYTY_FEX_GUEST)
+int PthreadAttrSetschedForFex(PthreadAttr* attr, int policy, const KernelSchedParam& param);
+#endif
+#if defined(KYTY_FEX_GUEST)
+bool HasSuspendedCondWaitForCurrentThread();
+void AbandonSuspendedCondWaitForCurrentThread();
+#endif
 void  PthreadInitSelfForMainThread();
 void* PthreadCreateMainGuestStack();
 // Writes the guest FP environment (Common::GuestFpEnv) on the calling thread before it runs guest

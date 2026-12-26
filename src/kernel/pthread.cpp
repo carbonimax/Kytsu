@@ -1,4 +1,11 @@
 #include "kernel/pthread.h"
+#include "common/guestMemory.h"
+#if defined(KYTY_FEX_GUEST)
+#include "fex/fexGuest.h"
+#endif
+#if defined(KYTY_FEX_GUEST)
+#include "kernel/processTimeCounter.h"
+#endif
 #include "kernel/syncTrace.h"
 
 #include <optional>
@@ -96,6 +103,8 @@ constexpr size_t   PTHREAD_STACK_EXTRA     = 0x100000;
 constexpr uint64_t PTHREAD_STACK_TOP       = 0x7efff8000ull;
 constexpr uint64_t PTHREAD_STACK_BOTTOM    = 0x0000040000ull;
 constexpr uint32_t SIGNAL_APC_POLL_MICROS  = 10000;
+constexpr int      GUEST_SCHED_PRIO_MIN    = 256;
+constexpr int      GUEST_SCHED_PRIO_MAX    = 767;
 
 static constexpr KernelClockid KERNEL_CLOCK_REALTIME          = 0;
 static constexpr KernelClockid KERNEL_CLOCK_VIRTUAL           = 1;
@@ -134,6 +143,16 @@ static uint64_t GetHostThreadId() {
 }
 #endif
 
+#if defined(KYTY_FEX_GUEST)
+namespace ProcessTimeCounter {
+static State state;
+static Clock clock_source=::clock_gettime;
+void SetClockForTest(Clock clock) { clock_source=clock; }
+const char* TryRead(uint64_t* result) { return state.Read(result,clock_source); }
+const char* TryReadLockFree(uint64_t* result) { return state.ReadLockFree(result,clock_source); }
+uint64_t Initial() { uint64_t elapsed=0; if (const char* error=TryRead(&elapsed)) { std::fprintf(stderr,"%s\n",error); std::abort(); } std::lock_guard lock(state.mutex); return state.origin; }
+}
+#endif
 static constexpr uint64_t NANOS_PER_SEC = 1000000000;
 
 static uint64_t KernelHostTsc() {
@@ -190,6 +209,9 @@ static uint64_t KernelReadTscNative() {
 }
 
 static uint64_t KernelGetTscFrequencyNative() {
+#if defined(KYTY_FEX_GUEST)
+ return ProcessTimeCounter::Frequency;
+#endif
 	return Config::GuestTscEnabled() ? GUEST_TSC_FREQUENCY : KernelHostTscFrequency();
 }
 
@@ -199,6 +221,11 @@ static uint64_t KernelGetInitialTsc() {
 }
 
 static uint64_t KernelGetElapsedTsc() {
+#if defined(KYTY_FEX_GUEST)
+ uint64_t elapsed=0;
+ if (const char* error=ProcessTimeCounter::TryRead(&elapsed)) { std::fprintf(stderr,"%s\n",error); std::abort(); }
+ return elapsed;
+#endif
 	const auto initial_tsc = KernelGetInitialTsc();
 	const auto current_tsc = KernelReadTscNative();
 	return current_tsc >= initial_tsc ? current_tsc - initial_tsc : 0;
@@ -465,7 +492,23 @@ struct PthreadCondPrivate {
 	std::vector<Pthread>    waiters;
 
 	std::shared_ptr<PthreadCondPrivate> self {this};
+#if defined(KYTY_FEX_GUEST)
+	// Never written after construction: a waiter locks it while another thread resets `self`.
+	std::weak_ptr<PthreadCondPrivate> waiters_ref {self};
+#endif
 };
+
+static_assert(offsetof(PthreadMutexPrivate,reserved)==0 && sizeof(PthreadMutexPrivate::reserved)==256);
+static_assert(offsetof(PthreadRwlockPrivate,reserved)==0 && sizeof(PthreadRwlockPrivate::reserved)==256);
+static_assert(offsetof(PthreadCondPrivate,reserved)==0 && sizeof(PthreadCondPrivate::reserved)==256);
+static_assert(offsetof(PthreadMutexattrPrivate,reserved)==0 && sizeof(PthreadMutexattrPrivate::reserved)==64);
+static_assert(offsetof(PthreadRwlockattrPrivate,reserved)==0 && sizeof(PthreadRwlockattrPrivate::reserved)==64);
+static_assert(offsetof(PthreadCondattrPrivate,reserved)==0 && sizeof(PthreadCondattrPrivate::reserved)==64);
+#if defined(KYTY_FEX_GUEST)
+std::shared_ptr<PthreadCondPrivate> PthreadCondKeepAlive(PthreadCond cond) {
+	return cond->waiters_ref.lock();
+}
+#endif
 
 static void CondAddWaiter(PthreadCondPrivate* cond, Pthread thread) {
 	EXIT_IF(cond == nullptr);
@@ -533,10 +576,6 @@ static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 		KernelDispatchPendingSignalForCurrentThread();
 	}
 }
-
-constexpr uintptr_t STATIC_ADAPTIVE_MUTEX    = 1;
-constexpr uintptr_t DESTROYED_MUTEX          = 2;
-constexpr uintptr_t DESTROYED_COND_OR_RWLOCK = 1;
 
 struct PthreadStaticObject {
 	enum class Type { Mutex, Cond, Rwlock };
@@ -717,7 +756,7 @@ static int CreateGuestStack(PthreadAttr attr) {
 	attr->stack_map_addr = stack_addr;
 	attr->stack_map_size = map_size;
 
-	std::memset(attr->stack_addr, 0, stack_size);
+	std::memset(Common::GuestMemory::Pointer<void>(reinterpret_cast<uint64_t>(attr->stack_addr),stack_size),0,stack_size);
 
 	return OK;
 }
@@ -1162,6 +1201,19 @@ static int PthreadAttrCopy(PthreadAttr* dst, const PthreadAttr* src) {
 	return result;
 }
 
+#if defined(KYTY_FEX_GUEST)
+void PthreadInitSelfForFex(PthreadAttr attr) {
+ EXIT_IF(g_pthread_self!=nullptr || attr==nullptr);
+ g_pthread_self=new PthreadPrivate {};
+ g_pthread_self->attr=attr; g_pthread_self->p=pthread_self();
+ g_pthread_self->unique_id=Common::Thread::GetThreadIdUnique();
+ g_pthread_self->guest.thread_id=++g_pthread_thread_id;
+ g_pthread_self->host_thread_id=GetHostThreadId(); g_pthread_self->name="FEX-child";
+ g_pthread_self->state=PthreadState::Running;
+}
+void PthreadDestroySelfForFex() { g_pthread_specific.reset(); delete g_pthread_self; g_pthread_self=nullptr; }
+int PthreadAttrCopyForFex(PthreadAttr* dst, const PthreadAttr* src) { return PthreadAttrCopy(dst,src); }
+#endif
 static void PthreadAttrDbgPrint(const PthreadAttr* src) {
 	KernelCpumask    mask          = 0;
 	int              state         = 0;
@@ -1267,6 +1319,9 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 	auto* self = g_pthread_self;
 	EXIT_NOT_IMPLEMENTED(self == nullptr);
 
+#if defined(KYTY_FEX_GUEST)
+ Loader::FexGuest::EpochBlockGuest epoch;
+#endif
 	std::unique_lock lock(mutex->m);
 
 	if (mutex->owner == self) {
@@ -1285,9 +1340,23 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 		mutex->count = 1;
 		return OK;
 	}
+#if defined(KYTY_FEX_GUEST)
+	bool                                  has_saved_deadline = false;
+	std::chrono::steady_clock::time_point saved_deadline {};
+	if (timeout_us != nullptr) {
+		has_saved_deadline = Loader::FexGuest::TakeSuspendedGuestWaitDeadline(&saved_deadline);
+	}
+	if (timeout_us != nullptr && !has_saved_deadline && *timeout_us == 0) {
+		return ETIMEDOUT;
+	}
+	if (has_saved_deadline && std::chrono::steady_clock::now() >= saved_deadline) {
+		return ETIMEDOUT;
+	}
+#else
 	if (timeout_us != nullptr && *timeout_us == 0) {
 		return ETIMEDOUT;
 	}
+#endif
 
 	std::optional<SyncTrace::Wait> trace;
 	if (SyncTrace::Enabled()) {
@@ -1312,18 +1381,38 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 	                          ? std::chrono::steady_clock::now() +
 	                                std::chrono::microseconds(*timeout_us)
 	                          : std::chrono::steady_clock::time_point::max();
+#if defined(KYTY_FEX_GUEST)
+	const auto effective_deadline = has_saved_deadline ? saved_deadline : deadline;
+#else
+	const auto effective_deadline = deadline;
+#endif
 	int result = OK;
 	while (mutex->owner != self) {
 		const auto now = std::chrono::steady_clock::now();
-		if (now >= deadline) {
+		if (now >= effective_deadline) {
 			NativeMutexRemoveWaiter(mutex, &waiter);
 			result = ETIMEDOUT;
 			if (trace) trace->SetResult(1);
 			break;
 		}
-		waiter.cv.wait_until(lock, std::min(deadline, now +
+#if defined(KYTY_FEX_GUEST)
+ epoch.Release();
+#endif
+		waiter.cv.wait_until(lock, std::min(effective_deadline, now +
 		    std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
 		if (mutex->owner != self) {
+#if defined(KYTY_FEX_GUEST)
+			if (Loader::FexGuest::GuestExceptionWaitInterruptPending()) {
+				NativeMutexRemoveWaiter(mutex, &waiter);
+				if (timeout_us != nullptr) {
+					Loader::FexGuest::SaveSuspendedGuestWaitDeadline(effective_deadline);
+				}
+				lock.unlock();
+				pthread_setcancelstate(previous_cancel_state, nullptr);
+				Loader::FexGuest::MarkGuestWaitInterruptedForSignal();
+				return EINTR;
+			}
+#endif
 			lock.unlock();
 			KernelDispatchPendingSignalForCurrentThread();
 			lock.lock();
@@ -2054,19 +2143,18 @@ int KYTY_SYSV_ABI PthreadAttrGetschedpolicy(const PthreadAttr* attr, int* policy
 		return KERNEL_ERROR_EINVAL;
 	}
 
-	int result = pthread_attr_getschedpolicy(&(*attr)->p, policy);
+	if (pthread_attr_getschedpolicy(&(*attr)->p, policy) != 0) {
+		return KERNEL_ERROR_EINVAL;
+	}
 
 	switch (*policy) {
 		case SCHED_OTHER: *policy = (*attr)->policy; break;
 		case SCHED_FIFO: *policy = 1; break;
 		case SCHED_RR: *policy = 3; break;
-		default: EXIT("unknown policy: %d\n", *policy);
+		default: return KERNEL_ERROR_EINVAL;
 	}
 
-	if (result == 0) {
-		return OK;
-	}
-	return KERNEL_ERROR_EINVAL;
+	return OK;
 }
 
 int KYTY_SYSV_ABI PthreadAttrGetsolosched(const PthreadAttr* attr, int* solosched) {
@@ -2219,6 +2307,21 @@ int KYTY_SYSV_ABI PthreadAttrSetschedparam(PthreadAttr* attr, const KernelSchedP
 	attr_value->guest_priority = param->sched_priority;
 	return OK;
 }
+
+#if defined(KYTY_FEX_GUEST)
+int PthreadAttrSetschedForFex(PthreadAttr* attr, int policy, const KernelSchedParam& param) {
+	// FreeBSD guest policies are FIFO (1), OTHER (2), and RR (3).
+	if (policy < 1 || policy > 3 || param.sched_priority < GUEST_SCHED_PRIO_MIN || param.sched_priority > GUEST_SCHED_PRIO_MAX) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	const int result = PthreadAttrSetschedparam(attr, &param);
+	if (result == OK) {
+		// The mirror's native attribute stays SCHED_OTHER and its getter reads this guest policy.
+		(*attr)->policy = policy;
+	}
+	return result;
+}
+#endif
 
 int KYTY_SYSV_ABI PthreadAttrSetschedpolicy(PthreadAttr* attr, int policy) {
 	// PRINT_NAME();
@@ -2418,11 +2521,22 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 	}
 
 	const auto has_timeout = (timeout_us != nullptr);
-	const auto deadline =
+	auto deadline =
 	    (has_timeout ? std::chrono::steady_clock::now() + std::chrono::microseconds(*timeout_us)
 	                 : std::chrono::steady_clock::time_point {});
+#if defined(KYTY_FEX_GUEST)
+	if (has_timeout) {
+		std::chrono::steady_clock::time_point saved_deadline {};
+		if (Loader::FexGuest::TakeSuspendedGuestWaitDeadline(&saved_deadline)) {
+			deadline = saved_deadline;
+		}
+	}
+#endif
 	bool writer_wait_registered = false;
 
+#if defined(KYTY_FEX_GUEST)
+ Loader::FexGuest::EpochBlockGuest epoch;
+#endif
 	for (;;) {
 		{
 			std::unique_lock lock(rwlock->m);
@@ -2471,12 +2585,32 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 				                       ? remaining
 				                       : std::chrono::steady_clock::duration(
 				                             std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+#if defined(KYTY_FEX_GUEST)
+ epoch.Release();
+#endif
 				rwlock->cv.wait_for(lock, poll);
 			} else {
+#if defined(KYTY_FEX_GUEST)
+ epoch.Release();
+#endif
 				rwlock->cv.wait_for(lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
 			}
 		}
 
+#if defined(KYTY_FEX_GUEST)
+		if (Loader::FexGuest::GuestExceptionWaitInterruptPending()) {
+			if (writer_wait_registered) {
+				std::lock_guard lock(rwlock->m);
+				rwlock->waiting_writers--;
+				writer_wait_registered = false;
+			}
+			if (has_timeout) {
+				Loader::FexGuest::SaveSuspendedGuestWaitDeadline(deadline);
+			}
+			Loader::FexGuest::MarkGuestWaitInterruptedForSignal();
+			return KERNEL_ERROR_EINTR;
+		}
+#endif
 		KernelDispatchPendingSignalForCurrentThread();
 	}
 }
@@ -2866,6 +3000,42 @@ int KYTY_SYSV_ABI PthreadCondSignalto(PthreadCond* cond, Pthread thread) {
 	return OK;
 }
 
+#if defined(KYTY_FEX_GUEST)
+namespace {
+enum class SuspendedCondWaitKind { None, Untimed, Relative, Absolute };
+struct SuspendedCondWaitFex {
+	bool                                  active          = false;
+	bool                                  reacquire_mutex = false;
+	SuspendedCondWaitKind                 kind            = SuspendedCondWaitKind::None;
+	uint64_t                              rip             = 0;
+	uint64_t                              rsp             = 0;
+	std::shared_ptr<PthreadCondPrivate>   cond;
+	PthreadMutexPrivate*                  mutex           = nullptr;
+	uint32_t                              recurse         = 0;
+	uint64_t                              thread_sequence = 0;
+	int                                   pending_result  = OK;
+	std::chrono::steady_clock::time_point deadline {};
+};
+thread_local SuspendedCondWaitFex g_suspended_cond_wait_fex {};
+} // namespace
+
+bool HasSuspendedCondWaitForCurrentThread() {
+	return g_suspended_cond_wait_fex.active;
+}
+
+void AbandonSuspendedCondWaitForCurrentThread() {
+	if (!g_suspended_cond_wait_fex.active) {
+		return;
+	}
+	const auto saved          = g_suspended_cond_wait_fex;
+	g_suspended_cond_wait_fex = {};
+	if (!saved.reacquire_mutex && saved.cond != nullptr && g_pthread_self != nullptr) {
+		std::lock_guard cond_lock(saved.cond->m);
+		CondRemoveWaiter(saved.cond.get(), g_pthread_self);
+	}
+}
+#endif
+
 int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
                                        KernelUseconds usec) {
 	// PRINT_NAME();
@@ -2887,14 +3057,80 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 	auto* cond_value  = *cond;
 	auto* mutex_value = *mutex;
 
+#if !defined(KYTY_FEX_GUEST)
 	const auto keep_alive = cond_value->self;
+#endif
 
+#if defined(KYTY_FEX_GUEST)
+	uint64_t cur_rip = 0, cur_rsp = 0;
+	const bool has_identity = Loader::FexGuest::GuestWaitCurrentIdentity(&cur_rip, &cur_rsp);
+	SuspendedCondWaitFex resumed_state {};
+	if (has_identity && g_suspended_cond_wait_fex.active &&
+	    g_suspended_cond_wait_fex.kind == SuspendedCondWaitKind::Relative &&
+	    g_suspended_cond_wait_fex.rip == cur_rip &&
+	    g_suspended_cond_wait_fex.rsp == cur_rsp &&
+	    g_suspended_cond_wait_fex.cond.get() == cond_value &&
+	    g_suspended_cond_wait_fex.mutex == mutex_value) {
+		resumed_state             = g_suspended_cond_wait_fex;
+		g_suspended_cond_wait_fex = {};
+	}
+	// A destroyed condition no longer owns itself: a resumed wait keeps the reference it was suspended with.
+	const auto suspended_cond = resumed_state.active ? resumed_state.cond : cond_value->waiters_ref.lock();
+	if (resumed_state.active && resumed_state.reacquire_mutex) {
+		int lock_result = NativeMutexLockRecurse(mutex_value, resumed_state.recurse);
+		if (Loader::FexGuest::GuestWaitInterruptedForSignal()) {
+			g_suspended_cond_wait_fex = resumed_state;
+			return KERNEL_ERROR_EINTR;
+		}
+		int result = resumed_state.pending_result;
+		if (result == OK) {
+			result = lock_result;
+		}
+		switch (result) {
+			case 0: return OK;
+			case ETIMEDOUT: return KERNEL_ERROR_ETIMEDOUT;
+			case EPERM: return KERNEL_ERROR_EPERM;
+			case EINVAL:
+			default: return KERNEL_ERROR_EINVAL;
+		}
+	}
+	if (!resumed_state.active && g_suspended_cond_wait_fex.active) {
+		return KERNEL_ERROR_EDEADLK;
+	}
+	if (!resumed_state.active && mutex_value->owner != g_pthread_self) {
+		return KERNEL_ERROR_EPERM;
+	}
+#else
 	if (mutex_value->owner != g_pthread_self) {
 		return KERNEL_ERROR_EPERM;
 	}
+#endif
 
+#if defined(KYTY_FEX_GUEST)
+ Loader::FexGuest::EpochBlockGuest epoch;
+#endif
 	std::unique_lock cond_lock(cond_value->m);
-	auto*            thread          = g_pthread_self;
+	auto*            thread = g_pthread_self;
+#if defined(KYTY_FEX_GUEST)
+	const auto thread_sequence =
+	    resumed_state.active ? resumed_state.thread_sequence : thread->cond_sequence;
+	if (!resumed_state.active) {
+		CondAddWaiter(cond_value, thread);
+	}
+	epoch.Release();
+	uint32_t recurse = resumed_state.active ? resumed_state.recurse : 0u;
+	int      result  = OK;
+	if (!resumed_state.active) {
+		result = NativeMutexUnlock(mutex_value, &recurse);
+		if (result != OK) {
+			CondRemoveWaiter(cond_value, thread);
+			return (result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
+		}
+	}
+	const auto deadline = resumed_state.active
+	                          ? resumed_state.deadline
+	                          : std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
+#else
 	const auto       thread_sequence = thread->cond_sequence;
 	CondAddWaiter(cond_value, thread);
 
@@ -2906,6 +3142,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 	}
 
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(usec);
+#endif
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 	std::optional<SyncTrace::Wait> trace;
 	if (usec != 0 && SyncTrace::Enabled()) {
@@ -2930,6 +3167,16 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 			thread->cond_cv.wait_for(cond_lock, poll);
 
 			if (!ready()) {
+#if defined(KYTY_FEX_GUEST)
+				if (has_identity && Loader::FexGuest::GuestExceptionWaitInterruptPending()) {
+					g_suspended_cond_wait_fex = {true, false, SuspendedCondWaitKind::Relative, cur_rip, cur_rsp,
+					                             suspended_cond, mutex_value, recurse, thread_sequence, OK, deadline};
+					trace.reset();
+					cond_lock.unlock();
+					Loader::FexGuest::MarkGuestWaitInterruptedForSignal();
+					return KERNEL_ERROR_EINTR;
+				}
+#endif
 				cond_lock.unlock();
 				KernelDispatchPendingSignalForCurrentThread();
 				cond_lock.lock();
@@ -2944,6 +3191,13 @@ int KYTY_SYSV_ABI PthreadCondTimedwait(PthreadCond* cond, PthreadMutex* mutex,
 	cond_lock.unlock();
 
 	int lock_result = NativeMutexLockRecurse(mutex_value, recurse);
+#if defined(KYTY_FEX_GUEST)
+	if (has_identity && Loader::FexGuest::GuestWaitInterruptedForSignal()) {
+		g_suspended_cond_wait_fex = {true, true, SuspendedCondWaitKind::Relative, cur_rip, cur_rsp,
+		                             suspended_cond, mutex_value, recurse, thread_sequence, result, deadline};
+		return KERNEL_ERROR_EINTR;
+	}
+#endif
 	if (result == OK) {
 		result = lock_result;
 	}
@@ -2980,9 +3234,58 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 	auto* cond_value  = *cond;
 	auto* mutex_value = *mutex;
 
+#if !defined(KYTY_FEX_GUEST)
 	const auto keep_alive = cond_value->self;
+#endif
 
 	std::chrono::steady_clock::time_point deadline {};
+#if defined(KYTY_FEX_GUEST)
+	uint64_t cur_rip = 0, cur_rsp = 0;
+	const bool has_identity = Loader::FexGuest::GuestWaitCurrentIdentity(&cur_rip, &cur_rsp);
+	SuspendedCondWaitFex resumed_state {};
+	if (has_identity && g_suspended_cond_wait_fex.active &&
+	    g_suspended_cond_wait_fex.kind == SuspendedCondWaitKind::Absolute &&
+	    g_suspended_cond_wait_fex.rip == cur_rip &&
+	    g_suspended_cond_wait_fex.rsp == cur_rsp &&
+	    g_suspended_cond_wait_fex.cond.get() == cond_value &&
+	    g_suspended_cond_wait_fex.mutex == mutex_value) {
+		resumed_state             = g_suspended_cond_wait_fex;
+		g_suspended_cond_wait_fex = {};
+	}
+	// A destroyed condition no longer owns itself: a resumed wait keeps the reference it was suspended with.
+	const auto suspended_cond = resumed_state.active ? resumed_state.cond : cond_value->waiters_ref.lock();
+	if (resumed_state.active && resumed_state.reacquire_mutex) {
+		int lock_result = NativeMutexLockRecurse(mutex_value, resumed_state.recurse);
+		if (Loader::FexGuest::GuestWaitInterruptedForSignal()) {
+			g_suspended_cond_wait_fex = resumed_state;
+			return KERNEL_ERROR_EINTR;
+		}
+		int result = resumed_state.pending_result;
+		if (result == OK) {
+			result = lock_result;
+		}
+		switch (result) {
+			case 0: return OK;
+			case ETIMEDOUT: return KERNEL_ERROR_ETIMEDOUT;
+			case EPERM: return KERNEL_ERROR_EPERM;
+			case EINVAL:
+			default: return KERNEL_ERROR_EINVAL;
+		}
+	}
+	if (resumed_state.active) {
+		deadline = resumed_state.deadline;
+	} else {
+		if (g_suspended_cond_wait_fex.active) {
+			return KERNEL_ERROR_EDEADLK;
+		}
+		if (!NativeCondDeadlineFromAbs(cond_value->clock_id, abstime, &deadline)) {
+			return KERNEL_ERROR_EINVAL;
+		}
+		if (mutex_value->owner != g_pthread_self) {
+			return KERNEL_ERROR_EPERM;
+		}
+	}
+#else
 	if (!NativeCondDeadlineFromAbs(cond_value->clock_id, abstime, &deadline)) {
 		return KERNEL_ERROR_EINVAL;
 	}
@@ -2990,9 +3293,30 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 	if (mutex_value->owner != g_pthread_self) {
 		return KERNEL_ERROR_EPERM;
 	}
+#endif
 
+#if defined(KYTY_FEX_GUEST)
+ Loader::FexGuest::EpochBlockGuest epoch;
+#endif
 	std::unique_lock cond_lock(cond_value->m);
-	auto*            thread          = g_pthread_self;
+	auto*            thread = g_pthread_self;
+#if defined(KYTY_FEX_GUEST)
+	const auto thread_sequence =
+	    resumed_state.active ? resumed_state.thread_sequence : thread->cond_sequence;
+	if (!resumed_state.active) {
+		CondAddWaiter(cond_value, thread);
+	}
+	epoch.Release();
+	uint32_t recurse = resumed_state.active ? resumed_state.recurse : 0u;
+	int      result  = OK;
+	if (!resumed_state.active) {
+		result = NativeMutexUnlock(mutex_value, &recurse);
+		if (result != OK) {
+			CondRemoveWaiter(cond_value, thread);
+			return (result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
+		}
+	}
+#else
 	const auto       thread_sequence = thread->cond_sequence;
 	CondAddWaiter(cond_value, thread);
 
@@ -3002,6 +3326,7 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 		CondRemoveWaiter(cond_value, thread);
 		return (result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
 	}
+#endif
 
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 
@@ -3019,6 +3344,15 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 		thread->cond_cv.wait_for(cond_lock, poll);
 
 		if (!ready()) {
+#if defined(KYTY_FEX_GUEST)
+			if (has_identity && Loader::FexGuest::GuestExceptionWaitInterruptPending()) {
+				g_suspended_cond_wait_fex = {true, false, SuspendedCondWaitKind::Absolute, cur_rip, cur_rsp,
+				                             suspended_cond, mutex_value, recurse, thread_sequence, OK, deadline};
+				cond_lock.unlock();
+				Loader::FexGuest::MarkGuestWaitInterruptedForSignal();
+				return KERNEL_ERROR_EINTR;
+			}
+#endif
 			cond_lock.unlock();
 			KernelDispatchPendingSignalForCurrentThread();
 			cond_lock.lock();
@@ -3030,6 +3364,13 @@ int KYTY_SYSV_ABI PthreadCondTimedwaitAbs(PthreadCond* cond, PthreadMutex* mutex
 	cond_lock.unlock();
 
 	int lock_result = NativeMutexLockRecurse(mutex_value, recurse);
+#if defined(KYTY_FEX_GUEST)
+	if (has_identity && Loader::FexGuest::GuestWaitInterruptedForSignal()) {
+		g_suspended_cond_wait_fex = {true, true, SuspendedCondWaitKind::Absolute, cur_rip, cur_rsp,
+		                             suspended_cond, mutex_value, recurse, thread_sequence, result, deadline};
+		return KERNEL_ERROR_EINTR;
+	}
+#endif
 	if (result == OK) {
 		result = lock_result;
 	}
@@ -3063,14 +3404,72 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	auto* cond_value  = *cond;
 	auto* mutex_value = *mutex;
 
+#if !defined(KYTY_FEX_GUEST)
 	const auto keep_alive = cond_value->self;
+#endif
 
+#if defined(KYTY_FEX_GUEST)
+	uint64_t cur_rip = 0, cur_rsp = 0;
+	const bool has_identity = Loader::FexGuest::GuestWaitCurrentIdentity(&cur_rip, &cur_rsp);
+	SuspendedCondWaitFex resumed_state {};
+	if (has_identity && g_suspended_cond_wait_fex.active &&
+	    g_suspended_cond_wait_fex.kind == SuspendedCondWaitKind::Untimed &&
+	    g_suspended_cond_wait_fex.rip == cur_rip &&
+	    g_suspended_cond_wait_fex.rsp == cur_rsp &&
+	    g_suspended_cond_wait_fex.cond.get() == cond_value &&
+	    g_suspended_cond_wait_fex.mutex == mutex_value) {
+		resumed_state             = g_suspended_cond_wait_fex;
+		g_suspended_cond_wait_fex = {};
+	}
+	// A destroyed condition no longer owns itself: a resumed wait keeps the reference it was suspended with.
+	const auto suspended_cond = resumed_state.active ? resumed_state.cond : cond_value->waiters_ref.lock();
+	if (resumed_state.active && resumed_state.reacquire_mutex) {
+		int result = NativeMutexLockRecurse(mutex_value, resumed_state.recurse);
+		if (Loader::FexGuest::GuestWaitInterruptedForSignal()) {
+			g_suspended_cond_wait_fex = resumed_state;
+			return KERNEL_ERROR_EINTR;
+		}
+		switch (result) {
+			case 0: return OK;
+			case EPERM: return KERNEL_ERROR_EPERM;
+			case EINVAL:
+			default: return KERNEL_ERROR_EINVAL;
+		}
+	}
+	if (!resumed_state.active && g_suspended_cond_wait_fex.active) {
+		return KERNEL_ERROR_EDEADLK;
+	}
+	if (!resumed_state.active && mutex_value->owner != g_pthread_self) {
+		return KERNEL_ERROR_EPERM;
+	}
+#else
 	if (mutex_value->owner != g_pthread_self) {
 		return KERNEL_ERROR_EPERM;
 	}
+#endif
 
+#if defined(KYTY_FEX_GUEST)
+ Loader::FexGuest::EpochBlockGuest epoch;
+#endif
 	std::unique_lock cond_lock(cond_value->m);
-	auto*            thread          = g_pthread_self;
+	auto*            thread = g_pthread_self;
+#if defined(KYTY_FEX_GUEST)
+	const auto thread_sequence =
+	    resumed_state.active ? resumed_state.thread_sequence : thread->cond_sequence;
+	if (!resumed_state.active) {
+		CondAddWaiter(cond_value, thread);
+	}
+	epoch.Release();
+	uint32_t recurse = resumed_state.active ? resumed_state.recurse : 0u;
+	int      result  = OK;
+	if (!resumed_state.active) {
+		result = NativeMutexUnlock(mutex_value, &recurse);
+		if (result != OK) {
+			CondRemoveWaiter(cond_value, thread);
+			return (result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
+		}
+	}
+#else
 	const auto       thread_sequence = thread->cond_sequence;
 	CondAddWaiter(cond_value, thread);
 
@@ -3080,6 +3479,7 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 		CondRemoveWaiter(cond_value, thread);
 		return (result == EPERM ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EINVAL);
 	}
+#endif
 
 	auto ready = [thread, thread_sequence] { return thread->cond_sequence != thread_sequence; };
 	std::optional<SyncTrace::Wait> trace;
@@ -3089,8 +3489,24 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	}
 
 	while (!ready()) {
+#if defined(KYTY_FEX_GUEST)
+ Loader::FexGuest::CondWaitPoint(true);
+#endif
 		thread->cond_cv.wait_for(cond_lock, std::chrono::microseconds(SIGNAL_APC_POLL_MICROS));
+#if defined(KYTY_FEX_GUEST)
+ Loader::FexGuest::CondWaitPoint(false);
+#endif
 		if (!ready()) {
+#if defined(KYTY_FEX_GUEST)
+			if (has_identity && Loader::FexGuest::GuestExceptionWaitInterruptPending()) {
+				g_suspended_cond_wait_fex = {true, false, SuspendedCondWaitKind::Untimed, cur_rip, cur_rsp,
+				                             suspended_cond, mutex_value, recurse, thread_sequence, OK, {}};
+				trace.reset();
+				cond_lock.unlock();
+				Loader::FexGuest::MarkGuestWaitInterruptedForSignal();
+				return KERNEL_ERROR_EINTR;
+			}
+#endif
 			cond_lock.unlock();
 			KernelDispatchPendingSignalForCurrentThread();
 			cond_lock.lock();
@@ -3101,6 +3517,13 @@ int KYTY_SYSV_ABI PthreadCondWait(PthreadCond* cond, PthreadMutex* mutex) {
 	cond_lock.unlock();
 
 	result = NativeMutexLockRecurse(mutex_value, recurse);
+#if defined(KYTY_FEX_GUEST)
+	if (has_identity && Loader::FexGuest::GuestWaitInterruptedForSignal()) {
+		g_suspended_cond_wait_fex = {true, true, SuspendedCondWaitKind::Untimed, cur_rip, cur_rsp,
+		                             suspended_cond, mutex_value, recurse, thread_sequence, OK, {}};
+		return KERNEL_ERROR_EINTR;
+	}
+#endif
 
 	switch (result) {
 		case 0: return OK;
@@ -3908,6 +4331,13 @@ int KYTY_SYSV_ABI KernelConvertLocaltimeToUtc(int64_t  local_time, int64_t /*res
 	// Hot path in Unity's time/date code.
 
 	const auto near_zone = GetHostTimeZone(local_time);
+#if defined(KYTY_FEX_GUEST)
+	// Near the int64 limits both lookups clamp to the same zone: one check covers both subtractions.
+	int64_t converted = 0;
+	if (__builtin_sub_overflow(local_time, near_zone.standard_sec + near_zone.daylight_sec, &converted)) {
+		return KERNEL_ERROR_EOVERFLOW;
+	}
+#endif
 	const auto zone = GetHostTimeZone(local_time - near_zone.standard_sec - near_zone.daylight_sec);
 	const auto utc  = local_time - zone.standard_sec - zone.daylight_sec;
 	if (utc_time != nullptr) {
@@ -3931,7 +4361,15 @@ int KYTY_SYSV_ABI KernelConvertUtcToLocaltime(int64_t utc_time, int64_t* local_t
 
 	const auto zone = GetHostTimeZone(utc_time);
 	if (local_time != nullptr) {
+#if defined(KYTY_FEX_GUEST)
+		int64_t converted = 0;
+		if (__builtin_add_overflow(utc_time, zone.standard_sec + zone.daylight_sec, &converted)) {
+			return KERNEL_ERROR_EOVERFLOW;
+		}
+		*local_time = converted;
+#else
 		*local_time = utc_time + zone.standard_sec + zone.daylight_sec;
+#endif
 	}
 	if (st != nullptr) {
 		st->t        = utc_time;
@@ -4246,7 +4684,7 @@ int KYTY_SYSV_ABI sched_get_priority_max(int policy) {
 
 	LOGF("\t policy = %d\n", policy);
 
-	return 767;
+	return LibKernel::GUEST_SCHED_PRIO_MAX;
 }
 
 int KYTY_SYSV_ABI sched_get_priority_min(int policy) {
@@ -4254,7 +4692,7 @@ int KYTY_SYSV_ABI sched_get_priority_min(int policy) {
 
 	LOGF("\t policy = %d\n", policy);
 
-	return 256;
+	return LibKernel::GUEST_SCHED_PRIO_MIN;
 }
 
 int KYTY_SYSV_ABI pthread_join(LibKernel::Pthread thread, void** value) {
@@ -4450,6 +4888,11 @@ int KYTY_SYSV_ABI pthread_mutex_timedlock(LibKernel::PthreadMutex*         mutex
                                           const LibKernel::KernelTimespec* abstime) {
 	PRINT_NAME();
 
+#if defined(KYTY_FEX_GUEST)
+	if (Loader::FexGuest::HasSuspendedGuestWaitDeadline()) {
+		return POSIX_PTHREAD_CALL(LibKernel::PthreadMutexTimedlock(mutex, 1));
+	}
+#endif
 	if (abstime == nullptr || abstime->tv_sec < 0 || abstime->tv_nsec < 0 ||
 	    abstime->tv_nsec >= 1000000000) {
 		return POSIX_PTHREAD_CALL(LibKernel::KERNEL_ERROR_EINVAL);
