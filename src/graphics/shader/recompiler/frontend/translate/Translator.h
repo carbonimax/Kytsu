@@ -152,6 +152,7 @@ private:
 	void EmitFloatCompare(const Decoder::Instruction& inst, IR::ValueOpcode opcode, bool half);
 	void EmitFloatOrderedCompare(const Decoder::Instruction& inst, bool ordered,
 	                             IR::Type type = IR::Type::F32);
+	void EmitFloat64ClassCompare(const Decoder::Instruction& inst);
 	void EmitFloatClassCompare(const Decoder::Instruction& inst, bool half = false);
 	void V_CVT_F32_UBYTE(const Decoder::Instruction& inst, uint32_t byte_index);
 	void V_CVT_F32_U32(const Decoder::Instruction& inst);

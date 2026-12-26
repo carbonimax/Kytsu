@@ -1,0 +1,363 @@
+// Table driven GPU checks of single RDNA2 instructions. Every row of a table is one lane: its source
+// words and the initial destination words are read from the storage buffer, so nothing folds at
+// translation time. The expected words come from CPU code written from AMD's RDNA2 ISA guide.
+struct LaneTable {
+  static constexpr u32 Lanes = 64;
+  // Lanes 3, 18, 40 and 63 are disabled while the instructions under test run.
+  static constexpr uint64_t Exec = 0x7ffffefffffbfff7ull;
+  static constexpr u32 FirstSource = 1;
+  static constexpr u32 FirstDest = 20;
+
+  const char *name = "";
+  std::vector<ShaderOpcode> opcodes;
+  std::vector<std::vector<u32>> rows; // The sources, then the initial destinations.
+  u32 sources = 0;
+  u32 float_mode = 0xf0; // Keep every denormal, round to nearest even. F64 needs 0xc0.
+  // Emits the instructions with EXEC = Exec, then (optional) code with every lane enabled.
+  std::function<void(std::vector<u32> *)> emit;
+  std::function<void(std::vector<u32> *)> after;
+  // Updates the destinations of one lane.
+  std::function<void(const u32 *source, u32 *dest, bool active, u32 lane)> reference;
+};
+
+void AppendSetExec(std::vector<u32> *code, uint64_t mask) {
+  AppendSMovLiteral(code, 126, static_cast<u32>(mask));
+  AppendSMovLiteral(code, 127, static_cast<u32>(mask >> 32u));
+}
+
+// v31 = (lane + dword_offset) * 4
+void AppendLaneAddress(std::vector<u32> *code, u32 dword_offset) {
+  AppendVMovU32(code, 31, dword_offset);
+  code->push_back(EncodeVop2(0x25, 31, Vgpr(0), 31));
+  code->push_back(EncodeVop2(0x1a, 31, InlineU32(2), 31));
+}
+
+TestCase MakeLaneTable(const LaneTable &table) {
+  using O = ShaderOpcode;
+  constexpr u32 lanes = LaneTable::Lanes;
+  TestCase test;
+  test.name = table.name;
+  const auto words = static_cast<u32>(table.rows.front().size());
+  const u32 dests = words - table.sources;
+  Require(test.name, "table", table.sources <= 18 && dests <= 10, "too many words in a row");
+  // Every row runs on an enabled lane; the disabled ones repeat the first row.
+  std::vector<const std::vector<u32> *> placed;
+  for (const auto &row : table.rows) {
+    Require(test.name, "table", row.size() == words, "the rows differ in size");
+    while (((LaneTable::Exec >> (placed.size() % lanes)) & 1u) == 0) {
+      placed.push_back(&table.rows.front());
+    }
+    placed.push_back(&row);
+  }
+  while (placed.size() % lanes != 0) {
+    placed.push_back(&table.rows.front());
+  }
+  const auto passes = static_cast<u32>(placed.size()) / lanes;
+  test.initial.resize(size_t{passes} * words * lanes);
+  for (u32 row = 0; row < placed.size(); ++row) {
+    for (u32 word = 0; word < words; ++word) {
+      test.initial[(row / lanes * words + word) * lanes + row % lanes] = (*placed[row])[word];
+    }
+  }
+  test.expected = test.initial;
+  auto &code = test.code;
+  for (u32 pass = 0; pass < passes; ++pass) {
+    const auto reg = [&](u32 word) {
+      return word < table.sources ? LaneTable::FirstSource + word
+                                  : LaneTable::FirstDest + word - table.sources;
+    };
+    for (u32 word = 0; word < words; ++word) {
+      AppendLaneAddress(&code, (pass * words + word) * lanes);
+      AppendBufferLoadDword(&code, reg(word), 31);
+    }
+    AppendSetExec(&code, LaneTable::Exec);
+    table.emit(&code);
+    AppendSetExec(&code, ~uint64_t{0});
+    if (table.after) {
+      table.after(&code);
+    }
+    for (u32 word = table.sources; word < words; ++word) {
+      AppendLaneAddress(&code, (pass * words + word) * lanes);
+      AppendBufferStoreDword(&code, reg(word), 31);
+    }
+    for (u32 lane = 0; lane < lanes; ++lane) {
+      auto row = *placed[pass * lanes + lane];
+      table.reference(row.data(), row.data() + table.sources,
+                      ((LaneTable::Exec >> lane) & 1u) != 0, lane);
+      for (u32 word = table.sources; word < words; ++word) {
+        test.expected[(pass * words + word) * lanes + lane] = row[word];
+      }
+    }
+  }
+  AppendEnd(&code);
+  test.opcodes = table.opcodes;
+  test.opcodes.insert(test.opcodes.end(),
+                      {O::S_MOV_B32, O::V_MOV_B32, O::V_ADD_NC_U32, O::V_LSHLREV_B32,
+                       O::BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD, O::S_ENDPGM});
+  test.compute_info.threads_num[0] = lanes;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.float_mode = table.float_mode;
+  test.has_compute_info = true;
+  return test;
+}
+
+double HalfValue(u32 bits) {
+  const auto exponent = static_cast<int>((bits >> 10u) & 0x1fu);
+  const auto mantissa = static_cast<double>(bits & 0x3ffu);
+  const double sign = (bits & 0x8000u) != 0 ? -1.0 : 1.0;
+  if (exponent == 31) {
+    return mantissa != 0 ? std::numeric_limits<double>::quiet_NaN()
+                         : sign * std::numeric_limits<double>::infinity();
+  }
+  return sign * (exponent == 0 ? std::ldexp(mantissa, -24)
+                               : std::ldexp(mantissa + 1024.0, exponent - 25));
+}
+
+// Zeros, denormals, one and its neighbour, the largest values, infinities, quiet and signaling NaNs.
+constexpr u32 HalfEdges[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x03ff, 0x0400, 0x3800, 0x3c00, 0xbc00,
+                             0x3c01, 0x4200, 0x7bff, 0xfbff, 0x7c00, 0xfc00, 0x7e00, 0xfe01, 0x7c01};
+constexpr uint64_t DoubleEdges[] = {
+    0x0000000000000000ull, 0x8000000000000000ull, 0x0000000000000001ull, 0x8000000100000000ull,
+    0x000fffffffffffffull, 0x0010000000000000ull, 0x3ff0000000000000ull, 0xc00921fb54442d18ull,
+    0x7fefffffffffffffull, 0xffefffffffffffffull, 0x7ff0000000000000ull, 0xfff0000000000000ull,
+    0x7ff8000000000000ull, 0xfff8000000000001ull, 0x7ff0000000000001ull, 0xfff4000000000000ull};
+
+// The sixteen float compares in opcode order: F LT EQ LE GT LG GE O U NGE NLG NGT NLE NEQ NLT TRU.
+bool FloatCompareResult(u32 op, double a, double b) {
+  const bool unordered = std::isnan(a) || std::isnan(b);
+  const auto ordered = [&](u32 index) { // Bit 0: less, bit 1: equal, bit 2: greater.
+    return !unordered && ((a < b && (index & 1u) != 0) || (a == b && (index & 2u) != 0) ||
+                          (a > b && (index & 4u) != 0));
+  };
+  return (op & 8u) == 0 ? ordered(op & 7u) : !ordered(~op & 7u);
+}
+
+// v_cmp writes VCC (VOPC) or an SGPR pair (VOP3); v_cmpx writes only EXEC, never VCC.
+// dest[0]: VOPC result, dest[1]: VOP3 result, dest[2]: VCC after a VOPC v_cmpx.
+constexpr uint64_t CompareVcc = 0x33cc55aa0ff0c3a5ull;
+
+TestCase VectorCompareTable(const char *name, u32 opcode, ShaderOpcode decoded, bool cmpx,
+                            std::vector<std::vector<u32>> rows, u32 source_words,
+                            std::function<bool(const u32 *a, const u32 *b)> compare,
+                            bool sdwa_words = false) {
+  using O = ShaderOpcode;
+  LaneTable table;
+  table.name = name;
+  table.opcodes = {decoded, O::V_CNDMASK_B32};
+  for (auto &row : rows) {
+    row.insert(row.end(), {0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu, 0xdeadbeefu});
+  }
+  table.rows = std::move(rows);
+  const u32 b_offset = static_cast<u32>(table.rows.front().size()) - 4u - source_words;
+  table.sources = source_words + b_offset;
+  table.float_mode = b_offset == 2 ? 0xc0 : 0xf0;
+  const u32 a = LaneTable::FirstSource, b = LaneTable::FirstSource + b_offset;
+  const u32 out = LaneTable::FirstDest;
+  table.emit = [=](std::vector<u32> *code) {
+    AppendSMovLiteral(code, 106, static_cast<u32>(CompareVcc));
+    AppendSMovLiteral(code, 107, static_cast<u32>(CompareVcc >> 32u));
+    const auto run = [&](u32 slot, const std::vector<u32> &words) {
+      code->insert(code->end(), words.begin(), words.end());
+      if (cmpx) {
+        code->push_back(EncodeVop1(0x01, out + slot, InlineU32(1)));
+        AppendSetExec(code, LaneTable::Exec);
+      }
+    };
+    run(0, {EncodeVopc(opcode, Vgpr(a), b)});
+    if (!cmpx) { // Keep the VOPC result: the next form writes s[20:21], the SDWA one s[22:23].
+      code->push_back(EncodeSop1(0x04, 24, 106));
+    }
+    run(1, {EncodeVop3Word0(opcode, cmpx ? 126 : 20), EncodeVop3Word1(Vgpr(a), Vgpr(b))});
+    if (sdwa_words) { // src0 = its high word, src1 = its low word.
+      run(3, {EncodeVopc(opcode, 249, b), EncodeVopcSdwa(a, 22, cmpx ? 0 : 1, 5, 4)});
+    }
+  };
+  table.after = [=](std::vector<u32> *code) {
+    if (!cmpx) {
+      AppendVop3(code, 0x101, out, InlineU32(0), InlineU32(1), 24);
+      AppendVop3(code, 0x101, out + 1, InlineU32(0), InlineU32(1), 20);
+      if (sdwa_words) {
+        AppendVop3(code, 0x101, out + 3, InlineU32(0), InlineU32(1), 22);
+      }
+    }
+    code->push_back(EncodeVop2(0x01, out + 2, InlineU32(0), LaneTable::FirstDest + 4));
+  };
+  // v24 = 1 feeds the VCC readback; it is set before EXEC narrows.
+  const auto emit = table.emit;
+  table.emit = [=](std::vector<u32> *code) {
+    AppendSetExec(code, ~uint64_t{0});
+    AppendVMovU32(code, LaneTable::FirstDest + 4, 1);
+    AppendSetExec(code, LaneTable::Exec);
+    emit(code);
+  };
+  table.reference = [=](const u32 *source, u32 *dest, bool active, u32 lane) {
+    const bool result = active && compare(source, source + b_offset);
+    const auto set = [&](u32 slot, bool value) {
+      // A v_cmpx marks only the lanes it leaves enabled; a v_cmp clears the disabled ones.
+      if (!cmpx) {
+        dest[slot] = value;
+      } else if (value) {
+        dest[slot] = 1u;
+      }
+    };
+    set(0, result);
+    set(1, result);
+    dest[2] = cmpx ? static_cast<u32>((CompareVcc >> lane) & 1u) : u32{result};
+    if (sdwa_words) {
+      const u32 high = source[0] >> 16u, low = source[b_offset] & 0xffffu;
+      set(3, active && compare(&high, &low));
+    }
+  };
+  return MakeLaneTable(table);
+}
+
+std::vector<TestCase> Rdna2CompareCases() {
+  using O = ShaderOpcode;
+  std::vector<TestCase> tests;
+  const auto half = [](const u32 *word) { return HalfValue(*word & 0xffffu); };
+
+  // F16: every pair of edges, with unrelated high halves.
+  std::vector<std::vector<u32>> half_rows;
+  for (size_t i = 0; i < std::size(HalfEdges); ++i) {
+    for (size_t j = 0; j < std::size(HalfEdges); ++j) {
+      const u32 other = HalfEdges[(i * 5 + j) % std::size(HalfEdges)];
+      half_rows.push_back({(other << 16u) | HalfEdges[i], 0x3e000000u | HalfEdges[j]});
+    }
+  }
+  struct HalfForm {
+    const char *name;
+    u32 opcode;
+    O decoded;
+    bool cmpx;
+  };
+  static constexpr HalfForm half_forms[] = {
+      {"Rdna2CmpFF16", 0xc8, O::V_CMP_F_F16, false},
+      {"Rdna2CmpOF16", 0xcf, O::V_CMP_O_F16, false},
+      {"Rdna2CmpNlgF16", 0xea, O::V_CMP_NLG_F16, false},
+      {"Rdna2CmpTruF16", 0xef, O::V_CMP_TRU_F16, false},
+      {"Rdna2CmpxFF16", 0xd8, O::V_CMPX_F_F16, true},
+      {"Rdna2CmpxLgF16", 0xdd, O::V_CMPX_LG_F16, true},
+      {"Rdna2CmpxOF16", 0xdf, O::V_CMPX_O_F16, true},
+      {"Rdna2CmpxUF16", 0xf8, O::V_CMPX_U_F16, true},
+      {"Rdna2CmpxNlgF16", 0xfa, O::V_CMPX_NLG_F16, true},
+      {"Rdna2CmpxTruF16", 0xff, O::V_CMPX_TRU_F16, true}};
+  for (const auto &form : half_forms) {
+    // 0xc8-0xcf and 0xd8-0xdf hold the first eight compares, 0xe8-0xef and 0xf8-0xff the others.
+    const u32 op = (form.opcode & 7u) | ((form.opcode & 0x20u) != 0 ? 8u : 0u);
+    tests.push_back(VectorCompareTable(
+        form.name, form.opcode, form.decoded, form.cmpx, half_rows, 1,
+        [=](const u32 *a, const u32 *b) { return FloatCompareResult(op, half(a), half(b)); }, true));
+  }
+
+  const std::vector<std::vector<u32>> words = {
+      {0, 0},           {0, 1},           {1, 0},           {0x7fffffffu, 0x80000000u},
+      {0xffffffffu, 0}, {0x3f800000u, 0x3f800000u}, {0x7fc00000u, 0}, {0x80000000u, 0x7fffffffu}};
+  tests.push_back(VectorCompareTable("Rdna2CmpxFF32", 0x10, O::V_CMPX_F_F32, true, words, 1,
+                                     [](const u32 *, const u32 *) { return false; }));
+  tests.push_back(VectorCompareTable("Rdna2CmpxFI32", 0x90, O::V_CMPX_F_I32, true, words, 1,
+                                     [](const u32 *, const u32 *) { return false; }));
+  tests.push_back(VectorCompareTable("Rdna2CmpxTU32", 0xd7, O::V_CMPX_T_U32, true, words, 1,
+                                     [](const u32 *, const u32 *) { return true; }));
+  std::vector<std::vector<u32>> shorts;
+  for (u32 a : {0u, 1u, 0x7fffu, 0x8000u, 0xffffu}) {
+    for (u32 b : {0u, 1u, 0x7fffu, 0x8000u, 0xffffu}) {
+      shorts.push_back({(~a << 16u) | a, (a << 16u) | b});
+    }
+  }
+  tests.push_back(VectorCompareTable(
+      "Rdna2CmpxLeU16", 0xbb, O::V_CMPX_LE_U16, true, shorts, 1,
+      [](const u32 *a, const u32 *b) { return (*a & 0xffffu) <= (*b & 0xffffu); }, true));
+
+  // Every F64 class against each mask bit alone, its complement and unused mask bits.
+  std::vector<std::vector<u32>> classes;
+  for (const auto value : DoubleEdges) {
+    for (u32 bit = 0; bit < 10; ++bit) {
+      for (u32 mask : {1u << bit, 0x3ffu & ~(1u << bit), 0xfffffc00u}) {
+        if (mask != 0xfffffc00u || bit == 0) {
+          classes.push_back({static_cast<u32>(value), static_cast<u32>(value >> 32u), mask});
+        }
+      }
+    }
+  }
+  const auto class_of = [](const u32 *a, const u32 *mask) {
+    const auto bits = a[0] | (uint64_t{a[1]} << 32u);
+    const bool negative = (bits >> 63u) != 0;
+    const auto exponent = (bits >> 52u) & 0x7ffu;
+    const auto mantissa = bits & 0xfffffffffffffull;
+    u32 bit = 0;
+    if (exponent == 0x7ffu && mantissa != 0) {
+      bit = (mantissa >> 51u) != 0 ? 1 : 0;
+    } else if (exponent == 0x7ffu) {
+      bit = negative ? 2 : 9;
+    } else if (exponent != 0) {
+      bit = negative ? 3 : 8;
+    } else if (mantissa != 0) {
+      bit = negative ? 4 : 7;
+    } else {
+      bit = negative ? 5 : 6;
+    }
+    return ((*mask >> bit) & 1u) != 0;
+  };
+  tests.push_back(VectorCompareTable("Rdna2CmpClassF64", 0xa8, O::V_CMP_CLASS_F64, false, classes,
+                                     1, class_of));
+  tests.push_back(VectorCompareTable("Rdna2CmpxClassF64", 0xb8, O::V_CMPX_CLASS_F64, true, classes,
+                                     1, class_of));
+
+  // Source forms of v_cmp_class_f64: |x| then -|x|, an inline and a literal (the high word) f64.
+  LaneTable sources;
+  sources.name = "Rdna2CmpClassF64Sources";
+  sources.opcodes = {O::V_CMP_CLASS_F64, O::V_CNDMASK_B32};
+  sources.sources = 3;
+  sources.float_mode = 0xc0;
+  for (auto row : classes) {
+    row.insert(row.end(), {7, 7, 7, 7});
+    sources.rows.push_back(std::move(row));
+  }
+  sources.emit = [](std::vector<u32> *code) {
+    AppendVop3(code, 0xa8, 20, Vgpr(1), Vgpr(3), 0, 1);
+    AppendVop3(code, 0xa8, 22, Vgpr(1), Vgpr(3), 0, 1, 0, false, 0, 1);
+    AppendVop3(code, 0xa8, 24, 243, Vgpr(3)); // -1.0
+    AppendVop3(code, 0xa8, 26, 255, Vgpr(3));
+    code->push_back(0x00080000u); // A denormal: the literal is the high word.
+  };
+  sources.after = [](std::vector<u32> *code) {
+    for (u32 i = 0; i < 4; ++i) {
+      AppendVop3(code, 0x101, LaneTable::FirstDest + i, InlineU32(0), InlineU32(1), 20 + i * 2);
+    }
+  };
+  sources.reference = [class_of](const u32 *source, u32 *dest, bool active, u32) {
+    const u32 values[4][2] = {{source[0], source[1] & 0x7fffffffu},
+                              {source[0], source[1] | 0x80000000u},
+                              {0, 0xbff00000u},
+                              {0, 0x00080000u}};
+    for (u32 i = 0; i < 4; ++i) {
+      dest[i] = active && class_of(values[i], source + 2);
+    }
+  };
+  tests.push_back(MakeLaneTable(sources));
+  return tests;
+}
+
+// Encodings that must keep stopping with a message.
+void CheckRdna2Unsupported(const char *name, const std::vector<u32> &words) {
+  namespace D = ShaderRecompiler::Decoder;
+  D::Instruction decoded;
+  auto code = words;
+  code.resize(4);
+  D::DecodeInstruction(code, 0, decoded);
+  Require(name, "decode", decoded.opcode == ShaderOpcode::UNSUPPORTED,
+          "the encoding should be refused");
+}
+
+using Rdna2Family = std::pair<const char *, std::vector<TestCase> (*)()>;
+constexpr Rdna2Family Rdna2Families[] = {
+    {"compare", Rdna2CompareCases},
+};
+
+void CheckRdna2Limits() {
+  // RDNA2 has no SDWA or DPP form of the f64 class compare.
+  CheckRdna2Unsupported("V_CMP_CLASS_F64 SDWA", {EncodeVopc(0xa8, 249, 3), EncodeVopcSdwa(1)});
+  CheckRdna2Unsupported("V_CMP_CLASS_F64 DPP", {EncodeVopc(0xa8, 250, 3), EncodeVop1Dpp(1, 0xe4)});
+}

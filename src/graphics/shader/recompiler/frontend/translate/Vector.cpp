@@ -27,9 +27,11 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 
 		case O::V_CMP_F_I32:
 		case O::V_CMP_F_U32: EmitCompareConstant(inst, false, false); return;
+		case O::V_CMPX_F_I32:
 		case O::V_CMPX_F_U32: EmitCompareConstant(inst, false, false); return;
 		case O::V_CMP_T_I32:
 		case O::V_CMP_T_U32:
+		case O::V_CMPX_T_U32:
 		case O::V_CMPX_T_I32: EmitCompareConstant(inst, true, false); return;
 		case O::V_CMP_EQ_U32:
 		case O::V_CMP_EQ_I32:
@@ -159,6 +161,7 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			EmitInteger16Compare(inst, IR::ValueOpcode::ULessThan32, false);
 			return;
 		case O::V_CMP_LE_U16:
+		case O::V_CMPX_LE_U16:
 			EmitInteger16Compare(inst, IR::ValueOpcode::ULessThanEqual32, false);
 			return;
 		case O::V_CMP_GT_I16:
@@ -178,7 +181,12 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			EmitInteger16Compare(inst, IR::ValueOpcode::SLessThanEqual32, true);
 			return;
 
+		case O::V_CMP_F_F16:
+		case O::V_CMPX_F_F16:
+		case O::V_CMPX_F_F32:
 		case O::V_CMP_F_F32: EmitCompareConstant(inst, false, false); return;
+		case O::V_CMP_TRU_F16:
+		case O::V_CMPX_TRU_F16:
 		case O::V_CMP_TRU_F32:
 		case O::V_CMPX_TRU_F32: EmitCompareConstant(inst, true, false); return;
 		case O::V_CMP_EQ_F32:
@@ -290,7 +298,12 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdEqual32, true);
 			return;
 		case O::V_CMP_LG_F16:
+		case O::V_CMPX_LG_F16:
 			EmitFloatCompare(inst, IR::ValueOpcode::FPOrdNotEqual32, true);
+			return;
+		case O::V_CMP_NLG_F16:
+		case O::V_CMPX_NLG_F16:
+			EmitFloatCompare(inst, IR::ValueOpcode::FPUnordEqual32, true);
 			return;
 		case O::V_CMP_GT_F16:
 		case O::V_CMPX_GT_F16:
@@ -332,9 +345,14 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CMPX_O_F32: EmitFloatOrderedCompare(inst, true); return;
 		case O::V_CMP_U_F32:
 		case O::V_CMPX_U_F32: EmitFloatOrderedCompare(inst, false); return;
-		case O::V_CMP_U_F16: EmitFloatOrderedCompare(inst, false, IR::Type::F16); return;
+		case O::V_CMP_O_F16:
+		case O::V_CMPX_O_F16: EmitFloatOrderedCompare(inst, true, IR::Type::F16); return;
+		case O::V_CMP_U_F16:
+		case O::V_CMPX_U_F16: EmitFloatOrderedCompare(inst, false, IR::Type::F16); return;
 		case O::V_CMP_CLASS_F32:
 		case O::V_CMPX_CLASS_F32: EmitFloatClassCompare(inst); return;
+		case O::V_CMP_CLASS_F64:
+		case O::V_CMPX_CLASS_F64: EmitFloat64ClassCompare(inst); return;
 		case O::V_CMP_CLASS_F16:
 		case O::V_CMPX_CLASS_F16: EmitFloatClassCompare(inst, true); return;
 

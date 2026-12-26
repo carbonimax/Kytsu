@@ -47315,6 +47315,8 @@ TestCase Wave32VccMasksPreserveOtherHalf() {
   return test;
 }
 
+#include "Rdna2InstructionGpuTests.inc"
+
 TestCase VectorCompareF16Ops() {
   using O = ShaderOpcode;
 
@@ -64930,6 +64932,11 @@ std::vector<TestCase> MakeCases() {
   AddCase(MultipleWorkitemsGlobalId);
   AddCase(DispatcherIrreducibleControlFlow);
 
+  for (const auto &family : Rdna2Families) {
+    for (auto &test : family.second()) {
+      cases.push_back(std::move(test));
+    }
+  }
   return cases;
 }
 
@@ -73559,6 +73566,23 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageAtomicSignedMinMax<true>());
     return 0;
   }
+  if (argc == 2 && std::strncmp(argv[1], "--rdna2-", 8) == 0) {
+    // --rdna2-all-only, or one family: --rdna2-compare-only, ...
+    const std::string selected(argv[1] + 8);
+    VulkanHarness vulkan;
+    u32 ran = 0;
+    for (const auto &[family, cases] : Rdna2Families) {
+      if (selected == "all-only" || selected == std::string(family) + "-only") {
+        for (const auto &test : cases()) {
+          RunCase(&vulkan, test);
+        }
+        ran++;
+      }
+    }
+    CheckRdna2Limits();
+    Require("Rdna2Instructions", "family", ran != 0, "unknown family: " + selected);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--s-memrealtime-spirv-only") == 0) {
     auto tests = ScalarMemRealtimeCases();
     for (auto &test : tests) {
@@ -75312,6 +75336,7 @@ int main(int argc, char **argv) {
   }
   const auto tests = MakeCases();
   const auto graphics_tests = MakeGraphicsCases();
+  CheckRdna2Limits();
   CheckOpcodeCoverage(tests, graphics_tests);
   for (const auto &test : tests) {
     RunCase(&vulkan, test);
