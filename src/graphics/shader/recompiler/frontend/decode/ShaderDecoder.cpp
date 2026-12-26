@@ -729,10 +729,18 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::TBUFFER_LOAD_FORMAT_XY:
 		case Opcode::TBUFFER_LOAD_FORMAT_XYZ:
 		case Opcode::TBUFFER_LOAD_FORMAT_XYZW:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_X:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XY:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XYZ:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XYZW:
 		case Opcode::TBUFFER_STORE_FORMAT_X:
 		case Opcode::TBUFFER_STORE_FORMAT_XY:
 		case Opcode::TBUFFER_STORE_FORMAT_XYZ:
 		case Opcode::TBUFFER_STORE_FORMAT_XYZW:
+		case Opcode::TBUFFER_STORE_FORMAT_D16_X:
+		case Opcode::TBUFFER_STORE_FORMAT_D16_XY:
+		case Opcode::TBUFFER_STORE_FORMAT_D16_XYZ:
+		case Opcode::TBUFFER_STORE_FORMAT_D16_XYZW:
 		case Opcode::BUFFER_ATOMIC_SWAP:
 		case Opcode::BUFFER_ATOMIC_CMPSWAP:
 		case Opcode::BUFFER_ATOMIC_SWAP_X2:

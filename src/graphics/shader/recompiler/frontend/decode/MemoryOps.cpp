@@ -99,6 +99,14 @@ constexpr MemoryOpcodeInfo MTBUF_OPCODE_LIST[] = {
     {0x05u, Opcode::TBUFFER_STORE_FORMAT_XY, 2, 32, false, true, true},
     {0x06u, Opcode::TBUFFER_STORE_FORMAT_XYZ, 3, 32, false, true, true},
     {0x07u, Opcode::TBUFFER_STORE_FORMAT_XYZW, 4, 32, false, true, true},
+    {0x08u, Opcode::TBUFFER_LOAD_FORMAT_D16_X, 1, 16, false, true, true},
+    {0x09u, Opcode::TBUFFER_LOAD_FORMAT_D16_XY, 1, 16, false, true, true, 2},
+    {0x0au, Opcode::TBUFFER_LOAD_FORMAT_D16_XYZ, 2, 16, false, true, true, 3},
+    {0x0bu, Opcode::TBUFFER_LOAD_FORMAT_D16_XYZW, 2, 16, false, true, true, 4},
+    {0x0cu, Opcode::TBUFFER_STORE_FORMAT_D16_X, 1, 16, false, true, true},
+    {0x0du, Opcode::TBUFFER_STORE_FORMAT_D16_XY, 1, 16, false, true, true, 2},
+    {0x0eu, Opcode::TBUFFER_STORE_FORMAT_D16_XYZ, 2, 16, false, true, true, 3},
+    {0x0fu, Opcode::TBUFFER_STORE_FORMAT_D16_XYZW, 2, 16, false, true, true, 4},
 };
 
 constexpr MemoryOpcodeInfo FLAT_OPCODE_LIST[] = {
@@ -249,6 +257,10 @@ bool InstructionMayWriteMemory(const Instruction& inst) {
 		case Opcode::TBUFFER_LOAD_FORMAT_XY:
 		case Opcode::TBUFFER_LOAD_FORMAT_XYZ:
 		case Opcode::TBUFFER_LOAD_FORMAT_XYZW:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_X:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XY:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XYZ:
+		case Opcode::TBUFFER_LOAD_FORMAT_D16_XYZW:
 		case Opcode::FLAT_LOAD_UBYTE:
 		case Opcode::FLAT_LOAD_SBYTE:
 		case Opcode::FLAT_LOAD_USHORT:

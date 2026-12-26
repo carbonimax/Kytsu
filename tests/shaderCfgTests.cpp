@@ -19607,12 +19607,6 @@ void TestNewShaderRecompilerUnsupportedMemoryDecode() {
                              static_cast<uint32_t>(std::size(flat_unknown)),
                              "FLAT", "opcode=0x7e");
 
-  const uint32_t mtbuf_unknown[] = {EncodeMtbuf0(0x08, 14, 7, 4),
-                                    EncodeMtbuf1(0x08, 9, 0, 1), 0xbf810000u};
-  CheckNewDecoderUnsupported(mtbuf_unknown,
-                             static_cast<uint32_t>(std::size(mtbuf_unknown)),
-                             "MTBUF", "opcode=0x08");
-
   const uint32_t bpermute_gds[] = {
       EncodeDs0(0xb3) | (1u << 17u), EncodeDs1(1, 3, 17), 0xbf810000u};
   CheckNewDecoderUnsupported(bpermute_gds,

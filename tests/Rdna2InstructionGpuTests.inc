@@ -340,6 +340,111 @@ std::vector<TestCase> Rdna2CompareCases() {
   return tests;
 }
 
+// Typed D16 loads pack two components per VGPR and keep the half an odd count leaves unused; stores
+// write the whole format, with zero for the components the opcode does not supply.
+std::vector<TestCase> Rdna2TypedD16Cases() {
+  using F = Prospero::BufferFormat;
+  using O = ShaderOpcode;
+  struct Format {
+    const char *name;
+    F format;
+    std::array<u32, 4> memory; // The words a load reads.
+    std::array<u32, 4> loaded; // The halves it produces.
+    std::array<u32, 4> halves; // The halves a store takes.
+    std::array<u32, 4> stored; // The components they become.
+    u32 bits;
+  };
+  static constexpr Format formats[] = {
+      // 0x3f001002 lies between two halves, nearer to 0x3801; 0x33800000 is the smallest denormal.
+      {"Float32", F::k32_32_32_32Float, {0x3f800000u, 0x3f001002u, 0x80000000u, 0x33800000u},
+       {0x3c00, 0x3801, 0x8000, 0x0001}, {0x3c00, 0x8000, 0x0001, 0xfc00},
+       {0x3f800000u, 0x80000000u, 0x33800000u, 0xff800000u}, 32},
+      {"Float16", F::k16_16_16_16Float, {0x80003c00u, 0xfc000001u}, {0x3c00, 0x8000, 0x0001, 0xfc00},
+       {0x7bff, 0x7d01, 0x8001, 0x7c00}, {0x7bff, 0x7d01, 0x8001, 0x7c00}, 16},
+      {"Unorm8", F::k8_8_8_8UNorm, {0xff0080ffu}, {0x3c00, 0x3804, 0x0000, 0x3c00},
+       {0x3c00, 0x3800, 0xbc00, 0x7e00}, {0xff, 0x80, 0x00, 0x00}, 8},
+      {"Uint32", F::k32_32_32_32UInt, {0x10000u, 7u, 0xffffu, 0x80000000u},
+       {0xffff, 0x0007, 0xffff, 0xffff}, {0xffff, 0x0001, 0x8000, 0x7fff},
+       {0xffffu, 1u, 0x8000u, 0x7fffu}, 32},
+      {"Sint32", F::k32_32_32_32SInt, {0xffff7fffu, 0x8000u, 0xffffffffu, 5u},
+       {0x8000, 0x7fff, 0xffff, 0x0005}, {0xffff, 0x0001, 0x8000, 0x7fff},
+       {0xffffffffu, 1u, 0xffff8000u, 0x7fffu}, 32}};
+  static constexpr O loads[] = {O::TBUFFER_LOAD_FORMAT_D16_X, O::TBUFFER_LOAD_FORMAT_D16_XY,
+                                O::TBUFFER_LOAD_FORMAT_D16_XYZ, O::TBUFFER_LOAD_FORMAT_D16_XYZW};
+  static constexpr O stores[] = {O::TBUFFER_STORE_FORMAT_D16_X, O::TBUFFER_STORE_FORMAT_D16_XY,
+                                 O::TBUFFER_STORE_FORMAT_D16_XYZ, O::TBUFFER_STORE_FORMAT_D16_XYZW};
+  static constexpr const char *channels[] = {"X", "Xy", "Xyz", "Xyzw"};
+  // v[0:1] sits before the data, words 0-3 of the buffer hold the memory, words 4-6 the results.
+  static constexpr std::array<u32, 3> registers = {0xabcd1234u, 0xbeef5678u, 0xcafef00du};
+  std::vector<TestCase> tests;
+  for (const auto &format : formats) {
+    const u32 encoded = BufferFormat(format.format);
+    for (u32 count = 1; count <= 4; ++count) {
+      for (const bool active : {true, false}) {
+        if (!active && &format != &formats[0]) {
+          continue;
+        }
+        for (const bool store : {false, true}) {
+          TestCase test;
+          static std::deque<std::string> names;
+          test.name = names
+                          .emplace_back(std::string("Rdna2Typed") + (store ? "Store" : "Load") +
+                                        "D16" + channels[count - 1] + format.name +
+                                        (active ? "" : "Inactive"))
+                          .c_str();
+          auto &code = test.code;
+          auto values = registers;
+          if (store) {
+            values[0] = format.halves[0] | (format.halves[1] << 16u);
+            values[1] = format.halves[2] | (format.halves[3] << 16u);
+          }
+          for (u32 i = 0; i < 3; ++i) {
+            AppendVMovLiteral(&code, 16 + i, values[i]);
+          }
+          AppendVMovU32(&code, 20, 0);
+          if (!active) {
+            code.push_back(EncodeSop1(0x04, 126, InlineU32(0)));
+          }
+          const u32 opcode = (store ? 0x0bu : 0x07u) + count;
+          code.push_back(EncodeMtbuf0(opcode, encoded & 0xfu, encoded >> 4u));
+          code.push_back(EncodeMtbuf1(opcode, 16, 0, 20));
+          if (!active) {
+            code.push_back(EncodeSMovB32(126, InlineU32(1)));
+            code.push_back(EncodeSMovB32(127, InlineU32(0)));
+          }
+          for (u32 i = 0; i < 3; ++i) {
+            AppendStoreVgpr(&code, 16 + i, 4 + i);
+          }
+          AppendEnd(&code);
+          test.initial.assign(format.memory.begin(), format.memory.end());
+          if (store) {
+            test.initial.assign(4, 0xdeadbeefu);
+          }
+          test.initial.resize(8, 0x5a5a5a5au);
+          test.expected = test.initial;
+          if (active && store) {
+            const u32 words = 4 * format.bits / 32;
+            std::fill_n(test.expected.begin(), words, 0u);
+            for (u32 i = 0; i < count; ++i) {
+              test.expected[i * format.bits / 32] |= format.stored[i] << (i * format.bits % 32);
+            }
+          } else if (active) {
+            for (u32 i = 0; i < count; ++i) {
+              const u32 shift = i % 2 * 16;
+              values[i / 2] = (values[i / 2] & ~(0xffffu << shift)) | (format.loaded[i] << shift);
+            }
+          }
+          std::copy_n(values.begin(), 3, test.expected.begin() + 4);
+          test.opcodes = {O::V_MOV_B32, store ? stores[count - 1] : loads[count - 1],
+                          O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+          tests.push_back(std::move(test));
+        }
+      }
+    }
+  }
+  return tests;
+}
+
 // Encodings that must keep stopping with a message.
 void CheckRdna2Unsupported(const char *name, const std::vector<u32> &words) {
   namespace D = ShaderRecompiler::Decoder;
@@ -354,6 +459,7 @@ void CheckRdna2Unsupported(const char *name, const std::vector<u32> &words) {
 using Rdna2Family = std::pair<const char *, std::vector<TestCase> (*)()>;
 constexpr Rdna2Family Rdna2Families[] = {
     {"compare", Rdna2CompareCases},
+    {"typed-d16", Rdna2TypedD16Cases},
 };
 
 void CheckRdna2Limits() {
