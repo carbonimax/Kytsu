@@ -1676,6 +1676,74 @@ void TestNpWebApi2Memory() {
         "NpWebApi2 termination removes only the selected library context");
 }
 
+void CreateFolderLink(const std::filesystem::path &link, const std::filesystem::path &target) {
+#ifdef _WIN32
+  // A junction needs no administrator rights, unlike a symbolic link.
+  const auto command =
+      L"mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >nul";
+  Check(_wsystem(command.c_str()) == 0, "create a junction");
+#else
+  std::filesystem::create_directory_symlink(target, link);
+#endif
+}
+
+void CheckHostLinks(const std::filesystem::path &root) {
+  namespace Kernel = Libs::LibKernel;
+  constexpr int CreateForWrite = 0x0201;
+  const auto outside = root / "links-outside";
+  const auto mount = root / "links-mount";
+  std::filesystem::create_directories(outside);
+  std::filesystem::create_directories(mount / "inside");
+  Common::File fixture;
+  Check(fixture.Create(outside / "secret"), "create file outside the mount");
+  fixture.Close();
+  Check(fixture.Create(mount / "inside" / "data"), "create file inside the mount");
+  fixture.Close();
+  CreateFolderLink(mount / "out", outside);
+  CreateFolderLink(mount / "in", mount / "inside");
+  CreateFolderLink(root / "links-alias", mount);
+
+  // The mounted folder may itself be reached through a link.
+  for (const auto &folder : {mount, root / "links-alias", mount / ""}) {
+    FileSystem::Mount(folder, "/links");
+    FileSystem::FileStat stat {};
+    Check(FileSystem::KernelOpen("/links/out/secret", 0, 0) == Kernel::KERNEL_ERROR_ENOENT &&
+              FileSystem::KernelStat("/links/out/secret", &stat) == Kernel::KERNEL_ERROR_ENOENT &&
+              FileSystem::KernelOpen("/links/out", 0x00020000, 0) == Kernel::KERNEL_ERROR_ENOENT &&
+              FileSystem::GetRealFilename("/links/out/secret").empty(),
+          "a link out of the mount is not readable");
+    Check(FileSystem::KernelOpen("/links/out/new", CreateForWrite, 0777) < 0 &&
+              FileSystem::KernelMkdir("/links/out/folder", 0777) != OK &&
+              FileSystem::KernelUnlink("/links/out/secret") != OK &&
+              !std::filesystem::exists(outside / "new") &&
+              !std::filesystem::exists(outside / "folder") &&
+              std::filesystem::exists(outside / "secret"),
+          "a link out of the mount is not writable");
+    const int fd = FileSystem::KernelOpen("/links/in/data", 0, 0);
+    Check(fd >= 3 && FileSystem::KernelClose(fd) == OK, "a link inside the mount still works");
+    Check(FileSystem::GetRealFilename("/links/missing/file") == folder / "missing" / "file",
+          "a missing path is not taken for an escape");
+    FileSystem::Umount("/links");
+  }
+
+  FileSystem::Mount(mount, "/links");
+  std::filesystem::remove_all(outside);
+  Check(FileSystem::KernelOpen("/links/out", CreateForWrite, 0777) < 0 &&
+            FileSystem::KernelMkdir("/links/out", 0777) != OK && !std::filesystem::exists(outside),
+        "a dangling link does not create its target");
+  FileSystem::Umount("/links");
+
+  FileSystem::Mount(root / "links-missing", "/links");
+  Check(FileSystem::GetRealFilename("/links/file") == root / "links-missing" / "file",
+        "a mount whose folder does not exist yet still resolves");
+  FileSystem::Umount("/links");
+
+  for (const auto &link : {mount / "out", mount / "in", root / "links-alias"}) {
+    std::filesystem::remove(link);
+  }
+  std::filesystem::remove_all(mount);
+}
+
 void CheckMountRoot(const std::filesystem::path &root) {
   Common::File cache;
   Check(cache.Create(root / "rpf.cache"), "create directory listing fixture");
@@ -1824,7 +1892,13 @@ void CheckReadOnlyAppFolder(const std::filesystem::path &root) {
             FileSystem::KernelClose(read) == OK && FileSystem::KernelClose(create_existing) == OK &&
             FileSystem::KernelClose(create_directory) == OK,
         "/app0 opens existing files and directories for reading, also with O_CREAT");
+  for (const int flags : {1, 2, 0x0601}) {
+    Check(FileSystem::KernelOpen("/hostapp/dir", flags, 0777) ==
+              Libs::LibKernel::KERNEL_ERROR_EISDIR,
+          "a directory opened for writing is EISDIR");
+  }
   const int write = FileSystem::KernelOpen("/hostapp/written.bin", 0x0601, 0666);
+  Check(write == read, "a failed directory open frees its descriptor");
   Check(write >= 3 && FileSystem::KernelClose(write) == OK &&
             std::filesystem::exists(folder / "written.bin"),
         "the folder stays writable through another mount");
@@ -4062,6 +4136,7 @@ int main(int argc, char** argv) {
   TestSharedDescriptorTable();
   TestSessionSignalingDescriptors();
   CheckMountRoot(temporary.Path());
+  CheckHostLinks(temporary.Path());
   CheckUnmappedPaths(temporary.Path());
   CheckArchiveMount(temporary.Path());
   CheckReadOnlyAppFolder(temporary.Path());

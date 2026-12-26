@@ -807,6 +807,15 @@ add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
 )
 target_include_directories(ime_dialog_tests PRIVATE ${inc_headers})
 
+add_executable(ime_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ImeTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/ime.cpp"
+	"${KYTY_SOURCE_DIR}/libs/imeCommon.cpp"
+)
+target_compile_definitions(ime_tests PRIVATE KYTY_IME_TESTS)
+target_link_libraries(ime_tests common fmt::fmt)
+target_include_directories(ime_tests PRIVATE ${inc_headers})
+
 add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/MemoryTrackerTests.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/host_gpu/pageManager.cpp"
@@ -967,6 +976,9 @@ add_executable(occlusion_queries_tests EXCLUDE_FROM_ALL
 target_link_libraries(occlusion_queries_tests common fmt::fmt Vulkan::Headers)
 target_include_directories(occlusion_queries_tests PRIVATE ${inc_headers})
 
+add_kyty_full_emulator_test(command_scheduler_tests
+	"${KYTY_TESTS_DIR}/CommandSchedulerTests.cpp")
+
 add_executable(ces_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CesTests.cpp")
 target_link_libraries(ces_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(ces_tests PRIVATE ${inc_headers})
@@ -987,6 +999,15 @@ add_kyty_full_emulator_test(http_uri_parse_tests
 
 add_kyty_full_emulator_test(http2_abort_request_tests
 	"${KYTY_TESTS_DIR}/Http2AbortRequestTests.cpp")
+
+add_executable(net_request_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/NetRequestTests.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libHttp2.cpp"
+	"${KYTY_SOURCE_DIR}/libs/libNpWebApi2.cpp"
+	"${KYTY_SOURCE_DIR}/loader/symbolDatabase.cpp"
+	"${KYTY_SOURCE_DIR}/loader/timer.cpp")
+target_link_libraries(net_request_tests common kyty_test_gtest)
+target_include_directories(net_request_tests PRIVATE ${inc_headers})
 
 add_executable(rtc_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/RtcTests.cpp"
@@ -1212,6 +1233,7 @@ if(BUILD_TESTING)
 	         COMMAND $<TARGET_FILE:kyty_emulator> --help --output-resolution 720p)
 	set_tests_properties(emulator_output_resolution_invalid PROPERTIES WILL_FAIL TRUE)
 	add_test(NAME ime_dialog COMMAND $<TARGET_FILE:ime_dialog_tests>)
+	add_test(NAME ime COMMAND $<TARGET_FILE:ime_tests>)
 	add_test(NAME net_resolver COMMAND $<TARGET_FILE:net_resolver_tests>)
 	add_test(NAME shader_cfg COMMAND $<TARGET_FILE:shader_cfg_tests>)
 	add_test(NAME gpu_blit_shaders COMMAND $<TARGET_FILE:gpu_blit_shader_tests>)
@@ -1314,11 +1336,13 @@ if(BUILD_TESTING)
 	add_test(NAME jpeg_dec COMMAND $<TARGET_FILE:jpeg_dec_tests>)
 	add_test(NAME jpeg_enc COMMAND $<TARGET_FILE:jpeg_enc_tests>)
 	add_test(NAME occlusion_queries COMMAND $<TARGET_FILE:occlusion_queries_tests>)
+	add_test(NAME command_scheduler COMMAND $<TARGET_FILE:command_scheduler_tests>)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
 	add_test(NAME rtc_format COMMAND $<TARGET_FILE:rtc_format_tests>)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
 	add_test(NAME http2_abort_request COMMAND $<TARGET_FILE:http2_abort_request_tests>)
+	add_test(NAME net_request COMMAND $<TARGET_FILE:net_request_tests>)
 	add_test(NAME rtc COMMAND $<TARGET_FILE:rtc_tests>)
 	add_test(NAME voice COMMAND $<TARGET_FILE:voice_tests>)
 	add_test(NAME playgo COMMAND $<TARGET_FILE:playgo_tests>)
@@ -1568,6 +1592,7 @@ if(BUILD_TESTING)
 
 	add_custom_target(kyty_tests DEPENDS
 		ime_dialog_tests
+		ime_tests
 		shader_cfg_tests
 		scalar_provenance_tests
 		image_page_table_tests
@@ -1631,11 +1656,13 @@ if(BUILD_TESTING)
 		jpeg_dec_tests
 		jpeg_enc_tests
 		occlusion_queries_tests
+		command_scheduler_tests
 		ces_tests
 		rtc_format_tests
 		save_data_dialog_tests
 		http_uri_parse_tests
 		http2_abort_request_tests
+		net_request_tests
 		rtc_tests
 		voice_tests
 		playgo_tests

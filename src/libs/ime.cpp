@@ -154,7 +154,7 @@ void SyncTextBuffersLocked() {
 }
 
 bool QueueEventLocked(QueuedEvent event) {
-	if (g_state.events.size() == EVENT_QUEUE_CAPACITY) {
+	if (g_state.events.size() >= EVENT_QUEUE_CAPACITY) {
 		g_state.event_overflow = true;
 		return false;
 	}
@@ -190,9 +190,20 @@ bool CommitFilteredText(uint64_t generation, uint64_t revision, std::u16string o
 	    g_state.editor.GetText() != old_text || candidate.GetText() == old_text) {
 		return false;
 	}
-	const auto edit = ImeCommon::ComputeEditDelta(old_text, candidate.GetText());
-	g_state.editor  = std::move(candidate);
-	QueueEventLocked(MakeTextEventLocked(1, edit.index, edit.length));
+	const auto     edit       = ImeCommon::ComputeEditDelta(old_text, candidate.GetText());
+	const uint32_t old_cursor = g_state.editor.GetCursor();
+	g_state.editor            = std::move(candidate);
+	if (QueueEventLocked(MakeTextEventLocked(1, edit.index, edit.length))) {
+		// A game that keeps its own caret advances it only on caret events, one per typed character.
+		// It moves the caret back itself after a deletion. They may exceed the queue capacity, so
+		// that a long insertion still reaches the game whole.
+		for (uint32_t i = old_cursor; i < g_state.editor.GetCursor(); i++) {
+			QueuedEvent caret;
+			caret.event.id               = 2;
+			caret.event.param.caret_move = 2;
+			g_state.events.push_back(std::move(caret));
+		}
+	}
 	UpdateRevisionLocked();
 	return true;
 }
