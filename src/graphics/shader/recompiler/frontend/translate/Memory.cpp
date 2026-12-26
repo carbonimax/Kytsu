@@ -494,7 +494,8 @@ void Translator::BUFFER_ATOMIC(const Decoder::Instruction& inst, IR::ValueOpcode
 		return memory.data_dwords == 2u ? IR::Value(ReadU64(operand)) : IR::Value(ReadU32(operand));
 	};
 	if (opcode == IR::ValueOpcode::BufferAtomicCmpSwap32 ||
-	    opcode == IR::ValueOpcode::BufferAtomicCmpSwap64) {
+	    opcode == IR::ValueOpcode::BufferAtomicCmpSwap64 ||
+	    opcode == IR::ValueOpcode::BufferAtomicFCmpSwap32) {
 		const auto desired    = read(data_src);
 		const auto comparator = read(OffsetOperand(data_src, memory.data_dwords));
 		result = ir.Emit(opcode,
@@ -1092,6 +1093,12 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicXor32);
 		case Decoder::Opcode::BUFFER_ATOMIC_XOR_X2:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicXor64);
+		case Decoder::Opcode::BUFFER_ATOMIC_INC:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicInc32);
+		case Decoder::Opcode::BUFFER_ATOMIC_DEC:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicDec32);
+		case Decoder::Opcode::BUFFER_ATOMIC_FCMPSWAP:
+			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicFCmpSwap32);
 		case Decoder::Opcode::BUFFER_ATOMIC_FMIN:
 			return BUFFER_ATOMIC(inst, IR::ValueOpcode::BufferAtomicFMin32);
 		case Decoder::Opcode::BUFFER_ATOMIC_FMAX:

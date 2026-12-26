@@ -763,6 +763,9 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::BUFFER_ATOMIC_OR_X2:
 		case Opcode::BUFFER_ATOMIC_XOR:
 		case Opcode::BUFFER_ATOMIC_XOR_X2:
+		case Opcode::BUFFER_ATOMIC_INC:
+		case Opcode::BUFFER_ATOMIC_DEC:
+		case Opcode::BUFFER_ATOMIC_FCMPSWAP:
 		case Opcode::BUFFER_ATOMIC_FMIN:
 		case Opcode::BUFFER_ATOMIC_FMAX:
 		case Opcode::BUFFER_LOAD_SBYTE:

@@ -36386,6 +36386,9 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::BUFFER_ATOMIC_OR:
   case Opcode::BUFFER_ATOMIC_XOR:
   case Opcode::BUFFER_ATOMIC_XOR_X2:
+  case Opcode::BUFFER_ATOMIC_INC:
+  case Opcode::BUFFER_ATOMIC_DEC:
+  case Opcode::BUFFER_ATOMIC_FCMPSWAP:
   case Opcode::BUFFER_ATOMIC_FMIN:
   case Opcode::BUFFER_ATOMIC_FMAX:
   case Opcode::FLAT_LOAD_UBYTE:

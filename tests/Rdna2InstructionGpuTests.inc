@@ -1017,6 +1017,49 @@ std::vector<TestCase> Rdna2AtomicCases() {
                    AtomicCompares(pairs), 0,
                    [](uint64_t rank) { return Contend{(rank + 1u) * Both, rank * Both}; }});
 
+  std::vector<std::array<uint64_t, 3>> limits;
+  for (const uint64_t a : {0ull, 1ull, 2ull, 0x7fffffffull, 0x80000000ull, 0xfffffffeull, 0xffffffffull}) {
+    for (const uint64_t b : {0ull, 1ull, 2ull, 0x7fffffffull, 0x80000000ull, 0xfffffffeull, 0xffffffffull}) {
+      limits.push_back({a, b, 0});
+    }
+  }
+  const auto buffer32 = [&](const char *name, const char *contention, u32 opcode, O decoded, auto update) {
+    forms.push_back({name, contention, false, opcode, opcode, decoded, decoded, 1, 1, update, limits, 3,
+                     [](uint64_t) { return Contend{7, 0}; }}); // Sixty steps go round several times.
+  };
+  buffer32("Rdna2BufferInc", "Rdna2BufferIncContention", 0x3c, O::BUFFER_ATOMIC_INC,
+           [](uint64_t memory, uint64_t limit, uint64_t) -> uint64_t {
+             return memory >= limit ? 0u : memory + 1u;
+           });
+  buffer32("Rdna2BufferDec", "Rdna2BufferDecContention", 0x3d, O::BUFFER_ATOMIC_DEC,
+           [](uint64_t memory, uint64_t limit, uint64_t) -> uint64_t {
+             return memory == 0 || memory > limit ? limit : memory - 1u;
+           });
+  // Both zeros, a denormal, one, the largest value, infinities, quiet and signaling NaNs.
+  std::vector<std::array<uint64_t, 3>> floats;
+  constexpr u32 values[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x3f800000u, 0x7f7fffffu,
+                            0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7f800001u};
+  for (const u32 a : values) {
+    for (const u32 b : values) {
+      floats.push_back({a, 0x12345678u, b});
+      floats.push_back({a, b, a});
+    }
+  }
+  forms.push_back({"Rdna2BufferFcmpswap", "Rdna2BufferFcmpswapContention", false, 0x3e, 0x3e,
+                   O::BUFFER_ATOMIC_FCMPSWAP, O::BUFFER_ATOMIC_FCMPSWAP, 1, 2,
+                   [](uint64_t memory, uint64_t data, uint64_t compare) {
+                     return std::bit_cast<float>(static_cast<u32>(memory)) ==
+                                    std::bit_cast<float>(static_cast<u32>(compare))
+                                ? data
+                                : memory;
+                   },
+                   floats, 0, [](uint64_t rank) {
+                     const auto bits = [](uint64_t value) {
+                       return uint64_t{std::bit_cast<u32>(static_cast<float>(value))};
+                     };
+                     return Contend{bits(rank + 1u), bits(rank)};
+                   }});
+
   const auto umin = [](uint64_t a, uint64_t b, uint64_t) { return std::min(a, b); };
   const auto add = [](uint64_t a, uint64_t b, uint64_t) { return a + b; };
   const auto bit_and = [](uint64_t a, uint64_t b, uint64_t) { return a & b; };
