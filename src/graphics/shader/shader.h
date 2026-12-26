@@ -47,6 +47,8 @@ struct ShaderHostFeatures {
 	// Subgroup builtins in vertex functions (MoltenVK: no, SPIRV-Cross rejects them).
 	bool vertex_subgroups     = true;
 	bool resource_min_lod = true;
+	// shaderSharedInt64Atomics and workgroupMemoryExplicitLayout.
+	bool shared_int64_atomics = true;
 };
 
 struct ShaderProgram;

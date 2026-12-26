@@ -1761,6 +1761,8 @@ struct TestCase {
   size_t max_spirv_words = 0;
   // Words equal to .first may all read back as .second instead (a host-chosen rounding); logged.
   std::optional<std::pair<u32, u32>> expected_or;
+  // Replaces the words whose value may vary, once they are checked, by the expected ones.
+  std::function<void(std::vector<u32> *)> settle;
 };
 
 struct GraphicsCase {
@@ -35771,6 +35773,9 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
                    needs_storage_image ? &storage_image_uint : nullptr,
                    sampler);
   auto actual = vulkan->ReadBuffer(test.name, buffer, test.expected.size());
+  if (test.settle) {
+    test.settle(&actual);
+  }
   if (!test.expected_gds.empty()) {
     const auto gds_actual =
         vulkan->ReadBuffer(test.name, gds_buffer, test.expected_gds.size());
@@ -36198,6 +36203,13 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::V_CVT_F64_U32:
   case Opcode::V_RCP_F64:
   case Opcode::V_RSQ_F64:
+  case Opcode::V_CVT_I32_F64:
+  case Opcode::V_CVT_U32_F64:
+  case Opcode::V_RNDNE_F64:
+  case Opcode::V_SQRT_F64:
+  case Opcode::V_FREXP_EXP_I32_F64:
+  case Opcode::V_FREXP_MANT_F64:
+  case Opcode::V_DIV_FIXUP_F16:
   case Opcode::V_FRACT_F64:
   case Opcode::V_MUL_F64:
   case Opcode::V_FMA_F64:
@@ -36363,18 +36375,27 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::TBUFFER_STORE_FORMAT_D16_XYZW:
   case Opcode::BUFFER_ATOMIC_SWAP:
   case Opcode::BUFFER_ATOMIC_CMPSWAP:
+  case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
   case Opcode::BUFFER_ATOMIC_ADD:
   case Opcode::BUFFER_ATOMIC_SUB:
+  case Opcode::BUFFER_ATOMIC_SUB_X2:
   case Opcode::BUFFER_ATOMIC_SMIN:
+  case Opcode::BUFFER_ATOMIC_SMIN_X2:
   case Opcode::BUFFER_ATOMIC_UMIN:
   case Opcode::BUFFER_ATOMIC_UMIN_X2:
   case Opcode::BUFFER_ATOMIC_SMAX:
+  case Opcode::BUFFER_ATOMIC_SMAX_X2:
   case Opcode::BUFFER_ATOMIC_UMAX:
+  case Opcode::BUFFER_ATOMIC_UMAX_X2:
   case Opcode::BUFFER_ATOMIC_AND:
   case Opcode::BUFFER_ATOMIC_ADD_X2:
   case Opcode::BUFFER_ATOMIC_AND_X2:
   case Opcode::BUFFER_ATOMIC_OR:
   case Opcode::BUFFER_ATOMIC_XOR:
+  case Opcode::BUFFER_ATOMIC_XOR_X2:
+  case Opcode::BUFFER_ATOMIC_INC:
+  case Opcode::BUFFER_ATOMIC_DEC:
+  case Opcode::BUFFER_ATOMIC_FCMPSWAP:
   case Opcode::BUFFER_ATOMIC_FMIN:
   case Opcode::BUFFER_ATOMIC_FMAX:
   case Opcode::FLAT_LOAD_UBYTE:
@@ -36401,6 +36422,23 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::FLAT_STORE_DWORDX4:
   case Opcode::DS_ADD_U32:
   case Opcode::DS_ADD_U64:
+  case Opcode::DS_SUB_U64:
+  case Opcode::DS_SUB_RTN_U64:
+  case Opcode::DS_MIN_I64:
+  case Opcode::DS_MIN_RTN_I64:
+  case Opcode::DS_MAX_I64:
+  case Opcode::DS_MAX_RTN_I64:
+  case Opcode::DS_MIN_U64:
+  case Opcode::DS_MIN_RTN_U64:
+  case Opcode::DS_MAX_U64:
+  case Opcode::DS_AND_B64:
+  case Opcode::DS_AND_RTN_B64:
+  case Opcode::DS_OR_RTN_B64:
+  case Opcode::DS_XOR_B64:
+  case Opcode::DS_XOR_RTN_B64:
+  case Opcode::DS_CMPST_B64:
+  case Opcode::DS_ADD_RTN_U64:
+  case Opcode::DS_WRXCHG_RTN_B64:
   case Opcode::DS_MAX_RTN_U64:
   case Opcode::DS_CMPST_RTN_B32:
   case Opcode::DS_CMPST_RTN_B64:

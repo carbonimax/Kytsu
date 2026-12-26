@@ -733,6 +733,8 @@ static vk::Device VulkanCreateDevice(GraphicContext& graphics,
 		    features12.shaderSharedInt64Atomics != VK_FALSE,
 		    workgroup_layout.workgroupMemoryExplicitLayout != VK_FALSE));
 	}
+	graphics.shader_shared_int64_atomics_enabled =
+	    features12.shaderSharedInt64Atomics && workgroup_layout.workgroupMemoryExplicitLayout;
 	// Enable optional shader features only when the selected device supports them.
 	features12.shaderBufferInt64Atomics          = supported_features12.shaderBufferInt64Atomics;
 	graphics.shader_buffer_int64_atomics_enabled = features12.shaderBufferInt64Atomics == VK_TRUE;

@@ -140,6 +140,12 @@ BufferAccess BufferAccessOf(ValueOpcode opcode) {
 		case ValueOpcode::BufferAtomicSwap32:
 		case ValueOpcode::BufferAtomicCmpSwap32:
 		case ValueOpcode::BufferAtomicSwap64:
+		case ValueOpcode::BufferAtomicCmpSwap64:
+		case ValueOpcode::BufferAtomicISub64:
+		case ValueOpcode::BufferAtomicSMin64:
+		case ValueOpcode::BufferAtomicSMax64:
+		case ValueOpcode::BufferAtomicUMax64:
+		case ValueOpcode::BufferAtomicXor64:
 		case ValueOpcode::BufferAtomicIAdd32:
 		case ValueOpcode::BufferAtomicIAdd64:
 		case ValueOpcode::BufferAtomicISub32:
@@ -153,6 +159,9 @@ BufferAccess BufferAccessOf(ValueOpcode opcode) {
 		case ValueOpcode::BufferAtomicOr32:
 		case ValueOpcode::BufferAtomicOr64:
 		case ValueOpcode::BufferAtomicXor32:
+		case ValueOpcode::BufferAtomicInc32:
+		case ValueOpcode::BufferAtomicDec32:
+		case ValueOpcode::BufferAtomicFCmpSwap32:
 		case ValueOpcode::BufferAtomicFMin32:
 		case ValueOpcode::BufferAtomicFMax32: return BufferAccess::Atomic;
 		default: return BufferAccess::None;
@@ -162,6 +171,12 @@ BufferAccess BufferAccessOf(ValueOpcode opcode) {
 uint32_t BufferComponentCount(ValueOpcode opcode) {
 	switch (opcode) {
 		case ValueOpcode::BufferAtomicSwap64:
+		case ValueOpcode::BufferAtomicCmpSwap64:
+		case ValueOpcode::BufferAtomicISub64:
+		case ValueOpcode::BufferAtomicSMin64:
+		case ValueOpcode::BufferAtomicSMax64:
+		case ValueOpcode::BufferAtomicUMax64:
+		case ValueOpcode::BufferAtomicXor64:
 		case ValueOpcode::BufferAtomicIAdd64:
 		case ValueOpcode::BufferAtomicUMin64:
 		case ValueOpcode::BufferAtomicAnd64:
@@ -196,6 +211,13 @@ SharedAccess SharedAccessOf(ValueOpcode opcode) {
 		case ValueOpcode::SharedAtomicSwap32:
 		case ValueOpcode::SharedAtomicIAdd32:
 		case ValueOpcode::SharedAtomicIAdd64:
+		case ValueOpcode::SharedAtomicSwap64:
+		case ValueOpcode::SharedAtomicISub64:
+		case ValueOpcode::SharedAtomicSMin64:
+		case ValueOpcode::SharedAtomicUMin64:
+		case ValueOpcode::SharedAtomicSMax64:
+		case ValueOpcode::SharedAtomicAnd64:
+		case ValueOpcode::SharedAtomicXor64:
 		case ValueOpcode::SharedAtomicISub32:
 		case ValueOpcode::SharedAtomicInc32:
 		case ValueOpcode::SharedAtomicDec32:
@@ -226,6 +248,13 @@ SharedAccess SharedAccessOf(ValueOpcode opcode) {
 uint32_t SharedComponentCount(ValueOpcode opcode) {
 	switch (opcode) {
 		case ValueOpcode::SharedAtomicIAdd64:
+		case ValueOpcode::SharedAtomicSwap64:
+		case ValueOpcode::SharedAtomicISub64:
+		case ValueOpcode::SharedAtomicSMin64:
+		case ValueOpcode::SharedAtomicUMin64:
+		case ValueOpcode::SharedAtomicSMax64:
+		case ValueOpcode::SharedAtomicAnd64:
+		case ValueOpcode::SharedAtomicXor64:
 		case ValueOpcode::SharedAtomicOr64:
 		case ValueOpcode::SharedAtomicUMax64:
 		case ValueOpcode::SharedAtomicCmpSwap64:

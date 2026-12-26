@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 #include <array>
+#include <bit>
 #include <cstdlib>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
@@ -311,6 +312,32 @@ uint32_t EmitConvertS32F32(EmitterState& state, uint32_t arg0) {
 
 uint32_t EmitConvertU32F32(EmitterState& state, uint32_t arg0) {
 	return EmitF32ToU32(state, arg0, false);
+}
+
+// Truncates and saturates; NaN gives 0. Both limits are exact in f64, so the clamp leaves only values
+// the host conversion defines.
+static uint32_t EmitF64ToU32(EmitterState& state, uint32_t src, bool signed_value) {
+	const auto limit = [&](double value) {
+		return Unary(state, spv::OpBitcast, TypeF64(state),
+		             ConstantU64(state, std::bit_cast<uint64_t>(value)));
+	};
+	const auto clamped = EmitExt(state, TypeF64(state), GLSLstd450NClamp,
+	                             {src, limit(signed_value ? -2147483648.0 : 0.0),
+	                              limit(signed_value ? 2147483647.0 : 4294967295.0)});
+	const auto converted = signed_value
+	                           ? Unary(state, spv::OpBitcast, TypeU32(state),
+	                                   Unary(state, spv::OpConvertFToS, TypeI32(state), clamped))
+	                           : Unary(state, spv::OpConvertFToU, TypeU32(state), clamped);
+	return Select(state, TypeU32(state), Unary(state, spv::OpIsNan, TypeBool(state), src),
+	              ConstantU32(state, 0), converted);
+}
+
+uint32_t EmitConvertS32F64(EmitterState& state, uint32_t arg0) {
+	return EmitF64ToU32(state, arg0, true);
+}
+
+uint32_t EmitConvertU32F64(EmitterState& state, uint32_t arg0) {
+	return EmitF64ToU32(state, arg0, false);
 }
 
 uint32_t EmitConvertF32F64(EmitterState& state, uint32_t arg0) {

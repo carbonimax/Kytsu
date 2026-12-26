@@ -71,13 +71,22 @@ constexpr MemoryOpcodeInfo MUBUF_OPCODE_LIST[] = {
     {0x39u, Opcode::BUFFER_ATOMIC_AND, 1, 32},
     {0x3au, Opcode::BUFFER_ATOMIC_OR, 1, 32},
     {0x3bu, Opcode::BUFFER_ATOMIC_XOR, 1, 32},
+    {0x3cu, Opcode::BUFFER_ATOMIC_INC, 1, 32},
+    {0x3du, Opcode::BUFFER_ATOMIC_DEC, 1, 32},
+    {0x3eu, Opcode::BUFFER_ATOMIC_FCMPSWAP, 1, 32},
     {0x3fu, Opcode::BUFFER_ATOMIC_FMIN, 1, 32},
     {0x40u, Opcode::BUFFER_ATOMIC_FMAX, 1, 32},
     {0x50u, Opcode::BUFFER_ATOMIC_SWAP_X2, 2, 32},
+    {0x51u, Opcode::BUFFER_ATOMIC_CMPSWAP_X2, 2, 32},
     {0x52u, Opcode::BUFFER_ATOMIC_ADD_X2, 2, 32},
+    {0x53u, Opcode::BUFFER_ATOMIC_SUB_X2, 2, 32},
+    {0x55u, Opcode::BUFFER_ATOMIC_SMIN_X2, 2, 32},
     {0x56u, Opcode::BUFFER_ATOMIC_UMIN_X2, 2, 32},
+    {0x57u, Opcode::BUFFER_ATOMIC_SMAX_X2, 2, 32},
+    {0x58u, Opcode::BUFFER_ATOMIC_UMAX_X2, 2, 32},
     {0x59u, Opcode::BUFFER_ATOMIC_AND_X2, 2, 32},
     {0x5au, Opcode::BUFFER_ATOMIC_OR_X2, 2, 32},
+    {0x5bu, Opcode::BUFFER_ATOMIC_XOR_X2, 2, 32},
     {0x71u, Opcode::BUFFER_GL0_INV, 0, 0},
     {0x72u, Opcode::BUFFER_GL1_INV, 0, 0},
     {0x80u, Opcode::BUFFER_LOAD_FORMAT_D16_X, 1, 16, false, false, true},
@@ -161,6 +170,15 @@ constexpr MemoryOpcodeInfo DS_OPCODE_LIST[] = {
     {0x4du, Opcode::DS_WRITE_B64, 2, 32},        {0x4eu, Opcode::DS_WRITE2_B64, 4, 32},
     {0x4fu, Opcode::DS_WRITE2ST64_B64, 4, 32},   {0x68u, Opcode::DS_MAX_RTN_U64, 2, 32},
     {0x55u, Opcode::DS_ADD_RTN_F32, 1, 32},
+    {0x41u, Opcode::DS_SUB_U64, 2, 32},          {0x45u, Opcode::DS_MIN_I64, 2, 32},
+    {0x46u, Opcode::DS_MAX_I64, 2, 32},          {0x47u, Opcode::DS_MIN_U64, 2, 32},
+    {0x48u, Opcode::DS_MAX_U64, 2, 32},          {0x49u, Opcode::DS_AND_B64, 2, 32},
+    {0x4bu, Opcode::DS_XOR_B64, 2, 32},          {0x50u, Opcode::DS_CMPST_B64, 2, 32},
+    {0x60u, Opcode::DS_ADD_RTN_U64, 2, 32},      {0x61u, Opcode::DS_SUB_RTN_U64, 2, 32},
+    {0x65u, Opcode::DS_MIN_RTN_I64, 2, 32},      {0x66u, Opcode::DS_MAX_RTN_I64, 2, 32},
+    {0x67u, Opcode::DS_MIN_RTN_U64, 2, 32},      {0x69u, Opcode::DS_AND_RTN_B64, 2, 32},
+    {0x6au, Opcode::DS_OR_RTN_B64, 2, 32},       {0x6bu, Opcode::DS_XOR_RTN_B64, 2, 32},
+    {0x6du, Opcode::DS_WRXCHG_RTN_B64, 2, 32},
     {0x70u, Opcode::DS_CMPST_RTN_B64, 2, 32},   {0x76u, Opcode::DS_READ_B64, 2, 32},
     {0x77u, Opcode::DS_READ2_B64, 4, 32},        {0x78u, Opcode::DS_READ2ST64_B64, 4, 32},
     {0xa0u, Opcode::DS_WRITE_B8_D16_HI, 1, 8},
@@ -363,7 +381,24 @@ bool IsLdsOnlyAtomicOpcode(Opcode opcode) {
 		case Opcode::DS_MAX_RTN_F32:
 		case Opcode::DS_MSKOR_RTN_B32:
 		case Opcode::DS_WRXCHG2_RTN_B32:
-		case Opcode::DS_WRXCHG2ST64_RTN_B32: return true;
+		case Opcode::DS_WRXCHG2ST64_RTN_B32:
+		case Opcode::DS_SUB_U64:
+		case Opcode::DS_SUB_RTN_U64:
+		case Opcode::DS_MIN_I64:
+		case Opcode::DS_MIN_RTN_I64:
+		case Opcode::DS_MAX_I64:
+		case Opcode::DS_MAX_RTN_I64:
+		case Opcode::DS_MIN_U64:
+		case Opcode::DS_MIN_RTN_U64:
+		case Opcode::DS_MAX_U64:
+		case Opcode::DS_AND_B64:
+		case Opcode::DS_AND_RTN_B64:
+		case Opcode::DS_OR_RTN_B64:
+		case Opcode::DS_XOR_B64:
+		case Opcode::DS_XOR_RTN_B64:
+		case Opcode::DS_CMPST_B64:
+		case Opcode::DS_ADD_RTN_U64:
+		case Opcode::DS_WRXCHG_RTN_B64: return true;
 		default: return false;
 	}
 }
@@ -412,6 +447,7 @@ uint32_t DsSourceCount(Opcode opcode) {
 		case Opcode::DS_WRITE2ST64_B64:
 		case Opcode::DS_CMPST_RTN_B32:
 		case Opcode::DS_CMPST_RTN_B64:
+		case Opcode::DS_CMPST_B64:
 		case Opcode::DS_CMPST_B32:
 		case Opcode::DS_CMPST_F32:
 		case Opcode::DS_CMPST_RTN_F32:

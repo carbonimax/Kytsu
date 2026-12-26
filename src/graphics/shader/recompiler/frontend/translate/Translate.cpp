@@ -936,12 +936,18 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 		case Decoder::Opcode::V_LDEXP_F64:
 		case Decoder::Opcode::V_RCP_F64:
 		case Decoder::Opcode::V_RSQ_F64:
+		case Decoder::Opcode::V_SQRT_F64:
+		case Decoder::Opcode::V_RNDNE_F64:
+		case Decoder::Opcode::V_FREXP_MANT_F64:
 		case Decoder::Opcode::V_TRUNC_F64:
 		case Decoder::Opcode::V_CEIL_F64:
 		case Decoder::Opcode::V_FLOOR_F64:
 		case Decoder::Opcode::V_FRACT_F64: include_vector(inst.dst, 2u); [[fallthrough]];
 		case Decoder::Opcode::V_CMP_CLASS_F64:
 		case Decoder::Opcode::V_CMPX_CLASS_F64:
+		case Decoder::Opcode::V_CVT_I32_F64:
+		case Decoder::Opcode::V_CVT_U32_F64:
+		case Decoder::Opcode::V_FREXP_EXP_I32_F64:
 		case Decoder::Opcode::V_CVT_F32_F64: include_vector(inst.src0, 2u); break;
 		case Decoder::Opcode::V_CMP_F_F64:
 		case Decoder::Opcode::V_CMP_LT_F64:
@@ -1012,14 +1018,37 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 			break;
 		default: break;
 	}
+	if (inst.opcode == Decoder::Opcode::BUFFER_ATOMIC_CMPSWAP ||
+	    inst.opcode == Decoder::Opcode::BUFFER_ATOMIC_CMPSWAP_X2 ||
+	    inst.opcode == Decoder::Opcode::BUFFER_ATOMIC_FCMPSWAP) {
+		// The value to compare follows the value to store.
+		include_vector(inst.dst, inst.data_dwords * 2u);
+	}
 	if (inst.family == Decoder::Family::DS) {
 		switch (inst.opcode) {
 			case Decoder::Opcode::DS_ADD_U64:
 			case Decoder::Opcode::DS_OR_B64:
 			case Decoder::Opcode::DS_MAX_RTN_U64:
+			case Decoder::Opcode::DS_SUB_U64:
+			case Decoder::Opcode::DS_SUB_RTN_U64:
+			case Decoder::Opcode::DS_MIN_I64:
+			case Decoder::Opcode::DS_MIN_RTN_I64:
+			case Decoder::Opcode::DS_MAX_I64:
+			case Decoder::Opcode::DS_MAX_RTN_I64:
+			case Decoder::Opcode::DS_MIN_U64:
+			case Decoder::Opcode::DS_MIN_RTN_U64:
+			case Decoder::Opcode::DS_MAX_U64:
+			case Decoder::Opcode::DS_AND_B64:
+			case Decoder::Opcode::DS_AND_RTN_B64:
+			case Decoder::Opcode::DS_OR_RTN_B64:
+			case Decoder::Opcode::DS_XOR_B64:
+			case Decoder::Opcode::DS_XOR_RTN_B64:
+			case Decoder::Opcode::DS_ADD_RTN_U64:
+			case Decoder::Opcode::DS_WRXCHG_RTN_B64:
 			case Decoder::Opcode::DS_WRITE_B64:
 			case Decoder::Opcode::DS_WRITE_B96:
 			case Decoder::Opcode::DS_WRITE_B128: include_vector(inst.src1, inst.data_dwords); break;
+			case Decoder::Opcode::DS_CMPST_B64:
 			case Decoder::Opcode::DS_CMPST_RTN_B64:
 				include_vector(inst.src1, 2u);
 				include_vector(inst.src2, 2u);

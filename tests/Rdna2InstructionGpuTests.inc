@@ -707,6 +707,406 @@ std::vector<TestCase> Rdna2DsCases() {
   return tests;
 }
 
+// One atomic operation: what it leaves in memory, given the memory and its operands in the order of
+// the instruction. A buffer compare and swap takes the new value first, a DS one the value to compare.
+struct AtomicForm {
+  const char *name;
+  const char *contention;
+  bool lds;
+  u32 opcode, return_opcode; // The buffer forms have one opcode: GLC returns the old value.
+  ShaderOpcode decoded, return_decoded;
+  u32 width; // In dwords.
+  u32 operands;
+  std::function<uint64_t(uint64_t memory, uint64_t data0, uint64_t data1)> update;
+  std::vector<std::array<uint64_t, 3>> rows; // memory, data0, data1
+  // The contention test: the shared cell, then the operands of the enabled lanes, by rank.
+  uint64_t shared;
+  std::function<std::array<uint64_t, 2>(uint64_t rank)> contend;
+};
+
+// The buffer cells follow every column of the table.
+constexpr u32 AtomicCells = 64 * 64;
+
+void AppendAtomic(std::vector<u32> *code, const AtomicForm &form, bool returns, u32 offset, u32 vdst) {
+  const u32 data = LaneTable::FirstSource + form.width;
+  if (form.lds) {
+    code->insert(code->end(), {EncodeDs0(returns ? form.return_opcode : form.opcode, offset),
+                               EncodeDs1Ex(vdst, data + form.width, data, 10)});
+    return;
+  }
+  if (returns) { // The result replaces the first operand.
+    for (u32 i = 0; i < form.width * form.operands; ++i) {
+      code->push_back(EncodeVop1(0x01, vdst + i, Vgpr(data + i)));
+    }
+  }
+  code->insert(code->end(), {EncodeMubuf0(form.opcode, offset, false, true, returns),
+                             EncodeMubuf1(returns ? vdst : data, 12, 10)});
+}
+
+void AppendAtomicCell(std::vector<u32> *code, const AtomicForm &form, bool store, u32 offset, u32 reg) {
+  if (form.lds) {
+    const u32 opcode = store ? (form.width == 2 ? 0x4d : 0x0d) : (form.width == 2 ? 0x76 : 0x36);
+    code->insert(code->end(), {EncodeDs0(opcode, offset), EncodeDs1(store ? 0 : reg, store ? reg : 0, 10)});
+  } else {
+    const u32 opcode = (store ? 0x1c : 0x0c) + form.width - 1;
+    code->insert(code->end(), {EncodeMubuf0(opcode, offset), EncodeMubuf1(reg, 12, 10)});
+  }
+}
+
+void AppendAtomicWords(std::vector<u32> *row, uint64_t value, u32 width) {
+  row->push_back(static_cast<u32>(value));
+  if (width == 2) {
+    row->push_back(static_cast<u32>(value >> 32u));
+  }
+}
+
+uint64_t AtomicWords(const u32 *words, u32 width, u32 stride = 1) {
+  return words[0] | (width == 2 ? uint64_t{words[stride]} << 32u : 0u);
+}
+
+LaneTable AtomicTable(const AtomicForm &form) {
+  using O = ShaderOpcode;
+  const bool wide = form.width == 2;
+  LaneTable table;
+  table.opcodes = {form.decoded, form.return_decoded};
+  if (form.lds) {
+    table.opcodes.insert(table.opcodes.end(), {wide ? O::DS_READ_B64 : O::DS_READ_B32,
+                                               wide ? O::DS_WRITE_B64 : O::DS_WRITE_B32});
+  } else if (wide) {
+    table.opcodes.insert(table.opcodes.end(), {O::BUFFER_LOAD_DWORDX2, O::BUFFER_STORE_DWORDX2});
+  }
+  table.sources = form.width * 3;
+  return table;
+}
+
+// Every lane owns two cells: one for the form without a returned value, one for the other.
+TestCase AtomicLanes(const AtomicForm &form) {
+  auto table = AtomicTable(form);
+  table.name = form.name;
+  const u32 width = form.width, out = LaneTable::FirstDest;
+  for (const auto &values : form.rows) {
+    std::vector<u32> row;
+    for (const auto value : values) {
+      AppendAtomicWords(&row, value, width);
+    }
+    for (u32 i = 0; i < width * 4; ++i) {
+      row.push_back(0xaaaa5555u + i);
+    }
+    table.rows.push_back(std::move(row));
+  }
+  table.emit = [=](std::vector<u32> *code) {
+    AppendSetExec(code, ~uint64_t{0});
+    AppendVMovLiteral(code, 10, form.lds ? 0 : AtomicCells * 4);
+    code->push_back(EncodeVop2(0x1a, 11, InlineU32(4), 0));
+    code->push_back(EncodeVop2(0x25, 10, Vgpr(11), 10)); // v10 = the cells + lane * 16
+    AppendAtomicCell(code, form, true, 0, LaneTable::FirstSource);
+    AppendAtomicCell(code, form, true, 8, LaneTable::FirstSource);
+    AppendSetExec(code, LaneTable::Exec);
+    // The exchange returns a value in both forms; the second one replaces it.
+    AppendAtomic(code, form, false, 0, out + width * 2);
+    AppendAtomic(code, form, true, 8, out + width * 2);
+  };
+  table.after = [=](std::vector<u32> *code) {
+    AppendAtomicCell(code, form, false, 0, out);
+    AppendAtomicCell(code, form, false, 8, out + width);
+    if (!form.lds) {
+      AppendVMovU32(code, 1, 0);
+      AppendVMovU32(code, 2, 0);
+      AppendAtomicCell(code, form, true, 0, 1);
+      AppendAtomicCell(code, form, true, 8, 1);
+    }
+  };
+  table.reference = [=](const u32 *source, u32 *dest, bool active, u32) {
+    const auto memory = AtomicWords(source, width);
+    const auto after = active ? form.update(memory, AtomicWords(source + width, width),
+                                            AtomicWords(source + width * 2, width))
+                              : memory;
+    const auto set = [&](u32 slot, uint64_t value) {
+      std::vector<u32> words;
+      AppendAtomicWords(&words, value, width);
+      std::ranges::copy(words, dest + slot * width);
+    };
+    set(0, after);
+    set(1, after);
+    if (active) {
+      set(2, memory);
+      if (!form.lds && form.operands == 2) {
+        set(3, AtomicWords(source + width * 2, width));
+      }
+    }
+  };
+  if (!form.lds) {
+    table.finish = [](TestCase *test) {
+      Require(test->name, "table", test->initial.size() <= AtomicCells, "the cells overlap the table");
+      test->initial.resize(AtomicCells + 64 * 4);
+      test->expected.resize(test->initial.size());
+    };
+  }
+  return MakeLaneTable(table);
+}
+
+// Sixty lanes update one cell. The returned values and the last one in memory are right when some
+// order of the sixty operations, one after the other, gives them all.
+TestCase AtomicContention(const AtomicForm &form) {
+  auto table = AtomicTable(form);
+  table.name = form.contention;
+  const u32 width = form.width, out = LaneTable::FirstDest, sources = table.sources;
+  constexpr u32 Unset = 0xaaaa5555u;
+  for (u32 rank = 0; rank < 60; ++rank) {
+    std::vector<u32> row;
+    AppendAtomicWords(&row, form.shared, width);
+    for (const auto value : form.contend(rank)) {
+      AppendAtomicWords(&row, value, width);
+    }
+    row.insert(row.end(), width * 3, Unset); // The returned value and its copied operand, then the cell.
+    table.rows.push_back(std::move(row));
+  }
+  table.emit = [=](std::vector<u32> *code) {
+    AppendVMovLiteral(code, 10, form.lds ? 0 : AtomicCells * 4);
+    if (form.lds) {
+      AppendAtomicCell(code, form, true, 0, LaneTable::FirstSource);
+      code->push_back(EncodeSopp(0x0a, 0));
+    }
+    AppendAtomic(code, form, true, 0, out);
+    if (form.lds) {
+      code->push_back(EncodeSopp(0x0a, 0));
+      AppendAtomicCell(code, form, false, 0, out + width * 2);
+    }
+  };
+  table.reference = [=](const u32 *source, u32 *dest, bool active, u32) {
+    if (active && !form.lds && form.operands == 2) {
+      std::copy_n(source + width * 2, width, dest + width);
+    }
+  };
+  table.finish = [=](TestCase *test) {
+    if (form.lds) {
+      test->opcodes.push_back(ShaderOpcode::S_BARRIER);
+    } else {
+      for (auto *words : {&test->initial, &test->expected}) {
+        words->resize(AtomicCells);
+        AppendAtomicWords(words, form.shared, width);
+      }
+    }
+    test->settle = [=, name = test->name, expected = test->expected](std::vector<u32> *words) {
+      constexpr u32 lanes = LaneTable::Lanes;
+      struct Operation {
+        uint64_t data0, data1, returned;
+      };
+      std::vector<Operation> pending;
+      const auto column = [&](u32 word, u32 lane) {
+        return AtomicWords(words->data() + word * lanes + lane, width, lanes);
+      };
+      auto last = form.lds ? column(sources + width * 2, 0) : AtomicWords(words->data() + AtomicCells, width);
+      for (u32 lane = 0; lane < lanes; ++lane) {
+        if (((LaneTable::Exec >> lane) & 1u) != 0) {
+          pending.push_back({column(width, lane), column(width * 2, lane), column(sources, lane)});
+          Require(name, "cell", !form.lds || column(sources + width * 2, lane) == last,
+                  "the lanes read different values");
+        }
+      }
+      auto state = form.shared;
+      while (!pending.empty()) {
+        // An operation that changes nothing can always go first.
+        auto next = std::ranges::find_if(pending, [&](const Operation &op) {
+          return op.returned == state && form.update(state, op.data0, op.data1) == state;
+        });
+        if (next == pending.end()) {
+          next = std::ranges::find(pending, state, &Operation::returned);
+        }
+        Require(name, "order", next != pending.end(),
+                "no lane returned " + std::to_string(state) + ", " + std::to_string(pending.size()) +
+                    " operations left");
+        state = form.update(state, next->data0, next->data1);
+        pending.erase(next);
+      }
+      Require(name, "order", state == last,
+              "the cell holds " + std::to_string(last) + " instead of " + std::to_string(state));
+      const auto settle = [&](size_t index) { (*words)[index] = expected[index]; };
+      for (u32 lane = 0; lane < lanes; ++lane) {
+        if (((LaneTable::Exec >> lane) & 1u) != 0) {
+          for (u32 i = 0; i < width; ++i) {
+            settle((sources + i) * lanes + lane);
+            if (form.lds) {
+              settle((sources + width * 2 + i) * lanes + lane);
+            }
+          }
+        }
+      }
+      for (u32 i = 0; !form.lds && i < width; ++i) {
+        settle(AtomicCells + i);
+      }
+    };
+  };
+  return MakeLaneTable(table);
+}
+
+// Every pair of 64-bit edges: carries between the halves, signs, halves that differ alone.
+std::vector<std::array<uint64_t, 3>> AtomicPairs64() {
+  constexpr uint64_t edges[] = {0ull,
+                                1ull,
+                                0xffffffffull,
+                                0x100000000ull,
+                                0x7fffffffffffffffull,
+                                0x8000000000000000ull,
+                                0x8000000080000000ull,
+                                0xffffffffffffffffull,
+                                0x123456789abcdef0ull,
+                                0x12345678f0debc9aull};
+  std::vector<std::array<uint64_t, 3>> rows;
+  for (const auto a : edges) {
+    for (const auto b : edges) {
+      rows.push_back({a, b, 0x0f1e2d3c4b5a6978ull});
+    }
+  }
+  return rows;
+}
+
+// Every pair against both operands of a compare and swap.
+std::vector<std::array<uint64_t, 3>> AtomicCompares(std::vector<std::array<uint64_t, 3>> rows) {
+  for (size_t i = 0, count = rows.size(); i < count; ++i) {
+    rows.push_back({rows[i][0], rows[i][2], rows[i][1]});
+  }
+  return rows;
+}
+
+std::vector<TestCase> Rdna2AtomicCases() {
+  using O = ShaderOpcode;
+  std::vector<AtomicForm> forms;
+  using Contend = std::array<uint64_t, 2>;
+  const auto pairs = AtomicPairs64();
+  // A different amount for every lane, whose sum crosses the halves.
+  const auto amount = [](uint64_t rank) { return Contend{(rank + 1u) * 0x40000001ull, 0}; };
+  const auto bit = [](uint64_t rank) { return Contend{1ull << rank, 0}; };
+  // Values on both sides of zero, in no order; the low half runs against the high one.
+  const auto spread = [](uint64_t rank) {
+    const uint64_t value = rank * 37u % 60u;
+    return Contend{((value - 30u) << 32u) | (100u - value), 0};
+  };
+  const auto smin = [](uint64_t a, uint64_t b, uint64_t) {
+    return static_cast<int64_t>(b) < static_cast<int64_t>(a) ? b : a;
+  };
+  const auto smax = [](uint64_t a, uint64_t b, uint64_t) {
+    return static_cast<int64_t>(b) > static_cast<int64_t>(a) ? b : a;
+  };
+  const auto umax = [](uint64_t a, uint64_t b, uint64_t) { return std::max(a, b); };
+  const auto sub = [](uint64_t a, uint64_t b, uint64_t) { return a - b; };
+  const auto bit_xor = [](uint64_t a, uint64_t b, uint64_t) { return a ^ b; };
+  // Lane k replaces k by k + 1, in both halves.
+  constexpr uint64_t Both = 0x100000001ull;
+
+  const auto buffer64 = [&](const char *name, const char *contention, u32 opcode, O decoded, auto update,
+                            uint64_t shared, std::function<Contend(uint64_t)> contend) {
+    forms.push_back({name, contention, false, opcode, opcode, decoded, decoded, 2, 1, update, pairs,
+                     shared, std::move(contend)});
+  };
+  buffer64("Rdna2BufferSubX2", "Rdna2BufferSubX2Contention", 0x53, O::BUFFER_ATOMIC_SUB_X2, sub,
+           0x30000001dull, amount);
+  buffer64("Rdna2BufferSMinX2", "Rdna2BufferSMinX2Contention", 0x55, O::BUFFER_ATOMIC_SMIN_X2, smin,
+           0x1100000000ull, spread);
+  buffer64("Rdna2BufferSMaxX2", "Rdna2BufferSMaxX2Contention", 0x57, O::BUFFER_ATOMIC_SMAX_X2, smax,
+           0xfffffff000000000ull, spread);
+  buffer64("Rdna2BufferUMaxX2", "Rdna2BufferUMaxX2Contention", 0x58, O::BUFFER_ATOMIC_UMAX_X2, umax, 5,
+           spread);
+  buffer64("Rdna2BufferXorX2", "Rdna2BufferXorX2Contention", 0x5b, O::BUFFER_ATOMIC_XOR_X2, bit_xor,
+           0x5555555533333333ull, bit);
+  forms.push_back({"Rdna2BufferCmpswapX2", "Rdna2BufferCmpswapX2Contention", false, 0x51, 0x51,
+                   O::BUFFER_ATOMIC_CMPSWAP_X2, O::BUFFER_ATOMIC_CMPSWAP_X2, 2, 2,
+                   [](uint64_t memory, uint64_t data, uint64_t compare) {
+                     return memory == compare ? data : memory;
+                   },
+                   AtomicCompares(pairs), 0,
+                   [](uint64_t rank) { return Contend{(rank + 1u) * Both, rank * Both}; }});
+
+  std::vector<std::array<uint64_t, 3>> limits;
+  for (const uint64_t a : {0ull, 1ull, 2ull, 0x7fffffffull, 0x80000000ull, 0xfffffffeull, 0xffffffffull}) {
+    for (const uint64_t b : {0ull, 1ull, 2ull, 0x7fffffffull, 0x80000000ull, 0xfffffffeull, 0xffffffffull}) {
+      limits.push_back({a, b, 0});
+    }
+  }
+  const auto buffer32 = [&](const char *name, const char *contention, u32 opcode, O decoded, auto update) {
+    forms.push_back({name, contention, false, opcode, opcode, decoded, decoded, 1, 1, update, limits, 3,
+                     [](uint64_t) { return Contend{7, 0}; }}); // Sixty steps go round several times.
+  };
+  buffer32("Rdna2BufferInc", "Rdna2BufferIncContention", 0x3c, O::BUFFER_ATOMIC_INC,
+           [](uint64_t memory, uint64_t limit, uint64_t) -> uint64_t {
+             return memory >= limit ? 0u : memory + 1u;
+           });
+  buffer32("Rdna2BufferDec", "Rdna2BufferDecContention", 0x3d, O::BUFFER_ATOMIC_DEC,
+           [](uint64_t memory, uint64_t limit, uint64_t) -> uint64_t {
+             return memory == 0 || memory > limit ? limit : memory - 1u;
+           });
+  // Both zeros, a denormal, one, the largest value, infinities, quiet and signaling NaNs.
+  std::vector<std::array<uint64_t, 3>> floats;
+  constexpr u32 values[] = {0x00000000u, 0x80000000u, 0x00000001u, 0x3f800000u, 0x7f7fffffu,
+                            0x7f800000u, 0xff800000u, 0x7fc00000u, 0x7f800001u};
+  for (const u32 a : values) {
+    for (const u32 b : values) {
+      floats.push_back({a, 0x12345678u, b});
+      floats.push_back({a, b, a});
+    }
+  }
+  forms.push_back({"Rdna2BufferFcmpswap", "Rdna2BufferFcmpswapContention", false, 0x3e, 0x3e,
+                   O::BUFFER_ATOMIC_FCMPSWAP, O::BUFFER_ATOMIC_FCMPSWAP, 1, 2,
+                   [](uint64_t memory, uint64_t data, uint64_t compare) {
+                     return std::bit_cast<float>(static_cast<u32>(memory)) ==
+                                    std::bit_cast<float>(static_cast<u32>(compare))
+                                ? data
+                                : memory;
+                   },
+                   floats, 0, [](uint64_t rank) {
+                     const auto bits = [](uint64_t value) {
+                       return uint64_t{std::bit_cast<u32>(static_cast<float>(value))};
+                     };
+                     return Contend{bits(rank + 1u), bits(rank)};
+                   }});
+
+  const auto umin = [](uint64_t a, uint64_t b, uint64_t) { return std::min(a, b); };
+  const auto add = [](uint64_t a, uint64_t b, uint64_t) { return a + b; };
+  const auto bit_and = [](uint64_t a, uint64_t b, uint64_t) { return a & b; };
+  const auto bit_or = [](uint64_t a, uint64_t b, uint64_t) { return a | b; };
+  const auto shared64 = [&](const char *name, const char *contention, u32 opcode, O decoded, O returned,
+                            auto update, uint64_t shared, std::function<Contend(uint64_t)> contend) {
+    forms.push_back({name, contention, true, opcode, opcode + 0x20, decoded, returned, 2, 1, update, pairs,
+                     shared, std::move(contend)});
+  };
+  shared64("Rdna2DsAddU64", "Rdna2DsAddU64Contention", 0x40, O::DS_ADD_U64, O::DS_ADD_RTN_U64, add,
+           0xfffffffdull, amount);
+  shared64("Rdna2DsSubU64", "Rdna2DsSubU64Contention", 0x41, O::DS_SUB_U64, O::DS_SUB_RTN_U64, sub,
+           0x30000001dull, amount);
+  shared64("Rdna2DsMinI64", "Rdna2DsMinI64Contention", 0x45, O::DS_MIN_I64, O::DS_MIN_RTN_I64, smin,
+           0x1100000000ull, spread);
+  shared64("Rdna2DsMaxI64", "Rdna2DsMaxI64Contention", 0x46, O::DS_MAX_I64, O::DS_MAX_RTN_I64, smax,
+           0xfffffff000000000ull, spread);
+  shared64("Rdna2DsMinU64", "Rdna2DsMinU64Contention", 0x47, O::DS_MIN_U64, O::DS_MIN_RTN_U64, umin,
+           0xfffffffff0000000ull, spread);
+  shared64("Rdna2DsMaxU64", "Rdna2DsMaxU64Contention", 0x48, O::DS_MAX_U64, O::DS_MAX_RTN_U64, umax, 5,
+           spread);
+  shared64("Rdna2DsAndB64", "Rdna2DsAndB64Contention", 0x49, O::DS_AND_B64, O::DS_AND_RTN_B64, bit_and,
+           ~0ull, [](uint64_t rank) { return Contend{~(1ull << rank), 0}; });
+  shared64("Rdna2DsOrB64", "Rdna2DsOrB64Contention", 0x4a, O::DS_OR_B64, O::DS_OR_RTN_B64, bit_or, 0, bit);
+  shared64("Rdna2DsXorB64", "Rdna2DsXorB64Contention", 0x4b, O::DS_XOR_B64, O::DS_XOR_RTN_B64, bit_xor,
+           0x5555555533333333ull, bit);
+  // There is no exchange without a returned value: both forms are the same opcode.
+  forms.push_back({"Rdna2DsWrxchgB64", "Rdna2DsWrxchgB64Contention", true, 0x6d, 0x6d,
+                   O::DS_WRXCHG_RTN_B64, O::DS_WRXCHG_RTN_B64, 2, 1,
+                   [](uint64_t, uint64_t data, uint64_t) { return data; }, pairs, 0,
+                   [](uint64_t rank) { return Contend{(rank + 1u) * Both, 0}; }});
+  forms.push_back({"Rdna2DsCmpstB64", "Rdna2DsCmpstB64Contention", true, 0x50, 0x70, O::DS_CMPST_B64,
+                   O::DS_CMPST_RTN_B64, 2, 2,
+                   [](uint64_t memory, uint64_t compare, uint64_t data) {
+                     return memory == compare ? data : memory;
+                   },
+                   AtomicCompares(pairs), 0,
+                   [](uint64_t rank) { return Contend{rank * Both, (rank + 1u) * Both}; }});
+
+  std::vector<TestCase> tests;
+  for (const auto &form : forms) {
+    tests.push_back(AtomicLanes(form));
+    tests.push_back(AtomicContention(form));
+  }
+  return tests;
+}
+
 // The exact sum of the products of the packed fields.
 int64_t FieldDot(u32 a, u32 b, u32 bits, bool sign) {
   int64_t sum = 0;
@@ -1144,6 +1544,114 @@ std::vector<TestCase> Rdna2Vop1Cases() {
     };
     tests.push_back(MakeLaneTable(table));
   }
+  // F64: the integer limits, ties, the values floor(x + 0.5) gets wrong, 2^52 and beyond, denormals.
+  std::vector<uint64_t> doubles(std::begin(DoubleEdges), std::end(DoubleEdges));
+  for (const double value : {0.5, 1.5, 2.5, 0.49999999999999994, 0.75, 1.0, 2.0, 4.0, 1e-300, 1e300, 3.999999999,
+                             2147483647.0, 2147483647.5, 2147483648.0, 2147483648.5, 2147483649.0,
+                             4294967295.0, 4294967295.5, 4294967296.0, 1e10, 4503599627370495.5,
+                             4503599627370497.0, 9007199254740993.0, 0x1p-1022, 0x1p-1023, 0x1p-1042,
+                             0x1p-1043, 0x1p-1074, 0x1.8p-1050, 0x1.fffffffffffffp-1}) {
+    doubles.push_back(std::bit_cast<uint64_t>(value));
+  }
+  struct WideForm {
+    const char *name;
+    u32 opcode;
+    O decoded;
+    bool wide;
+    bool signaling; // The result for a signaling NaN does not depend on the IEEE mode.
+    uint64_t (*result)(double value, uint64_t bits);
+  };
+  static constexpr WideForm wide_forms[] = {
+      {"Rdna2CvtI32F64", 0x03, O::V_CVT_I32_F64, false, true,
+       [](double value, uint64_t) -> uint64_t {
+         return std::isnan(value) ? 0u
+                                  : static_cast<u32>(static_cast<int32_t>(
+                                        std::clamp(std::trunc(value), -2147483648.0, 2147483647.0)));
+       }},
+      {"Rdna2CvtU32F64", 0x15, O::V_CVT_U32_F64, false, true,
+       [](double value, uint64_t) -> uint64_t {
+         return std::isnan(value) ? 0u : static_cast<u32>(std::clamp(std::trunc(value), 0.0, 4294967295.0));
+       }},
+      {"Rdna2RndneF64", 0x19, O::V_RNDNE_F64, true, false,
+       [](double value, uint64_t bits) {
+         return std::isnan(value) ? bits : std::bit_cast<uint64_t>(std::nearbyint(value));
+       }},
+      {"Rdna2SqrtF64", 0x34, O::V_SQRT_F64, true, false,
+       [](double value, uint64_t) { return std::bit_cast<uint64_t>(std::sqrt(value)); }},
+      {"Rdna2FrexpExpI32F64", 0x3c, O::V_FREXP_EXP_I32_F64, false, true,
+       [](double value, uint64_t) -> uint64_t {
+         int exponent = 0;
+         if (std::isfinite(value)) {
+           std::frexp(value, &exponent);
+         }
+         return static_cast<u32>(exponent);
+       }},
+      {"Rdna2FrexpMantF64", 0x3d, O::V_FREXP_MANT_F64, true, false,
+       [](double value, uint64_t bits) {
+         int exponent = 0;
+         return std::isfinite(value) ? std::bit_cast<uint64_t>(std::frexp(value, &exponent)) : bits;
+       }}};
+  for (const auto &form : wide_forms) {
+    LaneTable table;
+    table.name = form.name;
+    table.opcodes = {form.decoded};
+    table.sources = 2;
+    table.float_mode = 0xc0;
+    const u32 width = form.wide ? 2 : 1, opcode = form.opcode;
+    const bool conversion = opcode == 0x03 || opcode == 0x15;
+    for (const uint64_t bits : doubles) {
+      const bool signaling = std::isnan(std::bit_cast<double>(bits)) && ((bits >> 51u) & 1u) == 0u;
+      if (signaling && !form.signaling) {
+        continue;
+      }
+      std::vector<u32> row = {static_cast<u32>(bits), static_cast<u32>(bits >> 32u)};
+      for (u32 i = 0; i < width * 3; ++i) {
+        row.push_back(0xaaaa5555u + i);
+      }
+      table.rows.push_back(std::move(row));
+    }
+    table.emit = [=](std::vector<u32> *code) {
+      code->push_back(EncodeVop1(opcode, 20, Vgpr(1)));
+      AppendVop3(code, 0x180 + opcode, 20 + width, Vgpr(1), 0, 0, 1, 0, false, 0, 1); // -|src0|
+      // Clamp only controls the inexact exception of a conversion.
+      AppendVop3(code, 0x180 + opcode, 20 + width * 2, Vgpr(1), 0, 0, 0, 0, conversion, 0, 1);
+    };
+    table.reference = [=, result = form.result](const u32 *source, u32 *dest, bool active, u32) {
+      const uint64_t bits = source[0] | (uint64_t{source[1]} << 32u);
+      constexpr uint64_t sign = 1ull << 63u;
+      const uint64_t values[] = {bits, bits | sign, bits ^ sign};
+      for (u32 i = 0; active && i < 3; ++i) {
+        const auto value = result(std::bit_cast<double>(values[i]), values[i]);
+        for (u32 word = 0; word < width; ++word) {
+          dest[i * width + word] = static_cast<u32>(value >> (word * 32u));
+        }
+      }
+    };
+    if (opcode == 0x34) {
+      table.finish = [](TestCase *test) {
+        // The guide allows 2^29 ULP, and names neither the sign nor the payload of the NaNs.
+        test->settle = [expected = test->expected](std::vector<u32> *words) {
+          constexpr u32 lanes = LaneTable::Lanes, columns = 8;
+          for (size_t index = 0; index < words->size(); ++index) {
+            const auto column = index / lanes % columns;
+            if (column < 2 || column % 2 != 0) {
+              continue;
+            }
+            const auto read = [&](const std::vector<u32> &from) {
+              return std::bit_cast<double>(from[index] | (uint64_t{from[index + lanes]} << 32u));
+            };
+            const double want = read(expected), got = read(*words);
+            if ((std::isnan(want) && std::isnan(got)) ||
+                (std::isfinite(want) && want != 0 && std::abs(got - want) <= std::ldexp(want, 29 - 53))) {
+              (*words)[index] = expected[index];
+              (*words)[index + lanes] = expected[index + lanes];
+            }
+          }
+        };
+      };
+    }
+    tests.push_back(MakeLaneTable(table));
+  }
   return tests;
 }
 
@@ -1277,6 +1785,58 @@ std::vector<TestCase> Rdna2Vop3Cases() {
     }
   };
   tests.push_back(MakeLaneTable(ldexp));
+  LaneTable fixup;
+  fixup.name = "Rdna2DivFixupF16";
+  fixup.opcodes = {O::V_DIV_FIXUP_F16};
+  fixup.sources = 3;
+  constexpr auto edges = std::size(HalfEdges);
+  for (size_t i = 0; i < edges; ++i) {
+    for (size_t j = 0; j < edges; ++j) {
+      const auto pair = [](u32 low, u32 high) { return low | (high << 16u); };
+      fixup.rows.push_back({pair(HalfEdges[(i * 5 + j) % edges], HalfEdges[(i + j * 7) % edges]),
+                            pair(HalfEdges[i], HalfEdges[(j * 3 + 1) % edges]),
+                            pair(HalfEdges[j], HalfEdges[(i * 3 + 2) % edges]), 0xaaaa5555u, 0xaaaa5555u,
+                            0xaaaa5555u, 0xaaaa5555u});
+    }
+  }
+  fixup.emit = [](std::vector<u32> *code) {
+    AppendVop3(code, 0x35f, 20, Vgpr(1), Vgpr(2), Vgpr(3));
+    AppendVop3(code, 0x35f, 21, Vgpr(1), Vgpr(2), Vgpr(3), 0, 0xf);             // High words.
+    AppendVop3(code, 0x35f, 22, Vgpr(1), Vgpr(2), Vgpr(3), 2, 0, false, 0, 6);  // -|src1|, -src2
+    AppendVop3(code, 0x35f, 23, Vgpr(1), 242, Vgpr(3), 0, 0x8);                 // src1 = 1.0
+  };
+  fixup.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+    if (!active) {
+      return;
+    }
+    const auto touch_up = [](u32 q, u32 d, u32 n) -> u32 {
+      q &= 0xffffu, d &= 0xffffu, n &= 0xffffu;
+      const double denominator = HalfValue(d), numerator = HalfValue(n);
+      const u32 sign = (d ^ n) & 0x8000u;
+      if (std::isnan(numerator)) {
+        return n | 0x200u;
+      }
+      if (std::isnan(denominator)) {
+        return d | 0x200u;
+      }
+      if ((denominator == 0 && numerator == 0) || (std::isinf(denominator) && std::isinf(numerator))) {
+        return 0xfe00u;
+      }
+      if (denominator == 0 || std::isinf(numerator)) {
+        return sign | 0x7c00u;
+      }
+      if (std::isinf(denominator) || numerator == 0) {
+        return sign;
+      }
+      return sign | (q & 0x7fffu);
+    };
+    dest[0] = (dest[0] & 0xffff0000u) | touch_up(source[0], source[1], source[2]);
+    dest[1] = (dest[1] & 0xffffu) |
+              (touch_up(source[0] >> 16u, source[1] >> 16u, source[2] >> 16u) << 16u);
+    dest[2] = (dest[2] & 0xffff0000u) | touch_up(source[0], source[1] | 0x8000u, source[2] ^ 0x8000u);
+    dest[3] = (dest[3] & 0xffffu) | (touch_up(source[0], 0x3c00u, source[2]) << 16u);
+  };
+  tests.push_back(MakeLaneTable(fixup));
   return tests;
 }
 
@@ -1297,6 +1857,7 @@ constexpr Rdna2Family Rdna2Families[] = {
     {"typed-d16", Rdna2TypedD16Cases},
     {"flat-d16", Rdna2FlatD16Cases},
     {"ds", Rdna2DsCases},
+    {"atomic", Rdna2AtomicCases},
     {"dot", Rdna2DotCases},
     {"vop2", Rdna2Vop2Cases},
     {"scalar", Rdna2ScalarCases},
@@ -1308,7 +1869,9 @@ void CheckRdna2Limits() {
   // RDNA2 has no SDWA or DPP form of the f64 class compare.
   CheckRdna2Unsupported("V_CMP_CLASS_F64 SDWA", {EncodeVopc(0xa8, 249, 3), EncodeVopcSdwa(1)});
   CheckRdna2Unsupported("V_CMP_CLASS_F64 DPP", {EncodeVopc(0xa8, 250, 3), EncodeVop1Dpp(1, 0xe4)});
-  for (const u32 opcode : {0x02, 0x10, 0x11, 0x15, 0x22, 0x2c, 0x2e, 0x2f, 0x31, 0x32, 0x33, 0x55}) {
+  for (const u32 opcode : {0x02, 0x10, 0x11, 0x15, 0x22, 0x2c, 0x2e, 0x2f, 0x31, 0x32, 0x33, 0x55, 0x41,
+                           0x45, 0x46, 0x47, 0x48, 0x49, 0x4b, 0x50, 0x60, 0x61, 0x65, 0x66, 0x67, 0x69,
+                           0x6a, 0x6b, 0x6d}) {
     CheckRdna2Unsupported("DS atomic GDS", {EncodeDs0(opcode, 0, true), EncodeDs1Ex(3, 2, 1, 0)});
   }
   // AMD's documents disagree on the high half of V_SAT_PK_U8_I16.
@@ -1317,6 +1880,22 @@ void CheckRdna2Limits() {
   for (const u32 opcode : {0x59u, 0x5au, 0x63u, 0x64u}) { // No clamp on these results.
     CheckRdna2Unsupported("F16 conversion clamp",
                           {EncodeVop3Word0(0x180 + opcode, 3, 0, 0, true), EncodeVop3Word1(Vgpr(0), 0)});
+  }
+  // RDNA2 has no SDWA or DPP form of the f64 instructions; the f64 results have no clamp here.
+  for (const u32 opcode : {0x03u, 0x15u, 0x19u, 0x34u, 0x3cu, 0x3du}) {
+    CheckRdna2Unsupported("F64 SDWA", {EncodeVop1(opcode, 4, 249), EncodeVop1Sdwa(0, 6, 0, 6)});
+    CheckRdna2Unsupported("F64 DPP", {EncodeVop1(opcode, 4, 250), EncodeVop1Dpp(0, 0xe4)});
+    if (opcode != 0x03u && opcode != 0x15u) {
+      CheckRdna2Unsupported("F64 clamp",
+                            {EncodeVop3Word0(0x180 + opcode, 4, 0, 0, true), EncodeVop3Word1(Vgpr(0), 0)});
+    }
+  }
+  CheckRdna2Unsupported("V_DIV_FIXUP_F16 clamp", {EncodeVop3Word0(0x35f, 3, 0, 0, true),
+                                                  EncodeVop3Word1(Vgpr(0), Vgpr(1), Vgpr(2))});
+  // V_MULLIT_F32 and the f64 division helpers: the guide does not define their results.
+  for (const u32 opcode : {0x150u, 0x160u, 0x16eu, 0x170u}) {
+    CheckRdna2Unsupported("undefined VOP3",
+                          {EncodeVop3Word0(opcode, 4), EncodeVop3Word1(Vgpr(0), Vgpr(0), Vgpr(0))});
   }
   // Opcodes AMD's documents describe in two ways.
   for (const u32 opcode : {0x06u, 0x07u}) {

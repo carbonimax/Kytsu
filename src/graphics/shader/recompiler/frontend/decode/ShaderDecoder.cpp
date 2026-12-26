@@ -743,20 +743,29 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::TBUFFER_STORE_FORMAT_D16_XYZW:
 		case Opcode::BUFFER_ATOMIC_SWAP:
 		case Opcode::BUFFER_ATOMIC_CMPSWAP:
+		case Opcode::BUFFER_ATOMIC_CMPSWAP_X2:
 		case Opcode::BUFFER_ATOMIC_SWAP_X2:
 		case Opcode::BUFFER_ATOMIC_ADD:
 		case Opcode::BUFFER_ATOMIC_ADD_X2:
 		case Opcode::BUFFER_ATOMIC_SUB:
+		case Opcode::BUFFER_ATOMIC_SUB_X2:
 		case Opcode::BUFFER_ATOMIC_SMIN:
+		case Opcode::BUFFER_ATOMIC_SMIN_X2:
 		case Opcode::BUFFER_ATOMIC_UMIN:
 		case Opcode::BUFFER_ATOMIC_UMIN_X2:
 		case Opcode::BUFFER_ATOMIC_SMAX:
+		case Opcode::BUFFER_ATOMIC_SMAX_X2:
 		case Opcode::BUFFER_ATOMIC_UMAX:
+		case Opcode::BUFFER_ATOMIC_UMAX_X2:
 		case Opcode::BUFFER_ATOMIC_AND:
 		case Opcode::BUFFER_ATOMIC_AND_X2:
 		case Opcode::BUFFER_ATOMIC_OR:
 		case Opcode::BUFFER_ATOMIC_OR_X2:
 		case Opcode::BUFFER_ATOMIC_XOR:
+		case Opcode::BUFFER_ATOMIC_XOR_X2:
+		case Opcode::BUFFER_ATOMIC_INC:
+		case Opcode::BUFFER_ATOMIC_DEC:
+		case Opcode::BUFFER_ATOMIC_FCMPSWAP:
 		case Opcode::BUFFER_ATOMIC_FMIN:
 		case Opcode::BUFFER_ATOMIC_FMAX:
 		case Opcode::BUFFER_LOAD_SBYTE:
@@ -788,35 +797,52 @@ std::string InstructionToString(const Instruction& inst) {
 		case Opcode::DS_ADD_U32:
 		case Opcode::DS_ADD_U64:
 		case Opcode::DS_ADD_RTN_U32:
+		case Opcode::DS_ADD_RTN_U64:
 		case Opcode::DS_SUB_U32:
+		case Opcode::DS_SUB_U64:
 		case Opcode::DS_SUB_RTN_U32:
+		case Opcode::DS_SUB_RTN_U64:
 		case Opcode::DS_INC_U32:
 		case Opcode::DS_INC_RTN_U32:
 		case Opcode::DS_DEC_U32:
 		case Opcode::DS_DEC_RTN_U32:
 		case Opcode::DS_MIN_I32:
+		case Opcode::DS_MIN_I64:
 		case Opcode::DS_MIN_RTN_I32:
+		case Opcode::DS_MIN_RTN_I64:
 		case Opcode::DS_MAX_I32:
+		case Opcode::DS_MAX_I64:
 		case Opcode::DS_MAX_RTN_I32:
+		case Opcode::DS_MAX_RTN_I64:
 		case Opcode::DS_MIN_U32:
+		case Opcode::DS_MIN_U64:
 		case Opcode::DS_MIN_RTN_U32:
+		case Opcode::DS_MIN_RTN_U64:
 		case Opcode::DS_MAX_U32:
+		case Opcode::DS_MAX_U64:
 		case Opcode::DS_MAX_RTN_U32:
 		case Opcode::DS_MAX_RTN_U64:
 		case Opcode::DS_CMPST_RTN_B32:
 		case Opcode::DS_CMPST_RTN_B64:
 		case Opcode::DS_AND_B32:
+		case Opcode::DS_AND_B64:
 		case Opcode::DS_AND_RTN_B32:
+		case Opcode::DS_AND_RTN_B64:
 		case Opcode::DS_OR_B32:
 		case Opcode::DS_OR_B64:
 		case Opcode::DS_OR_RTN_B32:
+		case Opcode::DS_OR_RTN_B64:
 		case Opcode::DS_XOR_B32:
+		case Opcode::DS_XOR_B64:
 		case Opcode::DS_XOR_RTN_B32:
+		case Opcode::DS_XOR_RTN_B64:
 		case Opcode::DS_MSKOR_B32:
 		case Opcode::DS_WRXCHG_RTN_B32:
+		case Opcode::DS_WRXCHG_RTN_B64:
 		case Opcode::DS_RSUB_U32:
 		case Opcode::DS_RSUB_RTN_U32:
 		case Opcode::DS_CMPST_B32:
+		case Opcode::DS_CMPST_B64:
 		case Opcode::DS_CMPST_F32:
 		case Opcode::DS_CMPST_RTN_F32:
 		case Opcode::DS_ADD_F32:

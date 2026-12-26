@@ -2171,9 +2171,10 @@ void EmitStoreMemory(ValueEmitContext& ctx, const IR::Inst& inst) {
 		StoreWord(ctx, inst, mem);
 }
 
-uint32_t EmitSharedIncDec(ValueEmitContext& ctx, const IR::Inst& inst) {
-	const auto replacement =
-	    inst.GetOpcode() == IR::ValueOpcode::SharedAtomicInc32 ? AtomicIncrement : AtomicDecrement;
+uint32_t EmitAtomicIncDec(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const bool increment   = inst.GetOpcode() == IR::ValueOpcode::SharedAtomicInc32 ||
+	                         inst.GetOpcode() == IR::ValueOpcode::BufferAtomicInc32;
+	const auto replacement = increment ? AtomicIncrement : AtomicDecrement;
 	return EmitAtomicUpdate(ctx, inst, ctx.Memory(inst), replacement);
 }
 
@@ -2206,18 +2207,23 @@ uint32_t EmitSharedAtomicFAdd32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	                        });
 }
 
-uint32_t EmitSharedAtomicFCmpSwap32(ValueEmitContext& ctx, const IR::Inst& inst) {
-	// A float compare on the bits, so that no denormal mode applies: -0 equals +0, NaN nothing.
-	const auto comparator = ctx.Arg(inst, 1);
-	return EmitAtomicUpdate(
-	    ctx, inst, ctx.Memory(inst), [comparator](EmitterState& state, uint32_t old, uint32_t value) {
-		    const auto same = EmitLogicalAndBool(
-		        state, Binary(state, spv::OpIEqual, TypeBool(state), old, comparator),
-		        EmitLogicalNotBool(state, EmitClassifyF32Bits(state, old).nan));
-		    const auto zeros =
-		        EmitClassifyF32Bits(state, EmitOrU32(state, old, comparator)).zero;
-		    return EmitSelectValueU32(state, EmitLogicalOrBool(state, same, zeros), value, old);
-	    });
+uint32_t EmitAtomicFCmpSwap32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	// BUFFER takes the new value first, DS the one to compare.
+	const auto& mem        = ctx.Memory(inst);
+	const bool  buffer     = inst.GetOpcode() == IR::ValueOpcode::BufferAtomicFCmpSwap32;
+	const auto  comparator = ctx.Arg(inst, inst.NumArgs() - (buffer ? 2u : 3u));
+	const auto  desired    = ctx.Arg(inst, inst.NumArgs() - (buffer ? 3u : 2u));
+	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
+		return AtomicUpdate(ctx.state, pointer, mem.kind, [&](uint32_t old) {
+			// A float compare on the bits, so that no denormal mode applies: -0 equals +0, NaN nothing.
+			auto&      state = ctx.state;
+			const auto same  = EmitLogicalAndBool(
+			    state, Binary(state, spv::OpIEqual, TypeBool(state), old, comparator),
+			    EmitLogicalNotBool(state, EmitClassifyF32Bits(state, old).nan));
+			const auto zeros = EmitClassifyF32Bits(state, EmitOrU32(state, old, comparator)).zero;
+			return EmitSelectValueU32(state, EmitLogicalOrBool(state, same, zeros), desired, old);
+		});
+	});
 }
 
 uint32_t EmitSharedAtomicFMinRtn32(ValueEmitContext& ctx, const IR::Inst& inst) {

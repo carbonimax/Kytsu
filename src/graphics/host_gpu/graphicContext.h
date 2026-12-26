@@ -36,6 +36,8 @@ struct GraphicContext {
 	bool                               fill_mode_non_solid_enabled           = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                                      shader_buffer_int64_atomics_enabled   = false;
+	// shaderSharedInt64Atomics with the explicit layout its variables need.
+	bool                                      shader_shared_int64_atomics_enabled   = false;
 	bool                                      shader_cull_distance_enabled          = false;
 	bool                                      image_view_min_lod_enabled            = false;
 	bool                                      shader_resource_min_lod_enabled       = false;
