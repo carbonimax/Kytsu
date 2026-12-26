@@ -2906,7 +2906,22 @@ ImageId TextureCache::FindImageLocked(CommandBuffer& command, ImageDesc& desc, b
 
 		if (!result) {
 			keepable = false;
-			for (const auto candidate: candidates) {
+			// A larger array that starts at the description's address goes first: an older array may
+			// hold the same bytes as a later layer.
+			const auto starts_here = [&](ImageId id) {
+				const auto& array = m_slot_images[id].info;
+				return array.resources.layers > desc.info.resources.layers &&
+				       desc.info.SubresourceOf(array) == ImageSubresource {0, 0};
+			};
+			Common::SmallVector<ImageId, 16> ordered;
+			for (const bool first: {true, false}) {
+				for (const auto id: candidates) {
+					if (starts_here(id) == first) {
+						ordered.push_back(id);
+					}
+				}
+			}
+			for (const auto candidate: ordered) {
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
 				const auto  overlap     = ResolveOverlap(merged_info, desc.type, candidate, result,
 				                                         exact_format, desc.heap);
