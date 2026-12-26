@@ -1442,14 +1442,21 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			const auto subtract_saturate = [&](IR::U32 lhs, IR::U32 rhs) {
 				return entry_ir.ISub(lhs, minimum(lhs, rhs));
 			};
-			const bool indirect  = options.input_info.vertex->indirect_draw;
-			const auto workgroup = [&](uint32_t axis, uint32_t base_dword) {
-				const auto id = builtin(IR::StageInputKind::WorkgroupId, axis);
-				return indirect ? id : entry_ir.IAdd(id, draw(base_dword));
-			};
+			const bool indirect = options.input_info.vertex->indirect_draw;
 			const auto local    = builtin(IR::StageInputKind::LocalInvocationIndex);
-			const auto group    = workgroup(0, IR::PushData::MeshBaseGroupDword);
-			const auto instance = workgroup(1, IR::PushData::MeshBaseInstanceDword);
+			IR::U32    group;
+			IR::U32    instance;
+			if (indirect) {
+				const auto index  = draw(IR::PushData::MeshTaskGroupIndexDword);
+				const auto groups = draw(IR::PushData::MeshTaskInstanceGroupsDword);
+				instance = IR::U32(entry_ir.Emit(IR::ValueOpcode::UDiv32, {index, groups}));
+				group    = entry_ir.ISub(index, entry_ir.IMul(instance, groups));
+			} else {
+				group    = entry_ir.IAdd(builtin(IR::StageInputKind::WorkgroupId, 0),
+				                         draw(IR::PushData::MeshBaseGroupDword));
+				instance = entry_ir.IAdd(builtin(IR::StageInputKind::WorkgroupId, 1),
+				                         draw(IR::PushData::MeshBaseInstanceDword));
+			}
 			const auto primitive_chunk = mesh.fast_launch ? group :
 			    entry_ir.IMul(group, u32(mesh.primitives_per_group));
 			const auto step  = u32(mesh.InputPrimitiveStep());

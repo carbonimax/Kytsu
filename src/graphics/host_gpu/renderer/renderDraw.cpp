@@ -812,6 +812,10 @@ static constexpr uint64_t UNBOUNDED_INDEX_SIZE     = uint64_t {1} << 30u;
 static constexpr uint64_t INDEX_SIZE_IF_UNBOUNDED  = uint64_t {256} * 1024 * 1024;
 static constexpr uint64_t INDEX8_SIZE_IF_UNBOUNDED = uint64_t {16} * 1024 * 1024;
 
+// The groups per launch axis every Vulkan driver must support. A driver can report more and still draw
+// nothing for a longer row (upstream PR 2931: an RDNA2 iGPU reports 4294967295).
+static constexpr uint32_t REQUIRED_MESH_GROUP_COUNT = 65535;
+
 // The task shader's inputs for an indirect mesh draw: Params in gpu_mesh_indirect.task.
 struct MeshTaskParams {
 	vk::DeviceAddress records        = 0;
@@ -2503,7 +2507,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		    .index_limit    = draw.index_count,
 		    .primitive_size = mesh.InputPrimitiveSize(),
 		    .group_step     = mesh.primitives_per_group * mesh.InputPrimitiveStep(),
-		    .max_groups     = limits.maxMeshWorkGroupCount[0],
+		    .max_groups     = std::min(limits.maxMeshWorkGroupCount[0], REQUIRED_MESH_GROUP_COUNT),
 		    .max_instances  = limits.maxMeshWorkGroupCount[1],
 		    .max_total      = limits.maxMeshWorkGroupTotalCount,
 		};
@@ -2636,8 +2640,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			if (mesh_task) {
 				vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 			} else if (mesh_active) {
-				const MeshGridLimits grid {limits.maxMeshWorkGroupCount[0], limits.maxMeshWorkGroupCount[1],
-				                           limits.maxMeshWorkGroupTotalCount};
+				const MeshGridLimits grid {std::min(limits.maxMeshWorkGroupCount[0], REQUIRED_MESH_GROUP_COUNT),
+				                           limits.maxMeshWorkGroupCount[1], limits.maxMeshWorkGroupTotalCount};
 				ForEachMeshSlice(mesh_groups, draw.instance_count, grid, [&](const MeshSlice& slice) {
 					if (slice.base_group != 0 || slice.base_instance != 0 || targets.size() > 1) {
 						const std::array<uint32_t, 2> bases {slice.base_group, slice.base_instance};
