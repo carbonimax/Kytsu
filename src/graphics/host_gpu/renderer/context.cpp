@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -22,6 +23,7 @@ CommandBuffer::CommandBuffer(CommandScheduler& scheduler)
 
 vk::CommandBuffer CommandBuffer::Handle() const {
 	EXIT_IF(IsInvalid());
+	m_handle_used.store(true, std::memory_order_relaxed);
 	if (m_upload_post_pending) {
 		FlushUploadPost();
 	}
@@ -33,6 +35,7 @@ vk::CommandBuffer CommandBuffer::Handle() const {
 
 vk::CommandBuffer CommandBuffer::HandleForUpload() const {
 	EXIT_IF(IsInvalid());
+	m_handle_used.store(true, std::memory_order_relaxed);
 	return m_buffer;
 }
 
@@ -69,6 +72,7 @@ void CommandBuffer::DeferUploadCopies(vk::Buffer source, vk::Buffer destination,
 }
 
 void CommandBuffer::FlushUploadPost() const {
+	m_handle_used.store(true, std::memory_order_relaxed);
 	m_upload_post_pending = false;
 	if (!m_upload_copies.empty()) {
 		// Everything recorded before orders and becomes visible before the batch's copies (global
@@ -124,7 +128,9 @@ void CommandBuffer::Begin() {
 	EXIT_IF(m_rendering || IsInvalid());
 	m_dispatch_chain.Reset();
 	m_dispatch_recording = false;
-	auto buffer = Handle();
+	m_handle_used.store(false, std::memory_order_relaxed);
+	if (m_upload_post_pending) FlushUploadPost();
+	auto buffer = m_buffer;
 
 	vk::CommandBufferBeginInfo begin_info {};
 	begin_info.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
@@ -187,6 +193,10 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
 	Handle().beginRendering(rendering);
+	if (PerfStats::Enabled()) {
+		const auto& extent = rendering.renderArea.extent;
+		PerfStats::NoteRenderExtent(PerfStats::RenderExtent::RenderArea, extent.width, extent.height);
+	}
 	m_render_state = state;
 	// The open pass holds the cleared contents, so a later clear begins a new pass.
 	m_render_state.depth_stencil_attachment.depth_clear   = false;

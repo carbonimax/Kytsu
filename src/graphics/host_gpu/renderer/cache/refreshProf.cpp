@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/refreshProf.h"
+#include "common/guestMemory.h"
 #include "common/onceValue.h"
 
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -8,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
@@ -61,6 +63,8 @@ struct State {
 	uint64_t                                   mismatches_total = 0;
 	uint64_t                                   defer_checks     = 0;
 	std::unordered_map<uint64_t, ImageEntry>   images;
+	std::array<Bucket, DropSiteCount>          dropped {}, kept {}, recreated {};
+	std::unordered_map<uint64_t, uint8_t>      last_drop; // image address -> site that freed it last
 };
 
 State& GetState() {
@@ -73,6 +77,51 @@ struct View {
 	bool     valid      = false;
 };
 thread_local View t_view;
+
+// Atomics only: noted outside the state mutex, read and reset by Report.
+std::array<std::array<std::array<std::atomic<uint64_t>, 2>, KeysStatusCount>, KeysSiteCount> g_keys_busy {};
+std::array<std::array<std::atomic<uint64_t>, 4>, DropSiteCount>                             g_stencil_drops {};
+constexpr const char* KeysSiteNames[KeysSiteCount] = {"other", "draw_color", "draw_htile", "texture_dcc", "current_read", "current_changed"};
+constexpr const char* KeysStatusNames[KeysStatusCount] = {"ready", "retry_mutation", "invalid_range", "access_denied", "unsupported_domain",
+                                                          "coherence_unavailable", "retry_authority", "status7"};
+constexpr const char* DropSiteNames[DropSiteCount] = {"other", "draw_end", "draw_end_abandoned", "lease", "overlap_storage", "overlap_target",
+                                                      "overlap_depth", "overlap_other", "scope_begin", "scope_end", "htile"};
+std::array<std::array<std::atomic<uint64_t>, KeepRefusalCount>, DropSiteCount> g_keep_refused {};
+constexpr const char* KeepRefusalNames[KeepRefusalCount] = {"no_image", "images", "shape", "gpu", "cpu", "untracked", "links", "surface",
+                                                            "write_back", "locked", "views", "buffer"};
+constexpr const char* StencilWriteNames[4] = {"written", "unwritten", "unknown", "unmarked"};
+uint32_t StencilWriteIndex(uint8_t writes) {
+	return (writes & StencilWritten) != 0 ? 0 : (writes & StencilUnknown) != 0 ? 2 : (writes & StencilUnwritten) != 0 ? 1 : 3;
+}
+
+void ReportKeysAndStencil(double seconds) {
+	uint64_t suspended = 0, direct = 0;
+	std::printf("REFRESH keys_busy %.1fs:", seconds);
+	for (uint32_t site = 0; site < KeysSiteCount; site++) {
+		for (uint32_t status = 0; status < KeysStatusCount; status++) {
+			const auto s = g_keys_busy[site][status][1].exchange(0, std::memory_order_relaxed);
+			const auto d = g_keys_busy[site][status][0].exchange(0, std::memory_order_relaxed);
+			if (s != 0 || d != 0) {
+				std::printf(" %s/%s=%" PRIu64 "s+%" PRIu64 "d", KeysSiteNames[site], KeysStatusNames[status], s, d);
+			}
+			suspended += s;
+			direct += d;
+		}
+	}
+	std::printf(" suspended=%" PRIu64 " direct=%" PRIu64 "\n", suspended, direct);
+	uint64_t total = 0;
+	std::printf("REFRESH stencil_drop %.1fs:", seconds);
+	for (uint32_t site = 0; site < DropSiteCount; site++) {
+		for (uint32_t writes = 0; writes < 4; writes++) {
+			const auto n = g_stencil_drops[site][writes].exchange(0, std::memory_order_relaxed);
+			if (n != 0) {
+				std::printf(" %s/%s=%" PRIu64, DropSiteNames[site], StencilWriteNames[writes], n);
+			}
+			total += n;
+		}
+	}
+	std::printf(" total=%" PRIu64 "\n", total);
+}
 
 uint32_t EnvU32(const char* name, uint32_t fallback) {
 	const char* value = std::getenv(name);
@@ -127,6 +176,31 @@ void Report(State& s, double seconds) {
 		std::printf(" view=m%u+%u/l%u+%u min_lod=%u partial_views=%u unsampled=%u\n", e.view_base_level,
 		            e.view_levels, e.view_base_layer, e.view_layers, e.view_min_lod, e.partial_views, e.unsampled);
 	}
+	ReportKeysAndStencil(seconds);
+	for (const auto& [name, buckets]: {std::pair {"dropped", &s.dropped}, std::pair {"kept", &s.kept}, std::pair {"recreated", &s.recreated}}) {
+		std::printf("REFRESH resident_targets %.1fs %s:", seconds, name);
+		Bucket total;
+		for (uint32_t site = 0; site < DropSiteCount; site++) {
+			const auto& b = (*buckets)[site];
+			if (b.n != 0) {
+				std::printf(" %s=%" PRIu64 "/%.1fMB", DropSiteNames[site], b.n, mb(b.bytes));
+			}
+			total.n += b.n;
+			total.bytes += b.bytes;
+		}
+		std::printf(" total=%" PRIu64 "/%.1fMB\n", total.n, mb(total.bytes));
+	}
+	s.dropped = s.kept = s.recreated = {};
+	std::printf("REFRESH resident_targets %.1fs refused:", seconds);
+	for (uint32_t site = 0; site < DropSiteCount; site++) {
+		for (uint32_t reason = 0; reason < KeepRefusalCount; reason++) {
+			if (const auto n = g_keep_refused[site][reason].exchange(0, std::memory_order_relaxed); n != 0) {
+				std::printf(" %s/%s=%" PRIu64, DropSiteNames[site], KeepRefusalNames[reason], n);
+			}
+		}
+	}
+	std::printf("\n");
+	LibKernel::Memory::ReportOperationMutex(seconds);
 	std::fflush(stdout);
 	s.all = s.fresh = s.refresh = s.gpu_src = s.same = s.diff = s.unknown = s.skipped = {};
 	s.by_reason  = {};
@@ -162,6 +236,39 @@ bool HashEnabled() noexcept {
 	return enabled;
 }
 
+void NoteKeysBusy(uint8_t site, uint8_t status, bool suspended) noexcept {
+	g_keys_busy[site < KeysSiteCount ? site : KeysOther][std::min<uint32_t>(status, KeysStatusCount - 1)][suspended ? 1 : 0].fetch_add(
+	    1, std::memory_order_relaxed);
+}
+
+void NoteStencilDrop(uint8_t site, uint8_t writes) noexcept {
+	g_stencil_drops[site < DropSiteCount ? site : DropOther][StencilWriteIndex(writes)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteDrop(uint64_t address, uint64_t bytes) noexcept {
+	const auto site = t_drop_site < DropSiteCount ? t_drop_site : DropOther;
+	auto&           s = GetState();
+	std::scoped_lock lock {s.mutex};
+	s.dropped[site].Add(bytes);
+	// Bounded: an address never uploaded again would otherwise stay forever.
+	if (s.last_drop.size() >= (1u << 16u)) {
+		s.last_drop.clear();
+	}
+	s.last_drop[address] = site;
+}
+
+void NoteKeep(uint64_t bytes) noexcept {
+	const auto site = t_drop_site < DropSiteCount ? t_drop_site : DropOther;
+	auto&           s = GetState();
+	std::scoped_lock lock {s.mutex};
+	s.kept[site].Add(bytes);
+}
+
+void NoteKeepRefused(uint8_t reason) noexcept {
+	g_keep_refused[t_drop_site < DropSiteCount ? t_drop_site : DropOther][reason < KeepRefusalCount ? reason : KeepShape].fetch_add(
+	    1, std::memory_order_relaxed);
+}
+
 void NoteDefer(uint64_t bytes, bool first) noexcept {
 	auto&           s = GetState();
 	std::scoped_lock lock {s.mutex};
@@ -175,7 +282,10 @@ void NoteDefer(uint64_t bytes, bool first) noexcept {
 uint32_t SkipSameMode() noexcept {
 	static std::atomic<int64_t> mode_once {Common::OnceUnset};
 	const auto mode = static_cast<uint32_t>(Common::Once(mode_once, [] {
-		return std::min(EnvU32("KYTY_REFRESH_SKIP_SAME", 1), 2u);
+		const auto requested = std::min(EnvU32("KYTY_REFRESH_SKIP_SAME", 1), 2u);
+		// KYTY_FEX_FIXTURE_ALIAS_READ: mode 2 hashes the backing raw, with no freshness proof, and refreshes anyway; mode 0 refreshes
+		// without the hash (mode 1 would skip the refresh instead).
+		return Common::GuestMemory::AliasReadFixture() && requested == 2 ? 0u : requested;
 	}));
 	return mode;
 }
@@ -235,6 +345,12 @@ void NoteUpload(Image& image, bool gpu_source, uint64_t record_ns, int same, boo
 		(same > 0 ? s.same : same == 0 ? s.diff : s.unknown).Add(bytes);
 	}
 	s.by_reason[reason].Add(bytes);
+	if (fresh) {
+		if (const auto dropped = s.last_drop.find(info.data.address); dropped != s.last_drop.end()) {
+			s.recreated[dropped->second].Add(bytes);
+			s.last_drop.erase(dropped);
+		}
+	}
 	s.record_ns += record_ns;
 	auto& e = s.images[info.data.address ^ (info.data.size << 20u) ^ static_cast<uint64_t>(info.pixel_format) << 56u];
 	if (e.all.n == 0) {

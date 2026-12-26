@@ -27,6 +27,7 @@ struct Mip {
 layout(set = 0, binding = 2, std140) uniform TilingInfo {
 	uint num_texels;
 	uint color_transform;
+	uint dispatch_rows;
 	uint first_slice;
 	Mip mips[16];
 } info;
@@ -52,25 +53,35 @@ void copy_element(uint src, uint dst) {
 }
 
 void main() {
-	uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-	// Reject padding groups before multiplying: the active range may approach 4 GiB.
-	if (group > (info.num_texels - 1u) / 64u) {
-		return;
+	Mip params;
+	uvec3 p;
+	if (info.dispatch_rows != 0u) {
+		params = info.mips[0];
+		p = gl_GlobalInvocationID;
+		if (p.x >= params.width) {
+			return;
+		}
+	} else {
+		uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+		// Reject padding groups before multiplying: the active range may approach 4 GiB.
+		if (group > (info.num_texels - 1u) / 64u) {
+			return;
+		}
+		uint texel = group * 64u + gl_LocalInvocationID.x;
+		if (texel >= info.num_texels) {
+			return;
+		}
+		uint mip = 0u;
+		uint mip_texels = info.mips[mip].num_texels;
+		while (texel >= mip_texels) {
+			texel -= mip_texels;
+			mip_texels = info.mips[++mip].num_texels;
+		}
+		params = info.mips[mip];
+		uint row = texel / params.width;
+		uint z = row / params.height;
+		p = uvec3(texel - row * params.width, row - z * params.height, z);
 	}
-	uint texel = group * 64u + gl_LocalInvocationID.x;
-	if (texel >= info.num_texels) {
-		return;
-	}
-	uint mip = 0u;
-	uint mip_texels = info.mips[mip].num_texels;
-	while (texel >= mip_texels) {
-		texel -= mip_texels;
-		mip_texels = info.mips[++mip].num_texels;
-	}
-	Mip params = info.mips[mip];
-	uint row = texel / params.width;
-	uint z = row / params.height;
-	uvec3 p = uvec3(texel - row * params.width, row - z * params.height, z);
 
 	uvec3 extent = block_extent();
 	uvec3 block = p / extent;

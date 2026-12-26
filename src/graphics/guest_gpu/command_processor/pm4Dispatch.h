@@ -5,10 +5,13 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
+#include <vector>
 
 namespace Libs::Graphics {
 
 class CommandProcessor;
+namespace HW { struct CsStageRegisters; }
 
 using hw_sh_parser_func_t = uint32_t (*)(CommandProcessor&, uint32_t, uint32_t, const uint32_t*,
                                          uint32_t);
@@ -23,6 +26,12 @@ extern const std::array<hw_reg_func_t, Pm4::UC_NUM>       g_hw_uc_indirect_func;
 extern const std::array<cp_op_parser_func_t, 256>         g_cp_op_func;
 extern const std::array<cp_op_parser_func_t, Pm4::R_NUM>  g_cp_op_custom_func;
 
+bool GuestAcquireMemSupported(uint32_t header,std::span<const uint32_t> payload,bool graphics) noexcept;
+bool GuestRelease32Supported(std::span<const uint32_t> payload) noexcept;
+struct GuestRegisterWrite { uint32_t offset,value; hw_reg_func_t setter; };
+const char* GuestRegisterPairReason(uint32_t opcode,uint32_t raw,uint32_t value) noexcept;
+const char* PrepareGuestRegisterPairs(uint32_t opcode,std::span<const uint32_t> pairs,std::vector<GuestRegisterWrite>& out,size_t& first_refusal);
+const char* PrepareGuestDirectRegisters(std::span<const uint32_t> packet,std::vector<GuestRegisterWrite>& out,size_t& first_refusal);
 uint32_t HwShSetPsUserSgpr(CommandProcessor&, uint32_t, uint32_t, const uint32_t*, uint32_t);
 uint32_t HwShSetGsUserSgpr(CommandProcessor&, uint32_t, uint32_t, const uint32_t*, uint32_t);
 uint32_t HwShSetHsUserSgpr(CommandProcessor&, uint32_t, uint32_t, const uint32_t*, uint32_t);
@@ -30,6 +39,7 @@ uint32_t HwShSetCsUserSgpr(CommandProcessor&, uint32_t, uint32_t, const uint32_t
 uint32_t HwShIgnoreUserAccumulator(CommandProcessor&, uint32_t, uint32_t, const uint32_t*,
                                    uint32_t);
 uint32_t HwShSetCsRegisters(CommandProcessor&, uint32_t, uint32_t, const uint32_t*, uint32_t);
+void SetComputeShaderRegister(HW::CsStageRegisters& regs,uint32_t offset,uint32_t value);
 
 uint32_t CpOpNop(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
 uint32_t CpOpContextState(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);

@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <atomic>
+#include <chrono>
 
 namespace Libs::Graphics {
 
@@ -30,8 +31,11 @@ public:
 
 	void Refresh();
 	void Wait(uint64_t tick);
+	[[nodiscard]] bool WaitUntil(uint64_t tick, std::chrono::steady_clock::time_point deadline);
 
 private:
+	[[nodiscard]] bool WaitTimeline(uint64_t tick, uint64_t timeout_ns);
+
 	GraphicContext&       m_graphics;
 	vk::Semaphore         m_semaphore = nullptr;
 	std::atomic<uint64_t> m_gpu_tick {0};

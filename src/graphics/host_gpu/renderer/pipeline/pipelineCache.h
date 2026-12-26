@@ -13,7 +13,9 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
+#include "graphics/shader/shaderCompiler.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -147,6 +149,7 @@ struct ShaderModule {
 
 // A draw's topology, shader stages (from PipelineCache::GetGraphicsPrograms) and targets.
 struct DrawRenderState {
+	const GraphicsCodeSnapshots* guest_code = nullptr;
 	RenderDepthInfo                      depth_info;
 	RenderColorInfo                      color_info[RENDER_COLOR_ATTACHMENTS_MAX] = {};
 	uint32_t                             color_count                              = 0;
@@ -198,6 +201,34 @@ struct PipelineCacheFeedback {
 	bool hit   = false;
 };
 
+// Thrown by a biased draw's program lookup when its CPU read set may not read the SRT (no CPU_READ):
+// the draw catches it outside the render context lock, replays the walk under GPU authority into
+// the frozen copy and retries. The plan stays owned by the cache, which nothing changes in between.
+struct GuestSrtReplay {
+	const ShaderRecompiler::IR::ResourcePlan* plan = nullptr;
+	std::vector<uint32_t>                     user_data;
+	uint64_t                                  shader_base = 0;
+	ShaderRecompiler::IR::ImageHeapSource*    image_heap  = nullptr;
+	bool                                      null_descriptor_supported = true;
+	bool                                      emulate_image_min_lod     = false;
+	uint64_t                                  hash    = 0;
+	uint64_t                                  address = 0;
+	uint32_t                                  dwords  = 0;
+	uint32_t                                  status  = 0;
+	uint64_t                                  eud_address = 0;
+	uint32_t                                  eud_bytes = 0;
+	uint32_t                                  eud_sgpr = UINT32_MAX;
+	uint64_t                                  eud_pointer_address = 0;
+};
+// Returns false on a PM4 retry before the deadline. Other failures stop the draw.
+[[nodiscard]] bool ReplayGuestSrt(const GuestSrtReplay& replay,std::chrono::steady_clock::time_point deadline,bool retry_at_packet_boundary);
+// Biased compute preparation: the refusal site of a plan it cannot materialize, else nullptr. Instruction and
+// descriptor counts are not limited here: the walker, the read set budgets and the resource batch bound them.
+// `dma_probe` admits read-only DMA plans (see GuestDmaProbe).
+[[nodiscard]] const char* GuestComputePlanRefusal(const ShaderRecompiler::IR::ResourcePlan& plan, bool dma_probe = false, bool projected_consumer = false, bool keep_bvh_probe = false) noexcept;
+// DMA source of a plan, in refusal order: "bvh", "indirect" or "address".
+[[nodiscard]] const char* GuestDmaKind(const ShaderRecompiler::IR::ResourcePlan& plan) noexcept;
+
 // The owning renderer serializes access, including saves while the GPU is running.
 class PipelineCache {
 	friend struct PipelineCacheTestAccess;
@@ -234,6 +265,8 @@ public:
 	ShaderProgram GetComputeProgram(const HW::ComputeShaderInfo& regs,
 	                                ShaderComputeInputInfo&      input_info,
 	                                bool                         shader_data_buffer = false);
+	[[nodiscard]] LibKernel::Memory::DirectCpuStatus PrepareGuestComputeCpu(const HW::ComputeShaderInfo& regs,uint32_t mode,uint32_t x,uint32_t y,uint32_t z,bool async_compute,const std::shared_ptr<const ComputeCodeSnapshot>& code,std::chrono::steady_clock::time_point deadline,std::shared_ptr<const ComputeCpuSnapshot>& out,bool projected_consumer=false,bool indirect_group=false);
+ ShaderProgram GetPreparedComputeProgram(const HW::ComputeShaderInfo& regs,ShaderComputeInputInfo& input,const ComputeCpuSnapshot& snapshot);
 
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state) {
 		return GetGraphicsPipeline(command, state, {state.color_info, state.color_count});
@@ -327,6 +360,13 @@ private:
 
 	GraphicContext&               m_graphics;
 	std::unique_ptr<ProgramCache> m_program_cache;
+	// Guest GPU thread only, with fresh SRT observations on each use.
+	struct GuestComputePlanEntry {
+		std::vector<uint32_t> key;
+		std::shared_ptr<ComputeCpuSnapshot> snapshot;
+	};
+	std::array<GuestComputePlanEntry,128> m_guest_compute_plans;
+	size_t m_next_guest_compute_plan=0;
 	// The shader store (KYTY_SHADER_STORE, --shader-cache), loaded by m_warm_up. Every other member
 	// function waits for the warm-up first.
 	std::unique_ptr<ShaderStore>  m_store;

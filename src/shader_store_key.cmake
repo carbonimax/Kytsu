@@ -38,6 +38,8 @@ set(KYTY_SHADER_STORE_KEY_EXCLUDE
 	src/graphics/host_gpu/renderer/pipeline/blendMapping.cpp
 	src/graphics/host_gpu/renderer/pipeline/descriptorHeap.cpp
 	src/graphics/host_gpu/renderer/pipeline/descriptors.cpp
+	# FEX guest compute CPU preparation: per-dispatch read ranges, no stored record.
+	src/graphics/host_gpu/renderer/pipeline/guestComputePreparation.inc.h
 	src/graphics/host_gpu/renderer/pipeline/imageHeap.cpp
 	src/graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.cpp
 )
@@ -76,7 +78,7 @@ if(CMAKE_SCRIPT_MODE_FILE)
 	# Only these constants of the unhashed headers are keyed (ShaderStoreHostKey): another one used by
 	# hashed code must be added there and here first.
 	set(keyed BufferCache::CACHING_PAGEBITS BufferCache::CACHING_PAGESIZE BufferCache::CACHING_NUMPAGES
-	          kExtendedMemoryBase LOWER_ADDRESS_SIZE)
+	          kExtendedMemoryBase kExtendedMemorySize LOWER_ADDRESS_SIZE)
 	set(constant_regex "BufferCache::[A-Z_][A-Z0-9_]*|kExtendedMemory[A-Za-z]*|TRACKER_[A-Z_]+|LOWER_ADDRESS_SIZE")
 	# Paths count too, so that a move changes the key.
 	set(manifest "")

@@ -22,12 +22,17 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <vector>
 #include <vulkan/vk_platform.h>
+#if defined(__APPLE__)
+#include <time.h>
+#endif
 
 // IWYU pragma: no_include <intrin.h>
 
@@ -285,7 +290,7 @@ public:
 	void     RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
 	                               const Presenter::Layer& overlay, bool draw_system_overlay);
 	uint64_t Submit(CommandScheduler& scheduler);
-	[[nodiscard]] Status Present();
+	[[nodiscard]] Status Present(std::optional<int64_t> guest_flip);
 
 	[[nodiscard]] uint32_t ImageCount() const noexcept {
 		return static_cast<uint32_t>(m_images.size());
@@ -364,7 +369,7 @@ struct Presenter::Impl {
 		// Inside a larger cached image, FindImage moved the view to the surface's level and layer.
 		return {image, desc.view_info.base_level, desc.view_info.base_layer};
 	}
-	void Present();
+	void Present(std::optional<int64_t> guest_flip = {});
 
 	RenderContext&        renderer;
 	WindowContext&        window;
@@ -1005,7 +1010,7 @@ uint64_t Swapchain::Submit(CommandScheduler& scheduler) {
 	return tick;
 }
 
-Swapchain::Status Swapchain::Present() {
+Swapchain::Status Swapchain::Present([[maybe_unused]] std::optional<int64_t> guest_flip) {
 	const auto         ready = m_render_complete[m_image_index];
 	vk::PresentInfoKHR present {};
 	present.sType              = vk::StructureType::ePresentInfoKHR;
@@ -1015,10 +1020,12 @@ Swapchain::Status Swapchain::Present() {
 	present.pWaitSemaphores    = &ready;
 	present.waitSemaphoreCount = 1;
 
+
 	vk::Result result;
 	{
 		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
+		++m_window.graphic_ctx.queue_work_serial;
 	}
 	switch (result) {
 		case vk::Result::eSuccess: break;
@@ -1062,6 +1069,15 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		EXIT("unsupported presentation source, image=%p\n",
 		     static_cast<const void*>(&source.image));
 	}
+#if defined(KYTY_FEX_GUEST)
+	// Bounded: names the guest surface of a flip and whether its texels come from the GPU, the CPU or a buffer.
+	static std::atomic<uint32_t> traces {0};
+	if (traces.fetch_add(1, std::memory_order_relaxed) < 64) {
+		std::printf("GUEST_FLIP_SOURCE address=%" PRIx64 " size=%" PRIx64 " %ux%u format=%u gpu_modified=%u buffer_modified=%u cpu_dirty=%u gpu_write_seq=%" PRIu64 "\n",
+		            info.data.address, info.data.size, info.extent.width, info.extent.height, static_cast<uint32_t>(source.image.backing.format), source.image.IsGpuModified() ? 1u : 0u, source.image.IsBufferModified() ? 1u : 0u, source.image.IsCpuDirty() ? 1u : 0u, source.image.gpu_write_seq);
+		std::fflush(stdout);
+	}
+#endif
 	frame->Configure(m_impl->window.graphic_ctx, source.Extent(), frame_format);
 	frame->CopyFrom(buffer, source);
 	if (headset) {
@@ -1123,7 +1139,7 @@ void Presenter::Present(Frame& frame) {
 	Present(std::span(&layer, 1));
 }
 
-void Presenter::Present(std::span<const Layer> layers) {
+void Presenter::Present(std::span<const Layer> layers, std::optional<int64_t> guest_flip) {
 	Common::LockGuard lock(m_impl->present_mutex);
 	for (const auto& layer: layers) {
 		EXIT_IF(layer.bus < 0 || layer.bus >= static_cast<int>(m_impl->layers.size()));
@@ -1133,7 +1149,7 @@ void Presenter::Present(std::span<const Layer> layers) {
 		}
 		previous = layer;
 	}
-	m_impl->Present();
+	m_impl->Present(guest_flip);
 }
 
 void Presenter::ClearLayer(int bus) {
@@ -1148,7 +1164,7 @@ void Presenter::ClearLayer(int bus) {
 	}
 }
 
-void Presenter::Impl::Present() {
+void Presenter::Impl::Present(std::optional<int64_t> guest_flip) {
 	KYTY_PROFILER_FUNCTION();
 	using Common::DebugCounters::Counter;
 	using Common::DebugCounters::ScopedTimer;
@@ -1191,7 +1207,7 @@ void Presenter::Impl::Present() {
 				layer.frame->present_tick = tick;
 			}
 		}
-		status = swapchain.Present();
+		status = swapchain.Present(guest_flip);
 		if (status != Swapchain::Status::Success) {
 			RecoverSwapchain(status);
 			continue;

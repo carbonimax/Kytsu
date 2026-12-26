@@ -65,6 +65,23 @@ public:
 		}
 		m_owner.store(thread, std::memory_order_relaxed);
 	}
+	bool try_lock() noexcept {
+		if (m_lock.test_and_set(std::memory_order_acquire)) return false;
+		m_owner.store(CurrentThread(),std::memory_order_relaxed);
+		return true;
+	}
+	// The calling thread holds this lock. No TLS (the fault handler asks): the id CurrentThread caches. Always false under
+	// KYTY_TRACKING_LOCK=2, which keeps no owner.
+	[[nodiscard]] bool HeldBySelf() const noexcept {
+		if ((g_tracking_lock_flags & 15u) == 2 || !m_lock.test(std::memory_order_relaxed)) {
+			return false;
+		}
+#if defined(__APPLE__)
+		return m_owner.load(std::memory_order_relaxed) == static_cast<uint32_t>(pthread_mach_thread_np(pthread_self()));
+#else
+		return m_owner.load(std::memory_order_relaxed) == CurrentThread();
+#endif
+	}
 	void unlock() noexcept {
 		const auto mode = g_tracking_lock_flags & 15u;
 		if (mode != 2) {

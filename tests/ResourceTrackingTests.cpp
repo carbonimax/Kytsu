@@ -8428,13 +8428,13 @@ void TestRuntimeRecordsHostLoadStore() {
   // NUM_RECORDS 0xffffffff and the shader adds the offset, so the host reads no header. On any other
   // base the host reads the header (host_load_words), and shapes whose host values could differ from
   // the guest's stay fatal. A load through the same V# stays on the GPU-address path.
-  enum class Variant { Stores, HostRecords, MaskNotImplied, HeaderStore, UnalignedOffset, LaneAddress, NoFactor };
+  enum class Variant { Stores, HostRecords, MaskNotImplied, HeaderStore, UnalignedOffset, LaneAddress, NoFactor, RuntimeBound };
   const auto build = [](Variant variant, bool user_base) {
     auto fixture = std::make_unique<Fixture>();
     auto &f = *fixture;
     const auto base = user_base ? f.UserData(2) : f.Emit(ValueOpcode::BitwiseAnd32, {f.UserData(2), Value(~3u)});
     const auto lane = f.Emit(ValueOpcode::LaneId);
-    const auto inside = f.Emit(ValueOpcode::ULessThan32, {lane, Value(48u)});
+    const auto inside = f.Emit(ValueOpcode::ULessThan32, {lane, variant == Variant::RuntimeBound ? f.UserData(1) : Value(48u)});
     const auto header = [&](uint32_t offset, uint32_t pc) {
       const auto table = f.Buffer({f.UserData(2), f.Emit(ValueOpcode::BitwiseOr32, {f.UserData(3), Value(0x01000000u)}),
                                    Value(1u), Value(0x16204u)});
@@ -8516,6 +8516,24 @@ void TestRuntimeRecordsHostLoadStore() {
               value.dwords[0] == (flagged ? 0x1160u : 0x1100u) && value.dwords[1] == 0x40000u &&
               value.dwords[2] == 0xffffffffu && value.dwords[3] == 0x16204u,
           "the host did not evaluate a V# address built from header loads");
+  }
+  // A lane bound only known at run time: zero disables the header loads whatever the lane, any other
+  // bound leaves their guard unknown. The guard must not count as true in either case.
+  {
+    auto bounded = build(Variant::RuntimeBound, false);
+    bounded->PlanAndTrack();
+    auto bounded_plan = ExtractResourcePlan(bounded->program);
+    const auto source = bounded->program.info.buffers[bounded->program.memory_info[2].resource].source;
+    memory.words[24 / 4] = 0x10u;
+    memory.reads = 0;
+    DescriptorValue value;
+    Check(EvaluateSrtDescriptor(bounded_plan, runtime, source, value) && value.dwords[0] == 0x1100u &&
+              value.dwords[1] == 0x40000u && memory.reads == 0u,
+          "a zero runtime lane bound did not disable the header loads");
+    user_data[1] = 48u;
+    Check(!EvaluateSrtDescriptor(bounded_plan, runtime, source, value) && memory.reads == 0u,
+          "a runtime lane bound on an unknown lane let the host load the header");
+    user_data[1] = 0u;
   }
   for (const auto variant : {Variant::MaskNotImplied, Variant::HeaderStore, Variant::UnalignedOffset,
                              Variant::LaneAddress, Variant::NoFactor}) {

@@ -1065,7 +1065,8 @@ void WindowContext::UpdateTitle(uint64_t frame_num, double current_fps) {
 	    Loader::SystemContentParamSfoGetString("TITLE_ID", title_id, sizeof(title_id));
 	static bool has_app_ver =
 	    Loader::SystemContentParamSfoGetString("APP_VER", app_ver, sizeof(app_ver));
-	static const std::string processor_name = Common::GetSystemInfo().ProcessorName;
+	static const auto        system_info    = Common::GetSystemInfo();
+	static const std::string processor_name = system_info.ProcessorName.empty() ? system_info.ExecutionMode : system_info.ProcessorName + ", " + system_info.ExecutionMode;
 
 	static constexpr auto build_type = KYTY_BUILD == KYTY_BUILD_DEBUG ? "Debug" : "Release";
 

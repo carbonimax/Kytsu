@@ -4,6 +4,13 @@
 #include "common/abi.h"
 #include "common/common.h"
 #include "kernel/eventQueue.h"
+#include "kernel/memory.h"
+#include <array>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -385,5 +392,89 @@ int KYTY_SYSV_ABI  AgcDriverRegisterDefaultOwner();
 } // namespace AgcDriver
 
 } // namespace Libs::Graphics
+
+namespace Libs::Graphics::AgcDriver {
+inline constexpr uint32_t GuestAcbRootDwordLimit=0xfffffu;
+[[nodiscard]] inline constexpr bool GuestAcbQueueSupported(uint32_t queue) noexcept { return queue==0x3a || queue==0x40 || queue==0x48; }
+[[nodiscard]] inline constexpr bool GuestAcbRootCountSupported(uint32_t count) noexcept { return count && count<=GuestAcbRootDwordLimit; }
+[[nodiscard]] inline constexpr uint32_t GuestAcbQueueId(uint32_t queue) noexcept { return 1+queue-0x20; }
+bool AgcDriverRendererPresent();
+bool AgcDriverSubmitGuestRootGraphics(std::shared_ptr<const LibKernel::Memory::DirectPm4ReadLease> root);
+bool AgcDriverSubmitGuestRoot(uint32_t queue,std::shared_ptr<const LibKernel::Memory::DirectPm4ReadLease> root);
+}
+namespace Libs::Graphics::Agc {
+using GuestRangeFn=bool (*)(uint64_t,uint64_t,bool,uint64_t*);
+struct GuestCommandBufferGrowth {
+ uint64_t buffer=0,entry=0,user_data=0,return_cell=0;
+ uint32_t minimum_dw=0,dwords=0;
+ std::vector<std::byte> inputs;
+};
+struct GuestCommandBufferMap {
+ GuestRangeFn range;
+ GuestCommandBufferGrowth* growth;
+ using CheckFn=const char* (*)(uint64_t,uint64_t,const GuestCommandBufferGrowth*);
+ CheckFn check;
+ GuestCommandBufferMap(GuestRangeFn range,GuestCommandBufferGrowth* growth=nullptr,CheckFn check=nullptr) : range(range),growth(growth),check(check) {}
+ const char* Check(uint64_t address,uint64_t size) const { return check ? check(address,size,growth) : nullptr; }
+ bool OverlapsGrowthReturnCell(uint64_t address,uint64_t size) const;
+ bool operator()(uint64_t address,uint64_t size,bool write,uint64_t* host) const;
+};
+using GuestPacketOutputsFn=const char* (*)(uint64_t,uint64_t,uint64_t);
+using GuestReadOutputsFn=const char* (*)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t);
+using GuestMarkerOutputsFn=GuestReadOutputsFn;
+const char* AgcDcbAcquireMemGuest(const uint64_t (&gp)[6],uint64_t stack_args,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcAcbDmaDataGuest(const uint64_t (&gp)[6],uint64_t stack_args,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbDmaDataGuest(const uint64_t (&gp)[6],uint64_t stack_args,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbGetLodStatsGuest(const uint64_t (&gp)[6],uint64_t stack_args,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbWriteDataGuest(const uint64_t (&gp)[6],uint64_t stack_args,GuestCommandBufferMap map,GuestReadOutputsFn outputs,uint64_t* result);
+using GuestReleaseMemOutputsFn=const char* (*)(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,bool);
+const char* AgcCbReleaseMemGuest(const uint64_t (&gp)[6],uint64_t stack_args,GuestCommandBufferMap map,GuestReleaseMemOutputsFn outputs,uint64_t* result);
+const char* AgcWaitRegMemGuest(bool acb,const uint64_t (&gp)[6],uint64_t stack_args,GuestCommandBufferMap map,GuestReadOutputsFn outputs,uint64_t* result);
+const char* AgcCbSetShRegisterRangeDirectGuest(uint64_t buffer,uint32_t offset,uint64_t values,uint32_t count,GuestCommandBufferMap map,GuestReadOutputsFn outputs,uint64_t* result);
+const char* AgcCbSetRegistersDirectGuest(decltype(&AgcCbSetShRegistersDirect) native,uint64_t buffer,uint64_t registers,uint32_t count,GuestCommandBufferMap map,const std::function<const char*(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t)>& outputs,uint64_t* result);
+const char* AgcAcbOrDcbPushMarkerGuest(bool acb,uint64_t buffer,uint64_t text,uint32_t color,GuestCommandBufferMap map,GuestMarkerOutputsFn outputs,uint64_t* result);
+const char* AgcRegisterDefaultsPublic13Image(const void* source,uint64_t guest,std::array<uint8_t,0x4000>* image);
+const char* AgcRegisterDefaultsInternal13Image(const void* source,uint64_t guest,std::array<uint8_t,0x4000>* image);
+const char* AgcCreateShaderGuest(uint64_t dst,uint64_t header,uint64_t code,GuestRangeFn map,int* result);
+const char* AgcCbNopGuest(uint64_t buffer,uint32_t size_dw,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcCbDispatchGuest(uint64_t buffer,uint32_t x,uint32_t y,uint32_t z,uint32_t modifier,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbContextStateOpGuest(uint64_t buffer,uint32_t operation,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbDrawIndexAutoGuest(uint64_t buffer,uint32_t count,uint64_t modifier,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbDrawIndexOffsetGuest(uint64_t buffer,uint32_t offset,uint32_t count,uint64_t modifier,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+#if defined(KYTY_FEX_GUEST)
+const char* AgcDcbDrawIndexGuest(uint64_t buffer,uint32_t count,uint64_t index_address,uint64_t modifier,GuestCommandBufferMap map,const std::function<const char*(uint64_t,uint64_t,uint64_t)>& outputs,uint64_t* result);
+#endif
+const char* AgcDcbSetIndexBufferGuest(uint64_t buffer,uint64_t address,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbSetIndexCountGuest(uint64_t buffer,uint32_t count,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbSetNumInstancesGuest(uint64_t buffer,uint32_t count,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbSetBaseIndirectArgsGuest(uint64_t buffer,uint32_t shader_type,const volatile void* address,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+#if defined(KYTY_FEX_GUEST)
+const char* AgcDcbDrawIndirectGuest(uint64_t buffer,uint32_t offset,uint64_t modifier,GuestCommandBufferMap map,const std::function<const char*(uint64_t,uint64_t,uint64_t)>& outputs,uint64_t* result);
+#endif
+const char* AgcDcbDrawIndexIndirectGuest(uint64_t buffer,uint32_t offset,uint64_t modifier,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbDispatchIndirectGuest(uint64_t buffer,uint32_t offset,uint32_t flags,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcAcbDispatchIndirectGuest(uint64_t buffer,uint64_t address,uint32_t flags,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbEventWriteGuest(uint64_t buffer,uint8_t event,uint64_t address,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcAcbEventWriteGuest(uint64_t buffer,uint8_t event,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcAcbAcquireMemGuest(uint64_t buffer,uint32_t gcr,uint64_t base,uint64_t size,uint32_t poll,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcAcbOrDcbResetQueueGuest(bool acb,uint64_t buffer,uint32_t op,uint32_t state,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbWaitUntilSafeForRenderingGuest(uint64_t buffer,uint32_t handle,uint32_t index,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbStallCommandBufferParserGuest(uint64_t buffer,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcUnknownKRzWekV120Guest(uint64_t buffer,uint32_t a,uint32_t b,uint32_t c,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbPopMarkerGuest(uint64_t buffer,GuestCommandBufferMap map,GuestPacketOutputsFn outputs,uint64_t* result);
+const char* AgcDcbSetFlipCursorGuest(const std::array<uint8_t,56>& snapshot,uint64_t* cursor);
+const char* AgcDcbSetFlipGuest(uint64_t buffer,uint32_t handle,int32_t index,uint32_t mode,int64_t arg,GuestRangeFn map,uint64_t* result);
+
+const char* AgcUnknownFuseShaderHalvesGuest(uint64_t fused,uint64_t front,uint64_t back,uint64_t scratch,const std::function<bool(uint64_t,uint64_t,bool,uint64_t*)>& map,int* result);
+const char* AgcCreateInterpolantMappingGuest(uint64_t registers,uint64_t gs,uint64_t ps,GuestRangeFn map,int* result);
+const char* AgcCreatePrimStateGuest(uint64_t cx,uint64_t uc,uint64_t hs,uint64_t gs,uint32_t primitive,GuestRangeFn map,const char* (*outputs)(uint64_t,uint64_t,const std::array<uint64_t,2>*,size_t),int* result);
+const char* AgcDcbSetRegistersIndirectGuest(decltype(&AgcDcbSetCxRegistersIndirect) native,uint64_t buffer,uint64_t registers,uint32_t count,GuestCommandBufferMap map,GuestReadOutputsFn outputs,uint64_t* result);
+const char* AgcSetRegIndirectPatchSetAddressGuest(decltype(&AgcSetCxRegIndirectPatchSetAddress) native,uint64_t command,uint64_t registers,GuestRangeFn map,const char* (*outputs)(uint64_t,uint64_t,uint64_t,uint64_t),int* result);
+const char* AgcSetRegIndirectPatchAddRegistersGuest(decltype(&AgcSetCxRegIndirectPatchAddRegisters) native,uint64_t command,uint32_t count,GuestRangeFn map,const char* (*outputs)(uint64_t,uint64_t,uint64_t,uint64_t),int* result,std::optional<std::array<uint32_t,5>>* preimage=nullptr);
+const char* AgcGetDataPacketPayloadAddressGuest(uint64_t address,uint64_t command,int type,GuestRangeFn map,const char* (*outputs)(uint64_t),int* result);
+const char* AgcWriteDataPatchSetAddressOrOffsetGuest(uint64_t command,uint64_t address,GuestRangeFn map,const char* (*outputs)(uint64_t,uint64_t),int* result);
+const char* AgcWaitRegMemPatchAddressGuest(uint64_t command,uint64_t address,GuestRangeFn map,const char* (*outputs)(uint64_t,uint64_t),int* result);
+const char* AgcQueueEndOfPipeActionPatchAddressGuest(uint64_t command,uint64_t address,GuestRangeFn map,const char* (*outputs)(uint64_t,uint64_t),int* result);
+}
 
 #endif /* EMULATOR_INCLUDE_EMULATOR_LIBS_AGC_H_ */

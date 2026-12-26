@@ -3,6 +3,8 @@
 #include "graphics/host_gpu/memTrackProf.h"
 
 #include "common/alignment.h"
+#include "common/assert.h"
+#include "common/guestMemory.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "kernel/memory.h"
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +30,7 @@
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h>
 #else
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 
@@ -39,6 +43,19 @@ constexpr uint64_t ADDRESS_SIZE = TRACKER_ADDRESS_SIZE;
 constexpr uint64_t REGION_COUNT = ADDRESS_SIZE / REGION_SIZE;
 
 constexpr uint64_t REGION_PAGES = REGION_SIZE / PAGE_SIZE;
+constexpr uint64_t ScopeWaiting = 1;
+constexpr uint64_t ScopeRestored = 2;
+constexpr uint64_t ScopeLoad = 4;
+constexpr uint64_t ScopeStore = 8;
+constexpr uint64_t ScopeAccess = ScopeLoad | ScopeStore;
+constexpr uint64_t ScopeState = ScopeWaiting | ScopeRestored | ScopeAccess;
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+
+uint64_t ScopeCpuAccess(Common::VirtualMemory::Mode mode) noexcept {
+ using Mode=Common::VirtualMemory::Mode;
+ return ((unsigned(mode)&unsigned(Mode::ReadWrite)) ? ScopeLoad : 0) |
+        ((unsigned(mode)&unsigned(Mode::Write)) ? ScopeStore : 0);
+}
 
 [[noreturn]] void Fatal(const char* format, ...) {
 	std::fputs("PageManager fatal: ", stderr);
@@ -123,13 +140,24 @@ struct PageManager::Impl {
 		// once more than 255 images are registered in the same page.
 		uint16_t write_watchers  = 0;
 		uint8_t  access_watchers = 0;
+		uint8_t  guest_compute_scope : 1 = 0;
+		uint8_t  guest_compute_writes : 1 = 0;
+		uint8_t  cpu_permissions : 3 = 3;
+		uint8_t  cpu_permissions_valid : 1 = 0;
 
 		// `guest`: the protection the guest set; watches only take access away from it.
 		[[nodiscard]] Common::VirtualMemory::Mode
 		Perms(Common::VirtualMemory::Mode guest = Common::VirtualMemory::Mode::ReadWrite) const noexcept {
 			using Common::VirtualMemory::Mode;
-			if (access_watchers != 0) {
+			if ((guest_compute_scope && guest_compute_writes) || access_watchers != 0) {
 				return Mode::NoAccess;
+			}
+			if (guest_compute_scope) {
+				// Host mappings with CPU write permission are already readable.
+				return (cpu_permissions & 3u) != 0 ? Mode::Read : Mode::NoAccess;
+			}
+			if (cpu_permissions_valid) {
+				return static_cast<Mode>(write_watchers != 0 ? cpu_permissions & 1u : cpu_permissions);
 			}
 			if (write_watchers != 0) {
 				return static_cast<Mode>(static_cast<uint32_t>(guest) & ~static_cast<uint32_t>(Mode::Write));
@@ -137,6 +165,12 @@ struct PageManager::Impl {
 			return guest;
 		}
 
+  bool CanGuestComputeScope() const noexcept { return !access_watchers && !guest_compute_scope; }
+  // A CPU-writable mapping is host-readable (DecodeMemoryProtection): a Write-only mask would leave a write-watched page
+  // NoAccess after the scope, with no ticket, which a read fault's publication cannot lift (bridge=load:still_protected).
+  void SetGuestComputeScope(bool enabled,Common::VirtualMemory::Mode cpu,bool gpu_may_write) { EXIT_IF(bool(guest_compute_scope)==enabled);guest_compute_scope=enabled;guest_compute_writes=enabled && gpu_may_write;SetCpuPermissions(cpu); }
+  void SetCpuPermissions(Common::VirtualMemory::Mode cpu) noexcept { cpu_permissions=(static_cast<uint32_t>(cpu)|((static_cast<uint32_t>(cpu)&2u)>>1))&7u;cpu_permissions_valid=true; }
+  void ClearCpuMaskIfUnwatched() noexcept { if(!guest_compute_scope && !write_watchers && !access_watchers) cpu_permissions_valid=false; }
 		template <int delta, bool is_read>
 		uint32_t AddDelta(uint64_t address) {
 			static_assert(delta >= -1 && delta <= 1);
@@ -176,6 +210,7 @@ struct PageManager::Impl {
 	struct Region {
 		std::atomic_flag                    lock = ATOMIC_FLAG_INIT;
 		std::array<PageState, REGION_PAGES> pages;
+		std::array<std::atomic<uint64_t>, REGION_PAGES> scope_retry {};
 	};
 
 	Impl() {
@@ -207,10 +242,10 @@ struct PageManager::Impl {
 			SpinGuard lock(region->lock);
 			for (uint64_t i = 0; i < REGION_PAGES; i++) {
 				const auto& page = region->pages[i];
-				if (page.write_watchers != 0 || page.access_watchers != 0) {
-					Fatal("destroyed with live page state at 0x%016" PRIx64 " (write %u, access %u)",
+				if (page.write_watchers != 0 || page.access_watchers != 0 || page.guest_compute_scope) {
+					Fatal("destroyed with live page state at 0x%016" PRIx64 " (write %u, access %u, scope %u)",
 					      index * REGION_SIZE + i * PAGE_SIZE, static_cast<unsigned>(page.write_watchers),
-					      static_cast<unsigned>(page.access_watchers));
+					      static_cast<unsigned>(page.access_watchers), static_cast<unsigned>(page.guest_compute_scope));
 				}
 			}
 		}
@@ -236,7 +271,7 @@ struct PageManager::Impl {
 		return ptr;
 	}
 
-	void Protect(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
+	void Protect(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode, const char* source) noexcept {
 		if (t_deferred.capture && t_deferred.active && !t_deferred.applying &&
 		    mode != Common::VirtualMemory::Mode::ReadWrite) [[unlikely]] {
 			SpinGuard lock(g_deferred_lock);
@@ -258,9 +293,9 @@ struct PageManager::Impl {
 		if (t_deferred.applying_written) {
 			g_written_calls.fetch_add(1, std::memory_order_relaxed);
 		}
-		ForEachOutsideStacks(vaddr, size, mode, [](uint64_t begin, uint64_t bytes, Common::VirtualMemory::Mode m) {
+		ForEachOutsideStacks(vaddr, size, mode, [source](uint64_t begin, uint64_t bytes, Common::VirtualMemory::Mode m) {
 			const auto start = MemTrackProf::Enabled() ? MemTrackProf::NowNs() : 0;
-			if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(begin, bytes, m)) {
+			if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(begin, bytes, m, source)) {
 				Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32, begin,
 				      static_cast<uint32_t>(m));
 			}
@@ -306,7 +341,7 @@ struct PageManager::Impl {
 
 		const auto release_pending = [&] {
 			if (range_bytes != 0) {
-				Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms);
+				Protect(base_addr + range_begin * PAGE_SIZE, range_bytes, perms, is_read ? "access_watch" : "write_watch");
 				range_bytes           = 0;
 				potential_range_bytes = 0;
 			}
@@ -336,6 +371,14 @@ struct PageManager::Impl {
 
 			const bool watcher_edge = (track && new_count == 1) || (!track && new_count == 0);
 			if (watcher_edge && old_perms != new_perms) {
+				if constexpr (track) {
+					auto& stamp = region.scope_retry[page_index];
+					const auto previous = stamp.load(std::memory_order_relaxed);
+					const auto accesses = previous & ScopeCpuAccess(new_perms);
+					if ((previous & ScopeRestored) && accesses != (previous & ScopeAccess)) {
+						stamp.store((previous & ~ScopeState) | (accesses ? ScopeRestored | accesses : 0), std::memory_order_release);
+					}
+				}
 				if (range_bytes == 0) {
 					range_begin           = page_index;
 					potential_range_bytes = PAGE_SIZE;
@@ -345,6 +388,7 @@ struct PageManager::Impl {
 		}
 
 		release_pending();
+  if(!t_deferred.capture || !t_deferred.active) for(size_t at=first;at<last;++at) region.pages[at].ClearCpuMaskIfUnwatched();
 	}
 
 	// Applies `mode` to the pages of [begin, end) whose state asks for it (KYTY_PROTECT_COALESCE).
@@ -363,7 +407,8 @@ struct PageManager::Impl {
 					if (wanted && run == last) {
 						run = page;
 					} else if (!wanted && run != last) {
-						Protect(region_base + run * PAGE_SIZE, (page - run) * PAGE_SIZE, mode);
+						Protect(region_base + run * PAGE_SIZE, (page - run) * PAGE_SIZE, mode, "deferred");
+      if(!t_deferred.capture || !t_deferred.active) for(auto at=run;at<page;++at) region->pages[at].ClearCpuMaskIfUnwatched();
 						run = last;
 					}
 				}
@@ -451,6 +496,113 @@ void PageManager::UpdatePageWatchers(uint64_t vaddr, uint64_t size) {
 	m_impl->UpdatePageWatchers<track, is_read>(vaddr, size);
 }
 
+bool PageManager::GuestComputeScopeContracts() noexcept {
+ using Mode=Common::VirtualMemory::Mode;
+ const auto check=[](Mode cpu,bool gpu_may_write,Mode expected) {
+  const auto host=static_cast<Mode>(static_cast<uint32_t>(cpu)|((static_cast<uint32_t>(cpu)&2u)>>1));
+  Impl::PageState page;
+  if(!page.CanGuestComputeScope()) return false;
+  page.SetGuestComputeScope(true,cpu,gpu_may_write);
+  if(page.Perms()!=expected) return false;
+  page.AddDelta<1,false>(0);
+  if(page.CanGuestComputeScope() || page.Perms()!=expected || page.write_watchers!=1 || page.access_watchers) return false;
+  page.AddDelta<1,true>(0);
+  if(page.Perms()!=Mode::NoAccess || page.access_watchers!=1) return false;
+  page.SetGuestComputeScope(false,cpu,gpu_may_write);page.ClearCpuMaskIfUnwatched();
+  if(page.guest_compute_scope || page.access_watchers!=1 || page.Perms()!=Mode::NoAccess || !page.cpu_permissions_valid) return false;
+  page.AddDelta<-1,true>(0);
+  if(page.Perms()!=static_cast<Mode>(static_cast<uint32_t>(host)&1u) || page.write_watchers!=1) return false;
+  page.AddDelta<-1,false>(0);
+  const auto final=page.Perms();page.ClearCpuMaskIfUnwatched();
+  if(final!=host || page.access_watchers || page.write_watchers || page.guest_compute_scope || page.cpu_permissions_valid) return false;
+  Impl::PageState unavailable;unavailable.AddDelta<1,true>(0);
+  if(unavailable.CanGuestComputeScope() || unavailable.guest_compute_scope) return false;
+  unavailable.AddDelta<-1,true>(0);return unavailable.CanGuestComputeScope();
+ };
+ return check(Mode::Read,true,Mode::NoAccess) && check(Mode::Write,true,Mode::NoAccess) && check(Mode::NoAccess,true,Mode::NoAccess) &&
+        check(Mode::Read,false,Mode::Read) && check(Mode::ReadWrite,false,Mode::Read) && check(Mode::Write,false,Mode::Read) &&
+        check(Mode::NoAccess,false,Mode::NoAccess);
+}
+bool PageManager::CanGuestComputeScope(uint64_t address,uint64_t size) const {
+ if(!GuestRange{address,size}.Valid() || (address|size)%PAGE_SIZE) return false;
+ for(auto at=address;at<address+size;at+=PAGE_SIZE) { auto* region=m_impl->FindRegion(at);if(!region) continue;SpinGuard lock(region->lock);const auto& page=region->pages[(at%REGION_SIZE)/PAGE_SIZE];if(!page.CanGuestComputeScope()) return false; }
+ return true;
+}
+bool PageManager::UnwatchedPage(uint64_t address) const {
+ if(address%PAGE_SIZE || !GuestRange{address,PAGE_SIZE}.Valid()) return false;
+ auto* region=m_impl->FindRegion(address);
+ if(!region) return true;
+ SpinGuard lock(region->lock);
+ const auto& page=region->pages[(address%REGION_SIZE)/PAGE_SIZE];
+ return !page.write_watchers && page.CanGuestComputeScope();
+}
+bool PageManager::SoleWriteWatcher(uint64_t address) const {
+ if(address%PAGE_SIZE || !GuestRange{address,PAGE_SIZE}.Valid()) return false;
+ auto* region=m_impl->FindRegion(address);
+ if(!region) return false;
+ SpinGuard lock(region->lock);
+ const auto& page=region->pages[(address%REGION_SIZE)/PAGE_SIZE];
+ return page.write_watchers==1 && page.CanGuestComputeScope();
+}
+void PageManager::SetGuestComputeScope(uint64_t address,uint64_t size,bool enabled,Common::VirtualMemory::Mode cpu,bool gpu_may_write) {
+ EXIT_IF((!GuestRange{address,size}.Valid() || (address|size)%PAGE_SIZE));
+ using Mode=Common::VirtualMemory::Mode;
+ const bool immediate=!(t_deferred.capture && t_deferred.active);
+ const auto end=address+size;
+ for(auto chunk_begin=address;chunk_begin<end;) {
+  const auto region_base=Common::AlignDown(chunk_begin,REGION_SIZE);
+  const auto chunk_end=std::min(end,region_base+REGION_SIZE);
+  auto& region=*m_impl->GetOrCreateRegion(chunk_begin);
+  SpinGuard lock(region.lock);
+  const auto first=(chunk_begin-region_base)/PAGE_SIZE;
+  const auto last=(chunk_end-region_base)/PAGE_SIZE;
+  auto run_begin=first;
+  Mode run_mode=Mode::NoAccess;
+  const auto protect=[&](uint64_t run_end) {
+   if(run_begin==run_end) return;
+   m_impl->Protect(region_base+run_begin*PAGE_SIZE,(run_end-run_begin)*PAGE_SIZE,run_mode,enabled ? "scope_enter" : "scope_exit");
+   if(!enabled) for(auto index=run_begin;index<run_end;++index) {
+    auto& stamp=region.scope_retry[index];
+    const auto previous=stamp.load(std::memory_order_relaxed);
+    const auto accesses=previous&ScopeCpuAccess(run_mode);
+    const bool restored=immediate && (previous&ScopeWaiting) && accesses;
+    stamp.store((previous&~ScopeState) | (restored ? ScopeRestored|accesses : 0),std::memory_order_release);
+    if(immediate) region.pages[index].ClearCpuMaskIfUnwatched();
+   }
+  };
+  for(auto index=first;index<last;++index) {
+   auto& page=region.pages[index];
+   page.SetGuestComputeScope(enabled,cpu,gpu_may_write);
+   const auto mode=page.Perms();
+   if(mode!=run_mode) {
+    protect(index);
+    run_begin=index;
+    run_mode=mode;
+   }
+   if(enabled) {
+    auto& stamp=region.scope_retry[index];
+    const auto generation=stamp.load(std::memory_order_relaxed)&~ScopeState;
+    const auto cpu_access=ScopeCpuAccess(cpu);
+    const bool wait_for_load=gpu_may_write && !page.access_watchers && (cpu_access&ScopeLoad);
+    const bool wait_for_store=!page.write_watchers && (mode==Mode::Read || wait_for_load) && (cpu_access&ScopeStore);
+    const auto accesses=(wait_for_load ? ScopeLoad : 0) | (wait_for_store ? ScopeStore : 0);
+    const auto state=immediate && accesses ? ScopeWaiting|accesses : 0;
+    // Publish every page's ticket before blocking access to the run.
+    stamp.store(generation+(ScopeState+1)+state,std::memory_order_release);
+   }
+  }
+  protect(last);
+  chunk_begin=chunk_end;
+ }
+}
+GuestGpuScopeRetry PageManager::GpuScopeFault(uint64_t address, PageFaultAccess access) const noexcept {
+ const auto* region=m_impl->FindRegion(address);
+ if(!region) return {};
+ const auto stamp=region->scope_retry[(address%REGION_SIZE)/PAGE_SIZE].load(std::memory_order_acquire);
+ const auto requested=access==PageFaultAccess::Read ? ScopeLoad : access==PageFaultAccess::Write ? ScopeStore : 0;
+ if(!(stamp&requested) || !(stamp&(ScopeWaiting|ScopeRestored))) return {};
+ return {stamp&~ScopeState,(stamp&ScopeWaiting)!=0};
+}
 uint64_t PageManager::RestoreProtection(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode guest,
                                         bool lock_regions) noexcept {
 	using Mode       = Common::VirtualMemory::Mode;
@@ -464,7 +616,7 @@ uint64_t PageManager::RestoreProtection(uint64_t vaddr, uint64_t size, Common::V
         if (in_run) {
             restored += (at - run_begin) / PAGE_SIZE;
             Impl::ForEachOutsideStacks(run_begin, at - run_begin, run_mode, [](uint64_t b, uint64_t n, Mode m) {
-                if (!Common::VirtualMemory::Protect(b, n, m)) {
+                if (!Common::VirtualMemory::Protect(Common::GuestMemory::HostAddress(b, n), n, m)) {
                     Fatal("protection restore failed at 0x%016" PRIx64, b);
                 }
             });
@@ -480,7 +632,12 @@ uint64_t PageManager::RestoreProtection(uint64_t vaddr, uint64_t size, Common::V
 				lock.emplace(region->lock);
 			}
 			for (auto address = chunk; address < chunk_end; address += PAGE_SIZE) {
-				const auto mode = region->pages[(address % REGION_SIZE) / PAGE_SIZE].Perms(guest);
+				auto& page = region->pages[(address % REGION_SIZE) / PAGE_SIZE];
+				// A guest protection change replaces the rights remembered for the end of the watch.
+				if (lock_regions && page.cpu_permissions_valid) {
+					page.SetCpuPermissions(guest);
+				}
+				const auto mode = page.Perms(guest);
 				if (mode == guest) {
 					flush(address);
 					continue;

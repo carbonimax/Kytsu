@@ -185,7 +185,10 @@ uint64_t Replay(uint64_t from, uint64_t to) {
 	return from;
 }
 
+thread_local bool t_recorder = false;
+
 void RecorderThread() {
+	t_recorder = true;
 	uint64_t read = 0;
 	for (;;) {
 		uint64_t write = g_write.load(std::memory_order_acquire);
@@ -1403,6 +1406,9 @@ void SetTarget(vk::CommandBuffer buffer) noexcept {
 		g_target.store(static_cast<VkCommandBuffer>(buffer), std::memory_order_relaxed);
 	}
 }
+
+bool IsRecorderThread() noexcept { return t_recorder; }
+bool Idle() noexcept { return (g_mode!=1 && g_mode!=2) || g_read.load(std::memory_order_acquire)==g_write.load(std::memory_order_acquire); }
 
 void Drain() noexcept {
 	if ((g_mode == 1 || g_mode == 2) && OnGpuThread()) {

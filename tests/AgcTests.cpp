@@ -35,6 +35,65 @@ struct Packet {
 	Layout layout {dw.data(), dw.data() + N, dw.data(), dw.data() + N};
 };
 
+TEST(Agc, GuestRegisterGrowthRevalidatesBeforePublication) {
+	constexpr uint64_t header = 0x1000, old_packet = 0x2000, new_packet = 0x3000, table = 0x4000;
+	constexpr uint32_t sentinel = 0xfeedface;
+	static Packet<6>::Layout image;
+	static std::array<uint32_t, 6> packet;
+	static std::array<ShaderRegister, 2> registers;
+	static unsigned table_reads;
+	image = {reinterpret_cast<uint32_t*>(old_packet), reinterpret_cast<uint32_t*>(old_packet+4),
+	         reinterpret_cast<uint32_t*>(old_packet), reinterpret_cast<uint32_t*>(old_packet+4),
+	         reinterpret_cast<void*>(0x5000), reinterpret_cast<void*>(0x6000), 2};
+	packet.fill(sentinel);
+	registers = {{{0x100, 0x11}, {0x101, 0x22}}};
+	table_reads = 0;
+	auto map = +[](uint64_t address, uint64_t size, bool write, uint64_t* host) {
+		if (address == header && size == 56 && !write) *host = reinterpret_cast<uint64_t>(&image);
+		else if (address == header+16 && size == 8 && write) *host = reinterpret_cast<uint64_t>(&image.cursor_up);
+		else if (address == table && size == sizeof(registers) && !write) {
+			++table_reads;
+			*host = reinterpret_cast<uint64_t>(registers.data());
+		} else if (address == new_packet && size == 16 && write) *host = reinterpret_cast<uint64_t>(packet.data());
+		else return false;
+		return true;
+	};
+	const auto outputs = [](uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) -> const char* { return nullptr; };
+	Agc::GuestCommandBufferGrowth growth;
+	uint64_t result = 0;
+	const auto write = [&] { return Agc::AgcCbSetRegistersDirectGuest(Agc::AgcCbSetShRegistersDirect, header, table, registers.size(), {map, &growth}, outputs, &result); };
+	const auto untouched = [&] {
+		EXPECT_EQ(packet, (std::array<uint32_t, 6>{sentinel, sentinel, sentinel, sentinel, sentinel, sentinel}));
+		EXPECT_EQ(result, 0u);
+	};
+	ASSERT_EQ(write(), nullptr);
+	EXPECT_EQ(growth.entry, 0x5000u);
+	EXPECT_EQ(growth.minimum_dw, 6u);
+	EXPECT_EQ(growth.user_data, 0x6000u);
+	EXPECT_EQ(reinterpret_cast<uint64_t>(image.cursor_up), old_packet);
+	untouched();
+
+	growth.return_cell = 0x7000;
+	image.bottom = image.cursor_up = reinterpret_cast<uint32_t*>(new_packet);
+	image.top = image.cursor_down = reinterpret_cast<uint32_t*>(new_packet+sizeof(packet));
+	registers[1].value = 0x33;
+	EXPECT_STREQ(write(), "AGC_GUEST_GROW_INPUT_CHANGED");
+	untouched();
+
+	registers[1].value = 0x22;
+	++image.reserved_dw;
+	EXPECT_STREQ(write(), "AGC_GUEST_GROW_INSUFFICIENT");
+	untouched();
+	EXPECT_EQ(reinterpret_cast<uint64_t>(image.cursor_up), new_packet);
+
+	--image.reserved_dw;
+	ASSERT_EQ(write(), nullptr);
+	EXPECT_EQ(result, new_packet);
+	EXPECT_EQ(reinterpret_cast<uint64_t>(image.cursor_up), new_packet+16);
+	EXPECT_EQ(packet, (std::array<uint32_t, 6>{0xc0027600u, 0x100, 0x11, 0x22, sentinel, sentinel}));
+	EXPECT_EQ(table_reads, 4u);
+}
+
 TEST(Agc, AcquireMemWritesBackInvalidatedGl2) {
 	for (const auto [gcr, expected]: {std::pair {0x4123u, 0xc123u}, std::pair {0x0123u, 0x0123u}}) {
 		Packet<8> dcb;

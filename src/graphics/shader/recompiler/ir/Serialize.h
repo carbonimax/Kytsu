@@ -2,6 +2,7 @@
 #define EMULATOR_INCLUDE_EMULATOR_GRAPHICS_SHADER_RECOMPILER_SERIALIZE_H_
 
 #include "common/assert.h"
+#include "common/guestMemory.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "graphics/shader/rectListShader.h"
@@ -148,14 +149,31 @@ template <class S, class T> void Io(S& io, T& value) {
 	}
 KYTY_IO_FIELDS(MemoryInfo, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x,
                y, z, A)
-KYTY_IO_FIELDS(BufferResource, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u)
+// The native store format omits the biased admission metadata. Treat it as unproved on read.
+template <class S, Is<BufferResource> T> void Io(S& io, T& object) {
+	auto& [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, write_extent,
+	      image_alias] = object;
+	IoAll(io, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u);
+	if constexpr (Reading<S>) {
+		const bool biased = Common::GuestMemory::base != 0;
+		write_extent = biased && object.written ? UINT32_MAX : 0;
+		image_alias = biased ? BufferResource::UnknownImageAlias : BufferResource::NoImageAlias;
+	}
+}
 KYTY_IO_FIELDS(ImageResource, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z, A, B, C, D, E, F, G, H)
 KYTY_IO_FIELDS(SamplerResource, a, b, c, d, e, f, g, h, i, j, k, l)
 KYTY_IO_FIELDS(SampledResourcePair, a, b, c)
 KYTY_IO_FIELDS(StageInput, a, b, c, d, e)
 KYTY_IO_FIELDS(StageOutput, a, b, c, d)
-KYTY_IO_FIELDS(ShaderInfo, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z,
-               A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, U, V, W, X)
+template <class S, Is<ShaderInfo> T> void Io(S& io, T& object) {
+	auto& [a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z,
+	       A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, U, V, W, X, uses_other_gds] = object;
+	IoAll(io, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, p, q, r, s, t, u, v, w, x, y, z,
+	      A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, U, V, W, X);
+	if constexpr (Reading<S>) {
+		uses_other_gds = object.uses_gds && Common::GuestMemory::base != 0;
+	}
+}
 KYTY_IO_FIELDS(DescriptorSource::IndirectDescriptor::SelectorRead::CountedRows, a, b)
 KYTY_IO_FIELDS(DescriptorSource::IndirectDescriptor::SelectorRead::MaskRanks, a, b, c)
 KYTY_IO_FIELDS(DescriptorSource::IndirectDescriptor::SelectorRead, a, b, c, d, e, f, g, h, i, j, k, l, m, n, o)
@@ -172,7 +190,14 @@ KYTY_IO_FIELDS(ResourceSpecialization::Image, a, b, c, d, e, f, g, h, i, j, k, l
 KYTY_IO_FIELDS(ResourceSpecialization::Sampler, a, b, c)
 KYTY_IO_FIELDS(ResourceSpecialization, a, b, c)
 KYTY_IO_FIELDS(Bindings, a, b, c, d, e, f)
-KYTY_IO_FIELDS(CompiledShaderInfo, a, b, c, d, e, f, g, h, i)
+template <class S, Is<CompiledShaderInfo> T> void Io(S& io, T& object) {
+	IoAll(io, object.stage, object.shader_hash, object.wave_size, object.user_data_base,
+	      object.param_export_mask, object.has_address_writes, object.info, object.bindings,
+	      object.subgroup_size);
+	if constexpr (Reading<S>) {
+		object.scratch_dwords = 0;
+	}
+}
 KYTY_IO_FIELDS(RectListParameter, a, b, c)
 #undef KYTY_IO_FIELDS
 

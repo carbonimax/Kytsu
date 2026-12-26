@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <utility>
 
 namespace Libs::Graphics {
 
@@ -51,6 +52,73 @@ void NoteUpload(Image& image, bool gpu_source, uint64_t record_ns, int same, boo
 void NoteMismatch() noexcept;
 // XXH3 of guest bytes read from the backing (never faults); 0 when unreadable.
 [[nodiscard]] uint64_t HashGuest(uint64_t address, uint64_t size) noexcept;
+
+// A key read refused as busy, by site and DirectCpuStatus, and whether the draw was suspended ("REFRESH keys_busy").
+// Nothing calls NoteKeysBusy in this build: the line is printed with zeros.
+enum KeysBusySite : uint8_t {
+	KeysOther,          // unattributed
+	KeysDrawColor,      // color DCC/CMASK keys
+	KeysDrawHtile,      // bound HTile slice
+	KeysTextureDcc,     // sampled or storage texture keys
+	KeysCurrentRead,    // last check before recording, key read refused
+	KeysCurrentChanged, // last check before recording, keys read but changed
+	KeysSiteCount
+};
+inline constexpr uint32_t KeysStatusCount = 8; // DirectCpuStatus values
+void NoteKeysBusy(uint8_t site, uint8_t status, bool suspended) noexcept;
+
+// The caller of an image removal, for "REFRESH resident_targets". Set with ThreadMark.
+enum DropSite : uint8_t {
+	DropOther,
+	DropDrawEnd,          // FinishGuestDrawResources unmap of an emitted draw's target aliases
+	DropDrawEndAbandoned, // same, the draw emitted nothing
+	DropLease,            // PrepareDirectCpuAccess (DirectCpu lease preparation)
+	DropOverlapStorage,   // ResolveDepthOverlap, by requested binding
+	DropOverlapTarget,
+	DropOverlapDepth,
+	DropOverlapOther,
+	DropScopeBegin,       // BeginGuestComputeResources
+	DropScopeEnd,         // EndGuestComputeResources
+	DropHtile,            // ResolveRenderDepthTarget unmap of the HTile planes before a DirectCpu draw
+	DropSiteCount
+};
+// Image::stencil_writes marks, or-ed by each draw that marks the stencil plane GPU-modified, cleared with that bit.
+enum StencilWrite : uint8_t { StencilUnwritten = 1, StencilWritten = 2, StencilUnknown = 4 };
+inline thread_local uint8_t t_drop_site    = DropOther;
+inline thread_local uint8_t t_draw_stencil = StencilUnknown;
+class ThreadMark {
+public:
+	ThreadMark(uint8_t& mark, uint8_t value) noexcept: m_mark(mark), m_previous(std::exchange(mark, value)) {}
+	~ThreadMark() { m_mark = m_previous; }
+	ThreadMark(const ThreadMark&)            = delete;
+	ThreadMark& operator=(const ThreadMark&) = delete;
+
+private:
+	uint8_t& m_mark;
+	uint8_t  m_previous;
+};
+void NoteStencilDrop(uint8_t site, uint8_t writes) noexcept;
+// "REFRESH resident_targets": bytes of the images freed (NoteDrop) per site (t_drop_site), and bytes of new image records
+// uploaded at an address a site freed last (recreated). Nothing calls NoteStencilDrop, NoteKeep or NoteKeepRefused in this build.
+void NoteDrop(uint64_t address, uint64_t bytes) noexcept;
+void NoteKeep(uint64_t bytes) noexcept;
+// Why a target was not kept (draw_end) or not admitted kept (lease), per site: "REFRESH resident_targets refused".
+enum KeepRefusal : uint8_t {
+	KeepNoImage,   // no image over the range
+	KeepImages,    // more than one image over the range
+	KeepShape,     // the image is not exactly the range, or is unregistered or has metadata
+	KeepGpu,       // GPU-modified
+	KeepCpu,       // CPU-dirty (maybe included) or buffer-modified
+	KeepUntracked, // no write watch over its whole data
+	KeepLinks,     // depth or stencil (mode 1), or links not clean (mode 2)
+	KeepSurface,   // surface metadata or HTile state over the range
+	KeepWriteBack, // write-back in flight
+	KeepLocked,    // texture lock busy (lease only)
+	KeepViews,     // lease with several aliases or another CPU view (SingleCpuGpuView)
+	KeepBuffer,    // a buffer is registered over the range (lease only)
+	KeepRefusalCount
+};
+void NoteKeepRefused(uint8_t reason) noexcept;
 
 // Mip and layer holding byte `offset` of a guest image (tiled colors are mip-major, each mip
 // spanning all layers). Exposed for the unit test.

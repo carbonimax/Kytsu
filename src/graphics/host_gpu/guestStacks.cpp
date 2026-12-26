@@ -1,5 +1,8 @@
 #include "graphics/host_gpu/guestStacks.h"
 
+#include "common/alignment.h"
+#include "graphics/host_gpu/regionDefinitions.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
@@ -194,8 +197,8 @@ bool SkipLive(uint64_t begin, uint64_t end, bool no_access, uint64_t* skip_begin
 		std::unique_lock lock(s.mutex);
 		Entry* lowest = nullptr;
 		for (auto& e: s.entries) {
-			const auto page_begin = e.begin & ~uint64_t {0xfff};
-			const auto page_end   = (e.end + 0xfff) & ~uint64_t {0xfff};
+			const auto page_begin = Common::AlignDown(e.begin, TRACKER_PAGE_SIZE);
+			const auto page_end   = Common::AlignUp(e.end, TRACKER_PAGE_SIZE);
 			if (page_begin < end && page_end > begin && (lowest == nullptr || page_begin < overlap_begin)) {
 				lowest        = &e;
 				overlap_begin = page_begin;

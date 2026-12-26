@@ -2,6 +2,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/guestMemory.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -40,6 +41,7 @@
 #include <fmt/format.h>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -1529,6 +1531,7 @@ void WindowContext::CreateVulkan() {
 		}
 		// KYTY_MEM_IMPORT (default 0) needs labels/EOP written at host GPU completion
 		// (KYTY_EOP_AT_GPU=1): a guest that sees a label then reads bytes the GPU already wrote.
+		constexpr bool scoped_read = Common::GuestMemory::FexBuild; // frozen at its validated value
 		if (const char* import = std::getenv("KYTY_MEM_IMPORT");
 		    import != nullptr && std::strtol(import, nullptr, 10) != 0) {
 			const char* eop      = std::getenv("KYTY_EOP_AT_GPU");
@@ -1551,6 +1554,15 @@ void WindowContext::CreateVulkan() {
 			          "KYTY_EOP_AT_GPU of the title list off.\n"
 			        : "GPU: KYTY_MEM_IMPORT unavailable: no VK_EXT_external_memory_host; buffers stay in device memory, "
 			          "explicit KYTY_EOP_AT_GPU kept.\n");
+		} else if (scoped_read && Common::GuestMemory::base != 0 &&
+		           HasExtension(available_extensions, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+			device_extensions.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+			vk::PhysicalDeviceExternalMemoryHostPropertiesEXT host_props {};
+			vk::PhysicalDeviceProperties2 props2 {};
+			props2.pNext = &host_props;
+			graphic_ctx.physical_device.getProperties2(&props2);
+			graphic_ctx.host_import_alignment = host_props.minImportedHostPointerAlignment;
+			graphic_ctx.guest_compute_read_import = true;
 		}
 		Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 		Dlss::AppendExtensions(device_extensions, available_extensions, true);

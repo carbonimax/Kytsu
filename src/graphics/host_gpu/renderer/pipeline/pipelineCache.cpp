@@ -1,9 +1,14 @@
+#include <optional>
+#include <stdexcept>
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/driverCachePolicy.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderStore.h"
 
 #include "common/assert.h"
+#include "common/guestMemory.h"
+#include "graphics/host_gpu/renderer/cache/faultManager.h"
+#include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
@@ -272,7 +277,150 @@ bool ValidateShaderSpirv(const char* label, uint64_t shader_hash,
 	return false;
 }
 
+// One sealed copy per replayed stage: its plan, shader base and user data, and the words its walk read.
+struct FrozenGuestSrt {
+	const void*                                             plan        = nullptr;
+	uint64_t                                                shader_base = 0;
+	std::vector<uint32_t>                                   user_data;
+	std::vector<std::pair<uint64_t, std::vector<uint32_t>>> spans;
+};
+// The draw's frozen SRT copies, filled outside the render context lock and dropped after the draw.
+thread_local std::vector<FrozenGuestSrt> t_frozen_guest_srt;
+thread_local uint64_t t_frozen_failed_address = 0;
+thread_local uint32_t t_frozen_failed_dwords  = 0;
+
+// The copy sealed for this plan and lookup context; another stage's copy is never mixed in.
+const FrozenGuestSrt* FindFrozenGuestSrt(const void* plan, uint64_t shader_base, std::span<const uint32_t> user_data) {
+	const auto set = std::ranges::find_if(t_frozen_guest_srt, [&](const FrozenGuestSrt& frozen) {
+		return frozen.plan == plan && frozen.shader_base == shader_base && std::ranges::equal(frozen.user_data, user_data);
+	});
+	return set == t_frozen_guest_srt.end() ? nullptr : &*set;
+}
+
+// The CPU read set of a biased lookup, with its first refused read for the refusal message, and the
+// plan and context whose frozen copy, if any, it may serve.
+struct GuestSrtReads {
+	LibKernel::Memory::DirectCpuSrtReadSet set;
+	uint64_t                               address = 0;
+	uint32_t                               dwords  = 0;
+	const ShaderRecompiler::IR::ResourcePlan* plan = nullptr;
+	uint64_t                               shader_base = 0;
+	std::span<const uint32_t>              user_data;
+};
+
 } // namespace
+
+void BeginFrozenGuestSrt(const void* plan, uint64_t shader_base, std::span<const uint32_t> user_data) {
+	std::erase_if(t_frozen_guest_srt, [&](const FrozenGuestSrt& frozen) { return frozen.plan == plan; });
+	t_frozen_guest_srt.push_back({plan, shader_base, {user_data.begin(), user_data.end()}, {}});
+}
+
+bool ReadFrozenGuestSrt(void* reads, uint64_t address, std::span<uint32_t> words) {
+	if (t_frozen_guest_srt.empty() || !static_cast<LibKernel::Memory::DirectCpuSrtReadSet*>(reads)->Read(address, words)) {
+		if (t_frozen_failed_dwords == 0) {
+			t_frozen_failed_address = address;
+			t_frozen_failed_dwords  = static_cast<uint32_t>(words.size());
+		}
+		return false;
+	}
+	t_frozen_guest_srt.back().spans.emplace_back(address, std::vector<uint32_t>(words.begin(), words.end()));
+	return true;
+}
+
+bool ServeFrozenGuestSrt(const void* plan, uint64_t shader_base, std::span<const uint32_t> user_data, uint64_t address, std::span<uint32_t> words) {
+	const auto* set = FindFrozenGuestSrt(plan, shader_base, user_data);
+	if (!set) return false;
+	for (const auto& [start, frozen]: set->spans) {
+		if (address < start || (address - start) % 4u != 0) continue;
+		const uint64_t first = (address - start) / 4u;
+		if (first > frozen.size() || words.size() > frozen.size() - first) continue;
+		std::copy_n(frozen.begin() + static_cast<ptrdiff_t>(first), words.size(), words.begin());
+		return true;
+	}
+	return false;
+}
+
+// The portable SRT walker serves this copy before its unmapped-load zero.
+[[maybe_unused]] static const bool g_frozen_guest_srt_reader = (ShaderRecompiler::IR::SetCapturedLoadReader(&ServeFrozenGuestSrt), true);
+
+void ClearFrozenGuestSrt() noexcept {
+	t_frozen_guest_srt.clear();
+	t_frozen_failed_address = 0;
+	t_frozen_failed_dwords  = 0;
+}
+
+const char* GuestDmaKind(const ShaderRecompiler::IR::ResourcePlan& plan) noexcept {
+	if (plan.info.bvh) return "bvh";
+	if (std::ranges::any_of(plan.memory_info, [](const auto& memory) { return memory.kind == ShaderRecompiler::IR::ResourceKind::IndirectBuffer; })) return "indirect";
+	return "address";
+}
+
+const char* GuestComputePlanRefusal(const ShaderRecompiler::IR::ResourcePlan& plan, bool dma_probe, bool projected_consumer, bool keep_bvh_probe) noexcept {
+	if (!plan.srt_plan_complete) return "compute.plan.srt_incomplete";
+	if (!plan.resource_tracking_complete) return "compute.plan.tracking_incomplete";
+	// The portable walker's own bound.
+	if (plan.value_storage.size() > 65536) return "compute.plan.values";
+	// DMA (ResourceTracking): BVH node fetches, GPU-selected buffer descriptors and raw-address accesses read through the
+	// device-address page table, at addresses the plan cannot bound, so no lease covers them.
+	// The probe admits them with an empty table (BVH nodes too: they are read through get_bda_pointer); address
+	// writes stay refused by the resource batch.
+	if (plan.info.uses_dma && (!dma_probe || (projected_consumer && !(keep_bvh_probe && plan.info.bvh)))) {
+		const std::string_view kind = GuestDmaKind(plan);
+		return kind == "bvh" ? "compute.plan.dma_bvh" : kind == "indirect" ? "compute.plan.dma_indirect" : "compute.plan.dma_address";
+	}
+	// Translation-time reads did not pass through the projected consumer's read set.
+	if (projected_consumer && !plan.source_reads.empty()) return "compute.plan.projected_source_reads";
+	return nullptr;
+}
+
+bool ReplayGuestSrt(const GuestSrtReplay& replay,std::chrono::steady_clock::time_point deadline,bool retry_at_packet_boundary) {
+	using S = LibKernel::Memory::DirectCpuStatus;
+	// Same order as the compute fallback: GPU authority first, one walk, then Seal. GPU_READ stays required.
+	LibKernel::Memory::GpuCodeRefusal probe {};
+	LibKernel::Memory::GpuCodeRefusalScope scope(probe);
+	S    status       = S::Ready;
+	bool materialized = false;
+	for (;;) {
+		probe = {};
+		t_frozen_failed_address = 0;
+		t_frozen_failed_dwords  = 0;
+		BeginFrozenGuestSrt(replay.plan, replay.shader_base, replay.user_data);
+		LibKernel::Memory::DirectCpuSrtReadSet reads;
+		status = reads.BeginGpuRead(deadline,retry_at_packet_boundary);
+		materialized = false;
+		if (status == S::Ready) {
+			const ShaderRecompiler::IR::SrtRuntime runtime {
+			    .user_data                  = replay.user_data,
+			    .shader_base                = replay.shader_base,
+			    .userdata                   = &reads,
+			    .read_specialization_memory = ReadFrozenGuestSrt,
+			    .image_heap                 = replay.image_heap,
+			    .null_descriptor_supported  = replay.null_descriptor_supported,
+			    .eud_address                = replay.eud_address,
+			    .eud_bytes                  = replay.eud_bytes,
+			    .eud_sgpr                   = replay.eud_sgpr,
+			    .eud_pointer_address        = replay.eud_pointer_address,
+			};
+			ShaderRecompiler::IR::ResourceSnapshot       resources;
+			ShaderRecompiler::IR::ResourceSpecialization specialization;
+			materialized = ShaderRecompiler::IR::MaterializeResources(*replay.plan, runtime, resources, specialization, replay.emulate_image_min_lod);
+			status = reads.Status();
+			if (status == S::Ready && materialized) status = reads.Seal();
+		}
+		const auto now=std::chrono::steady_clock::now();
+		if ((status != S::RetryMutation && status != S::RetryAuthority) || now >= deadline) break;
+		if (retry_at_packet_boundary) {
+			RecordGuestDrawSrtRetry(probe,status,replay.hash,now);
+			static std::atomic<unsigned> logged{0};
+			if (logged.load(std::memory_order_relaxed)<32 && logged.fetch_add(1,std::memory_order_relaxed)<32)
+				std::fprintf(stderr,"GUEST_DRAW_SRT_RETRY hash=%016llx status=%u site=%s\n",static_cast<unsigned long long>(replay.hash),unsigned(status),probe.site ? probe.site : "none");
+			return false;
+		}
+		std::this_thread::yield();
+	}
+	if (status != S::Ready || !materialized) EXIT("GUEST_DRAW_REFUSED phase=srt_gpu hash=%016llx address=%llx dwords=%u status=%u site=%s materialized=%u reads=%zu user_data=%zu route=gpu\n", static_cast<unsigned long long>(replay.hash), static_cast<unsigned long long>(t_frozen_failed_address), t_frozen_failed_dwords, unsigned(status), probe.site != nullptr ? probe.site : "none", unsigned(materialized), replay.plan->srt_reads.size(), replay.user_data.size());
+	return true;
+}
 
 std::size_t PipelineCache::GraphicsPipelineKeyHash::operator()(const GraphicsPipelineKey& key) const {
 	std::size_t hash = 0;
@@ -397,13 +545,13 @@ struct PipelineCache::ProgramCache {
 			return revision != call_source->revision;
 		}
 
-		template <bool HasCalls>
+		template <bool HasCalls, typename Failed>
 		Permutation* FindPermutation(const ShaderRecompiler::IR::SrtRuntime& runtime,
-		                             ShaderRecompiler::IR::PushData::Window push_data, bool emulate_image_min_lod) {
+		                             ShaderRecompiler::IR::PushData::Window push_data, bool emulate_image_min_lod, const Failed& failed) {
 			bool retry = false;
 			if (!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
 			                                                specialization, emulate_image_min_lod, &retry)) {
-				EXIT_IF(!retry);
+				if (!retry) failed(resource_plan);
 				// The write overlaps the function table this link was resolved from. Skip this
 				// dispatch; the next refresh re-reads the table and re-links.
 				skip_dispatch = true;
@@ -701,9 +849,33 @@ struct PipelineCache::ProgramCache {
 		return permutation;
 	}
 
+ ShaderProgram GetPreparedCompute(const ShaderParams& params,ShaderComputeInputInfo& input,const ComputeCpuSnapshot& cpu) {
+  namespace IR=ShaderRecompiler::IR;
+  if(!params.guest_snapshot || params.guest_snapshot!=cpu.code || !ComputeCodeSnapshotCurrent(*cpu.code) || params.user_data_count!=cpu.user_data_count || params.user_data!=cpu.user_data || cpu.has_address_writes || cpu.scratch_dwords || (cpu.plan.info.uses_dma && !GuestDmaProbe()) || cpu.plan.info.uses_gds || cpu.plan.info.uses_image_heap) throw std::runtime_error("GUEST_COMPUTE_REFUSED prepared_program");
+  ProgramKey key{};key.stage=ShaderType::Compute;key.hash=params.hash;key.user_data_count=params.user_data_count;key.code_size=uint32_t(params.code.size());BuildStageStaticKey(input,key.static_state);key.static_state.push_back(0x41524d77u);
+  auto entry=programs.find(key);
+  const auto bind=[&](const Permutation& permutation) { if(permutation.program.has_address_writes) throw std::runtime_error("GUEST_COMPUTE_REFUSED prepared_program");input.stage={.program=&permutation.program,.resources=&cpu.resources,.handle=&permutation.handle,.module=&permutation};IR::PushData::Window window{};permutation.program.bindings.AdvancePushData(window,ShaderType::Compute);return permutation.handle; };
+  if(entry!=programs.end()) {
+   if(entry->second.resource_plan.info!=cpu.plan.info || entry->second.call_source || entry->second.skip_dispatch) throw std::runtime_error("GUEST_COMPUTE_REFUSED prepared_program");
+   for(const auto& permutation:entry->second.permutations) if(permutation.specialization==cpu.specialization) return bind(permutation);
+  }
+  ShaderRecompiler::CompileOptions options{};options.stage=ShaderType::Compute;options.shader_hash=params.hash;options.wave_size=input.wave_size;options.user_data=std::span(cpu.user_data).first(cpu.user_data_count);options.input_info.compute=&input;options.profile=&profile;options.dump_ir=false;options.early_dump=false;options.dump_label="ShaderRecompiler CS guest owned";
+  options.host_features={graphics.shader_buffer_int64_atomics_enabled,graphics.shader_cull_distance_enabled,graphics.subgroup_size,graphics.vertex_subgroups_supported,graphics.shader_resource_min_lod_enabled};
+  const auto source=ShaderRecompiler::PrepareShaderSource(params.code,options);
+  if(source.unsupported_call_pc!=UINT32_MAX || !source.calls.empty()) throw std::runtime_error("GUEST_COMPUTE_REFUSED prepared_program");
+  auto translated=ShaderRecompiler::TranslateProgram(params.code,options);
+  auto plan=IR::ExtractResourcePlan(translated.program);
+  if(plan.info!=cpu.plan.info || !plan.srt_plan_complete || !plan.resource_tracking_complete || translated.program.has_address_writes || translated.program.scratch_dwords!=cpu.scratch_dwords) throw std::runtime_error("GUEST_COMPUTE_REFUSED prepared_program");
+  if(entry==programs.end()) entry=programs.try_emplace(key,std::move(plan),nullptr).first;
+  entry->second.permutations.push_back(CompilePermutation("cs",key,options,std::move(translated),cpu.specialization,IR::PushData::Window{},{},nullptr));
+  return bind(entry->second.permutations.back());
+ }
 	template <typename InputInfo>
 	ShaderProgram Get(const ShaderParams& params, InputInfo& input_info,
 	                  ShaderRecompiler::IR::PushData::Window& push_data) {
+		EXIT_NOT_IMPLEMENTED(Common::GuestMemory::base!=0 && (!params.guest_snapshot || !ComputeCodeSnapshotCurrent(*params.guest_snapshot)));
+		EXIT_NOT_IMPLEMENTED(Common::GuestMemory::base!=0 && !params.back_code.empty() && (!params.guest_back_snapshot || !ComputeCodeSnapshotCurrent(*params.guest_back_snapshot)));
+		GuestSrtReads guest_reads;
 		const auto user_data = std::span(params.user_data).first(params.user_data_count);
 		ShaderRecompiler::IR::SrtRuntime runtime {
 		    .user_data                  = user_data,
@@ -711,6 +883,10 @@ struct PipelineCache::ProgramCache {
 		    .read_specialization_memory = ReadShaderGuestMemory,
 		    .image_heap                 = image_heap,
 		    .null_descriptor_supported  = graphics.null_descriptor_enabled,
+		    .eud_address                = params.guest_eud_address,
+		    .eud_bytes                  = params.guest_eud_bytes,
+		    .eud_sgpr                   = params.guest_eud_sgpr,
+		    .eud_pointer_address        = params.guest_eud_pointer_address,
 		};
 		ShaderRecompiler::CompileOptions options {.wave_size = input_info.wave_size};
 		if constexpr (std::is_same_v<InputInfo, ShaderVertexInputInfo>) {
@@ -734,6 +910,37 @@ struct PipelineCache::ProgramCache {
 			runtime.workgroup_counts   = input_info.workgroup_counts;
 			runtime.indirect_args_address = input_info.indirect_args_address;
 		}
+		if (Common::GuestMemory::base!=0) {
+			runtime.userdata=&guest_reads;
+			guest_reads.shader_base=params.Base();
+			guest_reads.user_data=user_data;
+			runtime.read_specialization_memory=+[](void* owner,uint64_t address,std::span<uint32_t> words) {
+				// A walk replayed under GPU authority outside the lock left its frozen copy: served first.
+				auto& reads=*static_cast<GuestSrtReads*>(owner);
+				if (reads.plan && ServeFrozenGuestSrt(reads.plan,reads.shader_base,reads.user_data,address,words)) return true;
+				if (reads.set.Read(address,words)) return true;
+				if (!reads.dwords) { reads.address=address; reads.dwords=static_cast<uint32_t>(words.size()); }
+				return false;
+			};
+		}
+		using ReadStatus=LibKernel::Memory::DirectCpuStatus;
+		const auto cpu_read_can_replay=[](ReadStatus status) {
+			return status==ReadStatus::AccessDenied || status==ReadStatus::UnsupportedDomain ||
+			       status==ReadStatus::RetryMutation || status==ReadStatus::RetryAuthority;
+		};
+		const auto replay_guest_reads=[&](const ShaderRecompiler::IR::ResourcePlan& plan,ReadStatus status) {
+			PerfStats::Add(status==ReadStatus::AccessDenied ? PerfStats::Counter::SrtThrowDenied : status==ReadStatus::RetryMutation || status==ReadStatus::RetryAuthority ? PerfStats::Counter::SrtThrowRetry : PerfStats::Counter::SrtThrowOther,1);
+			throw GuestSrtReplay{&plan,{user_data.begin(),user_data.end()},params.Base(),image_heap,graphics.null_descriptor_enabled,!graphics.image_view_min_lod_enabled,params.hash,guest_reads.address,guest_reads.dwords,unsigned(status),runtime.eud_address,runtime.eud_bytes,runtime.eud_sgpr,runtime.eud_pointer_address};
+		};
+		// Replay an unavailable CPU read outside the render-context lock.
+		const auto materialize_failed=[&](const ShaderRecompiler::IR::ResourcePlan& plan) {
+			EXIT_IF(Common::GuestMemory::base==0);
+			const auto status=guest_reads.set.Status();
+			if (options.stage!=ShaderType::Compute && cpu_read_can_replay(status)) {
+				replay_guest_reads(plan,status);
+			}
+			EXIT("GUEST_DRAW_REFUSED phase=srt_materialize hash=%016llx address=%llx dwords=%u status=%u reads=%zu user_data=%zu route=cpu\n",static_cast<unsigned long long>(params.hash),static_cast<unsigned long long>(guest_reads.address),guest_reads.dwords,unsigned(status),plan.srt_reads.size(),user_data.size());
+		};
 		lookup_key.stage           = options.stage;
 		lookup_key.hash            = params.hash;
 		lookup_key.user_data_count = params.user_data_count;
@@ -742,6 +949,28 @@ struct PipelineCache::ProgramCache {
 		PerfStats::ScopedTimer program_timer(PerfStats::Counter::ProgramNs, PerfStats::Counter::ProgramCount);
 		auto entry = programs.find(lookup_key);
 		const auto bind = [&](const Permutation& permutation) {
+            // Biased draws take buffers, images and samplers into the draw's resource batch; memory writes and scratch stay refused.
+            // The flattened SRT is admitted: its words come from this draw's sealed reads and are uploaded as a copy. Its
+            // indirect mappings select only snapshot descriptors, and the batch refuses an indirect buffer, an image heap
+            // or a snapshot widened by candidates (compute.resources.buffer_domain, image_heap, snapshot_shape).
+            if (Common::GuestMemory::base && (permutation.program.has_address_writes || permutation.program.scratch_dwords)) EXIT("GUEST_DRAW_REFUSED phase=translated_resources flattened_srt=%zu address_writes=%u scratch=%u\n",entry->second.resources.flattened_srt.size(),unsigned(permutation.program.has_address_writes),unsigned(permutation.program.scratch_dwords));
+			if (Common::GuestMemory::base!=0) {
+				const auto status=guest_reads.set.Seal();
+				if (status!=ReadStatus::Ready) {
+					if (options.stage!=ShaderType::Compute && guest_reads.plan &&
+					    (cpu_read_can_replay(status) || status==ReadStatus::CoherenceUnavailable)) {
+						static std::atomic_flag logged = ATOMIC_FLAG_INIT;
+						if (!logged.test_and_set(std::memory_order_relaxed)) {
+							std::fprintf(stderr,"GUEST_SHADER_SRT_SEAL_REPLAY hash=%016llx status=%u address=%llx dwords=%u\n",
+							             static_cast<unsigned long long>(params.hash),unsigned(status),
+							             static_cast<unsigned long long>(guest_reads.address),guest_reads.dwords);
+						}
+						replay_guest_reads(*guest_reads.plan,status);
+					}
+					EXIT("GUEST_SHADER_SRT_SEAL_REFUSED hash=%016llx status=%u\n",
+					     static_cast<unsigned long long>(params.hash),unsigned(status));
+				}
+			}
 			input_info.stage = {.program   = &permutation.program,
 			                    .resources = &entry->second.resources,
 			                    .handle    = &permutation.handle,
@@ -777,12 +1006,19 @@ struct PipelineCache::ProgramCache {
 			                         graphics.shader_cull_distance_enabled, graphics.subgroup_size,
 			                         graphics.vertex_subgroups_supported, graphics.shader_resource_min_lod_enabled};
 		};
+        const auto check_guest_plan=[&](const ShaderRecompiler::IR::ResourcePlan& plan) {
+            // Descriptor and SRT reads go through guest_reads; the batch admits the resulting buffers and images.
+            const bool unsupported_gds = plan.info.uses_gds && (plan.stage != ShaderType::Pixel || !plan.info.UsesOnlyGdsAppend());
+            if (Common::GuestMemory::base && (!plan.source_reads.empty() || !plan.resource_tracking_complete || plan.info.uses_dma || unsupported_gds || plan.info.uses_image_heap)) EXIT("GUEST_DRAW_REFUSED phase=resource_plan source_reads=%zu tracking=%u dma=%u gds=%u image_heap=%u buffers=%zu images=%zu samplers=%zu\n",plan.source_reads.size(),unsigned(plan.resource_tracking_complete),unsigned(plan.info.uses_dma),unsigned(plan.info.uses_gds),unsigned(plan.info.uses_image_heap),plan.info.buffers.size(),plan.info.images.size(),plan.info.samplers.size());
+        };
 		bool source_changed = false;
 		if (entry != programs.end()) {
 			auto& cached = entry->second;
 			if (cached.store_plan != 0) [[unlikely]] {
 				LoadStoredPlan(cached, params, options, finish_options);
 			}
+            if (Common::GuestMemory::base && (cached.skip_dispatch || cached.call_source)) EXIT("GUEST_DRAW_REFUSED phase=callable_shader\n");
+            check_guest_plan(cached.resource_plan);
 			// A shader the SRT walker could not resolve at all is permanently unsupported. A linked
 			// source is refreshed on every dispatch: a table that was empty (GPU-written or uploaded
 			// after the pipeline was built) can become linkable later.
@@ -793,16 +1029,17 @@ struct PipelineCache::ProgramCache {
 			uint64_t   refresh_ns = 0;
 			ShaderRecompiler::IR::t_materialize_times = {.enabled = prof};
 			Permutation* permutation = nullptr;
+			guest_reads.plan = &cached.resource_plan;
 			if (cached.call_source) {
 				source_changed = cached.RefreshCallSource(runtime);
 				if (prof) {
 					refresh_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 					                                       std::chrono::steady_clock::now() - prof_start).count());
 				}
-				if (!cached.skip_dispatch && !source_changed) permutation = cached.FindPermutation<true>(runtime, push_data, !graphics.image_view_min_lod_enabled);
+				if (!cached.skip_dispatch && !source_changed) permutation = cached.FindPermutation<true>(runtime, push_data, !graphics.image_view_min_lod_enabled, materialize_failed);
 			} else {
 				permutation = cached.FindPermutation<false>(runtime, push_data,
-				                                            !graphics.image_view_min_lod_enabled);
+				                                            !graphics.image_view_min_lod_enabled, materialize_failed);
 			}
 			// Not linkable yet, or materialization rejected this dispatch (a write overlaps the table).
 			if (cached.skip_dispatch) return {};
@@ -978,6 +1215,7 @@ struct PipelineCache::ProgramCache {
 			source = ShaderRecompiler::PrepareShaderSource(params.code, options);
 		}
 		const auto diag_prepared = diag_log ? PerfStats::SteadyUs() : 0;
+        if (Common::GuestMemory::base && (source.unsupported_call_pc!=UINT32_MAX || !source.calls.empty())) EXIT("GUEST_DRAW_REFUSED phase=callable_shader\n");
 		if (source.unsupported_call_pc != UINT32_MAX) {
 			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
 			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
@@ -1030,11 +1268,13 @@ struct PipelineCache::ProgramCache {
 			auto plan = PsPrepTakesWorkerPlan(taken.plan.has_value(), retained != nullptr)
 			                ? std::move(*taken.plan) : (unpack(), extract_plan(retained.get()));
 			entry = programs.try_emplace(lookup_key, std::move(plan), std::move(retained)).first;
+            check_guest_plan(entry->second.resource_plan);
+			guest_reads.plan = &entry->second.resource_plan;
 			bool retry = false;
 			if (!ShaderRecompiler::IR::MaterializeResources(
 			        entry->second.resource_plan, runtime, entry->second.resources,
 			        entry->second.specialization, !graphics.image_view_min_lod_enabled, &retry)) {
-				EXIT_IF(!retry);
+				if (!retry) materialize_failed(entry->second.resource_plan);
 				entry->second.skip_dispatch = true;
 				return {};
 			}
@@ -1042,7 +1282,8 @@ struct PipelineCache::ProgramCache {
 		} else if (source_changed) {
 			unpack();
 			entry->second.resource_plan = extract_plan(entry->second.call_source.get());
-			if (const auto* permutation = entry->second.FindPermutation<true>(runtime, push_data, !graphics.image_view_min_lod_enabled)) {
+			guest_reads.plan = &entry->second.resource_plan;
+			if (const auto* permutation = entry->second.FindPermutation<true>(runtime, push_data, !graphics.image_view_min_lod_enabled, materialize_failed)) {
 				return bind(*permutation);
 			}
 			if (entry->second.skip_dispatch) return {};
@@ -1623,7 +1864,10 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 			                 "their draws skipped meanwhile (KYTY_VS_PRETRANSLATE)");
 		}
 	}
-	if (graphics.storage_bounds_verify && GetShaderStoreMode() != ShaderStoreMode::Off) {
+	if (Common::GuestMemory::base && GetShaderStoreMode() != ShaderStoreMode::Off) {
+		// Guest buffer admission metadata is transient and absent from the native disk format.
+		PipelineCacheLog("Shader store: disabled for biased guest resource admission");
+	} else if (graphics.storage_bounds_verify && GetShaderStoreMode() != ShaderStoreMode::Off) {
 		// The verify shaders embed this launch's counter address.
 		PipelineCacheLog("Shader store: disabled (KYTY_BOUNDS_MODE=2)");
 	} else if (GetShaderStoreMode() != ShaderStoreMode::Off) {
@@ -2224,6 +2468,7 @@ static bool ForEachPsTarget(const HW::Context& context, uint32_t colors, Visit v
 void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
                                         bool single_sample, const AliasedColorTargets* aliased,
                                         bool may_defer_tess) {
+	EXIT_NOT_IMPLEMENTED(command.GetUserConfig().HasUnsupportedStereoDrawState());
 	WaitWarmUp();
 	state.tess_deferred           = false;
 	const auto& context           = command.GetRegisters();
@@ -2234,7 +2479,10 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	auto&       vertex_info       = state.vertex_info;
 	auto&       pixel_info        = state.ps_input_info;
 	const bool  object_primitive_id = context.HasObjectPrimitiveIdOutput();
-	const auto  write_mask          = context.GetRenderTargetMask() & sh.m_cbShaderMask;
+	// Biased CB_COLOR_CONTROL.MODE=Disable writes no color: no output is selected, merged or split into passes, so the
+	// pixel shader runs only for its depth, discard or coverage effects (ResolveRenderColorTarget binds no target).
+	const bool  color_disabled      = Common::GuestMemory::base != 0 && context.GetColorControl().mode == 0;
+	const auto  write_mask          = color_disabled ? 0u : context.GetRenderTargetMask() & sh.m_cbShaderMask;
 	uint32_t    color_output_mask   = object_primitive_id ? 1u << 7u : 0;
 	for (uint32_t index = 0; index < RENDER_COLOR_ATTACHMENTS_MAX; index++) {
 		const auto slot = ShaderPixelExportTarget(sh.m_cbShaderMask, index);
@@ -2266,6 +2514,8 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	     sh.AlphaToMask());
 	state.ps_active = pixel_active;
 	const bool tess_active = user_config.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	const GraphicsCodeSnapshots native_code{};
+	const auto& guest_code = state.guest_code ? *state.guest_code : native_code;
 	std::array<ShaderParams, 3> vertex_params;
 	if (tess_active) {
 		// Guest geometry shaders run as host mesh shaders, which cannot follow tessellation.
@@ -2279,7 +2529,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		}
 		vertex_params = PrepareTessellationPrograms(vertex_regs, context, vertex_info);
 	} else {
-		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0]);
+		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0],guest_code.vertex,guest_code.geometry);
 	}
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
 	if (mesh_active && vertex_info[0].mesh.primitives_per_group == 0) {
@@ -2370,7 +2620,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				        .export_mapping;
 			}
 		}
-		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info);
+		pixel_params      = PrepareProgram(pixel_regs, sh, target_export_mapping, pixel_info,guest_code.pixel);
 		pixel_info.object_primitive_id = object_primitive_id;
 		pixel_info.mesh_layer_window   = mesh_layer_window;
 		pixel_info.ps_stencil_export   = stencil_export;
@@ -2395,7 +2645,8 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				std::printf("Shader: pixel shader %016" PRIx64 " tests depth before and after\n", pixel_params.hash);
 			}
 		}
-		for (uint32_t export_index = 0; export_index < 8u; export_index++) {
+		// Disabled color (biased MODE=0) writes no export: the retained color registers are not validated.
+		for (uint32_t export_index = 0; !color_disabled && export_index < 8u; export_index++) {
 			const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
 			if (slot >= 8u || pixel_info.target_output_mode[export_index] == 0u) continue;
 			const auto& rt = context.GetRenderTarget(slot);
@@ -2746,6 +2997,12 @@ ShaderProgram PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs
 	return program;
 }
 
+ShaderProgram PipelineCache::GetPreparedComputeProgram(const HW::ComputeShaderInfo& regs,ShaderComputeInputInfo& input,const ComputeCpuSnapshot& cpu) {
+ WaitWarmUp();input.host_subgroup_size=m_graphics.SupportsComputeWave64() ? 64u : 32u;
+ const auto params=PrepareProgram(regs,input,cpu.code);
+ input.lds_storage=input.lds_size_dwords*4u>m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
+ return m_program_cache->GetPreparedCompute(params,input,cpu);
+}
 bool PipelineStaticParameters::operator==(const PipelineStaticParameters& other) const noexcept {
 	return std::memcmp(this, &other, sizeof(*this)) == 0;
 }
@@ -3513,4 +3770,6 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	return pipeline;
 }
+#include "graphics/host_gpu/renderer/pipeline/guestComputePreparation.inc.h"
+
 } // namespace Libs::Graphics

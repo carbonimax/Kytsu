@@ -5,6 +5,9 @@
 
 namespace Libs {
 
+#undef LIB_HLE_NAME_PREFIX
+#define LIB_HLE_NAME_PREFIX "Gen5::"
+
 namespace Graphics::Agc {
 
 LIB_NAME("Agc", "Agc");
@@ -184,6 +187,9 @@ LIB_DEFINE(InitAgcDriver_1) {
 
 } // namespace Graphics::Agc
 
+#undef LIB_HLE_NAME_PREFIX
+#define LIB_HLE_NAME_PREFIX "Gen5Driver::"
+
 namespace Graphics::AgcDriver {
 
 LIB_NAME("AgcDriver", "AgcDriver");
@@ -209,7 +215,7 @@ LIB_DEFINE(InitAgcDriver_1) {
 	LIB_FUNC("F0Y42t-3e18", Agc::AgcDriverInitResourceRegistration);
 	LIB_FUNC("AOLcoIkQDgM", Agc::AgcDriverQueryResourceRegistrationUserMemoryRequirements);
 	LIB_FUNC("uJziRsODk1c", Agc::AgcDriverGetResourceRegistrationMaxNameLength);
-	LIB_FUNC("X-Nm5KLREeg", Agc::AgcDriverRegisterOwner);
+	LIB_FUNC_WITH_HLE_NAME(g_library, "X-Nm5KLREeg", Agc::AgcDriverRegisterOwner, "Gen5::AgcDriverRegisterOwner");
 	LIB_FUNC("W5z4eZrjEas", Agc::AgcDriverRegisterResource);
 	LIB_FUNC("ZLJk9r2+2Aw", Agc::AgcDriverUnregisterOwnerAndResources);
 	LIB_FUNC("pWLG7WOpVcw", Agc::AgcDriverUnregisterResource);
@@ -224,3 +230,6 @@ LIB_DEFINE(InitAgcDriver_1) {
 }
 
 } // namespace Libs
+
+#undef LIB_HLE_NAME_PREFIX
+#define LIB_HLE_NAME_PREFIX ""

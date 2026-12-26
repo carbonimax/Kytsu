@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 
 #include "common/assert.h"
+#include "common/guestMemory.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -521,6 +522,7 @@ public:
 			}
 		}
 		ApplyUserBases();
+		if (Common::GuestMemory::base != 0) LinkImageAliases();
 		for (const auto& patch: m_handle_patches) {
 			patch.handle->SetFlags<uint32_t>(patch.resource);
 		}
@@ -5513,10 +5515,10 @@ private:
 		return InternSource(descriptor);
 	}
 
-	uint32_t AddBuffer(uint32_t source, const MemoryInfo& memory, ValueOpcode op, uint32_t pc) {
+	uint32_t AddBuffer(uint32_t source, const MemoryInfo& memory, const Inst& inst, uint32_t pc) {
 		for (uint32_t i = 0; i < m_info.buffers.size(); i++) {
 			if (m_info.buffers[i].source == source) {
-				Merge(m_info.buffers[i], memory, op, pc);
+				Merge(m_info.buffers[i], memory, inst, pc);
 				return i;
 			}
 		}
@@ -5526,13 +5528,13 @@ private:
 		BufferResource resource;
 		resource.source       = source;
 		resource.first_use_pc = pc;
-		Merge(resource, memory, op, pc);
+		Merge(resource, memory, inst, pc);
 		m_info.buffers.push_back(resource);
 		return static_cast<uint32_t>(m_info.buffers.size() - 1);
 	}
 
-	static void Merge(BufferResource& resource, const MemoryInfo& memory, ValueOpcode op,
-	                  uint32_t pc) {
+	static void Merge(BufferResource& resource, const MemoryInfo& memory, const Inst& inst, uint32_t pc) {
+		const auto op            = inst.GetOpcode();
 		const auto access        = BufferAccessOf(op);
 		const bool atomic        = access == BufferAccess::Atomic;
 		const bool write         = access == BufferAccess::Write || atomic;
@@ -5540,6 +5542,12 @@ private:
 		resource.max_byte_extent = std::max(resource.max_byte_extent, ByteExtent(memory));
 		resource.read            = resource.read || !write || atomic;
 		resource.written         = resource.written || write;
+		if (write && Common::GuestMemory::base != 0) {
+			// Zero index and offsets leave the immediate extent. Formatted writes use the full format.
+			const bool fixed = !memory.formatted && inst.Arg(1).Resolve() == Value(0u) &&
+			                   inst.Arg(2).Resolve() == Value(0u) && inst.Arg(3).Resolve() == Value(0u);
+			resource.write_extent = std::max(resource.write_extent, fixed ? ByteExtent(memory) : UINT32_MAX);
+		}
 		resource.atomic          = resource.atomic || atomic;
 		resource.formatted       = resource.formatted || memory.formatted;
 		resource.scalar          = resource.scalar || op == ValueOpcode::ReadConstBuffer ||
@@ -5679,6 +5687,13 @@ private:
 
 	void Collect(Inst& inst) {
 		const auto op           = inst.GetOpcode();
+		EXIT_IF(Common::GuestMemory::base != 0 && op == ValueOpcode::Bvh8Intersect);
+		if (Common::GuestMemory::base != 0 && op == ValueOpcode::BvhIntersect) {
+			// The resource plan is extracted before CollectShaderInfo: its BVH refusal needs the flag here.
+			m_info.uses_dma = true;
+			m_info.bvh      = true;
+			return;
+		}
 		const auto buffer       = BufferAccessOf(op);
 		const auto address_info = AddressOpcodeInfoOf(op);
 		const auto image_info   = ImageOpcodeInfoOf(op);
@@ -5745,12 +5760,16 @@ private:
 				// range it writes; plan a range that covers the stored address if a title needs it.
 				NoteHeaderStore("the access keeps the V# from before the dispatch", flags.pc);
 			}
-			resource = AddBuffer(source, memory, op, flags.pc);
+			resource = AddBuffer(source, memory, inst, flags.pc);
 			if (resource == UINT32_MAX) {
 				Fail(flags.pc, "buffer resource limit exceeded");
 			}
 			if (m_host_load_sources.contains(source)) m_info.buffers[resource].host_load_words = true;
-			if (m_user_base_sources.contains(source)) m_info.buffers[resource].user_base = true;
+			if (m_user_base_sources.contains(source)) {
+				m_info.buffers[resource].user_base = true;
+				// ApplyUserBases offsets the store after its extent was taken.
+				if (Common::GuestMemory::base != 0) m_info.buffers[resource].write_extent = UINT32_MAX;
+			}
 			AddHandlePatch(handle, resource, flags.pc);
 			AddMemoryPatch(flags.index, resource, 0, false, flags.pc);
 			return;
@@ -5848,6 +5867,27 @@ private:
 
 	const DescriptorSource* Source(uint32_t source) const {
 		return source < m_sources.size() ? &m_sources[source] : nullptr;
+	}
+
+	void LinkImageAliases() {
+		for (auto& buffer: m_info.buffers) {
+			const auto* buffer_source = Source(buffer.source);
+			if (buffer_source == nullptr || buffer_source->dword_count != 4) continue;
+			for (uint32_t image = 0; image < m_info.images.size(); ++image) {
+				const auto* image_source = Source(m_info.images[image].source);
+				if (image_source == nullptr || image_source->dword_count != 8 ||
+				    image_source->indirect_descriptor) continue;
+				bool alias = true;
+				for (uint32_t word = 0; word < 4 && alias; ++word) {
+					alias = EquivalentValue(m_program, buffer_source->dwords[word],
+					                        image_source->dwords[word]);
+				}
+				if (alias) {
+					buffer.image_alias = image;
+					break;
+				}
+			}
+		}
 	}
 
 	Program&                                   m_program;

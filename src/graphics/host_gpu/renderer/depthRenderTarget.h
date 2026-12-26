@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace Libs::Graphics {
 
@@ -17,10 +18,23 @@ namespace HW {
 class Context;
 }
 
+enum class GuestHtileZ { Refused, Clear, Expanded };
+inline constexpr uint32_t GuestHtileZExpandedWord = 0xfffc000fu;
+// DB_Z_INFO.SW_MODE 64KB_Z_X: the only guest layout TileMode::kDepth stages.
+inline constexpr uint32_t GuestDepthSwizzleZ64K = 0x18u;
+// z_order_64k: the guest selected GuestDepthSwizzleZ64K; required for the +0 clear.
+[[nodiscard]] GuestHtileZ DecodeGuestHtileZ(std::span<const uint32_t> words, float clear, bool z_order_64k = false) noexcept;
+
+template <typename T>
+[[nodiscard]] constexpr std::span<T> GuestHtileLastSlice(std::span<T> plane, uint32_t slice) noexcept {
+	return slice<=1 && plane.size()%(slice+1)==0 ? plane.last(plane.size()/(slice+1)) : std::span<T>{};
+}
 struct RenderDepthInfo {
 	// Discovery keeps guest image information but can remap the view into a larger cache image.
 	TextureCache::ImageDesc     desc;
 	bool                        depth_clear_enable       = false;
+	bool                        guest_htile_clear        = false;
+	bool                        guest_htile_enabled      = false;
 	vk::ImageAspectFlags        load_clear_aspects;
 	float                       depth_clear_value        = 0.0f;
 	bool                        depth_test_enable        = false;
@@ -38,6 +52,7 @@ struct RenderDepthInfo {
 	bool                        left_out                 = false;
 
 	[[nodiscard]] vk::ImageAspectFlags AttachmentWriteAspects() const;
+	[[nodiscard]] bool CanSampleGuestAttachment(bool expanded_htile) const;
 };
 
 [[nodiscard]] ShaderStencilExport ResolveStencilExport(const HW::Context& registers,

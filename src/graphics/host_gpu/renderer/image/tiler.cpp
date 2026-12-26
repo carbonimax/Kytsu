@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/perfStats.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
@@ -36,7 +37,6 @@ TileManager::TileManager(GraphicContext& graphics, CommandScheduler& scheduler,
 	static_assert(offsetof(TilingParams, mips) == 16);
 	static_assert(sizeof(TilingParams) == 784);
 	static_assert(sizeof(TilingParams) <= UINT16_MAX && PipelineCount <= UINT16_MAX);
-	static_assert(sizeof(Tiling) == 16);
 	static_assert(sizeof(Conversion) == 32);
 	std::array<vk::DescriptorSetLayoutBinding, 3> bindings {};
 	for (uint32_t index = 0; index < 2; index++) {
@@ -81,9 +81,10 @@ TileManager::~TileManager() {
 TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
                                          uint64_t linear_capacity, const ImageInfo& info,
                                          uint32_t levels, uint64_t source_offset,
-                                         uint64_t target_offset, uint32_t first_slice) {
+                                         uint64_t target_offset, uint32_t first_level, uint32_t first_slice) {
 	levels = levels != 0 ? levels : info.resources.levels;
-	EXIT_IF(levels == 0 || levels > MaxMipLevels || levels > info.resources.levels ||
+	EXIT_IF(levels == 0 || first_level >= info.resources.levels || levels > info.resources.levels - first_level ||
+	        first_level + levels > MaxMipLevels ||
 	        tiled_capacity == 0 || linear_capacity == 0);
 	EXIT_NOT_IMPLEMENTED(tiled_capacity > UINT32_MAX || linear_capacity > UINT32_MAX);
 
@@ -118,7 +119,8 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 	TilingParams params;
 	params.color_transform = static_cast<uint32_t>(transform);
 	params.first_slice     = first_slice;
-	for (uint32_t level = 0; level < levels; ++level) {
+	for (uint32_t index = 0; index < levels; ++index) {
+		const auto level = first_level + index;
 		const auto& mip    = info.mip_layout[level];
 		const auto& staged = linear.mips[level];
 		const auto  extent = info.MipExtent(level);
@@ -180,7 +182,7 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 		    !checked_add(target_base, tile ? mip.offset : staged.offset, dst) || src > UINT32_MAX ||
 		    dst > UINT32_MAX || !checked_multiply(width, height, texels) ||
 		    !checked_multiply(texels, depth, texels) || texels > UINT32_MAX - params.num_texels);
-		params.mips[level] = {static_cast<uint32_t>(src),
+		params.mips[index] = {static_cast<uint32_t>(src),
 		                      static_cast<uint32_t>(dst),
 		                      width,
 		                      height,
@@ -194,6 +196,18 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 		params.num_texels += static_cast<uint32_t>(texels);
 	}
 
+	const uint64_t row_groups = (uint64_t {params.mips[0].width} + 63u) / 64u;
+	const auto height = params.mips[0].height;
+	params.dispatch_rows = levels == 1 && params.mips[0].width >= 32 &&
+	                       uint64_t {params.mips[0].width} * height == params.num_texels &&
+	                       row_groups <= limits.maxComputeWorkGroupCount[0] &&
+	                       height <= limits.maxComputeWorkGroupCount[1];
+	const uint64_t groups = (uint64_t {params.num_texels} + 63u) / 64u;
+	const uint32_t groups_y = params.dispatch_rows ? height : static_cast<uint32_t>(
+	    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
+	const uint32_t groups_x = static_cast<uint32_t>(params.dispatch_rows ? row_groups : (groups + groups_y - 1u) / groups_y);
+	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
+
 	const auto params_size =
 	    static_cast<uint16_t>(offsetof(TilingParams, mips) + levels * sizeof(Mip));
 	const auto offset = m_stream_buffer.Copy(
@@ -202,7 +216,7 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 	const auto slot =
 	    ((tile ? FamilyCount : 0u) + static_cast<uint32_t>(block.family)) * BytesPerElementCount +
 	    std::countr_zero(block.bytes_per_element);
-	return {offset, params.num_texels, params_size, static_cast<uint16_t>(slot)};
+	return {offset, groups_x, groups_y, params_size, static_cast<uint16_t>(slot)};
 }
 
 vk::Pipeline TileManager::GetPipeline(uint32_t slot) {
@@ -300,12 +314,7 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
 	                             static_cast<uint32_t>(writes.size()), writes.data());
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, GetPipeline(tiling.pipeline_slot));
-	const uint64_t groups   = (uint64_t {tiling.num_texels} + 63u) / 64u;
-	const uint32_t groups_y = static_cast<uint32_t>(
-	    (groups + limits.maxComputeWorkGroupCount[0] - 1u) / limits.maxComputeWorkGroupCount[0]);
-	const uint32_t groups_x = static_cast<uint32_t>((groups + groups_y - 1u) / groups_y);
-	EXIT_NOT_IMPLEMENTED(groups_y > limits.maxComputeWorkGroupCount[1]);
-	command.dispatch(groups_x, groups_y, 1);
+	command.dispatch(tiling.groups_x,tiling.groups_y,1);
 
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
@@ -324,7 +333,7 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 	}
 	const auto linear_capacity = info.LinearSize();
 	const auto tiling =
-	    Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0, first_slice);
+	    Prepare(false, info.data.size, linear_capacity, info, 0, tiled_offset, 0, 0, first_slice);
 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
 	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
 	return {scratch.buffer, 0, linear_capacity};
@@ -340,12 +349,12 @@ void TileManager::Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linea
 
 void TileManager::TileImage(Image& image, std::span<const vk::BufferImageCopy> regions,
                             vk::Buffer tiled, uint64_t tiled_offset, uint64_t tiled_capacity,
-                            uint32_t levels) {
+                            uint32_t levels, uint32_t first_level) {
 	EXIT_IF(regions.empty());
-	const auto linear_capacity = image.info.LinearSize(levels);
+	const auto linear_capacity = image.info.LinearSize(first_level + levels);
 	// Reserve stream parameters before recording the image download.
 	const auto tiling =
-	    Prepare(true, tiled_capacity, linear_capacity, image.info, levels, 0, tiled_offset);
+	    Prepare(true, tiled_capacity, linear_capacity, image.info, levels, 0, tiled_offset, first_level);
 	auto linear = GetScratchBuffer(linear_capacity, tiled);
 	image.Download(regions, linear.buffer, 0, linear.size);
 	Record(linear.buffer, 0, linear_capacity, tiled, tiled_offset, tiled_capacity, tiling);
@@ -517,7 +526,7 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 			push.target_pitch = static_cast<uint32_t>(layout.target_row_stride);
 			command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 			                      sizeof(push), &push);
-			command.dispatch(static_cast<uint32_t>(groups_x), rows, 1);
+			command.dispatch(static_cast<uint32_t>(groups_x),rows,1);
 			row += rows;
 		}
 	}
@@ -587,7 +596,8 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	push.to_host         = to_host;
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
 	                      &push);
-	command.dispatch((pixels + 63u) / 64u, 1, 1);
+	const auto groups=(pixels+63u)/64u;
+	command.dispatch(groups,1,1);
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead;
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,

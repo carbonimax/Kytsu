@@ -121,6 +121,8 @@ struct ExportInfo {
 
 struct BufferResource {
 	static constexpr uint32_t NoIndirectBuffer = UINT32_MAX;
+	static constexpr uint32_t NoImageAlias = UINT32_MAX;
+	static constexpr uint32_t UnknownImageAlias = NoImageAlias - 1u;
 
 	uint32_t               source             = 0;
 	uint32_t               descriptor_index   = UINT32_MAX;
@@ -149,6 +151,9 @@ struct BufferResource {
 	// A runtime-records store V# bound at the user-data base of its address (ResourceTracking
 	// PlanUserBase): the shader adds the rest, so no table read ends the range before it.
 	bool                   user_base          = false;
+	// Biased resource admission metadata, derived from the IR and kept out of the store.
+	uint32_t               write_extent       = 0; // UINT32_MAX for runtime-addressed or formatted writes.
+	uint32_t               image_alias        = NoImageAlias;
 
 	bool operator==(const BufferResource& other) const = default;
 };
@@ -661,7 +666,9 @@ struct ShaderInfo {
 	bool                            scalar_cache_invalidate       = false;
 	// A store or atomic through a GPU-selected descriptor (a device address): it may reach any bound buffer.
 	bool                            indirect_buffer_writes        = false;
+	bool                            uses_other_gds                = false;
 
+	[[nodiscard]] bool UsesOnlyGdsAppend() const noexcept { return uses_gds && !uses_other_gds; }
 	bool operator==(const ShaderInfo& other) const = default;
 };
 
@@ -779,6 +786,7 @@ struct CompiledShaderInfo {
 	bool       has_address_writes = false;
 	ShaderInfo info;
 	Bindings   bindings;
+	uint32_t   scratch_dwords = 0; // Biased draw admission uses translated metadata.
 	// Host subgroup size the module was compiled for: the guest wave size, or 32 when a wave64
 	// compute or mesh program runs two guest lanes per invocation.
 	uint32_t   subgroup_size = 64;

@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_MEMORYTRACKER_H_
 
 #include "common/assert.h"
+#include "kernel/memory.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/regionManager.h"
@@ -26,6 +27,16 @@ public:
 	KYTY_CLASS_NO_COPY(MemoryTracker);
 
 	[[nodiscard]] bool IsRegionCpuModified(uint64_t vaddr, uint64_t size);
+	// KYTY_RO_CLEAN_SKIP (default 1; 0 locks every region as before): read-only uploads skip
+	// the region lock where no page of the run is CPU-modified. Off under the biased ARM view,
+	// which keeps the locked synchronization; BufferCache's clean read-only early return follows it.
+	[[nodiscard]] static bool SkipCleanReadOnly() {
+		static const bool skip_clean = [] {
+			const char* value = std::getenv("KYTY_RO_CLEAN_SKIP");
+			return value == nullptr || value[0] != '0';
+		}();
+		return skip_clean && Common::GuestMemory::base == 0;
+	}
 	[[nodiscard]] bool IsRegionGpuModified(uint64_t vaddr, uint64_t size);
 	// KYTY_BIND_MEMO: a sum of the CPU-dirty epochs covering [vaddr, vaddr + size) (RegionManager::
 	// BlockCpuEpoch; whole regions by their region epoch, untracked regions 0). It changes whenever
@@ -60,6 +71,32 @@ public:
 	// GPU-thread only: GPU-dirty page bits change only on that thread, so they can be read
 	// without the region lock. False means no byte of the range can be GPU-dirty.
 	[[nodiscard]] bool MaybeGpuModifiedOnGpuThread(uint64_t vaddr, uint64_t size);
+	[[nodiscard]] LibKernel::Memory::DirectCpuStatus TryGpuCodeClean(uint64_t address,uint64_t size) {
+		using S=LibKernel::Memory::DirectCpuStatus;
+		if (!GuestRange{address,size}.Valid()) return S::InvalidRange;
+		auto status=S::Ready;
+		Iterate<false>(address,size,[&](RegionManager* manager,uint64_t offset,uint64_t bytes) {
+			if (status!=S::Ready) return;
+			std::unique_lock lock(manager->lock,std::try_to_lock);
+			if (!lock.owns_lock()) status=S::RetryAuthority;
+			else if (manager->IsModified<DirtySource::Gpu>(offset,bytes)) status=LibKernel::Memory::GpuCodeRefuse("tracker.gpu_dirty","address,size,offset,bytes",{address,size,offset,bytes},nullptr,nullptr,S::CoherenceUnavailable);
+		});
+		return status;
+	}
+	// FEX watched-store bridge: one CPU-clean, not GPU-dirty tracker page whose only page watcher is this tracker's
+	// becomes CPU-modified (unwatched) in one critical section of its region. Never waits for the region lock and never
+	// flushes; false refuses (the state may then be CPU-modified with another watcher that appeared meanwhile).
+	[[nodiscard]] bool TryCpuWriteFault(uint64_t page) {
+		if (s_upload_owner == this || page % TRACKER_PAGE_SIZE || !GuestRange {page, TRACKER_PAGE_SIZE}.Valid()) return false;
+		auto* manager = m_regions[page / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		if (manager == nullptr) return false;
+		std::unique_lock lock(manager->lock, std::try_to_lock);
+		const auto offset = page % TRACKER_REGION_SIZE;
+		if (!lock.owns_lock() || manager->IsModified<DirtySource::Gpu>(offset, TRACKER_PAGE_SIZE) ||
+		    manager->IsModified<DirtySource::Cpu>(offset, TRACKER_PAGE_SIZE) || !m_page_manager.SoleWriteWatcher(page)) return false;
+		manager->ChangeState<DirtySource::Cpu, true>(offset, TRACKER_PAGE_SIZE);
+		return manager->IsModified<DirtySource::Cpu>(offset, TRACKER_PAGE_SIZE) && m_page_manager.UnwatchedPage(page);
+	}
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
 	// The same for the pages of the range that are not GPU-modified (their newer bytes stay on the GPU).
 	void               MarkRegionAsCpuModifiedExceptGpu(uint64_t vaddr, uint64_t size);
@@ -124,12 +161,7 @@ public:
 		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
 		static_assert(std::is_nothrow_invocable_v<UploadFunc&>);
 		CheckNotInUploadCallback();
-		// KYTY_RO_CLEAN_SKIP (default 1; 0 locks every region as before): read-only uploads skip
-		// the region lock where no page of the run is CPU-modified.
-		static const bool skip_clean = [] {
-			const char* value = std::getenv("KYTY_RO_CLEAN_SKIP");
-			return value == nullptr || value[0] != '0';
-		}();
+		const bool skip_clean = SkipCleanReadOnly();
 		const auto* previous_upload_owner = std::exchange(s_upload_owner, this);
 		{
 			// KYTY_PROTECT_COALESCE: read-only synchronizations may defer the re-protection
@@ -163,6 +195,75 @@ public:
 		}
 		s_upload_owner = previous_upload_owner;
 	}
+
+    const char* WithLoaderCpuWrite(std::span<const LibKernel::Memory::AgcSetFlipView> views,const std::function<const char*()>& effect) {
+        CheckNotInUploadCallback();
+        if (!effect || views.empty() || views.size()>4096) return "LOADER_WRITE_TRACKER_RANGE";
+        std::vector<RegionManager*> managers;
+        std::vector<std::unique_lock<TrackingSpinLock>> locks;
+        managers.reserve(views.size()); locks.reserve(views.size());
+        for (const auto& view:views) {
+            if (view.size!=TRACKER_PAGE_SIZE || view.address%TRACKER_PAGE_SIZE || !GuestRange{view.address,view.size}.Valid()) return "LOADER_WRITE_TRACKER_RANGE";
+            auto* manager=GetOrCreateRegion(view.address/TRACKER_REGION_SIZE);
+            if (std::find(managers.begin(),managers.end(),manager)==managers.end()) managers.push_back(manager);
+        }
+        // Region creation takes its own mutex; finish it before locking any manager.
+        for (auto* manager:managers) {
+            locks.emplace_back(manager->lock,std::try_to_lock);
+            if (!locks.back().owns_lock()) return "LOADER_WRITE_TRACKER_BUSY";
+        }
+        for (const auto& view:views) {
+            auto* manager=m_regions[view.address/TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+            if (manager->IsModified<DirtySource::Gpu>(view.address%TRACKER_REGION_SIZE,view.size)) return "LOADER_WRITE_GPU_DIRTY";
+        }
+        for (const auto& view:views) {
+            auto* manager=m_regions[view.address/TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+            manager->ChangeState<DirtySource::Cpu,true>(view.address,view.size);
+        }
+        return effect();
+    }
+
+    const char* WithSetFlipCpuWrite(std::span<const LibKernel::Memory::AgcSetFlipView> views,const std::function<const char*()>& effect) {
+        CheckNotInUploadCallback();
+        if (!effect || views.empty() || views.size()>4096) {
+            LibKernel::Memory::GpuCodeRefuse("scope.tracker.entry","view_count,none,none,none,none,none,none,none,none,none",{views.size()},"AGC_SET_FLIP_CPU_DESTINATION",nullptr,LibKernel::Memory::DirectCpuStatus::CoherenceUnavailable);
+            return "AGC_SET_FLIP_CPU_DESTINATION";
+        }
+        std::vector<RegionManager*> managers;
+        std::vector<std::unique_lock<TrackingSpinLock>> locks;
+        managers.reserve(views.size()); locks.reserve(views.size());
+        for (size_t index=0;index<views.size();++index) {
+            const auto& view=views[index];
+            if (view.size!=TRACKER_PAGE_SIZE || view.address%TRACKER_PAGE_SIZE || !GuestRange{view.address,view.size}.Valid()) {
+                LibKernel::Memory::GpuCodeRefuse("scope.tracker.view_range","view_count,view_index,address,size,none,none,none,none,none,none",{views.size(),index,view.address,view.size},"AGC_SET_FLIP_CPU_DESTINATION",nullptr,LibKernel::Memory::DirectCpuStatus::CoherenceUnavailable);
+                return "AGC_SET_FLIP_CPU_DESTINATION";
+            }
+            auto* manager=m_regions[view.address/TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+            if (!manager) {
+                LibKernel::Memory::GpuCodeRefuse("scope.tracker.manager_absent","view_count,view_index,address,size,manager_present,gpu_present,gpu_dirty,cpu_present,cpu_dirty,none",{views.size(),index,view.address,view.size,0,0,0,0,0,0},"AGC_SET_FLIP_CPU_DESTINATION",nullptr,LibKernel::Memory::DirectCpuStatus::CoherenceUnavailable);
+                return "AGC_SET_FLIP_CPU_DESTINATION";
+            }
+            if (std::find(managers.begin(),managers.end(),manager)==managers.end()) {
+                locks.emplace_back(manager->lock,std::try_to_lock);
+                if (!locks.back().owns_lock()) return "AGC_SET_FLIP_RETRY_AUTHORITY";
+                managers.push_back(manager);
+            }
+        }
+        for (size_t index=0;index<views.size();++index) {
+            const auto& view=views[index];
+            auto* manager=m_regions[view.address/TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+            const auto offset=view.address%TRACKER_REGION_SIZE;
+            if (manager->IsModified<DirtySource::Gpu>(offset,view.size)) {
+                LibKernel::Memory::GpuCodeRefuse("scope.tracker.gpu_dirty","view_count,view_index,address,size,manager_present,gpu_present,gpu_dirty,cpu_present,cpu_dirty,none",{views.size(),index,view.address,view.size,1,1,1,0,0,0},"AGC_SET_FLIP_CPU_DESTINATION",nullptr,LibKernel::Memory::DirectCpuStatus::CoherenceUnavailable);
+                return "AGC_SET_FLIP_CPU_DESTINATION";
+            }
+            if (!manager->IsModified<DirtySource::Cpu>(offset,view.size)) {
+                LibKernel::Memory::GpuCodeRefuse("scope.tracker.cpu_not_dirty","view_count,view_index,address,size,manager_present,gpu_present,gpu_dirty,cpu_present,cpu_dirty,none",{views.size(),index,view.address,view.size,1,1,0,1,0,0},"AGC_SET_FLIP_CPU_DESTINATION",nullptr,LibKernel::Memory::DirectCpuStatus::CoherenceUnavailable);
+                return "AGC_SET_FLIP_CPU_DESTINATION";
+            }
+        }
+        return effect();
+    }
 
 private:
 	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;

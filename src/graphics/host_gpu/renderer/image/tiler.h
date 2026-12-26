@@ -50,7 +50,7 @@ public:
 	          uint64_t tiled_offset, uint64_t tiled_capacity, const ImageInfo& info,
 	          uint32_t levels = 0);
 	void TileImage(Image& image, std::span<const vk::BufferImageCopy> regions, vk::Buffer tiled,
-	               uint64_t tiled_offset, uint64_t tiled_capacity, uint32_t levels = 0);
+	               uint64_t tiled_offset, uint64_t tiled_capacity, uint32_t levels = 0, uint32_t first_level = 0);
 	[[nodiscard]] Result GetScratchBuffer(uint64_t size, vk::Buffer input = nullptr);
 	void                 ConvertD16(Result source, Result target, D16Direction direction, bool d32,
 	                                const D16Layout& layout);
@@ -90,13 +90,14 @@ private:
 	struct TilingParams {
 		uint32_t                      num_texels      = 0;
 		uint32_t                      color_transform = 0;
+		uint32_t                      dispatch_rows   = 0;
 		uint32_t                      first_slice     = 0;
-		uint32_t                      padding         = 0;
 		std::array<Mip, MaxMipLevels> mips;
 	};
 	struct Tiling {
 		uint64_t params_offset;
-		uint32_t num_texels;
+		uint32_t groups_x;
+		uint32_t groups_y;
 		uint16_t params_size;
 		uint16_t pipeline_slot;
 	};
@@ -122,7 +123,7 @@ private:
 	                                             uint32_t max_groups) noexcept;
 	[[nodiscard]] Tiling Prepare(bool tile, uint64_t tiled_capacity, uint64_t linear_capacity,
 	                             const ImageInfo& info, uint32_t levels, uint64_t source_offset,
-	                             uint64_t target_offset, uint32_t first_slice = 0);
+	                             uint64_t target_offset, uint32_t first_level = 0, uint32_t first_slice = 0);
 	void                 Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
 	                            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
 	                            const Tiling& tiling);

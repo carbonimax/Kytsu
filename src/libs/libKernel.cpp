@@ -1,4 +1,9 @@
 #include "common/abi.h"
+#include "common/guestMemory.h"
+#if defined(KYTY_FEX_GUEST)
+#include "fex/fexGuest.h"
+#include "libs/guestFiber.h"
+#endif
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
@@ -196,9 +201,26 @@ static const Loader::SymbolRecord* kernel_find_export_symbol(const Loader::Symbo
 			return record;
 		}
 	}
+	const auto symbol_name = std::string(symbol);
+	for (auto type:
+	     {Loader::SymbolType::Func, Loader::SymbolType::Object, Loader::SymbolType::NoType}) {
+		if (const auto* record = symbols->FindByNid(symbol_name, type); record != nullptr) {
+			return record;
+		}
+	}
 	return nullptr;
 }
 
+#if defined(KYTY_FEX_GUEST)
+int ResolveMainGuestDlsym(const Loader::Program& program, const char* symbol, uint64_t* address) {
+	*address = 0;
+	if (symbol == nullptr) return KERNEL_ERROR_EFAULT;
+	const auto* record = kernel_find_export_symbol(program.export_symbols.get(), symbol);
+	if (record == nullptr) return KERNEL_ERROR_ESRCH;
+	*address = record->vaddr;
+	return OK;
+}
+#else
 static void* KYTY_SYSV_ABI KernelApplicationHeapGetMem(uint64_t alignment, uint64_t size) {
 	static std::atomic_uint32_t log_count = 0;
 
@@ -221,6 +243,7 @@ static void* KYTY_SYSV_ABI KernelApplicationHeapGetMem(uint64_t alignment, uint6
 
 	return ptr;
 }
+#endif
 
 int KYTY_SYSV_ABI KernelDlsym(KernelModule handle, const char* symbol, void** addr) {
 	static std::atomic_uint32_t log_count = 0;
@@ -258,6 +281,7 @@ int KYTY_SYSV_ABI KernelDlsym(KernelModule handle, const char* symbol, void** ad
 		return OK;
 	}
 
+#if !defined(KYTY_FEX_GUEST)
 	if (handle == 0 && std::strcmp(symbol, "scriptingGetMem") == 0) {
 		*addr = reinterpret_cast<void*>(&KernelApplicationHeapGetMem);
 		if (index < 32 || (index % 600) == 0) {
@@ -266,6 +290,7 @@ int KYTY_SYSV_ABI KernelDlsym(KernelModule handle, const char* symbol, void** ad
 		}
 		return OK;
 	}
+#endif
 
 	*addr = nullptr;
 	LOGF("\t unresolved dlsym: handle = %" PRId32 ", module = %s, symbol = %s\n", handle,
@@ -321,24 +346,7 @@ struct NewReplace {
 	void*    delete_array_with_size_nothrow = nullptr;
 };
 
-struct ModuleInfo {
-	uint64_t     size;
-	uint64_t     info[32];
-	KernelModule handle;
-	uint8_t      pad[156];
-};
-
-struct ModuleInfoForUnwind {
-	uint64_t st_size;
-	char     name[256];
-	uint64_t eh_frame_hdr_addr;
-	uint64_t eh_frame_addr;
-	uint64_t eh_frame_size;
-	uint64_t seg0_addr;
-	uint64_t seg0_size;
-};
-
-static_assert(sizeof(ModuleInfoForUnwind) == 304);
+static_assert(sizeof(NewReplace)==104 && sizeof(MallocReplace)==112);
 
 #pragma pack()
 
@@ -480,7 +488,7 @@ static KYTY_SYSV_ABI int sigprocmask(int /*how*/, const void* /*set*/, void* /*o
 	return 0;
 }
 
-static bool IsAllowedExceptionSignal(int signum) {
+bool IsAllowedExceptionSignal(int signum) {
 	constexpr int POSIX_SIGHUP  = 1;
 	constexpr int POSIX_SIGILL  = 4;
 	constexpr int POSIX_SIGFPE  = 8;
@@ -1293,6 +1301,7 @@ KernelModule KYTY_SYSV_ABI KernelLoadStartModule(const char* module_file_name, s
 
 	auto* program = rt->FindProgramByFileName(module_path);
 	if (program != nullptr) {
+  if(program->loader_managed && (!program->initialized || program->initializing || !program->load_count)) return KERNEL_ERROR_EINVAL;
 		++program->load_count;
 		if (res != nullptr) {
 			*res = OK;
@@ -1326,13 +1335,12 @@ int KYTY_SYSV_ABI KernelStopUnloadModule(KernelModule handle, size_t args, const
                                         uint32_t flags, const KernelUnloadModuleOpt* opt,
                                         int* res) {
 	PRINT_NAME();
-
-	// EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
-
-	auto* rt = Common::Singleton<Loader::RuntimeLinker>::Instance();
-
-	EXIT_NOT_IMPLEMENTED(flags != 0);
-	EXIT_NOT_IMPLEMENTED(opt != nullptr);
+#if defined(KYTY_FEX_GUEST)
+ if (Loader::FexGuest::HasProcessRuntime()) { Loader::FexGuest::RequestStop("GUEST_MODULE_UNLOAD_UNQUALIFIED"); return KERNEL_ERROR_EBUSY; }
+#endif
+	auto* rt=Common::Singleton<Loader::RuntimeLinker>::Instance();
+	EXIT_NOT_IMPLEMENTED(flags!=0);
+	EXIT_NOT_IMPLEMENTED(opt!=nullptr);
 
 	auto* program = rt->FindProgramById(handle);
 
@@ -1376,7 +1384,22 @@ static void* KYTY_SYSV_ABI tls_get_addr(TlsInfo* info) {
 
 	// EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 
-	return Loader::RuntimeLinker::TlsGetAddr(info->program) + info->offset;
+ EXIT_IF(info==nullptr);
+ auto* program=info->program;
+ #if defined(KYTY_FEX_GUEST)
+ constexpr bool tokenized=true;
+#else
+ const bool tokenized=Common::GuestMemory::base!=0;
+#endif
+ if (tokenized) {
+  const auto token=reinterpret_cast<uint64_t>(program);
+  if (token>static_cast<uint64_t>(INT32_MAX)) return nullptr;
+  program=Common::Singleton<Loader::RuntimeLinker>::Instance()->FindProgramById(static_cast<int32_t>(token));
+  if (program==nullptr) return nullptr;
+  const auto tcb_size=program->elf->IsShared() ? uint64_t{0} : uint64_t{0x40};
+  if (program->tls.image_size>UINT64_MAX-tcb_size || info->offset>=program->tls.image_size+tcb_size) return nullptr;
+ }
+ return reinterpret_cast<void*>(reinterpret_cast<uint64_t>(Loader::RuntimeLinker::TlsGetAddr(program))+info->offset);
 }
 
 static void* KYTY_SYSV_ABI KernelGetProcParam() {
@@ -1510,7 +1533,6 @@ static bool DecodeEhFramePointer(const uint8_t* data, const uint8_t* end, uint8_
 	uint64_t out       = 0;
 	auto     format    = encoding & 0x0f;
 	auto     app       = encoding & 0x70;
-	bool     is_signed = false;
 
 	switch (format) {
 		case 0x00:
@@ -1543,7 +1565,6 @@ static bool DecodeEhFramePointer(const uint8_t* data, const uint8_t* end, uint8_
 				int32_t tmp = 0;
 				std::memcpy(&tmp, data, sizeof(tmp));
 				out       = static_cast<uint64_t>(static_cast<int64_t>(tmp));
-				is_signed = true;
 			}
 			break;
 		case 0x0c:
@@ -1551,15 +1572,12 @@ static bool DecodeEhFramePointer(const uint8_t* data, const uint8_t* end, uint8_
 				return false;
 			}
 			std::memcpy(&out, data, sizeof(int64_t));
-			is_signed = true;
 			break;
 		default: return false;
 	}
 
 	if (app == 0x10) {
-		out = (is_signed ? static_cast<uint64_t>(static_cast<int64_t>(field_addr) +
-		                                         static_cast<int64_t>(out))
-		                 : field_addr + out);
+		out += field_addr;
 	} else if (app != 0) {
 		return false;
 	}
@@ -1573,8 +1591,18 @@ int KYTY_SYSV_ABI KernelIsSignalReturn(uint64_t /*pc*/) {
 	return 0;
 }
 
-int KYTY_SYSV_ABI KernelGetModuleInfoForUnwind(uint64_t addr, int flags,
-                                               ModuleInfoForUnwind* info) {
+#if defined(KYTY_FEX_GUEST)
+// The aligned segment that identified the program and the program-list generation of that lookup.
+struct UnwindProgramKey {
+	uint64_t start = 0, end = 0, generation = 0;
+};
+#endif
+
+static int GetModuleInfoForUnwind(uint64_t addr, int flags, ModuleInfoForUnwind* info
+#if defined(KYTY_FEX_GUEST)
+                                 , UnwindGuestRead read_guest, const char** refusal, UnwindProgramKey* key = nullptr
+#endif
+) {
 	if (flags >= 3) {
 		if (info != nullptr) {
 			std::memset(info, 0, sizeof(ModuleInfoForUnwind));
@@ -1591,9 +1619,18 @@ int KYTY_SYSV_ABI KernelGetModuleInfoForUnwind(uint64_t addr, int flags,
 	}
 
 	auto* rt      = Common::Singleton<Loader::RuntimeLinker>::Instance();
+#if defined(KYTY_FEX_GUEST)
+	auto* program = key != nullptr ? rt->FindProgramSegmentByAddr(addr, &key->start, &key->end, &key->generation) : rt->FindProgramByAddr(addr);
+#else
 	auto* program = rt->FindProgramByAddr(addr);
+#endif
 	if (program == nullptr || program->elf == nullptr) {
 		if (addr < 0x800000000ull) {
+			// FEX build: ESRCH here, as the x86 build does for its host return address (the configuration validated on the games).
+			// A deliberate departure from the console: the guest stack-trace helper then fails and returns no frame.
+			if (Common::GuestMemory::FexBuild) {
+				return KERNEL_ERROR_ESRCH;
+			}
 			// TODO(unwind): guest unwinding can reach a Kyty host return address below the guest VA
 			// range. Report a synthetic boundary with no unwind tables so libc stops cleanly
 			// instead of raising.
@@ -1621,9 +1658,29 @@ int KYTY_SYSV_ABI KernelGetModuleInfoForUnwind(uint64_t addr, int flags,
 	std::memset(info, 0, sizeof(ModuleInfoForUnwind));
 	info->st_size = sizeof(ModuleInfoForUnwind);
 
-	if (program->dynamic_info != nullptr && program->dynamic_info->so_name != nullptr &&
-	    program->dynamic_info->so_name[0] != '\0') {
-		std::snprintf(info->name, sizeof(info->name), "%s", program->dynamic_info->so_name);
+	const auto* dynamic = program->dynamic_info.get();
+#if defined(KYTY_FEX_GUEST)
+	if (read_guest && dynamic && dynamic->so_name) {
+		const auto start = reinterpret_cast<uintptr_t>(dynamic->str_table);
+		const auto name = reinterpret_cast<uintptr_t>(dynamic->so_name);
+		if (!dynamic->HasOwnedStringTable() || name < start || name - start >= dynamic->str_table_size ||
+		    !std::memchr(dynamic->so_name, 0, dynamic->str_table_size - (name - start))) {
+			*refusal = "UNWIND_MODULE_NAME";
+			return KERNEL_ERROR_EFAULT;
+		}
+	}
+	const auto in_image = [&](uint64_t offset, uint64_t size) {
+		return offset <= program->mapped_size && size <= program->mapped_size - offset &&
+		       offset < Common::GuestMemory::Domain - program->base_vaddr;
+	};
+	if (read_guest && !Common::GuestMemory::Valid(program->base_vaddr, program->mapped_size)) {
+		*refusal = "UNWIND_IMAGE_RANGE";
+		return KERNEL_ERROR_EFAULT;
+	}
+#endif
+	if (dynamic != nullptr && dynamic->so_name != nullptr &&
+	    dynamic->so_name[0] != '\0') {
+		std::snprintf(info->name, sizeof(info->name), "%s", dynamic->so_name);
 	} else {
 		auto fallback_name = Common::PathToString(program->file_name.filename());
 		std::snprintf(info->name, sizeof(info->name), "%s", fallback_name.c_str());
@@ -1633,10 +1690,25 @@ int KYTY_SYSV_ABI KernelGetModuleInfoForUnwind(uint64_t addr, int flags,
 	uint64_t image_end   = 0;
 
 	for (int i = 0; i < ehdr->e_phnum; i++) {
+#if defined(KYTY_FEX_GUEST)
+		// Guest callers get the one table a single header locates; anything else is refused.
+		if (read_guest && phdr[i].p_type == PT_GNU_EH_FRAME &&
+		    (phdr[i].p_memsz < 4 || info->eh_frame_hdr_addr != 0)) {
+			*refusal = "UNWIND_EH_FRAME_HEADER";
+			return KERNEL_ERROR_EFAULT;
+		}
+#endif
 		if (phdr[i].p_memsz == 0) {
 			continue;
 		}
 
+#if defined(KYTY_FEX_GUEST)
+		if (read_guest && (phdr[i].p_type == Loader::PT_LOAD || phdr[i].p_type == Loader::PT_OS_RELRO ||
+		                   phdr[i].p_type == PT_GNU_EH_FRAME) && !in_image(phdr[i].p_vaddr, phdr[i].p_memsz)) {
+			*refusal = "UNWIND_SEGMENT_RANGE";
+			return KERNEL_ERROR_EFAULT;
+		}
+#endif
 		if (phdr[i].p_type == Loader::PT_LOAD || phdr[i].p_type == Loader::PT_OS_RELRO) {
 			const auto start = program->base_vaddr + phdr[i].p_vaddr;
 			const auto end   = start + phdr[i].p_memsz;
@@ -1650,8 +1722,19 @@ int KYTY_SYSV_ABI KernelGetModuleInfoForUnwind(uint64_t addr, int flags,
 		}
 	}
 
+#if defined(KYTY_FEX_GUEST)
+	if (read_guest && info->eh_frame_hdr_addr == 0) {
+		*refusal = "UNWIND_EH_FRAME_HEADER";
+		return KERNEL_ERROR_EFAULT;
+	}
+#endif
+
 	const auto* shdr = program->elf->GetShdr();
-	if (shdr != nullptr) {
+	if (shdr != nullptr
+#if defined(KYTY_FEX_GUEST)
+	    && !read_guest
+#endif
+	) {
 		for (int i = 0; i < ehdr->e_shnum; i++) {
 			const char* section_name = program->elf->GetSectionName(i);
 			if (section_name != nullptr && std::strcmp(section_name, ".eh_frame") == 0) {
@@ -1663,13 +1746,40 @@ int KYTY_SYSV_ABI KernelGetModuleInfoForUnwind(uint64_t addr, int flags,
 	}
 
 	if (info->eh_frame_hdr_addr != 0 && eh_frame_hdr_size >= 4) {
-		const auto* hdr = reinterpret_cast<const uint8_t*>(info->eh_frame_hdr_addr);
-		const auto* end = hdr + eh_frame_hdr_size;
+		const uint8_t* hdr = nullptr;
+		uint64_t bytes = eh_frame_hdr_size;
+#if defined(KYTY_FEX_GUEST)
+		uint8_t snapshot[4 + sizeof(uint64_t)] {};
+		if (read_guest) {
+			bytes = std::min<uint64_t>(bytes, sizeof(snapshot));
+			if (!read_guest(info->eh_frame_hdr_addr, snapshot, bytes)) {
+				*refusal = "UNWIND_EH_FRAME_HEADER_READ";
+				return KERNEL_ERROR_EFAULT;
+			}
+			hdr = snapshot;
+		} else
+#endif
+		{
+			hdr = reinterpret_cast<const uint8_t*>(info->eh_frame_hdr_addr);
+		}
+		const auto* end = hdr + bytes;
+#if defined(KYTY_FEX_GUEST)
+		// Bit 7 covers the omitted pointer and the indirect one, which the decoder does not follow.
+		if (read_guest && (hdr[0] != 1 || (hdr[1] & 0x80) != 0)) {
+			*refusal = "UNWIND_EH_FRAME_ENCODING";
+			return KERNEL_ERROR_EFAULT;
+		}
+#endif
 		if (hdr[0] == 1) {
 			uint64_t eh_frame_addr = 0;
 			if (DecodeEhFramePointer(hdr + 4, end, hdr[1], info->eh_frame_hdr_addr + 4,
 			                         &eh_frame_addr)) {
 				info->eh_frame_addr = eh_frame_addr;
+#if defined(KYTY_FEX_GUEST)
+				if (read_guest) {
+					// The table ends with its segment, resolved below.
+				} else
+#endif
 				if (info->eh_frame_size == 0 && info->eh_frame_hdr_addr > eh_frame_addr) {
 					info->eh_frame_size = info->eh_frame_hdr_addr - eh_frame_addr;
 				} else if (info->eh_frame_size == 0 &&
@@ -1680,6 +1790,12 @@ int KYTY_SYSV_ABI KernelGetModuleInfoForUnwind(uint64_t addr, int flags,
 				}
 			}
 		}
+#if defined(KYTY_FEX_GUEST)
+		if (read_guest && info->eh_frame_addr == 0) {
+			*refusal = "UNWIND_EH_FRAME_ENCODING";
+			return KERNEL_ERROR_EFAULT;
+		}
+#endif
 	}
 
 	if (image_start != UINT64_MAX && image_end > image_start) {
@@ -1703,8 +1819,65 @@ int KYTY_SYSV_ABI KernelGetModuleInfoForUnwind(uint64_t addr, int flags,
 		}
 	}
 
+#if defined(KYTY_FEX_GUEST)
+	if (read_guest &&
+	    (info->eh_frame_addr < program->base_vaddr || info->eh_frame_size == 0 ||
+	     !in_image(info->eh_frame_addr - program->base_vaddr, info->eh_frame_size))) {
+		*refusal = "UNWIND_EH_FRAME_RANGE";
+		return KERNEL_ERROR_EFAULT;
+	}
+#endif
 	return OK;
 }
+
+int KYTY_SYSV_ABI KernelGetModuleInfoForUnwind(uint64_t addr, int flags, ModuleInfoForUnwind* info) {
+	return GetModuleInfoForUnwind(addr, flags, info
+#if defined(KYTY_FEX_GUEST)
+	                              , nullptr, nullptr
+#endif
+	);
+}
+
+#if defined(KYTY_FEX_GUEST)
+const char* SnapshotGuestModuleInfoForUnwind(uint64_t addr, int flags, ModuleInfoForUnwind* info, UnwindGuestRead read_guest, uint64_t vm_generation, int* status) {
+	// A successful guest snapshot depends only on the program found for addr. Each thread keeps its last few, keyed by
+	// that program's matched segment, the program-list generation and the guest VM generation: any load, unload or VM
+	// change misses and recomputes. Argument refusals keep the uncached path.
+	struct Memo {
+		UnwindProgramKey    key;
+		uint64_t            vm_generation = 0;
+		ModuleInfoForUnwind info {};
+	};
+	thread_local std::array<Memo, 4> memo {};
+	thread_local size_t              victim = 0;
+#if defined(KYTY_FEX_GUEST)
+	const bool cacheable = flags < 3 && info != nullptr && info->st_size >= sizeof(ModuleInfoForUnwind);
+#else
+	constexpr bool cacheable = false; // no VM generation to key the memo
+#endif
+	if (cacheable) {
+		const auto programs = Common::Singleton<Loader::RuntimeLinker>::Instance()->ProgramsGeneration();
+		for (const auto& m: memo) {
+			if (m.key.end != 0 && addr >= m.key.start && addr < m.key.end && m.key.generation == programs && m.vm_generation == vm_generation) {
+				*info   = m.info;
+				*status = OK;
+				return nullptr;
+			}
+		}
+	}
+	const char*      refusal = nullptr;
+	UnwindProgramKey key;
+	*status = GetModuleInfoForUnwind(addr, flags, info, read_guest, &refusal, cacheable ? &key : nullptr);
+#if defined(KYTY_FEX_GUEST)
+	// The VM recheck drops a snapshot whose guest reads may postdate vm_generation.
+	if (cacheable && *status == OK && refusal == nullptr && key.end != 0 && Memory::VmGeneration() == vm_generation) {
+		memo[victim] = {key, vm_generation, *info};
+		victim       = (victim + 1) % memo.size();
+	}
+#endif
+	return refusal;
+}
+#endif
 
 static int KYTY_SYSV_ABI KernelGetModuleInfoFromAddr(uint64_t addr, int n, ModuleInfo* r) {
 	PRINT_NAME();
@@ -2656,6 +2829,15 @@ static void FiberSetThreadContext(FiberThreadContext* context) {
 	}
 }
 
+#if defined(KYTY_FEX_GUEST)
+thread_local bool fex_active_context=false;
+bool HasActiveContext() { const auto* context=FiberGetThreadContext(); return fex_active_context || (context!=nullptr && context->current_fiber!=nullptr); }
+#if defined(KYTY_FEX_TEST_HOOKS)
+static std::atomic<unsigned> native_init_calls{0};
+unsigned NativeInitCalls() { return native_init_calls.load(); }
+void SetActiveContextForTest(bool active) { fex_active_context=active; }
+#endif
+#endif
 static uint32_t FiberLoadState(const FiberObject* fiber) {
 	auto& state = const_cast<uint32_t&>(fiber->state);
 	return std::atomic_ref<uint32_t>(state).load(std::memory_order_acquire);
@@ -2809,7 +2991,7 @@ FiberRestoreContext(FiberCpuContext* /*ctx*/, uint64_t /*ret*/) {
 #else
 static int FiberSaveContext(FiberCpuContext* ctx) {
 	(void)ctx;
-	return 0;
+	EXIT("Native fiber context save requires x86_64; use the FEX fiber bridge\n");
 }
 
 static void FiberRestoreContext(FiberCpuContext* ctx, uint64_t ret) {
@@ -2863,6 +3045,9 @@ int32_t KYTY_SYSV_ABI FiberInitialize(FiberObject* fiber, const char* name, Fibe
                                       uint64_t arg_on_initialize, void* addr_context,
                                       uint64_t size_context, const FiberOptParam* opt_param,
                                       uint32_t build_version) {
+#if defined(KYTY_FEX_GUEST) && defined(KYTY_FEX_TEST_HOOKS)
+ ++native_init_calls;
+#endif
 	PRINT_NAME();
 
 	if (fiber == nullptr || name == nullptr || entry == nullptr) {

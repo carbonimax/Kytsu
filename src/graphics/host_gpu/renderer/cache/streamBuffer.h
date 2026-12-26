@@ -6,6 +6,7 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -54,7 +55,7 @@ public:
 	       bool prefer_device = false, bool host_cached = false);
 	// A buffer whose bytes are the guest's own memory (KYTY_MEM_IMPORT).
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
-	       vk::BufferUsageFlags flags, uint64_t size, const ImportedMemory& imported);
+	       vk::BufferUsageFlags flags, uint64_t size, const ImportedMemory& imported, bool fallback = true);
 	~Buffer();
 	// The Vulkan memory property flags of the allocation (0 for an imported buffer).
 	[[nodiscard]] uint32_t MemoryProperties() const noexcept;
@@ -102,6 +103,7 @@ protected:
 	[[nodiscard]] CommandScheduler& Scheduler() const noexcept { return *m_scheduler; }
 
 private:
+	friend class BufferCache;
 	void AllocateDevice(GraphicContext& graphics, MemoryUsage usage, uint64_t cpu_address,
 	                    vk::BufferUsageFlags flags, uint64_t size, bool prefer_device,
 	                    bool host_cached);

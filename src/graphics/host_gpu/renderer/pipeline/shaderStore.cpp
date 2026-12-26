@@ -482,8 +482,9 @@ std::vector<uint8_t> ShaderStoreHostKey(const GraphicContext& graphics) {
 	key.Raw(properties.pipelineCacheUUID.data(), properties.pipelineCacheUUID.size());
 	// The constants the emitter bakes into the guest address lookup (get_bda_pointer), by value: their
 	// headers are not hashed.
-	const std::array<uint64_t, 4> address_constants {BufferCache::CACHING_PAGEBITS, BufferCache::CACHING_NUMPAGES,
-	                                                 LibKernel::Memory::kExtendedMemoryBase, LOWER_ADDRESS_SIZE};
+	const std::array<uint64_t, 5> address_constants {BufferCache::CACHING_PAGEBITS, BufferCache::CACHING_NUMPAGES,
+	                                                 LibKernel::Memory::kExtendedMemoryBase,
+	                                                 LibKernel::Memory::kExtendedMemorySize, LOWER_ADDRESS_SIZE};
 	key.Raw(address_constants.data(), sizeof(address_constants));
 	for (const char* name: ShaderEnvironment) {
 		const char* value = std::getenv(name);
