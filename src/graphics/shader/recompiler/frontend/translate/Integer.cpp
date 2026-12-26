@@ -324,6 +324,43 @@ void Translator::V_MAD_U64_U32(const Decoder::Instruction& inst) {
 	}
 }
 
+// src2 plus the products of the field_bits-wide fields of src0 and src1. Clamp saturates the exact
+// sum: two 16-bit products alone can pass 32 bits, so it adds in 64 bits.
+void Translator::IntegerDot(const Decoder::Instruction& inst, uint32_t field_bits, bool sign) {
+	const auto zero  = IR::U32(IR::Value(0u));
+	const auto shift = IR::U32(IR::Value(31u));
+	const auto widen = [&](IR::U32 value) {
+		return IR::Value(
+		    ir.ConstructU64(value, sign ? ir.ShiftRightArithmetic(value, shift) : zero));
+	};
+	const auto field = [&](const Decoder::Operand& operand, uint32_t index) {
+		if (field_bits == 16u) return ReadU16LaneAsU32(operand, index != 0u, sign);
+		return IR::U32(ir.Emit(sign ? IR::ValueOpcode::BitFieldSExtract
+		                            : IR::ValueOpcode::BitFieldUExtract,
+		                       {ReadU32(operand), IR::Value(index * field_bits),
+		                        IR::Value(field_bits)}));
+	};
+	auto      result = ReadU32(inst.src2);
+	IR::Value wide   = inst.dst.clamp ? widen(result) : IR::Value();
+	for (uint32_t index = 0; index < 32u / field_bits; index++) {
+		const auto product = ir.IMul(field(inst.src0, index), field(inst.src1, index));
+		if (inst.dst.clamp) {
+			wide = ir.Emit(IR::ValueOpcode::IAdd64, {wide, widen(product)});
+		} else {
+			result = ir.IAdd(result, product);
+		}
+	}
+	if (inst.dst.clamp) {
+		const auto [low, high] = ExtractU64(IR::U64(wide));
+		const auto fits = ir.IEqual(high, sign ? ir.ShiftRightArithmetic(low, shift) : zero);
+		const auto limit =
+		    sign ? ir.BitwiseXor(ir.ShiftRightArithmetic(high, shift), IR::U32(IR::Value(0x7fffffffu)))
+		         : IR::U32(IR::Value(0xffffffffu));
+		result = ir.Select(fits, low, limit);
+	}
+	WriteOperand(DestinationOperand(inst), result);
+}
+
 // Sum of |lhs - rhs| over the field_bits-wide fields; masked skips fields whose rhs is zero.
 IR::U32 Translator::PackedSad(IR::U32 lhs, IR::U32 rhs, uint32_t field_bits, bool masked) {
 	IR::U32 sum(IR::Value(0u));

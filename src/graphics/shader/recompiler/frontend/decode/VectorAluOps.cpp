@@ -384,6 +384,10 @@ constexpr OpcodeMap VOP3P_OPCODE_LIST[] = {
     {0x0eu, Opcode::V_PK_FMA_F16},     {0x0fu, Opcode::V_PK_ADD_F16},
     {0x10u, Opcode::V_PK_MUL_F16},     {0x11u, Opcode::V_PK_MIN_F16},
     {0x12u, Opcode::V_PK_MAX_F16},     {0x20u, Opcode::V_FMA_F32},
+    {0x13u, Opcode::V_DOT2_F32_F16},   {0x14u, Opcode::V_DOT2_I32_I16},
+    {0x15u, Opcode::V_DOT2_U32_U16},   {0x16u, Opcode::V_DOT4_I32_I8},
+    {0x17u, Opcode::V_DOT4_U32_U8},    {0x18u, Opcode::V_DOT8_I32_I4},
+    {0x19u, Opcode::V_DOT8_U32_U4},
     {0x21u, Opcode::V_MAD_MIXLO_F16},  {0x22u, Opcode::V_MAD_MIXHI_F16},
 };
 
@@ -1237,6 +1241,23 @@ bool IsPackedVop3p(Opcode opcode) {
 	}
 }
 
+bool IsVop3pDotOpcode(Opcode opcode) {
+	return opcode >= Opcode::V_DOT2_F32_F16 && opcode <= Opcode::V_DOT8_U32_U4;
+}
+
+// The addend is a whole dword. Only the 16-bit fields have selectors and only F16 has signs; an
+// inline float has no defined meaning as integer fields.
+bool HasUnsupportedDotModifiers(const Instruction& inst, uint32_t op_sel, uint32_t op_sel_hi,
+                                uint32_t neg, uint32_t neg_hi) {
+	const bool integer = inst.opcode != Opcode::V_DOT2_F32_F16;
+	const bool words   = inst.opcode <= Opcode::V_DOT2_U32_U16;
+	return (op_sel & 0x4u) != 0u || (op_sel_hi & 0x4u) == 0u || ((neg | neg_hi) & 0x4u) != 0u ||
+	       (!words && (op_sel != 0u || op_sel_hi != 0x7u)) ||
+	       (integer && (neg != 0u || neg_hi != 0u ||
+	                    inst.src0.kind == OperandKind::FloatInlineConstant ||
+	                    inst.src1.kind == OperandKind::FloatInlineConstant));
+}
+
 bool IsMadMixF16(Opcode opcode) {
 	return opcode == Opcode::V_MAD_MIXLO_F16 || opcode == Opcode::V_MAD_MIXHI_F16;
 }
@@ -1908,6 +1929,12 @@ void DecodeVop3p(uint32_t pc, std::span<const uint32_t> code, uint32_t word_inde
 		inst.dst.clamp = clamp != 0u;
 	} else if (IsPackedVop3p(inst.opcode)) {
 		inst.dst.clamp = clamp != 0u;
+	} else if (IsVop3pDotOpcode(inst.opcode)) {
+		inst.dst.clamp = clamp != 0u;
+		if (HasUnsupportedDotModifiers(inst, op_sel, op_sel_hi, neg, neg_hi)) {
+			SetUnsupported(inst, Family::VOP3P, opcode, "VOP3P dot modifiers are not implemented");
+			return;
+		}
 	} else if (clamp != 0u) {
 		SetUnsupported(inst, Family::VOP3P, opcode, "VOP3P integer clamp is not implemented");
 		return;

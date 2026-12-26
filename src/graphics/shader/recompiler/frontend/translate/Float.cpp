@@ -386,6 +386,15 @@ void Translator::V_DOT2C_F32_F16(const Decoder::Instruction& inst) {
 	WriteOperand(DestinationOperand(inst), ir.Emit(IR::ValueOpcode::FPFma32, {a_hi, b_hi, lo}));
 }
 
+void Translator::V_DOT2_F32_F16(const Decoder::Instruction& inst) {
+	auto result = IR::F32(ReadOperand(inst.src2, IR::Type::F32));
+	for (const bool high: {false, true}) {
+		result = IR::F32(ir.Emit(IR::ValueOpcode::FPFma32, {ReadF16LaneAsF32(inst.src0, high),
+		                                                    ReadF16LaneAsF32(inst.src1, high), result}));
+	}
+	WriteOperand(DestinationOperand(inst), result);
+}
+
 void Translator::V_CUBEID_F32(const Decoder::Instruction& inst) {
 	return FloatCube(inst, 0u);
 }

@@ -191,6 +191,7 @@ private:
 	void V_DIV_FMAS_F32(const Decoder::Instruction& inst);
 	void V_DIV_FIXUP_F32(const Decoder::Instruction& inst);
 	void V_DOT2C_F32_F16(const Decoder::Instruction& inst);
+	void V_DOT2_F32_F16(const Decoder::Instruction& inst);
 	void V_CUBEID_F32(const Decoder::Instruction& inst);
 	void V_CUBESC_F32(const Decoder::Instruction& inst);
 	void V_CUBETC_F32(const Decoder::Instruction& inst);
@@ -219,6 +220,7 @@ private:
 	void V_FFBH_32(const Decoder::Instruction& inst, bool sign);
 	void Integer24(const Decoder::Instruction& inst, bool sign, bool addend, bool high = false);
 	void V_MAD_U64_U32(const Decoder::Instruction& inst);
+	void IntegerDot(const Decoder::Instruction& inst, uint32_t field_bits, bool sign);
 	IR::U32 PackedSad(IR::U32 lhs, IR::U32 rhs, uint32_t field_bits, bool masked);
 	IR::U32 SadAccumulate(const Decoder::Instruction& inst, IR::U32 sum, IR::U32 addend, bool half);
 	void V_SAD_U32(const Decoder::Instruction& inst);

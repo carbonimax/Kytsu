@@ -695,6 +695,142 @@ std::vector<TestCase> Rdna2DsCases() {
   return tests;
 }
 
+// The exact sum of the products of the packed fields.
+int64_t FieldDot(u32 a, u32 b, u32 bits, bool sign) {
+  int64_t sum = 0;
+  for (u32 shift = 0; shift < 32; shift += bits) {
+    const auto field = [&](u32 word) {
+      const int64_t value = (word >> shift) & ((1u << bits) - 1u);
+      return sign && (value >> (bits - 1u)) != 0 ? value - (int64_t{1} << bits) : value;
+    };
+    sum += field(a) * field(b);
+  }
+  return sum;
+}
+
+std::vector<TestCase> Rdna2DotCases() {
+  using O = ShaderOpcode;
+  std::vector<TestCase> tests;
+  const auto swap = [](u32 word) { return (word >> 16u) | (word << 16u); };
+  struct Dot {
+    const char *name;
+    u32 opcode;
+    O decoded;
+    u32 bits;
+    bool sign;
+  };
+  static constexpr Dot dots[] = {{"Rdna2Dot2I32I16", 0x14, O::V_DOT2_I32_I16, 16, true},
+                                 {"Rdna2Dot2U32U16", 0x15, O::V_DOT2_U32_U16, 16, false},
+                                 {"Rdna2Dot4I32I8", 0x16, O::V_DOT4_I32_I8, 8, true},
+                                 {"Rdna2Dot4U32U8", 0x17, O::V_DOT4_U32_U8, 8, false},
+                                 {"Rdna2Dot8I32I4", 0x18, O::V_DOT8_I32_I4, 4, true},
+                                 {"Rdna2Dot8U32U4", 0x19, O::V_DOT8_U32_U4, 4, false}};
+  std::vector<std::vector<u32>> rows;
+  constexpr u32 fields[] = {0x00000000u, 0x00010001u, 0x80008000u, 0x7fff8000u,
+                            0x7f80ff01u, 0x88888888u, 0xffffffffu, 0x12345678u};
+  for (u32 a : fields) {
+    for (u32 b : fields) {
+      for (u32 c : {0u, 1u, 0x7fffffffu, 0x80000000u, 0xffffffffu}) {
+        rows.push_back({a, b, c, 0xaaaa5555u, 0xaaaa5555u, 0xaaaa5555u, 0xaaaa5555u});
+      }
+    }
+  }
+  for (const auto &dot : dots) {
+    LaneTable table;
+    table.name = dot.name;
+    table.opcodes = {dot.decoded};
+    table.sources = 3;
+    table.rows = rows;
+    const u32 opcode = dot.opcode;
+    const bool words = dot.bits == 16;
+    table.emit = [=](std::vector<u32> *code) {
+      AppendVop3p(code, opcode, 20, Vgpr(1), Vgpr(2), Vgpr(3), 7);
+      code->push_back(EncodeVop3pWord0(opcode, 21, 7, 0, 0, true));
+      code->push_back(EncodeVop3pWord1(Vgpr(1), Vgpr(2), Vgpr(3), 7));
+      AppendVop3p(code, opcode, 22, Vgpr(1), Vgpr(2), InlineU32(5), 7);
+      if (words) { // The halves of src0 trade places.
+        AppendVop3p(code, opcode, 23, Vgpr(1), Vgpr(2), Vgpr(3), 6, 1);
+      }
+    };
+    table.reference = [=](const u32 *source, u32 *dest, bool active, u32) {
+      if (!active) {
+        return;
+      }
+      const auto sum = FieldDot(source[0], source[1], dot.bits, dot.sign);
+      const auto exact =
+          sum + (dot.sign ? int64_t{static_cast<int32_t>(source[2])} : int64_t{source[2]});
+      dest[0] = static_cast<u32>(exact);
+      dest[1] = dot.sign ? static_cast<u32>(std::clamp<int64_t>(exact, INT32_MIN, INT32_MAX))
+                         : static_cast<u32>(std::min<int64_t>(exact, UINT32_MAX));
+      dest[2] = static_cast<u32>(sum + 5);
+      if (words) {
+        dest[3] = static_cast<u32>(FieldDot(swap(source[0]), source[1], 16, dot.sign)) + source[2];
+      }
+    };
+    tests.push_back(MakeLaneTable(table));
+  }
+
+  // Sums that are exact in every order: the guide does not name the rounding steps.
+  LaneTable half;
+  half.name = "Rdna2Dot2F32F16";
+  half.opcodes = {O::V_DOT2_F32_F16};
+  half.sources = 3;
+  const auto total = [](const u32 *source, u32 negate_low, u32 negate_high, bool swapped) {
+    const u32 a = swapped ? (source[0] >> 16u) | (source[0] << 16u) : source[0];
+    const double low = HalfValue((a & 0xffffu) ^ negate_low) * HalfValue(source[1] & 0xffffu);
+    const double high = HalfValue(a >> 16u) * HalfValue((source[1] >> 16u) ^ negate_high);
+    const double addend = std::bit_cast<float>(source[2]);
+    for (const double part : {low, high, low + high, low + addend, high + addend, low + high + addend}) {
+      if (!std::isnan(part) && double{static_cast<float>(part)} != part) {
+        return std::pair{false, 0.0};
+      }
+    }
+    // A NaN made from infinities has no specified sign.
+    const double sum = low + high + addend;
+    return std::pair{std::isnan(addend) || !std::isnan(sum), sum};
+  };
+  constexpr u32 halves[] = {0x0000, 0x8000, 0x3c00, 0xc200, 0x0001, 0x7bff, 0x7c00};
+  for (u32 a : halves) {
+    for (u32 b : halves) {
+      for (u32 c : {0x00000000u, 0x80000000u, 0x42280000u, 0xff800000u, 0x7fc00000u}) {
+        const std::vector<u32> row = {a | (b << 16u), 0x40003800u, c, 1, 2, 3, 4};
+        const std::vector<u32> other = {b | 0x3c000000u, a | 0xb8000000u, c, 1, 2, 3, 4};
+        for (const auto &candidate : {row, other}) {
+          const auto plain = total(candidate.data(), 0, 0, false);
+          // Neither does clamp name the sign of a zero.
+          if (plain.first && !(plain.second == 0 && std::signbit(plain.second)) &&
+              total(candidate.data(), 0x8000, 0x8000, false).first &&
+              total(candidate.data(), 0, 0, true).first) {
+            half.rows.push_back(candidate);
+          }
+        }
+      }
+    }
+  }
+  half.emit = [](std::vector<u32> *code) {
+    AppendVop3p(code, 0x13, 20, Vgpr(1), Vgpr(2), Vgpr(3), 7);
+    code->push_back(EncodeVop3pWord0(0x13, 21, 7, 0, 0, true));
+    code->push_back(EncodeVop3pWord1(Vgpr(1), Vgpr(2), Vgpr(3), 7));
+    AppendVop3p(code, 0x13, 22, Vgpr(1), Vgpr(2), Vgpr(3), 7, 0, 2, 1); // -src0.low, -src1.high
+    AppendVop3p(code, 0x13, 23, Vgpr(1), Vgpr(2), Vgpr(3), 6, 1);
+  };
+  half.reference = [total](const u32 *source, u32 *dest, bool active, u32) {
+    if (!active) {
+      return;
+    }
+    const auto bits = [](double value) {
+      return std::isnan(value) ? 0x7fc00000u : std::bit_cast<u32>(static_cast<float>(value));
+    };
+    const double plain = total(source, 0, 0, false).second;
+    dest[0] = bits(plain);
+    dest[1] = std::isnan(plain) ? 0u : bits(std::clamp(plain, 0.0, 1.0));
+    dest[2] = bits(total(source, 0x8000, 0x8000, false).second);
+    dest[3] = bits(total(source, 0, 0, true).second);
+  };
+  tests.push_back(MakeLaneTable(half));
+  return tests;
+}
+
 // Encodings that must keep stopping with a message.
 void CheckRdna2Unsupported(const char *name, const std::vector<u32> &words) {
   namespace D = ShaderRecompiler::Decoder;
@@ -712,6 +848,7 @@ constexpr Rdna2Family Rdna2Families[] = {
     {"typed-d16", Rdna2TypedD16Cases},
     {"flat-d16", Rdna2FlatD16Cases},
     {"ds", Rdna2DsCases},
+    {"dot", Rdna2DotCases},
 };
 
 void CheckRdna2Limits() {
@@ -721,4 +858,16 @@ void CheckRdna2Limits() {
   for (const u32 opcode : {0x02, 0x10, 0x11, 0x15, 0x22, 0x2c, 0x2e, 0x2f, 0x31, 0x32, 0x33, 0x55}) {
     CheckRdna2Unsupported("DS atomic GDS", {EncodeDs0(opcode, 0, true), EncodeDs1Ex(3, 2, 1, 0)});
   }
+  const auto dot = [](u32 opcode, u32 op_sel_hi, u32 op_sel, u32 neg_hi, u32 neg, u32 src1) {
+    CheckRdna2Unsupported("dot modifiers",
+                          {EncodeVop3pWord0(opcode, 3, op_sel_hi, op_sel, neg_hi),
+                           EncodeVop3pWord1(Vgpr(0), src1, Vgpr(2), op_sel_hi, neg)});
+  };
+  dot(0x13, 7, 4, 0, 0, Vgpr(1)); // The addend has no half,
+  dot(0x13, 3, 0, 0, 0, Vgpr(1));
+  dot(0x13, 7, 0, 0, 4, Vgpr(1)); // and no sign.
+  dot(0x14, 7, 0, 0, 1, Vgpr(1)); // Integers have no sign modifier.
+  dot(0x16, 7, 1, 0, 0, Vgpr(1)); // Bytes and nibbles have no selector.
+  dot(0x18, 6, 0, 0, 0, Vgpr(1));
+  dot(0x14, 7, 0, 0, 0, 242); // An inline 1.0 as integer fields.
 }
