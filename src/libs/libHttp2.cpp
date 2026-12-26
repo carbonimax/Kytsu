@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -100,6 +101,8 @@ struct Http2TriggerUserEventArgs {
 
 static_assert(sizeof(Http2TriggerUserEventArgs) == 32);
 
+static std::mutex g_http2_mutex;
+
 static int g_http2_next_context_id  = 1;
 static int g_http2_next_template_id = 1;
 #if !defined(KYTY_FEX_GUEST)
@@ -134,6 +137,7 @@ static int KYTY_SYSV_ABI Http2Init(int libnet_mem_id, int libssl_ctx_id, size_t 
 	     "\t max_concurrent_request = %d\n",
 	     libnet_mem_id, libssl_ctx_id, pool_size, max_concurrent_request);
 
+	std::lock_guard lock(g_http2_mutex);
 #if defined(KYTY_FEX_GUEST)
 	if (g_http2_next_context_id == INT_MAX) return HTTP2_ERROR_INVALID_VALUE;
 #endif
@@ -152,6 +156,7 @@ static int KYTY_SYSV_ABI Http2CreateTemplate(int lib_http2_ctx_id, const char* u
 	LOGF("\t http_ver           = %d\n", http_ver);
 	LOGF("\t is_auto_proxy_conf = %d\n", is_auto_proxy_conf);
 
+	std::lock_guard lock(g_http2_mutex);
 	if (g_http2_contexts.find(lib_http2_ctx_id) == g_http2_contexts.end()) {
 		return HTTP2_ERROR_INVALID_ID;
 	}
@@ -171,6 +176,7 @@ static int KYTY_SYSV_ABI Http2DeleteTemplate(int tmpl_id) {
 
 	LOGF("\t tmpl_id = %d\n", tmpl_id);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto tmpl = g_http2_templates.find(tmpl_id);
 	if (tmpl == g_http2_templates.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -194,6 +200,7 @@ static int KYTY_SYSV_ABI Http2Term(int lib_http2_ctx_id) {
 
 	LOGF("\t lib_http2_ctx_id = %d\n", lib_http2_ctx_id);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto context = g_http2_contexts.find(lib_http2_ctx_id);
 	if (context == g_http2_contexts.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -227,6 +234,7 @@ static int KYTY_SYSV_ABI Http2GetMemoryPoolStats(int lib_http2_ctx_id, Http2Memo
 		return HTTP2_ERROR_INVALID_VALUE;
 	}
 
+	std::lock_guard lock(g_http2_mutex);
 	const auto context = g_http2_contexts.find(lib_http2_ctx_id);
 	if (context == g_http2_contexts.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -250,6 +258,7 @@ static int KYTY_SYSV_ABI Http2CreateRequestWithURL(int tmpl_id, const char* meth
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
+	std::lock_guard lock(g_http2_mutex);
 	const auto tmpl = g_http2_templates.find(tmpl_id);
 	if (tmpl == g_http2_templates.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -283,6 +292,7 @@ static int KYTY_SYSV_ABI Http2AddRequestHeader(int id, const char* name, const c
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -299,6 +309,7 @@ static int KYTY_SYSV_ABI Http2SetRequestContentLength(int id, uint64_t content_l
 	LOGF("\t id             = %d\n", id);
 	LOGF("\t content_length = %" PRIu64 "\n", content_length);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -315,6 +326,7 @@ static int KYTY_SYSV_ABI Http2SetAuthEnabled(int id, int is_enable) {
 	LOGF("\t id        = %d\n", id);
 	LOGF("\t is_enable = %d\n", is_enable);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -331,6 +343,7 @@ static int KYTY_SYSV_ABI Http2SetAutoRedirect(int id, int enable) {
 	LOGF("\t id     = %d\n", id);
 	LOGF("\t enable = %d\n", enable);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -347,6 +360,7 @@ static int KYTY_SYSV_ABI Http2SetInflateGZIPEnabled(int id, int enable) {
 	LOGF("\t id     = %d\n", id);
 	LOGF("\t enable = %d\n", enable);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -363,6 +377,7 @@ static int KYTY_SYSV_ABI Http2SslEnableOption(int id, uint32_t ssl_flags) {
 	LOGF("\t id        = %d\n", id);
 	LOGF("\t ssl_flags = 0x%08" PRIx32 "\n", ssl_flags);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -379,6 +394,7 @@ static int KYTY_SYSV_ABI Http2SslDisableOption(int id, uint32_t ssl_flags) {
 	LOGF("\t id        = %d\n", id);
 	LOGF("\t ssl_flags = 0x%08" PRIx32 "\n", ssl_flags);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -396,6 +412,7 @@ static int KYTY_SYSV_ABI Http2SetSslCallback(int id, void* cb_func, void* user_a
 	LOGF("\t cb_func  = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(cb_func));
 	LOGF("\t user_arg = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(user_arg));
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -414,6 +431,7 @@ static int KYTY_SYSV_ABI Http2SetRedirectCallback(int id, void* cb_func, void* u
 	LOGF("\t cb_func  = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(cb_func));
 	LOGF("\t user_arg = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(user_arg));
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -431,6 +449,7 @@ static int KYTY_SYSV_ABI Http2SetConnectTimeOut(int id, uint32_t usec) {
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -447,6 +466,7 @@ static int KYTY_SYSV_ABI Http2SetConnectionWaitTimeOut(int id, uint32_t usec) {
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -463,6 +483,7 @@ static int KYTY_SYSV_ABI Http2SetResolveTimeOut(int id, uint32_t usec) {
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -483,6 +504,7 @@ static int KYTY_SYSV_ABI Http2SetTimeOut(int id, uint32_t usec) {
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -499,6 +521,7 @@ static int KYTY_SYSV_ABI Http2SetSendTimeOut(int id, uint32_t usec) {
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -515,6 +538,7 @@ static int KYTY_SYSV_ABI Http2SetRecvTimeOut(int id, uint32_t usec) {
 	LOGF("\t id   = %d\n", id);
 	LOGF("\t usec = %" PRIu32 "\n", usec);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto* options = GetHttp2Options(id);
 	if (options == nullptr) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -536,6 +560,7 @@ static int KYTY_SYSV_ABI Http2SendRequest(int req_id, const void* post_data, siz
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -574,6 +599,7 @@ static int KYTY_SYSV_ABI Http2SendRequestAsync(int req_id, const void* post_data
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -605,6 +631,7 @@ static int KYTY_SYSV_ABI Http2WaitAsync(int req_id, Http2AsyncResult* result, ui
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -630,6 +657,7 @@ static int KYTY_SYSV_ABI Http2GetStatusCode(int req_id, int* status_code) {
 
 	*status_code = 0;
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -659,6 +687,7 @@ static int KYTY_SYSV_ABI Http2GetResponseContentLength(int req_id, int* result,
 	*result         = 0;
 	*content_length = 0;
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -689,6 +718,7 @@ static int KYTY_SYSV_ABI Http2GetAllResponseHeaders(int req_id, char** header,
 	*header      = nullptr;
 	*header_size = 0;
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -715,6 +745,7 @@ static int KYTY_SYSV_ABI Http2ReadData(int req_id, void* data, size_t size) {
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -751,6 +782,7 @@ static int KYTY_SYSV_ABI Http2ReadDataAsync(int req_id, void* data, size_t size,
 		return HTTP2_ERROR_NULL_POINTER;
 	}
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -787,6 +819,7 @@ static int KYTY_SYSV_ABI Http2AbortRequest(int req_id) {
 	// Abort only moves an unsent request to an aborted state; DeleteRequest is still
 	// the call that frees it. A request that already reached the send step keeps its
 	// result.
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
@@ -804,6 +837,7 @@ static int KYTY_SYSV_ABI Http2DeleteRequest(int req_id) {
 
 	LOGF("\t req_id = %d\n", req_id);
 
+	std::lock_guard lock(g_http2_mutex);
 	auto request = g_http2_requests.find(req_id);
 	if (request == g_http2_requests.end()) {
 		return HTTP2_ERROR_INVALID_ID;
