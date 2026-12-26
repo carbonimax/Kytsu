@@ -4194,6 +4194,32 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 	dst->Fill(dst_offset, size, value);
 }
 
+void BufferCache::FillClearedImage(uint64_t vaddr, uint64_t size, uint32_t value) {
+	m_texture_cache.PrepareBufferWrite(vaddr, size, RefreshProf::GpuFill, true);
+	if (IsRegionGpuModified(vaddr, size)) {
+		auto [dst, dst_offset] = ObtainBuffer(vaddr, size, true, true);
+		dst->Fill(dst_offset, size, value);
+		return;
+	}
+	if (const auto tick = m_texture_cache.WriteBackTick(vaddr, size); tick != 0) {
+		m_scheduler.Wait(tick);
+		m_scheduler.WaitPriorityOperations(tick);
+	}
+	BeforeCpuWrite(vaddr, size);
+	// Not RenderContext::InvalidateMemory, which would upload the cleared image again.
+	InvalidateMemory(vaddr, size);
+	m_scheduler.Context().GetImageHeap().InvalidateMemory(vaddr, size);
+	std::array<uint32_t, CACHING_PAGESIZE / sizeof(uint32_t)> block;
+	block.fill(value);
+	for (uint64_t offset = 0; offset < size; offset += sizeof(block)) {
+		if (!LibKernel::Memory::TryWriteBacking(vaddr + offset, block.data(),
+		                                        std::min<uint64_t>(sizeof(block), size - offset))) {
+			FillBuffer(vaddr, size, value, false);
+			return;
+		}
+	}
+}
+
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
                              bool src_gds) {
 	const bool dst_memory = !dst_gds;

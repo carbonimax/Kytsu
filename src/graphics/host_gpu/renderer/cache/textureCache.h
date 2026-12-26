@@ -155,15 +155,19 @@ public:
 	// Caller has updated both images and validated the copy geometry/format.
 	void CopyImageThroughBuffer(ImageId destination, ImageId source);
 
+	// `idle`: set when the cleared image was not bound in this frame or the one before.
 	[[nodiscard]] bool ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
-	                                        uint32_t packed_clear);
+	                                        uint32_t packed_clear, bool* idle = nullptr);
 	// `reason`: RefreshProf::Reason of the write, for KYTY_REFRESH_PROF only.
 	void               InvalidateMemory(uint64_t address, uint64_t size,
 	                                    uint8_t reason = RefreshProf::HostWrite);
 	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size,
 	                                           uint8_t reason = RefreshProf::GpuStorage);
 	// CP copies and fills: every image the write overlaps, not only one based at `address`.
-	void               PrepareBufferWrite(uint64_t address, uint64_t size, uint8_t reason);
+	// `cleared`: the write repeats a clear (ClearImageFromBuffer) that images of exactly this range
+	// hold already.
+	void               PrepareBufferWrite(uint64_t address, uint64_t size, uint8_t reason,
+	                                      bool cleared = false);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
