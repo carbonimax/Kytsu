@@ -118,6 +118,7 @@ class MountPoints {
 public:
 	struct MountPair {
 		std::filesystem::path dir;
+		std::filesystem::path real_dir; // dir with every host link followed
 		std::string           point;
 		std::shared_ptr<Common::ArchiveReader> archive;
 		bool                                   read_only;
@@ -447,7 +448,9 @@ bool MountPoints::Mount(const std::filesystem::path& folder, const std::string& 
 	Common::LockGuard lock(m_mutex);
 	const auto point_str = Common::FixDirectorySlash(point);
 	MountPair p;
+	std::error_code ec;
 	p.dir = folder;
+	p.real_dir = std::filesystem::weakly_canonical(folder, ec);
 	p.point = point_str;
 #if defined(KYTY_FEX_HOST_FS)
 	if (private_save) {
@@ -691,6 +694,28 @@ std::string DecodeHostFilename(std::string_view host_name) {
 	return out;
 }
 
+// Whether a host path is still inside the mounted folder once every host link is followed. depth is
+// the number of components below the mount, so a folder missing on the host is not an escape.
+static bool StaysInMount(const std::filesystem::path& real_dir, std::filesystem::path path,
+                         ptrdiff_t depth) {
+	if (real_dir.empty()) {
+		return true; // some virtual disks cannot name the real path of any file
+	}
+	for (; depth > 0; --depth, path = path.parent_path()) {
+		std::error_code ec;
+		const auto      real = std::filesystem::canonical(path, ec);
+		if (!ec) {
+			return std::mismatch(real_dir.begin(), real_dir.end(), real.begin(), real.end()).first ==
+			       real_dir.end();
+		}
+		// It exists but leads nowhere: creating it would write through a dangling link.
+		if (std::filesystem::exists(std::filesystem::symlink_status(path, ec))) {
+			return false;
+		}
+	}
+	return true;
+}
+
 std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bool* read_only) {
 	Common::LockGuard lock(m_mutex);
 
@@ -716,6 +741,7 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			return p.dir / native_rel_path;
 		}
 
+		auto host_path = p.dir / native_rel_path;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		const auto host_rel_path = EncodeHostFilename(rel_path);
 		if (host_rel_path != rel_path) {
@@ -724,12 +750,21 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 				::printf("FileSystem: Windows-incompatible guest filename stored escaped: %.*s\n",
 				         static_cast<int>(mounted_name.size()), mounted_name.data());
 			}
-			return p.dir / Common::PathFromUtf8(host_rel_path);
+			host_path = p.dir / Common::PathFromUtf8(host_rel_path);
 		}
-		return p.dir / native_rel_path;
 #else
-		return ResolvePathIgnoringCase(p.dir / native_rel_path);
+		host_path = ResolvePathIgnoringCase(host_path);
 #endif
+		if (!StaysInMount(p.real_dir, host_path,
+		                  std::distance(native_rel_path.begin(), native_rel_path.end()))) {
+			static std::atomic_bool s_reported {false};
+			if (!s_reported.exchange(true)) {
+				::printf("FileSystem: refused a link that leads out of its folder: %.*s\n",
+				         static_cast<int>(mounted_name.size()), mounted_name.data());
+			}
+			return {};
+		}
+		return host_path;
 	}
 
 	// Unmounted guest paths must not fall through to the host filesystem.
