@@ -1062,6 +1062,91 @@ std::vector<TestCase> Rdna2ScalarCases() {
   return tests;
 }
 
+// Every exponent and both signs, with mantissas around the rounding ties.
+std::vector<u32> HalfSamples() {
+  std::vector<u32> values(std::begin(HalfEdges), std::end(HalfEdges));
+  for (u32 exponent = 0; exponent < 32; ++exponent) {
+    for (const u32 mantissa : {0x000u, 0x001u, 0x003u, 0x155u, 0x200u, 0x2abu, 0x3feu, 0x3ffu}) {
+      values.push_back((exponent << 10u) | mantissa);
+      values.push_back(0x8000u | (exponent << 10u) | mantissa);
+    }
+  }
+  return values;
+}
+
+// 0.5 ULP: the nearest integer, ties to even. NaN gives 0, as the f32 forms do.
+u32 NormalizedHalf(u32 half, bool sign) {
+  const double value = HalfValue(half & 0xffffu);
+  if (std::isnan(value)) {
+    return 0;
+  }
+  const double scaled = std::clamp(value, sign ? -1.0 : 0.0, 1.0) * (sign ? 32767.0 : 65535.0);
+  return static_cast<u32>(static_cast<int32_t>(std::nearbyint(scaled))) & 0xffffu;
+}
+
+std::vector<TestCase> Rdna2Vop1Cases() {
+  using O = ShaderOpcode;
+  struct Form {
+    const char *name;
+    u32 opcode;
+    O decoded;
+    u32 (*result)(u32 half);
+  };
+  static constexpr Form forms[] = {
+      {"Rdna2FrexpMantF16", 0x59, O::V_FREXP_MANT_F16,
+       [](u32 half) {
+         const double value = HalfValue(half);
+         int exponent = 0;
+         return std::isfinite(value) ? HalfBits(std::frexp(value, &exponent)) : half;
+       }},
+      {"Rdna2FrexpExpI16F16", 0x5a, O::V_FREXP_EXP_I16_F16,
+       [](u32 half) {
+         const double value = HalfValue(half);
+         int exponent = 0;
+         if (std::isfinite(value)) {
+           std::frexp(value, &exponent);
+         }
+         return static_cast<u32>(exponent) & 0xffffu;
+       }},
+      {"Rdna2CvtNormI16F16", 0x63, O::V_CVT_NORM_I16_F16,
+       [](u32 half) { return NormalizedHalf(half, true); }},
+      {"Rdna2CvtNormU16F16", 0x64, O::V_CVT_NORM_U16_F16,
+       [](u32 half) { return NormalizedHalf(half, false); }}};
+  std::vector<TestCase> tests;
+  for (const auto &form : forms) {
+    LaneTable table;
+    table.name = form.name;
+    table.opcodes = {form.decoded};
+    table.sources = 1;
+    const auto samples = HalfSamples();
+    for (size_t i = 0; i < samples.size(); ++i) {
+      table.rows.push_back({samples[i] | (samples[(i * 7 + 3) % samples.size()] << 16u), 0xaaaa5555u,
+                            0x5555aaaau, 0xaaaa5555u, 0x5555aaaau});
+    }
+    const u32 opcode = form.opcode;
+    table.emit = [=](std::vector<u32> *code) {
+      code->push_back(EncodeVop1(opcode, 20, Vgpr(1)));
+      AppendVop3(code, 0x180 + opcode, 21, Vgpr(1), 0, 0, 1, 0, false, 0, 1); // -|src0|
+      code->push_back(EncodeVop1(opcode, 22, 249)); // The high word in and out.
+      code->push_back(EncodeVop1Sdwa(1, 5, 2, 5));
+      code->push_back(EncodeVop1(opcode, 23, 250)); // Every lane reads itself.
+      code->push_back(EncodeVop1Dpp(1, 0xe4));
+    };
+    table.reference = [result = form.result](const u32 *source, u32 *dest, bool active, u32) {
+      if (!active) {
+        return;
+      }
+      const u32 low = source[0] & 0xffffu;
+      dest[0] = (dest[0] & 0xffff0000u) | result(low);
+      dest[1] = (dest[1] & 0xffff0000u) | result(low | 0x8000u);
+      dest[2] = (dest[2] & 0xffffu) | (result(source[0] >> 16u) << 16u);
+      dest[3] = (dest[3] & 0xffff0000u) | result(low);
+    };
+    tests.push_back(MakeLaneTable(table));
+  }
+  return tests;
+}
+
 // Encodings that must keep stopping with a message.
 void CheckRdna2Unsupported(const char *name, const std::vector<u32> &words) {
   namespace D = ShaderRecompiler::Decoder;
@@ -1082,6 +1167,7 @@ constexpr Rdna2Family Rdna2Families[] = {
     {"dot", Rdna2DotCases},
     {"vop2", Rdna2Vop2Cases},
     {"scalar", Rdna2ScalarCases},
+    {"vop1", Rdna2Vop1Cases},
 };
 
 void CheckRdna2Limits() {
@@ -1090,6 +1176,13 @@ void CheckRdna2Limits() {
   CheckRdna2Unsupported("V_CMP_CLASS_F64 DPP", {EncodeVopc(0xa8, 250, 3), EncodeVop1Dpp(1, 0xe4)});
   for (const u32 opcode : {0x02, 0x10, 0x11, 0x15, 0x22, 0x2c, 0x2e, 0x2f, 0x31, 0x32, 0x33, 0x55}) {
     CheckRdna2Unsupported("DS atomic GDS", {EncodeDs0(opcode, 0, true), EncodeDs1Ex(3, 2, 1, 0)});
+  }
+  // AMD's documents disagree on the high half of V_SAT_PK_U8_I16.
+  CheckRdna2Unsupported("V_SAT_PK_U8_I16", {EncodeVop1(0x62, 3, Vgpr(0))});
+  CheckRdna2Unsupported("V_SAT_PK_U8_I16 VOP3", {EncodeVop3Word0(0x1e2, 3), EncodeVop3Word1(Vgpr(0), 0)});
+  for (const u32 opcode : {0x59u, 0x5au, 0x63u, 0x64u}) { // No clamp on these results.
+    CheckRdna2Unsupported("F16 conversion clamp",
+                          {EncodeVop3Word0(0x180 + opcode, 3, 0, 0, true), EncodeVop3Word1(Vgpr(0), 0)});
   }
   const auto dot = [](u32 opcode, u32 op_sel_hi, u32 op_sel, u32 neg_hi, u32 neg, u32 src1) {
     CheckRdna2Unsupported("dot modifiers",

@@ -377,6 +377,10 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 		case O::V_CVT_RPI_I32_F32: V_CVT_RPI_I32_F32(inst); return;
 		case O::V_CVT_FLR_I32_F32: V_CVT_FLR_I32_F32(inst); return;
 		case O::V_FREXP_EXP_I32_F32: V_FREXP_EXP_I32_F32(inst); return;
+		case O::V_FREXP_MANT_F16: V_FREXP_F16(inst, true); return;
+		case O::V_FREXP_EXP_I16_F16: V_FREXP_F16(inst, false); return;
+		case O::V_CVT_NORM_I16_F16: V_CVT_NORM_F16(inst, true); return;
+		case O::V_CVT_NORM_U16_F16: V_CVT_NORM_F16(inst, false); return;
 		case O::V_CVT_OFF_F32_I4: V_CVT_OFF_F32_I4(inst); return;
 		case O::V_CVT_PKRTZ_F16_F32: V_CVT_PKRTZ_F16_F32(inst); return;
 		case O::V_CVT_PKNORM_I16_F32:

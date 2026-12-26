@@ -167,6 +167,9 @@ private:
 	void V_CVT_RPI_I32_F32(const Decoder::Instruction& inst);
 	void V_CVT_FLR_I32_F32(const Decoder::Instruction& inst);
 	void V_FREXP_EXP_I32_F32(const Decoder::Instruction& inst);
+	void V_FREXP_F16(const Decoder::Instruction& inst, bool mantissa_result);
+	IR::U32 NormalizeF16(const Decoder::Operand& operand, bool sign);
+	void V_CVT_NORM_F16(const Decoder::Instruction& inst, bool sign);
 	void V_CVT_OFF_F32_I4(const Decoder::Instruction& inst);
 	void V_CVT_PKRTZ_F16_F32(const Decoder::Instruction& inst);
 	void V_CVT_PKNORM_F32(const Decoder::Instruction& inst, IR::ValueOpcode opcode);

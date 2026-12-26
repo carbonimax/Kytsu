@@ -142,6 +142,8 @@ constexpr OpcodeMap VOP1_OPCODE_LIST[] = {
     {0x56u, Opcode::V_RSQ_F16},
     {0x57u, Opcode::V_LOG_F16},
     {0x58u, Opcode::V_EXP_F16},
+    {0x59u, Opcode::V_FREXP_MANT_F16},
+    {0x5au, Opcode::V_FREXP_EXP_I16_F16},
     {0x5bu, Opcode::V_FLOOR_F16},
     {0x5cu, Opcode::V_CEIL_F16},
     {0x5du, Opcode::V_TRUNC_F16},
@@ -149,6 +151,8 @@ constexpr OpcodeMap VOP1_OPCODE_LIST[] = {
     {0x5fu, Opcode::V_FRACT_F16},
     {0x60u, Opcode::V_SIN_F16},
     {0x61u, Opcode::V_COS_F16},
+    {0x63u, Opcode::V_CVT_NORM_I16_F16},
+    {0x64u, Opcode::V_CVT_NORM_U16_F16},
     // VOP1-only on gfx10: it has no VOP3, SDWA or DPP form.
     {0x65u, Opcode::V_SWAP_B32},
 };
@@ -522,6 +526,10 @@ bool IsVop1FloatSourceOpcode(Opcode opcode) {
 		case Opcode::V_CVT_FLR_I32_F32:
 		case Opcode::V_FREXP_EXP_I32_F32:
 		case Opcode::V_FREXP_MANT_F32:
+		case Opcode::V_FREXP_MANT_F16:
+		case Opcode::V_FREXP_EXP_I16_F16:
+		case Opcode::V_CVT_NORM_I16_F16:
+		case Opcode::V_CVT_NORM_U16_F16:
 		case Opcode::V_CVT_F16_F32:
 		case Opcode::V_CVT_U16_F16:
 		case Opcode::V_CVT_I16_F16:
@@ -628,6 +636,14 @@ constexpr Vop1SdwaRule VOP1_SDWA_RULES[] = {
     {Opcode::V_SIN_F16, SdwaSelWords() | SdwaSelFull(), SdwaSelWords(),
      SdwaSelWords() | SdwaSelFull(), true},
     {Opcode::V_COS_F16, SdwaSelWords() | SdwaSelFull(), SdwaSelWords(),
+     SdwaSelWords() | SdwaSelFull(), true},
+    {Opcode::V_FREXP_MANT_F16, SdwaSelWords() | SdwaSelFull(), SdwaSelWords(),
+     SdwaSelWords() | SdwaSelFull(), true},
+    {Opcode::V_FREXP_EXP_I16_F16, SdwaSelWords() | SdwaSelFull(), SdwaSelWords(),
+     SdwaSelWords() | SdwaSelFull(), true},
+    {Opcode::V_CVT_NORM_I16_F16, SdwaSelWords() | SdwaSelFull(), SdwaSelWords(),
+     SdwaSelWords() | SdwaSelFull(), true},
+    {Opcode::V_CVT_NORM_U16_F16, SdwaSelWords() | SdwaSelFull(), SdwaSelWords(),
      SdwaSelWords() | SdwaSelFull(), true},
     {Opcode::V_CVT_U32_F32, SdwaSelFull(), SdwaSelBytes() | SdwaSelWords(), SdwaSelFull(), false},
     {Opcode::V_CVT_I32_F32, SdwaSelFull(), SdwaSelBytes() | SdwaSelWords(), SdwaSelFull(), false},
