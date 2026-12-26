@@ -1110,7 +1110,7 @@ static void RefreshShaders(CommandBuffer& buffer, DrawRenderState& state, bool s
 	uint32_t active = 0;
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((state.mrt_mask & exported & (1u << slot)) != 0 &&
-		    ctx.GetRenderTarget(slot).base.addr != 0) {
+		    ctx.GetRenderTarget(slot).Bound()) {
 			active |= 1u << slot;
 		}
 	}
@@ -3420,9 +3420,7 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 		return false;
 	}
 
-	const auto& src_rt = hw.GetRenderTarget(0);
-	const auto& dst_rt = hw.GetRenderTarget(1);
-	if (src_rt.base.addr == 0 || dst_rt.base.addr == 0) {
+	if (!hw.GetRenderTarget(0).Bound() || !hw.GetRenderTarget(1).Bound()) {
 		return false;
 	}
 
