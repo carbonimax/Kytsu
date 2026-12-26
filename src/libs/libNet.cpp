@@ -11,6 +11,9 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#if defined(KYTY_FEX_GUEST)
+#include <stdlib.h>
+#endif
 #include <limits>
 
 namespace Libs {
@@ -536,12 +539,16 @@ static int KYTY_SYSV_ABI RandomGetRandomNumber(void* buf, size_t size) {
 		return RANDOM_ERROR_INVALID;
 	}
 
+#if defined(KYTY_FEX_GUEST)
+	if (size != 0) ::arc4random_buf(buf, size);
+#else
 	static uint32_t seed = 0x9e3779b9u;
 	auto*           out  = static_cast<uint8_t*>(buf);
 	for (size_t i = 0; i < size; i++) {
 		seed   = seed * 1664525u + 1013904223u;
 		out[i] = static_cast<uint8_t>(seed >> 24u);
 	}
+#endif
 
 	return 0;
 }

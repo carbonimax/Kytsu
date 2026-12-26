@@ -62,6 +62,8 @@ struct AppContentMountPoint {
 	char data[16];
 };
 
+static_assert(sizeof(AppContentMountPoint)==16);
+
 struct NpUnifiedEntitlementLabel {
 	char data[17];
 	char padding[3];

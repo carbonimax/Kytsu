@@ -20,6 +20,10 @@ static bool g_console     = false;
 // threads keep logging while exit runs static destructors.
 static spdlog::logger* g_logger = nullptr;
 
+#if defined(KYTY_FEX_GUEST) && defined(__APPLE__)
+static std::FILE* g_guest_file = nullptr;
+#endif
+
 static void WriteStdout(std::string_view text, fmt::text_style style) {
 	if (style == fmt::text_style {}) {
 		std::fwrite(text.data(), 1, text.size(), stdout);
@@ -34,6 +38,9 @@ void Initialize() {
 	const auto direction = Config::GetPrintfDirection();
 	const auto path      = Config::GetPrintfOutputFile();
 	g_console            = direction == Config::LogDirection::Console;
+#if defined(KYTY_FEX_GUEST) && defined(__APPLE__)
+	g_guest_file = nullptr;
+#endif
 	delete g_logger;
 	g_logger = nullptr;
 
@@ -45,7 +52,13 @@ void Initialize() {
 			std::filesystem::create_directories(path.parent_path());
 		}
 		const bool truncate = std::getenv(RelaunchedVariable) == nullptr;
+#if defined(KYTY_FEX_GUEST) && defined(__APPLE__)
+		spdlog::file_event_handlers events;
+		events.after_open = [](const spdlog::filename_t&, std::FILE* file) { g_guest_file = file; };
+		sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.native(), truncate, events);
+#else
 		sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.native(), truncate);
+#endif
 	}
 	if (sink != nullptr) {
 		sink->set_formatter(std::make_unique<spdlog::pattern_formatter>(
@@ -89,5 +102,25 @@ void WriteToConsoleAndLog(std::string_view text) {
 	Write({}, text);
 	Flush();
 }
+
+#if defined(KYTY_FEX_GUEST)
+GuestDelivery WriteGuestOutput(std::string_view bytes) {
+#if defined(__APPLE__)
+	auto* file = g_guest_file;
+	if (file == nullptr) return GuestDelivery::Unavailable;
+	// Initialize keeps the sink alive while guest threads run. Serialize with native sink writes.
+	::flockfile(file);
+	if (std::ferror(file)) { ::funlockfile(file); return GuestDelivery::Unavailable; }
+	const auto written = bytes.empty() ? size_t(0) : std::fwrite(bytes.data(), 1, bytes.size(), file);
+	const int flushed = std::fflush(file);
+	const bool failed = std::ferror(file) != 0;
+	::funlockfile(file);
+	if (written == bytes.size() && flushed == 0 && !failed) return GuestDelivery::Accepted;
+	return written == 0 && flushed == 0 ? GuestDelivery::Unavailable : GuestDelivery::Unknown;
+#else
+	return GuestDelivery::Unavailable;
+#endif
+}
+#endif
 
 } // namespace Log

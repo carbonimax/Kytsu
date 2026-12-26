@@ -1,4 +1,11 @@
+#include "libs/libC.h"
 #include "common/abi.h"
+#if defined(KYTY_FEX_GUEST)
+#include "common/guestMemory.h"
+#include "fex/fexGuest.h"
+#endif
+#include "libs/guestTm.h"
+#include <new>
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/logging/log.h"
@@ -52,12 +59,70 @@ struct CxaDestructor {
 	cxa_destructor_func_t destructor_func;
 	void*                 destructor_object;
 	void*                 module_id;
+#if defined(KYTY_FEX_GUEST)
+ Loader::FexGuest::DeferredContext context {};
+ uint64_t order=0;
+ bool guest=false, running=false;
+#endif
 };
 
 struct CContext {
 	std::list<CxaDestructor> cxa;
 	std::list<atexit_func_t> atexit;
+ std::mutex cxa_mutex;
+ uint64_t cxa_order=0;
 };
+
+#if defined(KYTY_FEX_GUEST)
+static constexpr uint64_t kGuestCxaCapacity=4096;
+#endif
+
+#if defined(KYTY_FEX_GUEST)
+static const char* ReadLoaderCxa(const Loader::FexGuest::LoaderAuthority& authority,LoaderCxaSnapshot& out) {
+ namespace F=Loader::FexGuest;
+ if(!F::LoaderReadHeldGuest(authority)) return "LOADER_INIT_CXA_AUTHORITY";
+ auto* cc=Common::Singleton<CContext>::Instance();
+ std::lock_guard lock(cc->cxa_mutex);
+ if(cc->cxa_order>kGuestCxaCapacity || cc->cxa.size()>kGuestCxaCapacity) return "LOADER_INIT_CXA_CAPACITY";
+ LoaderCxaSnapshot result; result.order=cc->cxa_order; result.entries.reserve(cc->cxa.size());
+ std::vector<uint64_t> tickets; tickets.reserve(cc->cxa.size());
+ for(const auto& entry:cc->cxa) {
+  if(entry.running) return "LOADER_INIT_CXA_RUNNING";
+  const auto callback=reinterpret_cast<uint64_t>(entry.destructor_func);
+  if(entry.guest && callback) {
+   if(!entry.order || entry.order>cc->cxa_order || !F::ValidateLoaderDeferredTicket(callback,entry.context,false)) return "LOADER_INIT_CXA_TICKET";
+   tickets.push_back(entry.context.ticket);
+  }
+  result.entries.push_back({callback,reinterpret_cast<uint64_t>(entry.destructor_object),reinterpret_cast<uint64_t>(entry.module_id),entry.order,entry.context,entry.guest});
+ }
+ std::sort(tickets.begin(),tickets.end());
+ if(std::adjacent_find(tickets.begin(),tickets.end())!=tickets.end()) return "LOADER_INIT_CXA_DUPLICATE_TICKET";
+ result.counts=F::DeferredCountsFor();
+ out=std::move(result); return nullptr;
+}
+const char* BeginLoaderCxa(const Loader::FexGuest::LoaderAuthority& authority,LoaderCxaSnapshot& before,uint64_t& registration_limit) {
+ if(const auto* reason=ReadLoaderCxa(authority,before)) return reason;
+ registration_limit=std::min<uint64_t>({registration_limit,kGuestCxaCapacity-before.order,kGuestCxaCapacity-before.entries.size(),UINT64_MAX-before.counts.principal});
+ return registration_limit ? nullptr : "LOADER_INIT_CXA_CAPACITY";
+}
+const char* VerifyLoaderCxa(const Loader::FexGuest::LoaderAuthority& authority,const LoaderCxaSnapshot& before,uint64_t module_base,uint64_t module_size,uint64_t registration_count) {
+ namespace F=Loader::FexGuest;
+ if(!Common::GuestMemory::Valid(module_base,module_size) || !registration_count || registration_count>kGuestCxaCapacity || before.order>kGuestCxaCapacity-registration_count || before.entries.size()>kGuestCxaCapacity-registration_count || before.counts.principal>UINT64_MAX-registration_count) return "LOADER_INIT_CXA_ARGUMENTS";
+ LoaderCxaSnapshot after;
+ if(const auto* reason=ReadLoaderCxa(authority,after)) return reason;
+ if(after.order!=before.order+registration_count || after.entries.size()!=before.entries.size()+registration_count || after.counts.principal!=before.counts.principal+registration_count || after.counts.child!=before.counts.child || after.counts.pins.size()!=before.counts.pins.size()) return "LOADER_INIT_CXA_DELTA";
+ if(!std::equal(before.entries.begin(),before.entries.end(),after.entries.begin())) return "LOADER_INIT_CXA_OLD_CHANGED";
+ auto expected_pins=before.counts.pins;
+ for(size_t i=before.entries.size();i<after.entries.size();++i) {
+  const auto& entry=after.entries[i];
+  if(!entry.guest || entry.order!=before.order+1+i-before.entries.size() || entry.callback<module_base || entry.callback-module_base>=module_size || !F::ValidateLoaderDeferredTicket(entry.callback,entry.context,true) || entry.context.code_id>expected_pins.size()) return "LOADER_INIT_CXA_NEW_ENTRY";
+  auto& pins=expected_pins[entry.context.code_id-1];
+  if(pins==UINT64_MAX) return "LOADER_INIT_CXA_PIN_OVERFLOW";
+  ++pins;
+ }
+ return after.counts.pins==expected_pins ? nullptr : "LOADER_INIT_CXA_PINS";
+}
+#endif
 
 using InitEnvParams = Loader::EntryParams;
 
@@ -105,6 +170,15 @@ static char* GetGuestEnvironmentVariable(const char* name) {
 	return variable == g_environment.end() ? nullptr : variable->second.get();
 }
 
+std::optional<std::string> SnapshotGuestEnvironmentVariable(const char* name) {
+	if (name == nullptr || name[0] == '\0' || std::strchr(name, '=') != nullptr) return std::nullopt;
+	std::lock_guard lock(g_environment_mutex);
+	const auto variable = g_environment.find(name);
+	if (variable == g_environment.end()) return std::nullopt;
+	const auto* value=variable->second.get();
+	return std::string(value,strnlen(value,0x4000));
+}
+
 // Returns false when the value cannot be copied (out of memory).
 static bool SetGuestEnvironmentVariable(const char* name, const char* value, int overwrite) {
 	std::lock_guard lock(g_environment_mutex);
@@ -124,6 +198,11 @@ static bool SetGuestEnvironmentVariable(const char* name, const char* value, int
 	return true;
 }
 
+#if defined(KYTY_FEX_GUEST)
+void SetGuestEnvironment(int32_t argc, uint64_t argv, uint64_t envp) {
+ g_argc=argc; g_argv=reinterpret_cast<const char* const*>(argv); g_envp=reinterpret_cast<const char* const*>(envp);
+}
+#endif
 int GetArgc() {
 	return g_argc;
 }
@@ -401,19 +480,6 @@ static KYTY_SYSV_ABI double libc_difftime(int64_t time1, int64_t time0) {
 	return std::difftime(static_cast<std::time_t>(time1), static_cast<std::time_t>(time0));
 }
 
-struct GuestTm {
-	int tm_sec;
-	int tm_min;
-	int tm_hour;
-	int tm_mday;
-	int tm_mon;
-	int tm_year;
-	int tm_wday;
-	int tm_yday;
-	int tm_isdst;
-};
-
-static_assert(sizeof(GuestTm) == 36);
 
 static GuestTm ToGuestTm(const std::tm& time) {
 	return {time.tm_sec,  time.tm_min,  time.tm_hour, time.tm_mday, time.tm_mon,
@@ -588,16 +654,85 @@ static KYTY_SYSV_ABI int cxa_atexit(cxa_destructor_func_t func, void* arg, void*
 	c.destructor_object = arg;
 	c.module_id         = d;
 
+#if defined(KYTY_FEX_GUEST)
+ if (Loader::FexGuest::IsInitialized()) {
+#if defined(KYTY_FEX_GUEST)
+  namespace F=Loader::FexGuest;
+  const char* failure=nullptr;
+  {
+   std::lock_guard registry(cc->cxa_mutex);
+   if (cc->cxa_order>=kGuestCxaCapacity) return -1;
+   failure=F::AcquireDeferredModule(reinterpret_cast<uint64_t>(func),&c.context);
+   if (!failure) {
+    c.guest=true; c.order=cc->cxa_order+1;
+    try { cc->cxa.push_back(c); }
+    catch (const std::bad_alloc&) {
+     failure=F::ReleaseDeferredCallback(c.context);
+     if (!failure) return -1;
+    }
+    if (!failure) { ++cc->cxa_order; F::CommitDeferredCallback(c.context); }
+   }
+  }
+  if (failure) {
+   if (std::strcmp(failure,"CXA_RETENTION_ALLOC_REFUSED")==0) return -1;
+   F::RequestStop(failure); return -1;
+  }
+  return 0;
+#else
+  Loader::FexGuest::RequestStop("CXA_RETENTION_CONTRACT_REQUIRED"); return -1;
+#endif
+ }
+#endif
 	cc->cxa.push_back(c);
 
 	return 0;
 }
 
+#if defined(KYTY_FEX_GUEST)
+bool LoaderCxaBinding(const Loader::SymbolRecord& symbol) {
+ return symbol.vaddr==reinterpret_cast<uint64_t>(cxa_atexit) && symbol.hle_adapter==reinterpret_cast<uint64_t>(Loader::HleRegisteredAdapter<"LibC::cxa_atexit">(cxa_atexit)) && symbol.hle_signature==Loader::HleRegisteredSignature<"LibC::cxa_atexit">(cxa_atexit);
+}
+#endif
 void KYTY_SYSV_ABI cxa_finalize(void* d) {
-	PRINT_NAME();
+ PRINT_NAME();
+ auto* cc=Common::Singleton<CContext>::Instance();
+#if defined(KYTY_FEX_GUEST)
+ if (!Loader::FexGuest::IsGuestContext()) {
+  std::lock_guard registry(cc->cxa_mutex);
+  for (const auto& entry:cc->cxa) if (entry.guest && entry.destructor_func && (d==nullptr || entry.module_id==d)) EXIT("CXA_FINALIZE_HOST_CONTEXT_REFUSED\n");
+ }
+#endif
 
-	auto* cc = Common::Singleton<CContext>::Instance();
-
+#if defined(KYTY_FEX_GUEST)
+ if (Loader::FexGuest::IsInitialized()) {
+#if defined(KYTY_FEX_GUEST)
+  namespace F=Loader::FexGuest;
+  if (!F::IsGuestContext()) { F::RequestStop("CXA_FINALIZE_CONTEXT_REFUSED"); return; }
+  for (;;) {
+   CxaDestructor selected {};
+   CxaDestructor* slot=nullptr;
+   {
+    std::lock_guard registry(cc->cxa_mutex);
+    for (auto i=cc->cxa.rbegin();i!=cc->cxa.rend();++i) {
+     if (i->guest && !i->running && i->destructor_func && (d==nullptr || i->module_id==d)) { slot=&*i; selected=*i; slot->running=true; break; }
+    }
+   }
+   if (!slot) return;
+   const bool returned=F::InvokeDeferredCallback(reinterpret_cast<uint64_t>(selected.destructor_func),reinterpret_cast<uint64_t>(selected.destructor_object),selected.context,selected.order);
+   const char* failure=nullptr;
+   {
+    std::lock_guard registry(cc->cxa_mutex);
+    if (returned) { failure=F::ReleaseDeferredCallback(selected.context); if (!failure) slot->destructor_func=nullptr; }
+    slot->running=false;
+   }
+   if (failure) F::RequestStop(failure);
+   if (!returned || failure) return;
+  }
+#else
+  Loader::FexGuest::RequestStop("CXA_RETENTION_CONTRACT_REQUIRED"); return;
+#endif
+ }
+#endif
 	for (auto i = cc->cxa.rbegin(); i != cc->cxa.rend(); ++i) {
 		auto& c = *i;
 		if ((d == nullptr || c.module_id == d) && c.destructor_func != nullptr) {
@@ -634,12 +769,22 @@ struct Info {
 	uint64_t* mspace_atomic_id_mask;
 	uint64_t* mstate_table;
 };
+static_assert(sizeof(Info)==32);
 
 void KYTY_SYSV_ABI LibcHeapGetTraceInfo(Info* info) {
 	PRINT_NAME();
 
 	EXIT_NOT_IMPLEMENTED(info->size != 32);
 
+#if defined(KYTY_FEX_GUEST)
+ if(Common::GuestMemory::FexDomain()) {
+  const uint64_t page=Loader::FexGuest::HeapTraceGuestPage();
+  EXIT_NOT_IMPLEMENTED(page==0);
+  info->mspace_atomic_id_mask=reinterpret_cast<uint64_t*>(page);
+  info->mstate_table=reinterpret_cast<uint64_t*>(page+8);
+  return;
+ }
+#endif
 	info->mspace_atomic_id_mask = &g_mspace_atomic_id_mask;
 	info->mstate_table          = g_mstate_table;
 }
@@ -648,6 +793,9 @@ int KYTY_SYSV_ABI LibcInternalExtCxaThreadAtexit(thread_atexit_destructor_t dest
                                                  void* object, void* /*module_id*/) {
 	PRINT_NAME();
 
+#if defined(KYTY_FEX_GUEST)
+ if (Loader::FexGuest::IsInitialized()) { Loader::FexGuest::RequestStop("CXA_THREAD_CALLBACK_RETENTION_UNQUALIFIED"); return -1; }
+#endif
 	g_thread_atexit_destructors.push_back({destructor, object});
 
 	return 0;

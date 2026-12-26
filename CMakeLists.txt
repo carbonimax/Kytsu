@@ -193,6 +193,13 @@ config_compiler_and_linker()
 
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
 
+# Native Darwin arm64 build: guest x86-64 code runs through FEXCore instead of Rosetta. Off by default; x86-64 builds are unaffected.
+option(KYTY_FEX_GUEST "Build the Darwin arm64 emulator with FEXCore" OFF)
+if(KYTY_FEX_GUEST)
+	set(KYTY_FEX_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/fex-darwin/FEX" CACHE PATH "FEX source tree with the Darwin arm64 port")
+	add_subdirectory("${KYTY_THIRD_PARTY_DIR}/fex-darwin" "${CMAKE_CURRENT_BINARY_DIR}/fex")
+endif()
+
 # ThinLTO for Kyty's own code only (common, the emulator and the tests built from its sources); 3rdparty above is unchanged.
 # Under Rosetta every out-of-line call is expensive, and the hot paths call small accessors across translation units.
 option(KYTY_THIN_LTO "Build Kyty's own code with ThinLTO" OFF)
@@ -548,6 +555,25 @@ function(add_kyty_full_emulator_test target source)
 	endif()
 endfunction()
 
+# Darwin arm64 build (KYTY_FEX_GUEST): the emulator sources compiled for the FEX guest, plus the guest runtime of src/fex.
+# Build it with --target kyty_emulator_fex; the x86-64 targets are not meant for this configuration.
+if(KYTY_FEX_GUEST)
+	target_compile_definitions(common PRIVATE KYTY_FEX_GUEST=1)
+	add_executable(kyty_emulator_fex EXCLUDE_FROM_ALL "${KYTY_SOURCE_DIR}/fex/frontend.cpp" ${kyty_emulator_src}
+		"${KYTY_SOURCE_DIR}/fex/fexGuest.cpp" "${KYTY_SOURCE_DIR}/fex/pthreadHandles.cpp")
+	target_link_libraries(kyty_emulator_fex PRIVATE ${kyty_emulator_link_libraries} kyty_fex pthread ${CMAKE_DL_LIBS})
+	target_include_directories(kyty_emulator_fex PRIVATE ${inc_headers})
+	# The FEX guest runtime uses exceptions and RTTI (FEXCore headers); the rest of Kyty builds without them.
+	target_compile_options(kyty_emulator_fex PRIVATE -frtti -fexceptions)
+	target_compile_definitions(kyty_emulator_fex PRIVATE KYTY_FEX_GUEST=1)
+	# Test build: the guest fixtures of tests/fex and the hooks they drive.
+	option(KYTY_FEX_CAPTURE_FIXTURE "Build the FEX guest fixtures into kyty_emulator_fex" OFF)
+	if(KYTY_FEX_CAPTURE_FIXTURE)
+		target_include_directories(kyty_emulator_fex PRIVATE "${KYTY_TESTS_DIR}/fex")
+		target_compile_definitions(kyty_emulator_fex PRIVATE KYTY_FEX_CAPTURE_FIXTURE=1 KYTY_FEX_TEST_HOOKS=1)
+	endif()
+endif()
+
 # The macOS x86_64 guest address space needs its .zerofill segments anchored
 # by linker flags, or the kernel kills the binary on load (posix_spawn EIO).
 function(configure_macos_guest_address_space target)
@@ -857,6 +883,10 @@ target_include_directories(audio_out2_port_tests PRIVATE ${inc_headers})
 add_executable(audio_out_timing_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/AudioOutTimingTests.cpp")
 target_link_libraries(audio_out_timing_tests common fmt::fmt SDL3::SDL3-static kyty_spatial_audio)
 target_include_directories(audio_out_timing_tests PRIVATE ${inc_headers})
+if(KYTY_FEX_GUEST)
+	target_compile_definitions(audio_out_timing_tests PRIVATE KYTY_FEX_GUEST=1)
+	target_compile_options(audio_out_timing_tests PRIVATE -fexceptions)
+endif()
 
 add_executable(ngs2_sampler_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/Ngs2SamplerTests.cpp"
@@ -1159,7 +1189,7 @@ target_sources(user_service_tests PRIVATE "${KYTY_TESTS_DIR}/TimeZoneTests.cpp")
 
 # These tests use exceptions.
 if(NOT KYTY_CLANG_CL)
-	foreach(kyty_exception_test scalar_provenance_tests resource_tracking_tests shader_optimization_tests
+	foreach(kyty_exception_test scalar_provenance_tests resource_tracking_tests shader_optimization_tests avplayer_file_tests
 			virtual_memory_allocation_tests)
 		target_compile_options(${kyty_exception_test} PRIVATE -fexceptions)
 	endforeach()

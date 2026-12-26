@@ -73,11 +73,6 @@ struct SystemServiceStatus {
 	uint8_t reserved[127]              = {};
 };
 
-struct SystemServiceEvent {
-	int32_t event_type;
-	uint8_t data[8192];
-};
-
 static std::mutex          g_event_mutex;
 static std::deque<int32_t> g_events;
 
@@ -90,6 +85,10 @@ struct SystemServiceDisplaySafeAreaInfo {
 	float   ratio;
 	uint8_t reserved[128];
 };
+
+#if defined(KYTY_FEX_GUEST)
+static_assert(PARAM_ID_SYSTEM_NAME==6 && offsetof(SystemServiceDisplaySafeAreaInfo,ratio)==0 && sizeof(float)==4 && alignof(SystemServiceDisplaySafeAreaInfo)==4);
+#endif
 
 struct SystemServiceHdrToneMapLuminance {
 	float max_full_frame_tone_map_luminance;

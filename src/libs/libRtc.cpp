@@ -1,6 +1,7 @@
 #include "common/abi.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#include "libs/rtc.h"
 #include "loader/symbolDatabase.h"
 
 #include <chrono>
@@ -42,12 +43,6 @@ struct RtcDateTime {
 };
 
 static_assert(sizeof(RtcDateTime) == 16);
-
-struct RtcTick {
-	uint64_t tick;
-};
-
-static_assert(sizeof(RtcTick) == 8);
 
 static int GetDaysInMonth(int year, int month) {
 	if (year <= 0 || year > 9999) {

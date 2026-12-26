@@ -36,6 +36,14 @@ struct SceHttpUriElement {
 	uint8_t  reserved[10] {};
 };
 
+#if defined(KYTY_FEX_GUEST)
+static_assert(sizeof(SceHttpUriElement)==80 && alignof(SceHttpUriElement)==8);
+static_assert(offsetof(SceHttpUriElement,scheme)==8 && offsetof(SceHttpUriElement,username)==16 &&
+              offsetof(SceHttpUriElement,password)==24 && offsetof(SceHttpUriElement,hostname)==32 &&
+              offsetof(SceHttpUriElement,path)==40 && offsetof(SceHttpUriElement,query)==48 &&
+              offsetof(SceHttpUriElement,fragment)==56);
+#endif
+
 struct UriPart {
 	const char* begin = nullptr;
 	size_t      len   = 0;

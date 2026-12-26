@@ -1,9 +1,11 @@
 #include "libs/libcStdio.h"
 
 #include "common/assert.h"
+#include "common/guestMemory.h"
 #include "common/logging/log.h"
 
 #include <cinttypes>
+#include <cstring>
 #include <string>
 
 namespace Libs::LibcStdio {
@@ -43,7 +45,11 @@ static uint64_t ReadDefinedSlot(const Loader::SymbolDatabase* exports, const cha
                                 bool* defined) {
 	const auto variable = FindExport(exports, slot_nid, Loader::SymbolType::Object);
 	*defined            = variable != 0;
-	return variable != 0 ? *reinterpret_cast<const uint64_t*>(variable) : 0;
+	uint64_t value = 0;
+	if (variable != 0) {
+		std::memcpy(&value, Common::GuestMemory::Pointer<const void>(variable, sizeof(value)), sizeof(value));
+	}
+	return value;
 }
 
 /// Picks the value for one slot. A slot variable defined by libc.prx wins because the game

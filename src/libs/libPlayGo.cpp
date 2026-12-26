@@ -13,7 +13,7 @@
 
 namespace Libs {
 
-LIB_NAME("PlayGo", "PlayGo");
+LIB_VERSION("PlayGo", 1, "PlayGo", 1, 0);
 
 namespace PlayGo {
 

@@ -40,6 +40,11 @@ struct NpWebApi2ResponseInformationOption {
 	size_t  error_object_size;
 	size_t  response_data_size;
 };
+#if defined(KYTY_FEX_GUEST)
+static_assert(sizeof(NpWebApi2ResponseInformationOption)==32 && alignof(NpWebApi2ResponseInformationOption)==8);
+static_assert(offsetof(NpWebApi2ResponseInformationOption,http_status)==0 && offsetof(NpWebApi2ResponseInformationOption,error_object)==8);
+static_assert(offsetof(NpWebApi2ResponseInformationOption,error_object_size)==16 && offsetof(NpWebApi2ResponseInformationOption,response_data_size)==24);
+#endif
 
 struct NpWebApi2Request {
 	std::string api_group;

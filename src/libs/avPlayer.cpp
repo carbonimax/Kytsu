@@ -1,21 +1,25 @@
 #include "common/common.h"
 #include "common/file.h"
+#include "common/guestMemory.h"
 #include "common/logging/log.h"
+#include "graphics/host_gpu/renderer/perfStats.h"
 #include "kernel/fileSystem.h"
 #include "kernel/pthread.h"
 #include "libs/audio.h"
+#include "libs/avPlayerAbi.h"
 #include "libs/libs.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cctype>
+#include <cinttypes>
 #include <cerrno>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -28,8 +32,8 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <thread>
 #include <utility>
-#include <vector>
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -44,18 +48,7 @@ extern "C" {
 
 namespace Libs::Audio::AvPlayer {
 
-LIB_NAME("AvPlayer", "AvPlayer");
-
-using AvPlayerAllocate          = KYTY_SYSV_ABI void* (*)(void*, uint32_t, uint32_t);
-using AvPlayerDeallocate        = KYTY_SYSV_ABI void (*)(void*, void*);
-using AvPlayerAllocateTexture   = KYTY_SYSV_ABI void* (*)(void*, uint32_t, uint32_t);
-using AvPlayerDeallocateTexture = KYTY_SYSV_ABI void (*)(void*, void*);
-using AvPlayerOpenFile          = KYTY_SYSV_ABI int (*)(void*, const char*);
-using AvPlayerCloseFile         = KYTY_SYSV_ABI int (*)(void*);
-using AvPlayerReadOffsetFile    = KYTY_SYSV_ABI int (*)(void*, uint8_t*, uint64_t, uint32_t);
-using AvPlayerSizeFile          = KYTY_SYSV_ABI uint64_t (*)(void*);
-using AvPlayerEventCallback     = KYTY_SYSV_ABI void (*)(void*, int32_t, int32_t, void*);
-using Bool                      = uint8_t;
+LIB_VERSION("AvPlayer", 1, "AvPlayer", 1, 0);
 
 constexpr int32_t  AVPLAYER_EVENT_STATE_STOP       = 0x01;
 constexpr int32_t  AVPLAYER_EVENT_STATE_READY      = 0x02;
@@ -78,54 +71,11 @@ constexpr int      AVPLAYER_AUDIO_BUFFERS          = 8;
 // Longest wait for a thread that stopped polling IsActive before the end; only then does time decide.
 constexpr auto AVPLAYER_END_EVENT_LIMIT = std::chrono::milliseconds(500);
 
-enum AvPlayerUriType : uint32_t { AvPlayerUriTypeSource = 0 };
-enum AvPlayerSourceType : uint32_t {
-	AvPlayerSourceUnknown  = 0,
-	AvPlayerSourceFileMp4  = 1,
-	AvPlayerSourceFileWebm = 2,
-	AvPlayerSourceHls      = 8
-};
-
-enum AvPlayerDebuglevels : int {
-	AvplayerDbgNone,
-	AvplayerDbgInfo,
-	AvplayerDbgWarnings,
-	AvplayerDbgAll
-};
 enum AvPlayerStreamType : uint32_t {
 	AvPlayerStreamUnknown   = 0,
 	AvPlayerStreamVideo     = 1,
 	AvPlayerStreamAudio     = 2,
 	AvPlayerStreamTimedText = 3
-};
-enum AvPlayerVideoDecoderType : uint32_t {
-	AvPlayerVideoDecoderDefault   = 0,
-	AvPlayerVideoDecoderSoftware2 = 1
-};
-enum AvPlayerAudioDecoderType : uint32_t { AvPlayerAudioDecoderDefault = 0 };
-enum AvPlayerAudioChannelOrder : uint32_t {
-	AvPlayerAudioChannelOrderDefault = 0,
-	AvPlayerAudioChannelOrderExt     = 1,
-	AvPlayerAudioChannelOrderLsRs    = 2
-};
-
-struct AvPlayerMemAllocator {
-	void*                     object_pointer     = nullptr;
-	AvPlayerAllocate          allocate           = nullptr;
-	AvPlayerDeallocate        deallocate         = nullptr;
-	AvPlayerAllocateTexture   allocate_texture   = nullptr;
-	AvPlayerDeallocateTexture deallocate_texture = nullptr;
-};
-struct AvPlayerFileReplacement {
-	void*                  object_pointer = nullptr;
-	AvPlayerOpenFile       open           = nullptr;
-	AvPlayerCloseFile      close          = nullptr;
-	AvPlayerReadOffsetFile read_offset    = nullptr;
-	AvPlayerSizeFile       size           = nullptr;
-};
-struct AvPlayerEventReplacement {
-	void*                 object_pointer = nullptr;
-	AvPlayerEventCallback event_callback = nullptr;
 };
 static void emit_event(AvPlayerEventReplacement event, int32_t id, void* data = nullptr) {
 	if (event.event_callback != nullptr) {
@@ -250,89 +200,6 @@ private:
 	LibKernel::Pthread     m_thread = nullptr;
 };
 
-struct AvPlayerUri {
-	const char* name   = nullptr;
-	uint32_t    length = 0;
-};
-struct AvPlayerSourceDetails {
-	AvPlayerUri        uri;
-	uint8_t            reserved1[64] = {};
-	AvPlayerSourceType source_type   = AvPlayerSourceUnknown;
-	uint8_t            reserved2[44] = {};
-};
-struct AvPlayerInitData {
-	AvPlayerMemAllocator     memory_replacement;
-	AvPlayerFileReplacement  file_replacement;
-	AvPlayerEventReplacement event_replacement;
-	AvPlayerDebuglevels      debug_level                   = AvplayerDbgNone;
-	uint32_t                 base_priority                 = 0;
-	int32_t                  num_output_video_framebuffers = 0;
-	Bool                     auto_start                    = 0;
-	uint8_t                  reserved[3]                   = {};
-	const char*              default_language              = nullptr;
-};
-struct AvPlayerThreadInfo {
-	uint32_t priority     = 0;
-	uint32_t stack_size   = 0;
-	uint64_t affinity     = 0;
-	uint8_t  reserved[32] = {};
-};
-struct AvPlayerInitDataEx {
-	size_t                   this_size = 0;
-	AvPlayerMemAllocator     memory_replacement;
-	AvPlayerFileReplacement  file_replacement;
-	AvPlayerEventReplacement event_replacement;
-	const char*              default_language = nullptr;
-	AvPlayerDebuglevels      debug_level      = AvplayerDbgNone;
-	Bool                     auto_start       = 0;
-	uint8_t                  reserved[3]      = {};
-	AvPlayerThreadInfo       audio_decoder;
-	AvPlayerThreadInfo       video_decoder;
-	AvPlayerThreadInfo       demuxer;
-	AvPlayerThreadInfo       event;
-	AvPlayerThreadInfo       call_queue;
-	AvPlayerThreadInfo       http_command_processor;
-	AvPlayerThreadInfo       http_segment_manager;
-	AvPlayerThreadInfo       http_streamlist;
-	AvPlayerThreadInfo       file_streaming;
-	int32_t                  num_output_video_framebuffers = 0;
-	uint8_t                  reserved2[4]                  = {};
-};
-struct AvPlayerDecoderInit {
-	union {
-		AvPlayerVideoDecoderType video_type;
-		AvPlayerAudioDecoderType audio_type;
-		uint8_t                  reserved[4];
-	} decoder_type {};
-	uint8_t reserved[4] = {};
-	union {
-		struct {
-			uint64_t cpu_affinity_mask;
-			int32_t  cpu_thread_priority;
-			uint8_t  decode_input_queue_depth;
-			uint8_t  compute_pipe_id;
-			uint8_t  compute_queue_id;
-			uint8_t  reserved[17];
-		} video_sw2;
-		struct {
-			AvPlayerAudioChannelOrder audio_channel_order;
-			uint8_t                   reserved[28];
-		} audio;
-		uint8_t reserved[32];
-	} decoder_params {};
-};
-struct AvPlayerHttpContext {
-	uint32_t http_context_id = 0;
-	uint32_t ssl_context_id  = 0;
-};
-struct AvPlayerPostInitData {
-	uint32_t            demux_video_buffer_size = 0;
-	uint8_t             reserved[4]             = {};
-	AvPlayerDecoderInit video_decoder_init;
-	AvPlayerDecoderInit audio_decoder_init;
-	AvPlayerHttpContext http_context;
-	uint8_t             reserved2[56] = {};
-};
 struct AvPlayerStartInfoEx {
 	size_t   this_size               = 0;
 	uint64_t start_time_milliseconds = 0;
@@ -435,10 +302,13 @@ struct AvPlayerStreamInfoEx {
 	uint64_t                duration = 0;
 };
 
-static_assert(offsetof(AvPlayerPostInitData, video_decoder_init) == 8);
+static_assert(sizeof(AvPlayerStreamInfo)==AvPlayerStreamInfoBytes && alignof(AvPlayerStreamInfo)==8);
 static_assert(offsetof(AvPlayerVideoEx, framerate) == 48);
 static_assert(sizeof(AvPlayerStreamDetailsEx) == 80);
+static_assert(sizeof(AvPlayerStreamInfoEx) == AvPlayerStreamInfoExBytes && alignof(AvPlayerStreamInfoEx) == 8);
 static_assert(offsetof(AvPlayerStreamInfoEx, duration) == 96);
+static_assert(sizeof(AvPlayerFrameInfoEx) == AvPlayerFrameInfoExBytes && alignof(AvPlayerFrameInfoEx) == 8);
+static_assert(offsetof(AvPlayerFrameInfoEx, time_stamp) == AvPlayerFrameInfoExTimestampOffset);
 static_assert(offsetof(AvPlayerFrameInfoEx, details) == 24);
 
 static std::string fferr(int e) {
@@ -758,6 +628,25 @@ public:
 		return ctx != nullptr;
 	}
 	AVIOContext* Context() const { return ctx; }
+	bool Capture(uint64_t limit) {
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		if (!opened || !size || size > limit || size > SIZE_MAX) {
+			return false;
+		}
+		if (!snapshot.empty()) {
+			return true;
+		}
+		std::vector<uint8_t> bytes(static_cast<size_t>(size));
+		while (pos < size) {
+			const auto count = static_cast<int>(std::min<uint64_t>(size - pos, 64 * 1024));
+			if (Read(this, bytes.data() + pos, count) <= 0 || std::chrono::steady_clock::now() >= deadline) {
+				return false;
+			}
+		}
+		pos = 0;
+		snapshot = std::move(bytes);
+		return true;
+	}
 
 private:
 	static int Read(void* opaque, uint8_t* buf, int len) {
@@ -767,7 +656,10 @@ private:
 		}
 		len      = static_cast<int>(std::min<uint64_t>(len, s->size - s->pos));
 		int read = 0;
-		if (s->opened && s->guest_read.Valid()) {
+		if (!s->snapshot.empty()) {
+			std::memcpy(buf, s->snapshot.data() + s->pos, static_cast<size_t>(len));
+			read = len;
+		} else if (s->opened && s->guest_read.Valid()) {
 			len  = std::min<int>(len, static_cast<int>(s->guest_read.Size()));
 			read = s->file.read_offset(s->file.object_pointer, s->guest_read.Get(), s->pos,
 			                           static_cast<uint32_t>(len));
@@ -821,6 +713,7 @@ private:
 	bool                    opened = false;
 	uint64_t                pos    = 0;
 	uint64_t                size   = 0;
+	std::vector<uint8_t>    snapshot;
 	AVIOContext*            ctx    = nullptr;
 };
 
@@ -843,9 +736,9 @@ static bool SkipLateVideo() {
 
 class Source {
 public:
-	Source(AvPlayerMemAllocator m, AvPlayerFileReplacement f, EventQueue* e, int32_t video_buffers,
-	       bool vdec2, uint32_t demux_buffer_size)
-	    : mem(m), file(f), events(e),
+	Source(AvPlayerMemAllocator m, AvPlayerFileReplacement f, AvPlayerEventReplacement e,
+	       int32_t video_buffers, bool vdec2, uint32_t demux_buffer_size)
+	    : mem(m), file(f), event(e),
 	      max_video_buffers(std::clamp(video_buffers <= 0 ? 2 : video_buffers, 2, 16)),
 	      use_vdec2(vdec2),
 	      video_packets(
@@ -855,7 +748,7 @@ public:
 	          std::clamp(demux_buffer_size == 0 ? AVPLAYER_DEMUX_BUFFER_DEFAULT : demux_buffer_size,
 	                     AVPLAYER_DEMUX_BUFFER_MIN, AVPLAYER_DEMUX_BUFFER_MAX)) {}
 	~Source() { Close(); }
-	int Init(const std::string& p, AvPlayerSourceType requested) {
+	int Init(const std::string& p, AvPlayerSourceType requested, uint64_t media_limit) {
 		path        = path_from_source_uri(p);
 		source_type = requested == AvPlayerSourceUnknown ? source_type_from_path(path) : requested;
 		if (source_type == AvPlayerSourceHls) {
@@ -872,8 +765,15 @@ public:
 			return static_cast<Source*>(opaque)->interrupt_io.load() ? 1 : 0;
 		};
 		raw->interrupt_callback.opaque = this;
-		streamer                       = std::make_unique<FileStreamer>(file, mem);
-		if (!streamer->Init(path)) {
+		if (media_limit) {
+			// A guest source only grants access to the snapshot supplied by its file callbacks.
+			raw->io_open = [](AVFormatContext*, AVIOContext**, const char*, int, AVDictionary**) {
+				return AVERROR(EACCES);
+			};
+		}
+		// The guest probe's read shim already stages through guest memory.
+		streamer = std::make_unique<FileStreamer>(file, media_limit ? AvPlayerMemAllocator{} : mem);
+		if (!streamer->Init(path) || (media_limit && !streamer->Capture(media_limit))) {
 			avformat_free_context(raw);
 			return AVPLAYER_ERROR_OPERATION_FAILED;
 		}
@@ -960,7 +860,16 @@ public:
 		if (!restart) {
 			return 0;
 		}
-		return StartImpl(time, was_paused);
+		return StartImpl(time, was_paused, false, "change");
+	}
+	bool PrepareGuestPlayback(const AvPlayerMemAllocator& allocator) {
+		std::scoped_lock lifecycle_lock(lifecycle_mutex);
+		if (state != State::Ready || !video_id || audio_id) {
+			return false;
+		}
+		mem = allocator;
+		host_workers = true;
+		return true;
 	}
 	int Start(uint64_t ms = 0) {
 		std::scoped_lock lifecycle_lock(lifecycle_mutex);
@@ -981,7 +890,7 @@ public:
 		}
 		return rc;
 	}
-	int StartImpl(uint64_t ms, bool paused_after_start = false, bool show_seek_frame = false) {
+	int StartImpl(uint64_t ms, bool paused_after_start = false, bool show_seek_frame = false, const char* operation = "start") {
 		{
 			std::lock_guard lock(mutex);
 			state = State::Ready;
@@ -994,6 +903,7 @@ public:
 		interrupt_io = false;
 
 		int result = 0;
+		int seek_result = 0;
 		{
 			std::lock_guard lock(mutex);
 			ResetNoLock(true);
@@ -1014,7 +924,7 @@ public:
 				state = State::Stopped;
 				return AVPLAYER_ERROR_NO_MEMORY;
 			}
-			SeekNoLock(ms);
+			seek_result = SeekNoLock(ms);
 			start_time_ms = ms;
 			clock_start   = std::chrono::steady_clock::now();
 			paused_extra  = {};
@@ -1025,20 +935,20 @@ public:
 			first_video_poll = true;
 		}
 
-		if (!StartWorkers()) {
+		if (!StartWorkers(operation, seek_result)) {
 			std::lock_guard lock(mutex);
 			state = State::Stopped;
 			ResetNoLock(true);
 			result = AVPLAYER_ERROR_OPERATION_FAILED;
 		}
 		if (result == 0 && video_id) {
-			::printf("AvPlayer video started playing\n");
+			std::puts("AvPlayer video started playing");
 		}
 		return result;
 	}
 	int Stop() {
-		bool report_stop       = false;
-		bool was_playing_video = false;
+		bool                     was_playing_video = false;
+		AvPlayerEventReplacement stop_event {};
 		{
 			std::scoped_lock lifecycle_lock(lifecycle_mutex);
 			{
@@ -1046,7 +956,9 @@ public:
 				if (state == State::Playing) {
 					was_playing_video = video_id.has_value();
 					// A stream that ended on its own reports STATE_STOP here only if it is still held.
-					report_stop = !end_reported || (events != nullptr && events->DropStop());
+					if (!end_reported || (events != nullptr && events->DropStop())) {
+						stop_event = event;
+					}
 				}
 				state = State::Stopped;
 			}
@@ -1055,15 +967,18 @@ public:
 				std::lock_guard lock(mutex);
 				ResetNoLock();
 			}
-			if (report_stop && events != nullptr) {
+			if (events != nullptr && stop_event.event_callback != nullptr) {
 				events->Post(AVPLAYER_EVENT_STATE_STOP);
+				stop_event = {};
 			}
 		}
 		if (was_playing_video) {
 			::printf("AvPlayer video stopped\n");
 		}
+		emit_event(stop_event, AVPLAYER_EVENT_STATE_STOP);
 		return 0;
 	}
+	void SetEventQueue(EventQueue* queue) { events = queue; }
 	int Pause() {
 		std::scoped_lock lifecycle_lock(lifecycle_mutex);
 		{
@@ -1102,19 +1017,18 @@ public:
 		std::lock_guard lock(mutex);
 		trick_speed = v;
 	}
-	bool Active() {
+	// caller_reports is set when the caller must report STATE_STOP, see ReportNaturalEndNoLock.
+	bool Active(bool& caller_reports) {
 		std::lock_guard lock(mutex);
 		const bool active = state == State::Ready ||
 		                    (state == State::Playing && !pipeline_failed && !DrainedNoLock());
 		active_polls[std::this_thread::get_id()] = active;
-		if (!active) {
-			ReportNaturalEndNoLock();
-		}
+		caller_reports = !active && ReportNaturalEndNoLock();
 		return active;
 	}
-	void ReportNaturalEnd() {
+	bool ReportNaturalEnd() {
 		std::lock_guard lock(mutex);
-		ReportNaturalEndNoLock();
+		return ReportNaturalEndNoLock();
 	}
 	uint64_t CurrentTime() const {
 		std::lock_guard lock(mutex);
@@ -1130,7 +1044,7 @@ public:
 			}
 			was_paused = paused;
 		}
-		return StartImpl(ms, was_paused, true);
+		return StartImpl(ms, was_paused, true, "jump");
 	}
 	uint64_t CurrentTimeNoLock() const {
 		if (state != State::Playing) {
@@ -1174,8 +1088,13 @@ public:
 			return false;
 		}
 		const bool deliver_seek_frame = paused && seek_video_frame_pending;
-		if (paused && !deliver_seek_frame) {
+		const auto pending = guest_video_delivery.load(std::memory_order_acquire);
+		if (paused && !deliver_seek_frame && pending != GuestVideoDelivery::SeekPreview) {
 			return false;
+		}
+		if (pending != GuestVideoDelivery::Complete) {
+			*out = current_video->info;
+			return true;
 		}
 		// Some games rely on the first poll after Start getting no frame, as when decoding has only begun.
 		// Our decoder can be ready before that poll: the frame then goes to the next one.
@@ -1186,8 +1105,9 @@ public:
 			if (deliver_seek_frame || sync_mode != 0) {
 				return true;
 			}
-			auto now = CurrentTimeNoLock();
-			return now == 0 || candidate.info.time_stamp + candidate.timestamp_offset <= now;
+			const auto now = CurrentTimeNoLock();
+			const auto due_ms = candidate.info.time_stamp + candidate.timestamp_offset;
+			return now == 0 || due_ms <= now;
 		});
 		if (!frame) {
 			return false;
@@ -1198,6 +1118,7 @@ public:
 			while (auto later = video_frames.TryPopIf([&](const ReadyFrame& candidate) {
 				       return now != 0 && candidate.info.time_stamp + candidate.timestamp_offset <= now;
 			       })) {
+				RecordLoopBoundary(*frame);
 				video_buffers.Push(std::move(frame->buffer));
 				frame = std::move(later);
 			}
@@ -1211,11 +1132,20 @@ public:
 		}
 		current_video = std::move(*frame);
 		*out          = current_video->info;
+		if (host_workers) {
+			// The FEX bridge still has to publish pixels and the frame record.
+			guest_video_delivery.store(deliver_seek_frame ? GuestVideoDelivery::SeekPreview
+			                                             : GuestVideoDelivery::Pending,
+			                           std::memory_order_release);
+		}
 		RecordLoopBoundary(*current_video);
 		if (deliver_seek_frame) {
 			seek_video_frame_pending = false;
 		}
 		return true;
+	}
+	void CommitGuestVideoFrame() noexcept {
+		guest_video_delivery.store(GuestVideoDelivery::Complete, std::memory_order_release);
 	}
 	bool Audio(AvPlayerFrameInfo* out) {
 		if (out == nullptr) {
@@ -1259,15 +1189,18 @@ public:
 
 private:
 	enum class State { Ready, Playing, Stopped };
+	enum class GuestVideoDelivery { Complete, Pending, SeekPreview };
 
 	// Reports STATE_STOP once per playback when a non-looping stream has been played to its end.
 	// A game may react both to an inactive player, on the thread that polls it, and to the event,
 	// on the event thread. The event waits until every thread that polls IsActive has seen the end,
 	// so it never overtakes such a thread. Start, Jump and stream changes drop it and re-arm it.
-	void ReportNaturalEndNoLock() {
+	// Without an event thread it returns true once, and the caller reports STATE_STOP.
+	bool ReportNaturalEndNoLock() {
 		if (state != State::Playing || loop || pipeline_failed || !DrainedNoLock()) {
-			return;
+			return false;
 		}
+		const bool caller_reports = events == nullptr && !end_reported;
 		if (!end_reported) {
 			end_reported = true;
 			if (video_id) {
@@ -1281,9 +1214,11 @@ private:
 		    std::ranges::none_of(active_polls, [](const auto& poll) { return poll.second; })) {
 			events->ReleaseStop();
 		}
+		return caller_reports;
 	}
 	bool DrainedNoLock() const {
-		return demux_eof && video_done && audio_done && video_frames.Empty() &&
+		return guest_video_delivery.load(std::memory_order_acquire) == GuestVideoDelivery::Complete &&
+		       demux_eof && video_done && audio_done && video_frames.Empty() &&
 		       audio_frames.Empty();
 	}
 	void RecordLoopBoundary(const ReadyFrame& frame) {
@@ -1300,6 +1235,7 @@ private:
 		streamer.reset();
 	}
 	void ResetNoLock(bool retain_output_buffers = false) {
+		guest_video_delivery.store(GuestVideoDelivery::Complete, std::memory_order_release);
 		video_packets.Clear();
 		audio_packets.Clear();
 		video_frames.Clear();
@@ -1425,12 +1361,12 @@ private:
 		}
 		return true;
 	}
-	void SeekNoLock(uint64_t ms) {
+	int SeekNoLock(uint64_t ms) {
 		int     sid = video_id.value_or(audio_id.value_or(-1));
 		int64_t ts  = sid >= 0 ? av_rescale_q(static_cast<int64_t>(ms), AVRational {1, 1000},
 		                                      fmt->streams[sid]->time_base)
 		                       : static_cast<int64_t>(ms) * 1000;
-		avformat_seek_file(fmt, sid, INT64_MIN, ts, INT64_MAX, 0);
+		const int result = avformat_seek_file(fmt, sid, INT64_MIN, ts, INT64_MAX, 0);
 		if (video_ctx != nullptr) {
 			avcodec_flush_buffers(video_ctx);
 		}
@@ -1439,6 +1375,7 @@ private:
 		}
 		video_packets.Clear();
 		audio_packets.Clear();
+		return result;
 	}
 	static KYTY_SYSV_ABI void* DemuxEntry(void* arg) {
 		static_cast<Source*>(arg)->Demux();
@@ -1461,7 +1398,7 @@ private:
 		thread = created;
 		return true;
 	}
-	bool StartWorkers() {
+	bool StartWorkers(const char* operation, int seek_result) {
 		std::unique_lock lock(mutex);
 		worker_stop     = false;
 		interrupt_io    = false;
@@ -1470,7 +1407,16 @@ private:
 		demux_eof       = false;
 		video_done      = !video_id;
 		audio_done      = !audio_id;
-		if ((video_id && !CreateWorker(video_thread, VideoDecoderEntry, "AvPlayerVideoDecoder")) ||
+		if (host_workers) {
+			try {
+				host_video = std::thread([this] { VideoDecoder(); });
+				host_demux = std::thread([this] { Demux(); });
+			} catch (const std::system_error&) {
+				lock.unlock();
+				StopWorkers();
+				return false;
+			}
+		} else if ((video_id && !CreateWorker(video_thread, VideoDecoderEntry, "AvPlayerVideoDecoder")) ||
 		    (audio_id && !CreateWorker(audio_thread, AudioDecoderEntry, "AvPlayerAudioDecoder")) ||
 		    !CreateWorker(demux_thread, DemuxEntry, "AvPlayerDemuxer")) {
 			lock.unlock();
@@ -1493,6 +1439,8 @@ private:
 			interrupt_io = true;
 		}
 		NotifyWorkers();
+		if (host_demux.joinable()) host_demux.join();
+		if (host_video.joinable()) host_video.join();
 		if (demux_thread != nullptr) {
 			LibKernel::PthreadJoin(demux_thread, nullptr);
 			demux_thread = nullptr;
@@ -1900,6 +1848,7 @@ private:
 	}
 	AvPlayerMemAllocator                     mem;
 	AvPlayerFileReplacement                  file;
+	AvPlayerEventReplacement                 event;
 	EventQueue*                              events            = nullptr;
 	int                                      max_video_buffers = 2;
 	int                                      video_hold        = HeldVideoBuffers(max_video_buffers);
@@ -1925,8 +1874,11 @@ private:
 	WorkQueue<ReadyFrame>                    video_frames;
 	WorkQueue<ReadyFrame>                    audio_frames;
 	std::optional<ReadyFrame>                current_video;
+	std::atomic<GuestVideoDelivery>          guest_video_delivery {GuestVideoDelivery::Complete};
 	std::deque<std::unique_ptr<GuestBuffer>> held_video;
 	std::optional<ReadyFrame>                current_audio;
+	bool host_workers = false;
+	std::thread host_video, host_demux;
 	LibKernel::Pthread                       demux_thread = nullptr;
 	LibKernel::Pthread                       video_thread = nullptr;
 	LibKernel::Pthread                       audio_thread = nullptr;
@@ -1959,13 +1911,18 @@ private:
 struct AvPlayerInternal {
 	AvPlayerMemAllocator     mem;
 	AvPlayerFileReplacement  file;
+	AvPlayerEventReplacement event;
 	AvPlayerPostInitData     post_init {};
+	bool                     guest_callbacks_unbound = false;
+	uint64_t                 guest_media_limit = 0;
+	bool                     guest_playback_bound = false;
 	bool                     auto_start        = false;
 	int32_t                  video_buffers     = 2;
 	uint32_t                 sync_mode         = 0;
 	uint32_t                 start_bandwidth   = 0;
 	uint32_t                 minimum_bandwidth = 0;
 	uint32_t                 maximum_bandwidth = 0;
+	// The player's event thread; the FEX build has none and calls the guest on its calling thread.
 	std::unique_ptr<EventQueue> events;
 	std::unique_ptr<Source>  source;
 };
@@ -1973,15 +1930,41 @@ struct AvPlayerInternal {
 static bool valid_allocators(const AvPlayerMemAllocator& m) {
 	return m.allocate && m.deallocate && m.allocate_texture && m.deallocate_texture;
 }
+static void post_event(AvPlayerInternal* h, int32_t id, std::optional<int32_t> data = std::nullopt) {
+	if (h->events != nullptr) {
+		h->events->Post(id, data);
+		return;
+	}
+	int32_t value = data.value_or(0);
+	emit_event(h->event, id, data.has_value() ? &value : nullptr);
+}
+// The callback the calling thread runs for state events; none with an event thread, where Source posts
+// them itself, in the order of its transitions. Read it before the transition: the game may close the
+// player as soon as the event is out.
+static AvPlayerEventReplacement caller_event(const AvPlayerInternal* h) {
+	return h->events == nullptr ? h->event : AvPlayerEventReplacement {};
+}
 static void pump_warnings(AvPlayerInternal* h) {
 	if (h == nullptr || h->source == nullptr) {
 		return;
 	}
-	std::vector<EventQueue::Event> warnings;
-	while (auto w = h->source->TakeWarning()) {
-		warnings.emplace_back(AVPLAYER_EVENT_WARNING_ID, *w);
+	if (h->events != nullptr) {
+		std::vector<EventQueue::Event> warnings;
+		while (auto w = h->source->TakeWarning()) {
+			warnings.emplace_back(AVPLAYER_EVENT_WARNING_ID, *w);
+		}
+		h->events->Post(warnings);
+		return;
 	}
-	h->events->Post(warnings);
+	while (auto w = h->source->TakeWarning()) {
+		post_event(h, AVPLAYER_EVENT_WARNING_ID, *w);
+	}
+}
+static void report_natural_end(AvPlayerInternal* h) {
+	const auto event = caller_event(h);
+	if (h->source->ReportNaturalEnd()) {
+		emit_event(event, AVPLAYER_EVENT_STATE_STOP);
+	}
 }
 static AvPlayerInternal* create_player(const AvPlayerMemAllocator&     mem,
                                        const AvPlayerFileReplacement&  file,
@@ -1993,13 +1976,16 @@ static AvPlayerInternal* create_player(const AvPlayerMemAllocator&     mem,
 	auto* h          = new AvPlayerInternal;
 	h->mem           = mem;
 	h->file          = file;
-	h->events        = std::make_unique<EventQueue>(event);
+	h->event         = event;
 	h->auto_start    = auto_start || event.event_callback == nullptr;
 	h->video_buffers = std::clamp(video_buffers <= 0 ? 2 : video_buffers, 2, 16);
 	h->post_init.demux_video_buffer_size = 4 * 1024 * 1024;
-	if (event.event_callback != nullptr && !h->events->Start()) {
-		delete h;
-		return nullptr;
+	if (!Common::GuestMemory::FexBuild && event.event_callback != nullptr) {
+		h->events = std::make_unique<EventQueue>(event);
+		if (!h->events->Start()) {
+			delete h;
+			return nullptr;
+		}
 	}
 	return h;
 }
@@ -2007,19 +1993,34 @@ static int add_source(AvPlayerInternal* h, const std::string& filename, AvPlayer
 	if (h == nullptr) {
 		return AVPLAYER_ERROR_INVALID_PARAMS;
 	}
+	if (h->guest_callbacks_unbound && !h->guest_media_limit) {
+		return AVPLAYER_ERROR_NOT_SUPPORTED;
+	}
 	if (h->source != nullptr) {
 		return AVPLAYER_ERROR_OPERATION_FAILED;
 	}
 	bool vdec2 =
 	    h->post_init.video_decoder_init.decoder_type.video_type == AvPlayerVideoDecoderSoftware2;
-	auto s = std::make_unique<Source>(h->mem, h->file, h->events.get(), h->video_buffers, vdec2,
+	auto s = std::make_unique<Source>(h->mem, h->file, h->event, h->video_buffers, vdec2,
 	                                  h->post_init.demux_video_buffer_size);
-	if (auto rc = s->Init(filename, type); rc < 0) {
+	if (auto rc = s->Init(filename, type, h->guest_media_limit); rc < 0) {
 		return rc;
 	}
 	s->SetSync(h->sync_mode);
+	s->SetEventQueue(h->events.get());
 	h->source = std::move(s);
-	return h->source->Add(h->auto_start);
+	if (h->events != nullptr) {
+		return h->source->Add(h->auto_start);
+	}
+	emit_event(h->event, AVPLAYER_EVENT_STATE_READY);
+	if (h->auto_start) {
+		auto rc = h->source->Start();
+		if (rc == 0) {
+			emit_event(h->event, AVPLAYER_EVENT_STATE_PLAY);
+		}
+		return rc;
+	}
+	return 0;
 }
 static void log_init_common(const AvPlayerMemAllocator& mem, const AvPlayerFileReplacement& file,
                             const AvPlayerEventReplacement& event, AvPlayerDebuglevels debug_level,
@@ -2065,6 +2066,29 @@ AvPlayerInternal* KYTY_SYSV_ABI AvPlayerInit(AvPlayerInitData* init) {
 	return create_player(init->memory_replacement, init->file_replacement, init->event_replacement,
 	                     init->auto_start != 0, init->num_output_video_framebuffers);
 }
+void AvPlayerHoldGuestCallbacks(AvPlayerInternal& player) noexcept {
+	player.guest_callbacks_unbound = true;
+}
+
+bool AvPlayerBindGuestProbe(AvPlayerInternal& player,const AvPlayerFileReplacement& file,const AvPlayerEventReplacement& event,uint64_t media_limit) noexcept {
+	if (!player.guest_callbacks_unbound || player.source || player.auto_start || !media_limit) return false;
+	player.file = file;
+	player.event = event;
+	player.guest_media_limit = media_limit;
+	return true;
+}
+
+bool AvPlayerBindGuestPlayback(AvPlayerInternal& player,const AvPlayerMemAllocator& allocator) {
+	if (!player.guest_callbacks_unbound || !player.guest_media_limit || !player.source || !valid_allocators(allocator)) return false;
+	if (player.guest_playback_bound) return true;
+	player.guest_playback_bound = player.source->PrepareGuestPlayback(allocator);
+	return player.guest_playback_bound;
+}
+
+void AvPlayerCommitGuestVideoFrame(AvPlayerInternal& player) noexcept {
+	player.source->CommitGuestVideoFrame();
+}
+
 int KYTY_SYSV_ABI AvPlayerInitEx(const void* init_ex, AvPlayerInternal** handle) {
 	PRINT_NAME();
 	if (init_ex == nullptr || handle == nullptr) {
@@ -2154,18 +2178,26 @@ int KYTY_SYSV_ABI AvPlayerDisableStream(AvPlayerInternal* h, uint32_t stream_id)
 int KYTY_SYSV_ABI AvPlayerChangeStream(AvPlayerInternal* h, uint32_t old_stream_id,
                                        uint32_t new_stream_id) {
 	PRINT_NAME();
+	if (h && h->guest_callbacks_unbound) return AVPLAYER_ERROR_NOT_SUPPORTED;
 	return h == nullptr || h->source == nullptr ? AVPLAYER_ERROR_INVALID_PARAMS
 	                                            : h->source->Change(old_stream_id, new_stream_id);
 }
 int KYTY_SYSV_ABI AvPlayerStart(AvPlayerInternal* h) {
 	PRINT_NAME();
+	if (h && h->guest_callbacks_unbound && !h->guest_playback_bound) return AVPLAYER_ERROR_NOT_SUPPORTED;
 	if (h == nullptr || h->source == nullptr) {
 		return AVPLAYER_ERROR_INVALID_PARAMS;
 	}
-	return h->source->Start();
+	const auto event = caller_event(h);
+	auto rc = h->source->Start();
+	if (rc == 0) {
+		emit_event(event, AVPLAYER_EVENT_STATE_PLAY);
+	}
+	return rc;
 }
 int KYTY_SYSV_ABI AvPlayerStartEx(AvPlayerInternal* h, const void* start_info_ex) {
 	PRINT_NAME();
+	if (h && h->guest_callbacks_unbound) return AVPLAYER_ERROR_NOT_SUPPORTED;
 	if (h == nullptr || h->source == nullptr) {
 		return AVPLAYER_ERROR_INVALID_PARAMS;
 	}
@@ -2173,7 +2205,12 @@ int KYTY_SYSV_ABI AvPlayerStartEx(AvPlayerInternal* h, const void* start_info_ex
 	    start_info_ex == nullptr
 	        ? 0
 	        : static_cast<const AvPlayerStartInfoEx*>(start_info_ex)->start_time_milliseconds;
-	return h->source->Start(ms);
+	const auto event = caller_event(h);
+	auto rc = h->source->Start(ms);
+	if (rc == 0) {
+		emit_event(event, AVPLAYER_EVENT_STATE_PLAY);
+	}
+	return rc;
 }
 int KYTY_SYSV_ABI AvPlayerStop(AvPlayerInternal* h) {
 	PRINT_NAME();
@@ -2187,14 +2224,21 @@ int KYTY_SYSV_ABI AvPlayerPause(AvPlayerInternal* h) {
 	if (h == nullptr || h->source == nullptr) {
 		return AVPLAYER_ERROR_INVALID_PARAMS;
 	}
-	return h->source->Pause();
+	const auto event = caller_event(h);
+	auto rc = h->source->Pause();
+	if (rc == 0) {
+		emit_event(event, AVPLAYER_EVENT_STATE_PAUSE);
+	}
+	return rc;
 }
 int KYTY_SYSV_ABI AvPlayerResume(AvPlayerInternal* h) {
 	PRINT_NAME();
 	if (h == nullptr || h->source == nullptr) {
 		return AVPLAYER_ERROR_INVALID_PARAMS;
 	}
+	const auto event = caller_event(h);
 	h->source->Resume();
+	emit_event(event, AVPLAYER_EVENT_STATE_PLAY);
 	return 0;
 }
 int KYTY_SYSV_ABI AvPlayerSetLooping(AvPlayerInternal* h, Bool loop) {
@@ -2253,7 +2297,7 @@ Bool KYTY_SYSV_ABI AvPlayerGetVideoData(AvPlayerInternal* h, AvPlayerFrameInfo* 
 	AvPlayerFrameInfoEx ex {};
 	if (!h->source->Video(&ex)) {
 		pump_warnings(h);
-		h->source->ReportNaturalEnd();
+		report_natural_end(h);
 		return 0;
 	}
 	std::memset(video_info, 0, sizeof(*video_info));
@@ -2274,7 +2318,7 @@ Bool KYTY_SYSV_ABI AvPlayerGetVideoDataEx(AvPlayerInternal* h, AvPlayerFrameInfo
 	auto ok = h->source->Video(video_info) ? 1 : 0;
 	pump_warnings(h);
 	if (ok == 0) {
-		h->source->ReportNaturalEnd();
+		report_natural_end(h);
 	}
 	return ok;
 }
@@ -2286,7 +2330,7 @@ Bool KYTY_SYSV_ABI AvPlayerGetAudioData(AvPlayerInternal* h, AvPlayerFrameInfo* 
 	auto ok = h->source->Audio(audio_info) ? 1 : 0;
 	pump_warnings(h);
 	if (ok == 0) {
-		h->source->ReportNaturalEnd();
+		report_natural_end(h);
 	}
 	return ok;
 }
@@ -2298,7 +2342,13 @@ Bool KYTY_SYSV_ABI AvPlayerIsActive(AvPlayerInternal* h) {
 	if (h->source == nullptr) {
 		return 1;
 	}
-	return h->source->Active() ? 1 : 0;
+	const auto event          = caller_event(h);
+	bool       caller_reports = false;
+	const bool active         = h->source->Active(caller_reports);
+	if (caller_reports) {
+		emit_event(event, AVPLAYER_EVENT_STATE_STOP);
+	}
+	return active ? 1 : 0;
 }
 uint64_t KYTY_SYSV_ABI AvPlayerCurrentTime(AvPlayerInternal* h) {
 	PRINT_NAME();
@@ -2306,12 +2356,13 @@ uint64_t KYTY_SYSV_ABI AvPlayerCurrentTime(AvPlayerInternal* h) {
 }
 int KYTY_SYSV_ABI AvPlayerJumpToTime(AvPlayerInternal* h, uint64_t time_ms) {
 	PRINT_NAME();
+	if (h && h->guest_callbacks_unbound && !h->guest_playback_bound) return AVPLAYER_ERROR_NOT_SUPPORTED;
 	if (h == nullptr || h->source == nullptr) {
 		return AVPLAYER_ERROR_INVALID_PARAMS;
 	}
 	auto rc = h->source->Jump(time_ms);
 	if (rc == 0) {
-		h->events->Post(AVPLAYER_EVENT_WARNING_ID, AVPLAYER_WARNING_JUMP_COMPLETE);
+		post_event(h, AVPLAYER_EVENT_WARNING_ID, AVPLAYER_WARNING_JUMP_COMPLETE);
 	}
 	return rc;
 }
@@ -2320,7 +2371,9 @@ int KYTY_SYSV_ABI AvPlayerClose(AvPlayerInternal* h) {
 	if (h == nullptr) {
 		return AVPLAYER_ERROR_INVALID_PARAMS;
 	}
-	h->events->Shutdown();
+	if (h->events != nullptr) {
+		h->events->Shutdown();
+	}
 	h->source.reset();
 	delete h;
 	return 0;
