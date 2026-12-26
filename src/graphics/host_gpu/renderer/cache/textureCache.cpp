@@ -4180,19 +4180,34 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 	return registered;
 }
 
-void TextureCache::UnmapMemory(uint64_t address, uint64_t size, bool retired) {
+bool TextureCache::UnmapMemory(uint64_t address, uint64_t size, bool retired, bool save) {
 	std::scoped_lock lock {m_lock};
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
-	Common::SmallVector<ImageId, 16> deleted_images;
+	std::vector<ImageId> deleted_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
+	// Overlapping images are written back oldest first, so the newest bytes land last.
+	std::ranges::stable_sort(deleted_images, {},
+	                         [&](ImageId id) { return m_slot_images[id].gpu_write_seq; });
+	bool write_back = false;
 	for (const auto id: deleted_images) {
 		auto owner = m_slot_images.try_get(id);
 		if (owner == nullptr) {
 			continue;
 		}
+		if (save && m_scheduler.Active() && owner->registered && owner->IsGpuModified()) {
+			if (owner->IsMaybeCpuDirty()) {
+				TrackImage(id);
+				if (owner->IsMaybeCpuDirty()) {
+					owner->ResolveMaybeCpuHash(owner->HashGuestEdges());
+				}
+			}
+			MarkDirtyIfEdgesModified(*owner);
+			write_back |= DownloadImageMemory(id, nullptr, false, {}, {}, true);
+		}
 		FreeImage(id, retired);
 	}
+	return write_back;
 }
 
 void TextureCache::RunGarbageCollector() {

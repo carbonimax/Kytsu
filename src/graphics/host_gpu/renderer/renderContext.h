@@ -218,6 +218,7 @@ private:
 	// KYTY_UNMAP_RANGE_WAIT (GPU thread, UnmapMemory): waits for the work that used the range and
 	// returns true, or returns false when the caller must finish the queue.
 	bool WaitUnmapRange(uint64_t vaddr, uint64_t size);
+	void FinishPriorityOperations();
 	// GPU thread (or teardown): UnmapMemory's work for one range.
 	void UnmapRangeOnGpuThread(uint64_t vaddr, uint64_t size);
 

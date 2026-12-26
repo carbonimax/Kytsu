@@ -302,7 +302,8 @@ public:
  // The GPU-only stencil planes of the depth images over a region, wherever they lie (nullopt: busy).
  [[nodiscard]] std::optional<std::vector<GuestRange>> GpuModifiedStencilPlanes(uint64_t address,uint64_t size);
  [[nodiscard]] bool KeepGuestComputeImage(uint64_t address,uint64_t size,std::unique_ptr<Buffer>& postimage);
-	void UnmapMemory(uint64_t address, uint64_t size, bool retired = false);
+	// save: writes GPU-written images back first. Returns whether one was recorded: finish before the memory goes away.
+	bool UnmapMemory(uint64_t address, uint64_t size, bool retired = false, bool save = false);
 	void ProcessDownloadImages();
 	// GPU thread, between submissions (GPU capture): downloads every GPU-modified image that can
 	// be downloaded to guest memory, oldest GPU write first, and waits for it.
