@@ -31092,6 +31092,33 @@ public:
                   complete && drawn == (instances != 0),
                   "the packet's instance count, index buffer or index count was misread");
         }
+
+        const vk::DrawIndexedIndirectCommand record{4, 2, 3, 0, 0};
+        processor.SetDrawIndirectArgsBaseAddress(reinterpret_cast<uint64_t>(&record));
+        processor.SetIndexBaseAddress(index_address - record.firstIndex * sizeof(u32));
+        for (const auto [primitive, index_buffer_size, covered] :
+             {std::tuple{Prospero::PrimitiveType::kTriList, 6u, true},
+              std::tuple{Prospero::PrimitiveType::kTriList, 3u, false},
+              std::tuple{Prospero::PrimitiveType::kQuadListLegacy, 6u, false},
+              std::tuple{Prospero::PrimitiveType::kTriList, 0u, true}}) {
+          user_config.SetPrimitiveType(primitive);
+          processor.SetIndexBufferSize(index_buffer_size);
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+          const std::array<uint32_t, 5> packet{
+              KYTY_PM4(5, Pm4::IT_DRAW_INDEX_INDIRECT, 0), 0,
+              Pm4::SH_NOP | ((Pm4::SPI_SHADER_USER_DATA_GS_0 + 15u) << 16u),
+              Pm4::SH_NOP | (1u << 28u), 0};
+          Pm4Execution execution;
+          const bool complete =
+              processor.Process(execution, packet) == Pm4ProcessResult::Complete;
+          const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                              {}, {extent, extent, 1});
+          const bool drawn = std::ranges::any_of(pixels, [](u32 word) { return word != 0; });
+          Require("DrawIndexIndirect", "first index and index buffer size",
+                  complete && drawn == covered,
+                  "a record's index range did not end at the index buffer size");
+        }
       }
 
       // Indirect records come from the GPU copy; the CPU backing holds zeros. In each pair the
@@ -31100,6 +31127,28 @@ public:
       {
         constexpr uint64_t vertices_address = depth_address + 0x38000;
         constexpr uint64_t args_address = vertices_address + 0x100;
+        constexpr uint64_t pool_address = 0x0000000260000000ull;
+        constexpr uint32_t pool_size = 48u << 20, pool_page = 0x10000;
+        constexpr uint64_t pool_end_address = pool_address + pool_size + pool_page;
+        int64_t pool_direct = -1;
+        void *pool = reinterpret_cast<void *>(pool_address);
+        void *pool_end = reinterpret_cast<void *>(pool_end_address);
+        Require("GpuIndirectDraw", "index pool",
+                LibKernel::Memory::KernelAllocateDirectMemory(
+                    0, LibKernel::Memory::KernelGetDirectMemorySize(), pool_size + pool_page,
+                    pool_page, 0, &pool_direct) == 0 &&
+                    LibKernel::Memory::KernelMapDirectMemory(&pool, pool_size, 0x3, 0x10,
+                                                             pool_direct, pool_page) == 0 &&
+                    LibKernel::Memory::KernelMapDirectMemory(&pool_end, pool_page, 0x3, 0x10,
+                                                             pool_direct + pool_size,
+                                                             pool_page) == 0,
+                "the index pool could not be mapped");
+        constexpr std::array<uint8_t, 3> pool_indices8{0, 1, 2};
+        constexpr std::array<u32, 3> pool_indices32{0, 1, 2};
+        std::memcpy(pool, pool_indices8.data(), sizeof(pool_indices8));
+        std::memcpy(pool_end, pool_indices32.data(), sizeof(pool_indices32));
+        context.MapMemory(pool_address, pool_size);
+        context.MapMemory(pool_end_address, pool_page);
         std::array<float, 40> positions{};
         constexpr std::array<float, 12> triangle{-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
         std::ranges::copy(triangle, positions.begin() + 28);
@@ -31107,19 +31156,22 @@ public:
                     sizeof(positions));
         constexpr uint32_t stride = 32;
         const vk::DrawIndexedIndirectCommand indexed_records[]{
-            {3, 1, 0, 0, 5}, {3, 1, 0, 7, 5}, {0, 1, 0, 0, 0}, {3, 1, 0, 0, 0}};
+            {3, 1, 0, 0, 5}, {3, 1, 0, 7, 5}, {0, 1, 0, 0, 0}, {3, 1, 0, 0, 0},
+            {0, 1, 0, 0, 0}, {3, 1, (pool_size + pool_page) / sizeof(u32), 7, 5}};
         const vk::DrawIndirectCommand auto_records[]{{3, 1, 0, 5}, {3, 1, 7, 5}, {0, 1, 0, 0},
-                                                     {3, 1, 0, 0}};
-        for (u32 i = 0; i < 4; i++) {
+                                                     {3, 1, 0, 0}, {0, 1, 0, 0}, {0, 1, 0, 0}};
+        constexpr u32 records_per_kind = std::size(indexed_records);
+        static_assert(records_per_kind == std::size(auto_records));
+        for (u32 i = 0; i < records_per_kind; i++) {
           std::memcpy(reinterpret_cast<void *>(args_address + i * stride), &indexed_records[i],
                       sizeof(indexed_records[i]));
-          std::memcpy(reinterpret_cast<void *>(args_address + (4 + i) * stride), &auto_records[i],
+          std::memcpy(reinterpret_cast<void *>(args_address + (records_per_kind + i) * stride), &auto_records[i],
                       sizeof(auto_records[i]));
         }
         // Larger than a caching page, so the arguments are cached instead of streamed.
         (void)context.GetBufferCache().ObtainBuffer(
             vertices_address, BufferCache::CACHING_PAGESIZE * 2, false);
-        const std::array<u32, 8 * stride / 4> zeros{};
+        const std::array<u32, 2 * records_per_kind * stride / 4> zeros{};
         Require("GpuIndirectDraw", "CPU backing",
                 LibKernel::Memory::TryWriteBacking(args_address, zeros.data(), sizeof(zeros)),
                 "the CPU copy of the arguments could not be cleared");
@@ -31160,15 +31212,17 @@ public:
           shaders.SetGsUserSgpr(i, static_cast<u32>(tables[i / 2] >> (i % 2 * 32)));
         }
         const auto check = [&](const char *step, uint64_t vertex_shader, bool indexed, u32 first,
-                               ShaderIndirectOffsets offsets = {}) {
+                               ShaderIndirectOffsets offsets = {}, u32 index_buffer_size = 3,
+                               uint64_t indices = index_address, u32 index_type = 1) {
           shaders.SetEsShaderBase(vertex_shader);
           TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
           const DrawIndirectArgs records{args_address + first * stride, 2, stride, offsets};
           const bool drawn = indexed
               ? RenderExecutorTestAccess::DrawIndex(executor, scheduler.Current(),
-                    {.index_count = 3, .index_addr = reinterpret_cast<const void *>(index_address),
-                     .index_type_and_size = 1, .indirect = records})
+                    {.index_count = index_buffer_size,
+                     .index_addr = reinterpret_cast<const void *>(indices),
+                     .index_type_and_size = index_type, .indirect = records})
               : RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
                                                    {.indirect = records});
           const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
@@ -31180,7 +31234,20 @@ public:
           }
         };
         check("indexed embedded fetch", fetch_vs, true, 0);
-        check("auto embedded fetch", fetch_vs, false, 4);
+        check("indexed without an index buffer size", fetch_vs, true, 0, {}, UINT32_MAX);
+        check("8-bit indexed without an index buffer size", fetch_vs, true, 0, {}, UINT32_MAX,
+              pool_address, 2);
+        check("indexed past a hole in the index pool", fetch_vs, true, 4, {}, UINT32_MAX,
+              pool_address);
+        scheduler.Finish();
+        context.UnmapMemory(pool_address, pool_size + 2u * pool_page);
+        Require("GpuIndirectDraw", "index pool release",
+                LibKernel::Memory::KernelMunmap(pool_address, pool_size) == 0 &&
+                    LibKernel::Memory::KernelMunmap(pool_end_address, pool_page) == 0 &&
+                    LibKernel::Memory::KernelReleaseDirectMemory(
+                        pool_direct, pool_size + pool_page) == 0,
+                "the index pool could not be released");
+        check("auto embedded fetch", fetch_vs, false, records_per_kind);
         // Programs are selected again on an already filled state (aliased color targets, single-sample
         // retry): the embedded fetch inputs are rebuilt, not appended (the vertex input info reset).
         {
@@ -31195,7 +31262,7 @@ public:
                   "a second program selection on the same state appended the vertex inputs again");
         }
         check("indexed native fetch", vertex_address, true, 2);
-        check("auto native fetch", vertex_address, false, 6);
+        check("auto native fetch", vertex_address, false, records_per_kind + 2);
         // KYTY_INDIRECT_DRAW_GPU (upstream a5b3673a): patched user SGPRs 0/1 read the records'
         // base vertex 7 and first instance 5, not the table pointers they hold, and the index
         // VGPRs exclude both bases.
@@ -31204,12 +31271,12 @@ public:
           m_skipped_cases++;
         } else {
           check("indexed patched offsets", indirect_vs, true, 0, {0, 1});
-          check("auto patched offsets", indirect_vs, false, 4, {0, 1});
+          check("auto patched offsets", indirect_vs, false, records_per_kind, {0, 1});
           // Slots 4/5 lie past USER_SGPR, so the tables survive; rewritten fetches keep Vulkan's
           // vertex offset.
           check("indexed patched embedded fetch", fetch_vs, true, 0, {4, 5});
           // Patching one offset still leaves both bases out of the index VGPRs.
-          check("auto instance-only patch", vertex_address, false, 5,
+          check("auto instance-only patch", vertex_address, false, records_per_kind + 1,
                 {ShaderIndirectOffsets::None, 1});
         }
       }
@@ -31745,6 +31812,7 @@ public:
         registers.SetDrawPayloadControl(0);
         registers.SetRenderTargetMask(0xf000);
         check("first index and instances", true, 2, 1, {0, 1});
+        check("no index buffer size", true, 2, 1, {0, 1}, UINT32_MAX);
         check("auto subgroups", false, 4, 2, {0, 1});
         // Index reads stop at INDEX_BUFFER_SIZE: two of the record's three indices remain.
         check("index buffer size", true, 2, 1, {0, 1}, 8, false);
