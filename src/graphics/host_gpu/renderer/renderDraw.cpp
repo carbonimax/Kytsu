@@ -806,6 +806,16 @@ struct DrawEmitInfo {
 	DrawIndirectArgs indirect;
 };
 
+// An index buffer size left at its maximum bounds nothing: from UNBOUNDED_INDEX_SIZE on, an indirect
+// draw uses the mapped memory behind the index base, up to these sizes.
+static constexpr uint64_t UNBOUNDED_INDEX_SIZE     = uint64_t {1} << 30u;
+static constexpr uint64_t INDEX_SIZE_IF_UNBOUNDED  = uint64_t {256} * 1024 * 1024;
+static constexpr uint64_t INDEX8_SIZE_IF_UNBOUNDED = uint64_t {16} * 1024 * 1024;
+
+// The groups per launch axis every Vulkan driver must support. A driver can report more and still draw
+// nothing for a longer row (upstream PR 2931: an RDNA2 iGPU reports 4294967295).
+static constexpr uint32_t REQUIRED_MESH_GROUP_COUNT = 65535;
+
 // The task shader's inputs for an indirect mesh draw: Params in gpu_mesh_indirect.task.
 struct MeshTaskParams {
 	vk::DeviceAddress records        = 0;
@@ -1088,6 +1098,8 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	// Biased domain: the indices exist only as the draw's lease copy, taken after this point.
 	if (Common::GuestMemory::base != 0) EXIT("GUEST_DRAW_REFUSED phase=index_restart reset=%x mask=%x\n", reset_index, index_mask);
 	const auto* indices = reinterpret_cast<const uint8_t*>(source.address);
+	EXIT_NOT_IMPLEMENTED(Libs::LibKernel::Memory::ClampRangeSize(source.address, source.size) !=
+	                     source.size);
 	for (uint64_t offset = 0; offset < source.size; offset += element_size) {
 		uint32_t index = 0;
 		std::memcpy(&index, indices + offset, element_size);
@@ -1133,7 +1145,7 @@ static void RefreshShaders(CommandBuffer& buffer, DrawRenderState& state, bool s
 	uint32_t active = 0;
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((state.mrt_mask & exported & (1u << slot)) != 0 &&
-		    ctx.GetRenderTarget(slot).base.addr != 0) {
+		    ctx.GetRenderTarget(slot).Bound()) {
 			active |= 1u << slot;
 		}
 	}
@@ -1941,8 +1953,7 @@ static void EmitDrawPrimitives(const HW::UserConfig& ucfg, vk::CommandBuffer vk_
 			}
 			break;
 		case Prospero::PrimitiveType::kQuadListLegacy:
-			EXIT_NOT_IMPLEMENTED((draw.index_count & 0x3u) != 0);
-			for (uint32_t i = 0; i < draw.index_count; i += 4) {
+			for (uint32_t i = 0; i < (draw.index_count & ~0x3u); i += 4) {
 				if (draw.indexed) {
 					vk_buffer.drawIndexed(4, draw.instance_count, i, emit.vertex_offset,
 					                      emit.first_instance);
@@ -2496,7 +2507,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		    .index_limit    = draw.index_count,
 		    .primitive_size = mesh.InputPrimitiveSize(),
 		    .group_step     = mesh.primitives_per_group * mesh.InputPrimitiveStep(),
-		    .max_groups     = limits.maxMeshWorkGroupCount[0],
+		    .max_groups     = std::min(limits.maxMeshWorkGroupCount[0], REQUIRED_MESH_GROUP_COUNT),
 		    .max_instances  = limits.maxMeshWorkGroupCount[1],
 		    .max_total      = limits.maxMeshWorkGroupTotalCount,
 		};
@@ -2629,8 +2640,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 			if (mesh_task) {
 				vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 			} else if (mesh_active) {
-				const MeshGridLimits grid {limits.maxMeshWorkGroupCount[0], limits.maxMeshWorkGroupCount[1],
-				                           limits.maxMeshWorkGroupTotalCount};
+				const MeshGridLimits grid {std::min(limits.maxMeshWorkGroupCount[0], REQUIRED_MESH_GROUP_COUNT),
+				                           limits.maxMeshWorkGroupCount[1], limits.maxMeshWorkGroupTotalCount};
 				ForEachMeshSlice(mesh_groups, draw.instance_count, grid, [&](const MeshSlice& slice) {
 					if (slice.base_group != 0 || slice.base_instance != 0 || targets.size() > 1) {
 						const std::array<uint32_t, 2> bases {slice.base_group, slice.base_instance};
@@ -2872,13 +2883,24 @@ bool RenderExecutor::DrawIndexBodyImpl(uint64_t submit_id, CommandBuffer& buffer
 		case Prospero::IndexType::kIndex8: index_source.guest_element_size = 1; break;
 		default: EXIT("unknown index_type_and_size: %u\n", args.index_type_and_size);
 	}
-	index_source.size = static_cast<uint64_t>(args.index_count) * index_source.guest_element_size;
+	auto index_count  = args.index_count;
+	index_source.size = static_cast<uint64_t>(index_count) * index_source.guest_element_size;
+	if (args.indirect.address != 0 && index_source.size >= UNBOUNDED_INDEX_SIZE) {
+		const bool cpu_expanded = index_source.guest_element_size == 1;
+		index_source.size       = Libs::LibKernel::Memory::ClampRangeSize(
+		    index_source.address, cpu_expanded ? INDEX8_SIZE_IF_UNBOUNDED : INDEX_SIZE_IF_UNBOUNDED,
+		    !cpu_expanded);
+		index_count = static_cast<uint32_t>(index_source.size / index_source.guest_element_size);
+		if (index_count == 0) {
+			return false; // nothing mapped at the index base: the records' own addresses decide
+		}
+	}
 	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source);
 
 	std::vector<uint16_t> expanded_indices;
 	const auto expand_indices = [&](const uint8_t* src) {
-		expanded_indices.resize(args.index_count);
-		for (uint32_t i = 0; i < args.index_count; i++) {
+		expanded_indices.resize(index_count);
+		for (uint32_t i = 0; i < index_count; i++) {
 			expanded_indices[i] =
 			    state.primitive_restart_enable && src[i] == 0xffu ? 0xffffu : src[i];
 		}
@@ -2890,7 +2912,7 @@ bool RenderExecutor::DrawIndexBodyImpl(uint64_t submit_id, CommandBuffer& buffer
 		expand_indices(static_cast<const uint8_t*>(args.index_addr));
 	}
 
-	const DrawCallInfo draw {true, args.index_count, args.instance_count};
+	const DrawCallInfo draw {true, index_count, args.instance_count};
 	if (!PrepareDrawRenderState(buffer, draw, state, record, stage)) {
 		ResetBindings();
 		return true;
@@ -4164,9 +4186,7 @@ bool RenderExecutor::ResolveColorTargets(CommandBuffer& buffer) {
 		return false;
 	}
 
-	const auto& src_rt = hw.GetRenderTarget(0);
-	const auto& dst_rt = hw.GetRenderTarget(1);
-	if (src_rt.base.addr == 0 || dst_rt.base.addr == 0) {
+	if (!hw.GetRenderTarget(0).Bound() || !hw.GetRenderTarget(1).Bound()) {
 		return false;
 	}
 

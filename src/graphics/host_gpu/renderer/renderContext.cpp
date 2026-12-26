@@ -1073,6 +1073,15 @@ bool RenderContext::MappedRangesDisjoint(uint64_t vaddr, uint64_t size) const no
 	return lock.owns_lock() && !m_mapped_ranges.Intersects(vaddr, size);
 }
 
+// Guest memory is published by its owner in the FEX build.
+static constexpr bool SAVE_IMAGES_AT_UNMAP = !Common::GuestMemory::FexBuild;
+
+void RenderContext::FinishPriorityOperations() {
+	const auto tick = m_command_scheduler.CurrentTick();
+	m_command_scheduler.Finish();
+	m_command_scheduler.WaitPriorityOperations(tick);
+}
+
 void RenderContext::UnmapRangeOnGpuThread(uint64_t vaddr, uint64_t size) {
 	// KYTY_REPROTECT_BATCH: batched protections and copies may cover this range; they read and
 	// protect the old mapping, so they are applied before the range goes away. Guest commands
@@ -1088,9 +1097,7 @@ void RenderContext::UnmapRangeOnGpuThread(uint64_t vaddr, uint64_t size) {
 		const auto start = std::chrono::steady_clock::now();
 		if (UnmapWait::Mode() == 0 || !WaitUnmapRange(vaddr, size)) {
 			st.full.fetch_add(1, std::memory_order_relaxed);
-			const auto tick = m_command_scheduler.CurrentTick();
-			m_command_scheduler.Finish();
-			m_command_scheduler.WaitPriorityOperations(tick);
+			FinishPriorityOperations();
 		}
 		st.wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 		                                               std::chrono::steady_clock::now() - start)
@@ -1100,7 +1107,9 @@ void RenderContext::UnmapRangeOnGpuThread(uint64_t vaddr, uint64_t size) {
 	m_buffer_cache.InvalidateMemory(vaddr, size);
 	// KYTY_MEM_IMPORT: imported buffers name physical pages the guest may map elsewhere now.
 	m_buffer_cache.DropImported(vaddr, size);
-	m_texture_cache.UnmapMemory(vaddr, size);
+	if (m_texture_cache.UnmapMemory(vaddr, size, false, SAVE_IMAGES_AT_UNMAP)) {
+		FinishPriorityOperations();
+	}
 	m_image_heap.UnmapMemory(vaddr, size);
 	std::lock_guard lock(m_mapped_ranges_mutex);
 	m_mapped_ranges.Subtract(vaddr, size);
@@ -1141,9 +1150,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr,uint64_t size,LibKernel::Memory::
 				const auto start = std::chrono::steady_clock::now();
 				if (UnmapWait::Mode() == 0 || !WaitUnmapRange(vaddr, size)) {
 					st.full.fetch_add(1, std::memory_order_relaxed);
-					const auto tick = m_command_scheduler.CurrentTick();
-					m_command_scheduler.Finish();
-					m_command_scheduler.WaitPriorityOperations(tick);
+					FinishPriorityOperations();
 				}
 				st.wait_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 				                                               std::chrono::steady_clock::now() - start)
@@ -1155,7 +1162,9 @@ void RenderContext::UnmapMemory(uint64_t vaddr,uint64_t size,LibKernel::Memory::
 		m_buffer_cache.InvalidateMemory(vaddr, size);
 		// KYTY_MEM_IMPORT: imported buffers name physical pages the guest may map elsewhere now.
 		m_buffer_cache.DropImported(vaddr, size);
-		m_texture_cache.UnmapMemory(vaddr, size);
+		if (m_texture_cache.UnmapMemory(vaddr, size, false, SAVE_IMAGES_AT_UNMAP)) {
+			FinishPriorityOperations();
+		}
 		m_image_heap.UnmapMemory(vaddr, size);
 		{
 			std::lock_guard lock(m_mapped_ranges_mutex);

@@ -1398,6 +1398,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --float-min-max-only)
 	add_test(NAME shader_recompiler_storage_bounds
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --storage-bounds-only)
+	add_test(NAME shader_recompiler_dpp
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --dpp-only)
 	add_test(NAME shader_recompiler_relaxed_float
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --relaxed-float-only)
 	add_test(NAME shader_recompiler_vop3_conversions
@@ -1566,6 +1568,8 @@ if(BUILD_TESTING)
 	add_test(NAME color_render_target_1d
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --rt1d-only)
 
+	add_test(NAME texture_cache_image_unmap
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-unmap-only)
 	add_test(NAME texture_cache_image_overlap
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
 	add_test(NAME texture_cache_htile_clear

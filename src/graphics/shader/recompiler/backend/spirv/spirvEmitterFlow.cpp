@@ -25,8 +25,8 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 	if (kind == IR::StageInputKind::LocalInvocationIndex) {
 		return EmitLocalInvocationIndex(state);
 	}
-	if (state.lane_count == 2 && (kind == IR::StageInputKind::LocalInvocationId ||
-	                              kind == IR::StageInputKind::GlobalInvocationId)) {
+	if (HasLinearWorkgroup(state) && (kind == IR::StageInputKind::LocalInvocationId ||
+	                                  kind == IR::StageInputKind::GlobalInvocationId)) {
 		const auto* cs      = ShaderWorkgroupInput(state.program.stage, state.input_info);
 		uint32_t    divisor = 1;
 		for (uint32_t axis = 0; axis < component; axis++) {
@@ -949,7 +949,7 @@ uint32_t EmitLaneId(EmitterState& state) {
 uint32_t EmitMeshDrawParameter(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state  = ctx.state;
 	const auto index  = inst.Arg(0).U32();
-	const auto count  = state.mesh_payload != 0 ? IR::PushData::MeshTaskPayloadDwordCount
+	const auto count  = state.mesh_payload != 0 ? IR::PushData::MeshTaskGroupIndexDword + 1u
 	                                            : IR::PushData::MeshDrawDwordCount;
 	if (state.program.stage != ShaderType::Mesh || index >= count) {
 		ctx.Fail(inst, "invalid mesh draw parameter");
@@ -957,13 +957,7 @@ uint32_t EmitMeshDrawParameter(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (state.mesh_payload == 0) {
 		return EmitPushDataLoad(state, ConstantU32(state, index));
 	}
-	const auto pointer = state.builder.AllocateId();
-	const auto value   = state.builder.AllocateId();
-	state.builder.AddFunction(
-	    spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassTaskPayloadWorkgroupEXT),
-	    pointer, state.mesh_payload, ConstantU32(state, index));
-	state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, pointer);
-	return value;
+	return EmitMeshTaskParameter(state, index);
 }
 
 uint32_t EmitGetUserData(EmitterState& state, IR::ScalarReg reg) {

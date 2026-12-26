@@ -439,8 +439,14 @@ struct PushData {
 	static constexpr uint32_t MeshDrawDwordCount    = 7;
 	// Indirect mesh draws read the draw parameters, then the record's first instance, from the
 	// task payload (gpu_mesh_indirect.task).
-	static constexpr uint32_t MeshTaskFirstInstanceDword = 5;
-	static constexpr uint32_t MeshTaskPayloadDwordCount  = MeshTaskFirstInstanceDword + 1;
+	static constexpr uint32_t MeshTaskFirstInstanceDword  = 5;
+	// Groups per launched row, groups per instance, groups of the whole record.
+	static constexpr uint32_t MeshTaskRowGroupsDword      = MeshTaskFirstInstanceDword + 1;
+	static constexpr uint32_t MeshTaskInstanceGroupsDword = MeshTaskFirstInstanceDword + 2;
+	static constexpr uint32_t MeshTaskGroupCountDword     = MeshTaskFirstInstanceDword + 3;
+	static constexpr uint32_t MeshTaskPayloadDwordCount   = MeshTaskFirstInstanceDword + 4;
+	// Not in the payload: the group's number in its record, which the mesh entry point computes.
+	static constexpr uint32_t MeshTaskGroupIndexDword     = MeshTaskPayloadDwordCount;
 	static constexpr uint32_t NoStart    = UINT32_MAX;
 	std::array<uint32_t, DwordCount> dwords {};
 
@@ -923,6 +929,8 @@ struct Program: ResourcePlan {
 	uint32_t                      wave_size      = 64;
 	uint32_t                      scratch_dwords = 0;
 	bool                          dispatcher_fallback = false;
+	// Compute: the native group is rounded up to whole waves; EXEC starts without the added lanes.
+	bool                          whole_wave_workgroup = false;
 	// KYTY_MOVREL_ARRAY: v[first, first + count) live in a per-invocation array (count 0: none).
 	uint32_t                      vgpr_array_first = 0;
 	uint32_t                      vgpr_array_count = 0;

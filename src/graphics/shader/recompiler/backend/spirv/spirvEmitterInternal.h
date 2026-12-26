@@ -168,6 +168,7 @@ struct EmitterState {
 	uint32_t                   mesh_primitives                       = 0;
 	uint32_t                   mesh_cull                             = 0;
 	uint32_t                   mesh_payload                          = 0;
+	uint32_t                   mesh_group_index                      = 0;
 	uint32_t                   entry_label                           = 0;
 	uint32_t                   current_label                         = 0;
 	const IR::Block*           current_block                         = nullptr;
@@ -430,6 +431,7 @@ void     DefineTessellationExecutionModes(EmitterState& state);
 void     DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
                            uint32_t cull_distance_count);
 void     EmitMeshEntryPoint(EmitterState& state);
+uint32_t EmitMeshTaskParameter(EmitterState& state, uint32_t index);
 uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32_t index = 0);
 uint32_t MeshPrimitivePointer(EmitterState& state, uint32_t component);
 
@@ -447,6 +449,9 @@ uint32_t EmitPixelSampleMask(EmitterState& state);
 void     StoreSampleMask(EmitterState& state, uint32_t mask);
 
 uint32_t EmitLocalInvocationIndex(EmitterState& state);
+inline bool HasLinearWorkgroup(const EmitterState& state) {
+	return state.lane_count == 2 || state.program.whole_wave_workgroup;
+}
 
 uint32_t EmitBallotLaneActiveBool(EmitterState& state, uint32_t ballot, uint32_t lane);
 

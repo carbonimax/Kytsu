@@ -1120,6 +1120,18 @@ void LowerVectorRegArray(IR::Program& program) {
 	}
 }
 
+bool ReadsOtherLanes(const Decoder::Instruction& inst) {
+	switch (inst.opcode) {
+		case Decoder::Opcode::V_READLANE_B32:
+		case Decoder::Opcode::V_PERMLANE16_B32:
+		case Decoder::Opcode::V_PERMLANEX16_B32:
+		case Decoder::Opcode::DS_SWIZZLE_B32:
+		case Decoder::Opcode::DS_BPERMUTE_B32:
+		case Decoder::Opcode::DS_PERMUTE_B32: return true;
+		default: return inst.src0.dpp || inst.src1.dpp;
+	}
+}
+
 } // namespace
 
 IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& cfg,
@@ -1169,7 +1181,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 
 	LaneSpills lane_spills;
 	lane_spills.fill({UINT32_MAX, 0u});
-	uint32_t vector_limit = 1u;
+	uint32_t vector_limit      = 1u;
+	bool     reads_other_lanes = false;
 	for (const auto& cfg_block: cfg.blocks) {
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			if (index >= decoded.instructions.size()) {
@@ -1181,6 +1194,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				continue;
 			}
 			IncludeInstructionVectorRegisters(instruction, vector_limit);
+			reads_other_lanes |= ReadsOtherLanes(instruction);
 			if (instruction.opcode == Decoder::Opcode::V_WRITELANE_B32) {
 				auto& first = lane_spills[instruction.dst.reg].first;
 				first       = std::min(first, instruction.pc);
@@ -1344,8 +1358,11 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			total_threads = std::max(workgroup->threads_num[0], 1u) *
 			                std::max(workgroup->threads_num[1], 1u) *
 			                std::max(workgroup->threads_num[2], 1u);
-			if (options.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
-			    total_threads % 64u != 0u) {
+			const bool split_wave =
+			    options.wave_size == 64u && workgroup->host_subgroup_size == 32u;
+			result.whole_wave_workgroup =
+			    total_threads % options.wave_size != 0u && (split_wave || reads_other_lanes);
+			if (result.whole_wave_workgroup) {
 				initial_exec = entry_ir.ULessThan(builtin(IR::StageInputKind::LocalInvocationIndex),
 				                                  IR::U32(IR::Value(total_threads)));
 			}
@@ -1425,14 +1442,21 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			const auto subtract_saturate = [&](IR::U32 lhs, IR::U32 rhs) {
 				return entry_ir.ISub(lhs, minimum(lhs, rhs));
 			};
-			const bool indirect  = options.input_info.vertex->indirect_draw;
-			const auto workgroup = [&](uint32_t axis, uint32_t base_dword) {
-				const auto id = builtin(IR::StageInputKind::WorkgroupId, axis);
-				return indirect ? id : entry_ir.IAdd(id, draw(base_dword));
-			};
+			const bool indirect = options.input_info.vertex->indirect_draw;
 			const auto local    = builtin(IR::StageInputKind::LocalInvocationIndex);
-			const auto group    = workgroup(0, IR::PushData::MeshBaseGroupDword);
-			const auto instance = workgroup(1, IR::PushData::MeshBaseInstanceDword);
+			IR::U32    group;
+			IR::U32    instance;
+			if (indirect) {
+				const auto index  = draw(IR::PushData::MeshTaskGroupIndexDword);
+				const auto groups = draw(IR::PushData::MeshTaskInstanceGroupsDword);
+				instance = IR::U32(entry_ir.Emit(IR::ValueOpcode::UDiv32, {index, groups}));
+				group    = entry_ir.ISub(index, entry_ir.IMul(instance, groups));
+			} else {
+				group    = entry_ir.IAdd(builtin(IR::StageInputKind::WorkgroupId, 0),
+				                         draw(IR::PushData::MeshBaseGroupDword));
+				instance = entry_ir.IAdd(builtin(IR::StageInputKind::WorkgroupId, 1),
+				                         draw(IR::PushData::MeshBaseInstanceDword));
+			}
 			const auto primitive_chunk = mesh.fast_launch ? group :
 			    entry_ir.IMul(group, u32(mesh.primitives_per_group));
 			const auto step  = u32(mesh.InputPrimitiveStep());

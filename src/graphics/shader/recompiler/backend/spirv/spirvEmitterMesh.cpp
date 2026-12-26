@@ -188,6 +188,16 @@ void EmitMeshAllocate(ValueEmitContext& ctx, const IR::Inst& inst) {
 	});
 }
 
+uint32_t EmitMeshTaskParameter(EmitterState& state, uint32_t index) {
+	if (index == IR::PushData::MeshTaskGroupIndexDword) {
+		const auto value = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpLoad, TypeU32(state), value, state.mesh_group_index);
+		return value;
+	}
+	return MeshLoad(state, state.mesh_payload, spv::StorageClassTaskPayloadWorkgroupEXT,
+	                TypeU32(state), ConstantU32(state, index));
+}
+
 void EmitMeshEntryPoint(EmitterState& state) {
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state), state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
@@ -210,8 +220,25 @@ void EmitMeshEntryPoint(EmitterState& state) {
 			}
 		});
 	}
-	state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
-	                          state.mesh_guest_func);
+	const auto call_guest = [&] {
+		state.builder.AddFunction(spv::OpFunctionCall, TypeVoid(state), state.builder.AllocateId(),
+		                          state.mesh_guest_func);
+	};
+	if (state.mesh_payload != 0) {
+		const auto column     = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 0);
+		const auto row        = EmitInputComponentU32(state, IR::StageInputKind::WorkgroupId, 1);
+		const auto row_groups = EmitMeshTaskParameter(state, IR::PushData::MeshTaskRowGroupsDword);
+		const auto index =
+		    EmitAddU32(state, EmitBinaryU32(state, spv::OpIMul, row, row_groups), column);
+		state.builder.AddFunction(spv::OpStore, state.mesh_group_index, index);
+		// A cell past the record's last group makes no request, so it emits nothing.
+		EmitIfCondition(state,
+		                Binary(state, spv::OpULessThan, TypeBool(state), index,
+		                       EmitMeshTaskParameter(state, IR::PushData::MeshTaskGroupCountDword)),
+		                call_guest);
+	} else {
+		call_guest();
+	}
 	// All guest waves finish before the uniform Vulkan allocation and output stores.
 	EmitBarrier(state);
 	// The request's 10/11-bit fields can exceed the declared maxima; counts above them are
