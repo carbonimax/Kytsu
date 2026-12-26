@@ -1544,6 +1544,114 @@ std::vector<TestCase> Rdna2Vop1Cases() {
     };
     tests.push_back(MakeLaneTable(table));
   }
+  // F64: the integer limits, ties, the values floor(x + 0.5) gets wrong, 2^52 and beyond, denormals.
+  std::vector<uint64_t> doubles(std::begin(DoubleEdges), std::end(DoubleEdges));
+  for (const double value : {0.5, 1.5, 2.5, 0.49999999999999994, 0.75, 1.0, 2.0, 4.0, 1e-300, 1e300, 3.999999999,
+                             2147483647.0, 2147483647.5, 2147483648.0, 2147483648.5, 2147483649.0,
+                             4294967295.0, 4294967295.5, 4294967296.0, 1e10, 4503599627370495.5,
+                             4503599627370497.0, 9007199254740993.0, 0x1p-1022, 0x1p-1023, 0x1p-1042,
+                             0x1p-1043, 0x1p-1074, 0x1.8p-1050, 0x1.fffffffffffffp-1}) {
+    doubles.push_back(std::bit_cast<uint64_t>(value));
+  }
+  struct WideForm {
+    const char *name;
+    u32 opcode;
+    O decoded;
+    bool wide;
+    bool signaling; // The result for a signaling NaN does not depend on the IEEE mode.
+    uint64_t (*result)(double value, uint64_t bits);
+  };
+  static constexpr WideForm wide_forms[] = {
+      {"Rdna2CvtI32F64", 0x03, O::V_CVT_I32_F64, false, true,
+       [](double value, uint64_t) -> uint64_t {
+         return std::isnan(value) ? 0u
+                                  : static_cast<u32>(static_cast<int32_t>(
+                                        std::clamp(std::trunc(value), -2147483648.0, 2147483647.0)));
+       }},
+      {"Rdna2CvtU32F64", 0x15, O::V_CVT_U32_F64, false, true,
+       [](double value, uint64_t) -> uint64_t {
+         return std::isnan(value) ? 0u : static_cast<u32>(std::clamp(std::trunc(value), 0.0, 4294967295.0));
+       }},
+      {"Rdna2RndneF64", 0x19, O::V_RNDNE_F64, true, false,
+       [](double value, uint64_t bits) {
+         return std::isnan(value) ? bits : std::bit_cast<uint64_t>(std::nearbyint(value));
+       }},
+      {"Rdna2SqrtF64", 0x34, O::V_SQRT_F64, true, false,
+       [](double value, uint64_t) { return std::bit_cast<uint64_t>(std::sqrt(value)); }},
+      {"Rdna2FrexpExpI32F64", 0x3c, O::V_FREXP_EXP_I32_F64, false, true,
+       [](double value, uint64_t) -> uint64_t {
+         int exponent = 0;
+         if (std::isfinite(value)) {
+           std::frexp(value, &exponent);
+         }
+         return static_cast<u32>(exponent);
+       }},
+      {"Rdna2FrexpMantF64", 0x3d, O::V_FREXP_MANT_F64, true, false,
+       [](double value, uint64_t bits) {
+         int exponent = 0;
+         return std::isfinite(value) ? std::bit_cast<uint64_t>(std::frexp(value, &exponent)) : bits;
+       }}};
+  for (const auto &form : wide_forms) {
+    LaneTable table;
+    table.name = form.name;
+    table.opcodes = {form.decoded};
+    table.sources = 2;
+    table.float_mode = 0xc0;
+    const u32 width = form.wide ? 2 : 1, opcode = form.opcode;
+    const bool conversion = opcode == 0x03 || opcode == 0x15;
+    for (const uint64_t bits : doubles) {
+      const bool signaling = std::isnan(std::bit_cast<double>(bits)) && ((bits >> 51u) & 1u) == 0u;
+      if (signaling && !form.signaling) {
+        continue;
+      }
+      std::vector<u32> row = {static_cast<u32>(bits), static_cast<u32>(bits >> 32u)};
+      for (u32 i = 0; i < width * 3; ++i) {
+        row.push_back(0xaaaa5555u + i);
+      }
+      table.rows.push_back(std::move(row));
+    }
+    table.emit = [=](std::vector<u32> *code) {
+      code->push_back(EncodeVop1(opcode, 20, Vgpr(1)));
+      AppendVop3(code, 0x180 + opcode, 20 + width, Vgpr(1), 0, 0, 1, 0, false, 0, 1); // -|src0|
+      // Clamp only controls the inexact exception of a conversion.
+      AppendVop3(code, 0x180 + opcode, 20 + width * 2, Vgpr(1), 0, 0, 0, 0, conversion, 0, 1);
+    };
+    table.reference = [=, result = form.result](const u32 *source, u32 *dest, bool active, u32) {
+      const uint64_t bits = source[0] | (uint64_t{source[1]} << 32u);
+      constexpr uint64_t sign = 1ull << 63u;
+      const uint64_t values[] = {bits, bits | sign, bits ^ sign};
+      for (u32 i = 0; active && i < 3; ++i) {
+        const auto value = result(std::bit_cast<double>(values[i]), values[i]);
+        for (u32 word = 0; word < width; ++word) {
+          dest[i * width + word] = static_cast<u32>(value >> (word * 32u));
+        }
+      }
+    };
+    if (opcode == 0x34) {
+      table.finish = [](TestCase *test) {
+        // The guide allows 2^29 ULP, and names neither the sign nor the payload of the NaNs.
+        test->settle = [expected = test->expected](std::vector<u32> *words) {
+          constexpr u32 lanes = LaneTable::Lanes, columns = 8;
+          for (size_t index = 0; index < words->size(); ++index) {
+            const auto column = index / lanes % columns;
+            if (column < 2 || column % 2 != 0) {
+              continue;
+            }
+            const auto read = [&](const std::vector<u32> &from) {
+              return std::bit_cast<double>(from[index] | (uint64_t{from[index + lanes]} << 32u));
+            };
+            const double want = read(expected), got = read(*words);
+            if ((std::isnan(want) && std::isnan(got)) ||
+                (std::isfinite(want) && want != 0 && std::abs(got - want) <= std::ldexp(want, 29 - 53))) {
+              (*words)[index] = expected[index];
+              (*words)[index + lanes] = expected[index + lanes];
+            }
+          }
+        };
+      };
+    }
+    tests.push_back(MakeLaneTable(table));
+  }
   return tests;
 }
 
@@ -1677,6 +1785,58 @@ std::vector<TestCase> Rdna2Vop3Cases() {
     }
   };
   tests.push_back(MakeLaneTable(ldexp));
+  LaneTable fixup;
+  fixup.name = "Rdna2DivFixupF16";
+  fixup.opcodes = {O::V_DIV_FIXUP_F16};
+  fixup.sources = 3;
+  constexpr auto edges = std::size(HalfEdges);
+  for (size_t i = 0; i < edges; ++i) {
+    for (size_t j = 0; j < edges; ++j) {
+      const auto pair = [](u32 low, u32 high) { return low | (high << 16u); };
+      fixup.rows.push_back({pair(HalfEdges[(i * 5 + j) % edges], HalfEdges[(i + j * 7) % edges]),
+                            pair(HalfEdges[i], HalfEdges[(j * 3 + 1) % edges]),
+                            pair(HalfEdges[j], HalfEdges[(i * 3 + 2) % edges]), 0xaaaa5555u, 0xaaaa5555u,
+                            0xaaaa5555u, 0xaaaa5555u});
+    }
+  }
+  fixup.emit = [](std::vector<u32> *code) {
+    AppendVop3(code, 0x35f, 20, Vgpr(1), Vgpr(2), Vgpr(3));
+    AppendVop3(code, 0x35f, 21, Vgpr(1), Vgpr(2), Vgpr(3), 0, 0xf);             // High words.
+    AppendVop3(code, 0x35f, 22, Vgpr(1), Vgpr(2), Vgpr(3), 2, 0, false, 0, 6);  // -|src1|, -src2
+    AppendVop3(code, 0x35f, 23, Vgpr(1), 242, Vgpr(3), 0, 0x8);                 // src1 = 1.0
+  };
+  fixup.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+    if (!active) {
+      return;
+    }
+    const auto touch_up = [](u32 q, u32 d, u32 n) -> u32 {
+      q &= 0xffffu, d &= 0xffffu, n &= 0xffffu;
+      const double denominator = HalfValue(d), numerator = HalfValue(n);
+      const u32 sign = (d ^ n) & 0x8000u;
+      if (std::isnan(numerator)) {
+        return n | 0x200u;
+      }
+      if (std::isnan(denominator)) {
+        return d | 0x200u;
+      }
+      if ((denominator == 0 && numerator == 0) || (std::isinf(denominator) && std::isinf(numerator))) {
+        return 0xfe00u;
+      }
+      if (denominator == 0 || std::isinf(numerator)) {
+        return sign | 0x7c00u;
+      }
+      if (std::isinf(denominator) || numerator == 0) {
+        return sign;
+      }
+      return sign | (q & 0x7fffu);
+    };
+    dest[0] = (dest[0] & 0xffff0000u) | touch_up(source[0], source[1], source[2]);
+    dest[1] = (dest[1] & 0xffffu) |
+              (touch_up(source[0] >> 16u, source[1] >> 16u, source[2] >> 16u) << 16u);
+    dest[2] = (dest[2] & 0xffff0000u) | touch_up(source[0], source[1] | 0x8000u, source[2] ^ 0x8000u);
+    dest[3] = (dest[3] & 0xffffu) | (touch_up(source[0], 0x3c00u, source[2]) << 16u);
+  };
+  tests.push_back(MakeLaneTable(fixup));
   return tests;
 }
 
@@ -1720,6 +1880,22 @@ void CheckRdna2Limits() {
   for (const u32 opcode : {0x59u, 0x5au, 0x63u, 0x64u}) { // No clamp on these results.
     CheckRdna2Unsupported("F16 conversion clamp",
                           {EncodeVop3Word0(0x180 + opcode, 3, 0, 0, true), EncodeVop3Word1(Vgpr(0), 0)});
+  }
+  // RDNA2 has no SDWA or DPP form of the f64 instructions; the f64 results have no clamp here.
+  for (const u32 opcode : {0x03u, 0x15u, 0x19u, 0x34u, 0x3cu, 0x3du}) {
+    CheckRdna2Unsupported("F64 SDWA", {EncodeVop1(opcode, 4, 249), EncodeVop1Sdwa(0, 6, 0, 6)});
+    CheckRdna2Unsupported("F64 DPP", {EncodeVop1(opcode, 4, 250), EncodeVop1Dpp(0, 0xe4)});
+    if (opcode != 0x03u && opcode != 0x15u) {
+      CheckRdna2Unsupported("F64 clamp",
+                            {EncodeVop3Word0(0x180 + opcode, 4, 0, 0, true), EncodeVop3Word1(Vgpr(0), 0)});
+    }
+  }
+  CheckRdna2Unsupported("V_DIV_FIXUP_F16 clamp", {EncodeVop3Word0(0x35f, 3, 0, 0, true),
+                                                  EncodeVop3Word1(Vgpr(0), Vgpr(1), Vgpr(2))});
+  // V_MULLIT_F32 and the f64 division helpers: the guide does not define their results.
+  for (const u32 opcode : {0x150u, 0x160u, 0x16eu, 0x170u}) {
+    CheckRdna2Unsupported("undefined VOP3",
+                          {EncodeVop3Word0(opcode, 4), EncodeVop3Word1(Vgpr(0), Vgpr(0), Vgpr(0))});
   }
   // Opcodes AMD's documents describe in two ways.
   for (const u32 opcode : {0x06u, 0x07u}) {

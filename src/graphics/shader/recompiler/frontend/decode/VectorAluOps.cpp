@@ -89,14 +89,18 @@ constexpr OpcodeMap VOP1_OPCODE_LIST[] = {
     {0x01u, Opcode::V_MOV_B32},
     {0x02u, Opcode::V_READFIRSTLANE_B32},
     {0x04u, Opcode::V_CVT_F64_I32},
+    {0x03u, Opcode::V_CVT_I32_F64},
+    {0x15u, Opcode::V_CVT_U32_F64},
     {0x0fu, Opcode::V_CVT_F32_F64},
     {0x10u, Opcode::V_CVT_F64_F32},
     {0x16u, Opcode::V_CVT_F64_U32},
     {0x17u, Opcode::V_TRUNC_F64},
     {0x18u, Opcode::V_CEIL_F64},
+    {0x19u, Opcode::V_RNDNE_F64},
     {0x1au, Opcode::V_FLOOR_F64},
     {0x2fu, Opcode::V_RCP_F64},
     {0x31u, Opcode::V_RSQ_F64},
+    {0x34u, Opcode::V_SQRT_F64},
     {0x05u, Opcode::V_CVT_F32_I32},
     {0x06u, Opcode::V_CVT_F32_U32},
     {0x07u, Opcode::V_CVT_U32_F32},
@@ -128,6 +132,8 @@ constexpr OpcodeMap VOP1_OPCODE_LIST[] = {
     {0x39u, Opcode::V_FFBH_U32},
     {0x3au, Opcode::V_FFBL_B32},
     {0x3bu, Opcode::V_FFBH_I32},
+    {0x3cu, Opcode::V_FREXP_EXP_I32_F64},
+    {0x3du, Opcode::V_FREXP_MANT_F64},
     {0x3eu, Opcode::V_FRACT_F64},
     {0x3fu, Opcode::V_FREXP_EXP_I32_F32},
     {0x40u, Opcode::V_FREXP_MANT_F32},
@@ -283,6 +289,7 @@ constexpr OpcodeMap VOP3_OPCODE_LIST[] = {
     {0x147u, Opcode::V_CUBEMA_F32},
     {0x14bu, Opcode::V_FMA_F32},
     {0x15fu, Opcode::V_DIV_FIXUP_F32},
+    {0x35fu, Opcode::V_DIV_FIXUP_F16},
     {0x16du, Opcode::V_DIV_SCALE_F32},
     {0x16fu, Opcode::V_DIV_FMAS_F32},
     {0x14cu, Opcode::V_FMA_F64},
@@ -475,7 +482,8 @@ bool IsPermlaneOpcode(Opcode opcode) {
 
 bool IsNativeVop3F16TernaryOpcode(Opcode opcode) {
 	return opcode == Opcode::V_MIN3_F16 || opcode == Opcode::V_MAX3_F16 ||
-	       opcode == Opcode::V_MED3_F16 || opcode == Opcode::V_FMA_F16;
+	       opcode == Opcode::V_MED3_F16 || opcode == Opcode::V_FMA_F16 ||
+	       opcode == Opcode::V_DIV_FIXUP_F16;
 }
 
 bool IsNativeVop3B16TernaryOpcode(Opcode opcode) {
@@ -511,7 +519,10 @@ bool IsVop1Float64Opcode(Opcode opcode) {
 	       opcode == Opcode::V_CVT_F64_F32 || opcode == Opcode::V_CVT_F64_U32 ||
 	       opcode == Opcode::V_RCP_F64 || opcode == Opcode::V_RSQ_F64 ||
 	       opcode == Opcode::V_FRACT_F64 || opcode == Opcode::V_TRUNC_F64 ||
-	       opcode == Opcode::V_CEIL_F64 || opcode == Opcode::V_FLOOR_F64;
+	       opcode == Opcode::V_CEIL_F64 || opcode == Opcode::V_FLOOR_F64 ||
+	       opcode == Opcode::V_CVT_I32_F64 || opcode == Opcode::V_CVT_U32_F64 ||
+	       opcode == Opcode::V_RNDNE_F64 || opcode == Opcode::V_SQRT_F64 ||
+	       opcode == Opcode::V_FREXP_EXP_I32_F64 || opcode == Opcode::V_FREXP_MANT_F64;
 }
 
 bool IsVop1FloatSourceOpcode(Opcode opcode) {
@@ -524,6 +535,12 @@ bool IsVop1FloatSourceOpcode(Opcode opcode) {
 		case Opcode::V_TRUNC_F64:
 		case Opcode::V_CEIL_F64:
 		case Opcode::V_FLOOR_F64:
+		case Opcode::V_CVT_I32_F64:
+		case Opcode::V_CVT_U32_F64:
+		case Opcode::V_RNDNE_F64:
+		case Opcode::V_SQRT_F64:
+		case Opcode::V_FREXP_EXP_I32_F64:
+		case Opcode::V_FREXP_MANT_F64:
 		case Opcode::V_MOV_B32:
 		case Opcode::V_CVT_F32_F16:
 		case Opcode::V_CVT_U32_F32:
@@ -702,6 +719,7 @@ bool IsVop1SdwaDestinationSupported(Opcode opcode, uint32_t dst_sel, uint32_t ds
 
 bool UsesInexactClampControl(Opcode opcode) {
 	return opcode == Opcode::V_CVT_U32_F32 || opcode == Opcode::V_CVT_I32_F32 ||
+	       opcode == Opcode::V_CVT_U32_F64 || opcode == Opcode::V_CVT_I32_F64 ||
 	       opcode == Opcode::V_CVT_U16_F16 || opcode == Opcode::V_CVT_I16_F16;
 }
 
@@ -1476,8 +1494,10 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mi
 		return clamp != 0u || omod != 0u;
 	}
 	if (IsNativeVop3F16TernaryOpcode(opcode)) {
-		// Clamp is applied by WriteF16 for every f16 ternary; omod only for V_FMA_F16.
-		return opcode != Opcode::V_FMA_F16 && omod != 0u;
+		// Clamp is applied by WriteF16 for every f16 ternary; omod only for V_FMA_F16. The division
+		// fixup works on the bits and has neither.
+		return (opcode != Opcode::V_FMA_F16 && omod != 0u) ||
+		       (opcode == Opcode::V_DIV_FIXUP_F16 && clamp != 0u);
 	}
 	if (IsNativeVop3B16TernaryOpcode(opcode)) {
 		return abs != 0u || (clamp != 0u && !clamp_modifier) || omod != 0u || neg != 0u;

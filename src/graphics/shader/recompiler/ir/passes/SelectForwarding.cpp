@@ -28,6 +28,8 @@ bool IsLaneLocal(ValueOpcode op) {
 		case ValueOpcode::ConvertF16F32:
 		case ValueOpcode::ConvertS32F32:
 		case ValueOpcode::ConvertU32F32:
+		case ValueOpcode::ConvertS32F64:
+		case ValueOpcode::ConvertU32F64:
 		case ValueOpcode::ConvertF32S32:
 		case ValueOpcode::ConvertF64S32:
 		case ValueOpcode::ConvertF32F64:
@@ -139,6 +141,7 @@ bool IsLaneLocal(ValueOpcode op) {
 		case ValueOpcode::FPFma64:
 		case ValueOpcode::FPRecip64:
 		case ValueOpcode::FPRecipSqrt64:
+		case ValueOpcode::FPSqrt64:
 		case ValueOpcode::FPMin32:
 		case ValueOpcode::FPMax32:
 		case ValueOpcode::FPMin64:
@@ -156,6 +159,7 @@ bool IsLaneLocal(ValueOpcode op) {
 		case ValueOpcode::FPLog2:
 		case ValueOpcode::FPLdexp:
 		case ValueOpcode::FPRoundEven32:
+		case ValueOpcode::FPRoundEven64:
 		case ValueOpcode::FPFloor32:
 		case ValueOpcode::FPCeil32:
 		case ValueOpcode::FPTrunc32:

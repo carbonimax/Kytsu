@@ -168,6 +168,7 @@ private:
 	void V_CVT_FLR_I32_F32(const Decoder::Instruction& inst);
 	void V_FREXP_EXP_I32_F32(const Decoder::Instruction& inst);
 	void V_FREXP_F16(const Decoder::Instruction& inst, bool mantissa_result);
+	void V_FREXP_F64(const Decoder::Instruction& inst, bool mantissa_result);
 	IR::U32 NormalizeF16(const Decoder::Operand& operand, bool sign);
 	void V_CVT_NORM_F16(const Decoder::Instruction& inst, bool sign);
 	void V_CVT_PKNORM_F16(const Decoder::Instruction& inst, bool sign);
@@ -196,6 +197,7 @@ private:
 	void V_DIV_SCALE_F32(const Decoder::Instruction& inst);
 	void V_DIV_FMAS_F32(const Decoder::Instruction& inst);
 	void V_DIV_FIXUP_F32(const Decoder::Instruction& inst);
+	void V_DIV_FIXUP_F16(const Decoder::Instruction& inst);
 	void V_DOT2C_F32_F16(const Decoder::Instruction& inst);
 	void V_DOT2_F32_F16(const Decoder::Instruction& inst);
 	void V_CUBEID_F32(const Decoder::Instruction& inst);

@@ -174,7 +174,10 @@ uint32_t DecodedDstSize(const Decoder::Instruction& inst) {
 uint32_t EmbeddedFetchDstSize(const Decoder::Instruction& inst) {
 	const bool wide = inst.opcode == Decoder::Opcode::V_MAD_U64_U32 ||
 	                  inst.opcode == Decoder::Opcode::V_MAD_I64_I32 ||
-	                  inst.opcode == Decoder::Opcode::V_LDEXP_F64;
+	                  inst.opcode == Decoder::Opcode::V_LDEXP_F64 ||
+	                  inst.opcode == Decoder::Opcode::V_RNDNE_F64 ||
+	                  inst.opcode == Decoder::Opcode::V_SQRT_F64 ||
+	                  inst.opcode == Decoder::Opcode::V_FREXP_MANT_F64;
 	return wide ? 2u : DecodedDstSize(inst);
 }
 

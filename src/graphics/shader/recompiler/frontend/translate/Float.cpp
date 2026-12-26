@@ -405,6 +405,30 @@ void Translator::V_DIV_FIXUP_F32(const Decoder::Instruction& inst) {
 	WriteOperand(DestinationOperand(inst), ir.BitCastF32(result));
 }
 
+void Translator::V_DIV_FIXUP_F16(const Decoder::Instruction& inst) {
+	const auto constant    = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+	const auto quotient    = ReadU16AsU32(inst.src0, false);
+	const auto denominator = ReadU16AsU32(inst.src1, false);
+	const auto numerator   = ReadU16AsU32(inst.src2, false);
+	const auto magnitude   = [&](IR::U32 bits) { return ir.BitwiseAnd(bits, constant(0x7fffu)); };
+	const auto is_zero     = [&](IR::U32 bits) { return ir.IEqual(magnitude(bits), constant(0u)); };
+	const auto is_inf      = [&](IR::U32 bits) { return ir.IEqual(magnitude(bits), constant(0x7c00u)); };
+	const auto is_nan = [&](IR::U32 bits) { return ir.UGreaterThan(magnitude(bits), constant(0x7c00u)); };
+	const auto quiet  = [&](IR::U32 bits) { return ir.BitwiseOr(bits, constant(0x0200u)); };
+	const auto sign   = ir.BitwiseAnd(ir.BitwiseXor(denominator, numerator), constant(0x8000u));
+	// Later checks take priority, up to a NaN numerator.
+	auto result = ir.BitwiseOr(sign, magnitude(quotient));
+	result      = ir.Select(ir.LogicalOr(is_inf(denominator), is_zero(numerator)), sign, result);
+	result      = ir.Select(ir.LogicalOr(is_zero(denominator), is_inf(numerator)),
+	                        ir.BitwiseOr(sign, constant(0x7c00u)), result);
+	result      = ir.Select(ir.LogicalOr(ir.LogicalAnd(is_zero(denominator), is_zero(numerator)),
+	                                     ir.LogicalAnd(is_inf(denominator), is_inf(numerator))),
+	                        constant(0xfe00u), result);
+	result      = ir.Select(is_nan(denominator), quiet(denominator), result);
+	result      = ir.Select(is_nan(numerator), quiet(numerator), result);
+	Write16Bits(DestinationOperand(inst), result);
+}
+
 void Translator::V_DOT2C_F32_F16(const Decoder::Instruction& inst) {
 	auto a          = inst.src0;
 	a.op_sel        = false;

@@ -28,6 +28,8 @@ uint32_t              EmitConvertU32F32(EmitterState& state, uint32_t arg0);
 EMIT_NATIVE(ConvertF32S32, OpConvertSToF, F32, uint32_t)
 EMIT_NATIVE(ConvertF64S32, OpConvertSToF, F64, uint32_t)
 uint32_t              EmitConvertF32F64(EmitterState& state, uint32_t arg0);
+uint32_t              EmitConvertS32F64(EmitterState& state, uint32_t arg0);
+uint32_t              EmitConvertU32F64(EmitterState& state, uint32_t arg0);
 uint32_t              EmitConvertF64F32(EmitterState& state, uint32_t arg0);
 EMIT_NATIVE(ConvertF32U32, OpConvertUToF, F32, uint32_t)
 EMIT_NATIVE(ConvertF64U32, OpConvertUToF, F64, uint32_t)
@@ -181,6 +183,7 @@ inline constexpr auto EmitFPFma64 =
     EmitGlsl<GLSLstd450Fma, IR::Type::F64, uint32_t, uint32_t, uint32_t>;
 uint32_t              EmitFPRecip64(EmitterState& state, uint32_t arg0);
 inline constexpr auto EmitFPRecipSqrt64 = EmitGlsl<GLSLstd450InverseSqrt, IR::Type::F64, uint32_t>;
+inline constexpr auto EmitFPSqrt64      = EmitGlsl<GLSLstd450Sqrt, IR::Type::F64, uint32_t>;
 uint32_t EmitFPFma32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
 uint32_t EmitFPMad32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
 uint32_t EmitFPMin32(EmitterState& state, uint32_t arg0, uint32_t arg1);
@@ -198,6 +201,7 @@ uint32_t EmitFPExp2(EmitterState& state, uint32_t arg0);
 uint32_t EmitFPLog2(EmitterState& state, uint32_t arg0);
 uint32_t EmitFPLdexp(EmitterState& state, uint32_t arg0, uint32_t arg1);
 inline constexpr auto EmitFPRoundEven32 = EmitGlsl<GLSLstd450RoundEven, IR::Type::F32, uint32_t>;
+inline constexpr auto EmitFPRoundEven64 = EmitGlsl<GLSLstd450RoundEven, IR::Type::F64, uint32_t>;
 inline constexpr auto EmitFPFloor32     = EmitGlsl<GLSLstd450Floor, IR::Type::F32, uint32_t>;
 inline constexpr auto EmitFPCeil32      = EmitGlsl<GLSLstd450Ceil, IR::Type::F32, uint32_t>;
 inline constexpr auto EmitFPTrunc32     = EmitGlsl<GLSLstd450Trunc, IR::Type::F32, uint32_t>;

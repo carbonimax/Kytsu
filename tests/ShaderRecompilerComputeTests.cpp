@@ -36203,6 +36203,13 @@ CoverageClass ClassifyOpcode(ShaderOpcode opcode,
   case Opcode::V_CVT_F64_U32:
   case Opcode::V_RCP_F64:
   case Opcode::V_RSQ_F64:
+  case Opcode::V_CVT_I32_F64:
+  case Opcode::V_CVT_U32_F64:
+  case Opcode::V_RNDNE_F64:
+  case Opcode::V_SQRT_F64:
+  case Opcode::V_FREXP_EXP_I32_F64:
+  case Opcode::V_FREXP_MANT_F64:
+  case Opcode::V_DIV_FIXUP_F16:
   case Opcode::V_FRACT_F64:
   case Opcode::V_MUL_F64:
   case Opcode::V_FMA_F64:

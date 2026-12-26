@@ -113,6 +113,41 @@ void Translator::V_FREXP_F16(const Decoder::Instruction& inst, bool mantissa_res
 	Write16Bits(DestinationOperand(inst), result);
 }
 
+void Translator::V_FREXP_F64(const Decoder::Instruction& inst, bool mantissa_result) {
+	// As C frexp: denormals are normalized, zero has exponent zero.
+	const auto constant = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+	const auto source   = ir.Emit(IR::ValueOpcode::BitCastU64F64, {ReadOperand(inst.src0, IR::Type::F64)});
+	const auto low      = ir.CompositeExtract(source, 0);
+	const auto high     = ir.CompositeExtract(source, 1);
+	const auto exponent = ir.BitwiseAnd(ir.ShiftRightLogical(high, constant(20u)), constant(0x7ffu));
+	const auto fraction = ir.BitwiseAnd(high, constant(0xfffffu));
+	const auto msb      = ir.Select(ir.IEqual(fraction, constant(0u)),
+	                                IR::U32(ir.Emit(IR::ValueOpcode::FindUMsb32, {low})),
+	                                ir.IAdd(IR::U32(ir.Emit(IR::ValueOpcode::FindUMsb32, {fraction})),
+	                                        constant(32u)));
+	const auto special  = ir.IEqual(exponent, constant(0x7ffu));
+	const auto denormal = ir.IEqual(exponent, constant(0u));
+	const auto zero     = ir.IEqual(ir.BitwiseOr(fraction, low), constant(0u));
+	if (!mantissa_result) {
+		const auto subnormal = ir.Select(zero, constant(0u), ir.ISub(msb, constant(1073u)));
+		WriteOperand(DestinationOperand(inst),
+		             ir.Select(special, constant(0u),
+		                       ir.Select(denormal, subnormal, ir.ISub(exponent, constant(1022u)))));
+		return;
+	}
+	// Zeros, infinities and NaNs pass through; the others get the exponent of 0.5.
+	const auto shifted = ir.Emit(IR::ValueOpcode::ShiftLeftLogical64,
+	                             {ir.ConstructU64(low, fraction), ir.ISub(constant(52u), msb)});
+	const auto finite  = ir.BitwiseOr(
+	    ir.BitwiseOr(ir.BitwiseAnd(high, constant(0x80000000u)), constant(0x3fe00000u)),
+	    ir.Select(denormal, ir.BitwiseAnd(ir.CompositeExtract(shifted, 1), constant(0xfffffu)), fraction));
+	const auto keep = ir.LogicalOr(special, ir.LogicalAnd(denormal, zero));
+	WriteOperand(DestinationOperand(inst),
+	             ir.ConstructU64(ir.Select(ir.LogicalAnd(denormal, ir.LogicalNot(zero)),
+	                                       ir.CompositeExtract(shifted, 0), low),
+	                             ir.Select(keep, high, finite)));
+}
+
 // Saturate to [-1, 1] or [0, 1], scale to the 16-bit range and round to nearest even. The product
 // has up to 27 bits, too many for f32, so it is rounded as an integer.
 IR::U32 Translator::NormalizeF16(const Decoder::Operand& operand, bool sign) {
