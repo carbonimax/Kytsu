@@ -241,6 +241,8 @@ private:
 	void    S_BFM_B64(const Decoder::Instruction& inst);
 	void    S_BFE_U32(const Decoder::Instruction& inst, bool sign);
 	void    S_BFE_U64(const Decoder::Instruction& inst);
+	void    S_BFE_I64(const Decoder::Instruction& inst);
+	IR::U64 ReadI64(const Decoder::Operand& operand);
 	void    V_BFE_U32(const Decoder::Instruction& inst, bool sign);
 	void    V_BFI_B32(const Decoder::Instruction& inst);
 	void    S_BITCMP_B32(const Decoder::Instruction& inst, bool expected);
@@ -253,7 +255,7 @@ private:
 	void S_SUBVECTOR_LOOP(const Decoder::Instruction& inst, bool begin);
 	enum class SaveExecOp { And, Or, Xor };
 	void S_SAVEEXEC(const Decoder::Instruction& inst, SaveExecOp operation, bool negate_exec,
-	                bool negate_source, bool negate_result, bool write_64);
+	                bool negate_source, bool negate_result, bool write_64, bool save_new = false);
 	void ADD_U32(const Decoder::Instruction& inst, bool vector, bool use_carry_in);
 	void SUB_U32(const Decoder::Instruction& inst, bool vector, bool reverse);
 	void SUBB_U32(const Decoder::Instruction& inst, bool vector, bool reverse);

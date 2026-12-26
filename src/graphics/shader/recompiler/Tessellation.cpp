@@ -326,7 +326,11 @@ void ReflectTessellationLayout(const Decoder::Program& program, bool local, bool
 			if (saves && scalar_dst && !exec_dst) mask->saved.insert(destination);
 			if (restores) {
 				mask->full = true;
-			} else if (saveexec || CFG::MayWriteScalarRegister(inst, ExecCode, 64u) ||
+			} else if (saveexec || inst.opcode == Opcode::S_ANDN1_WREXEC_B32 ||
+			           inst.opcode == Opcode::S_ANDN1_WREXEC_B64 ||
+			           inst.opcode == Opcode::S_ANDN2_WREXEC_B32 ||
+			           inst.opcode == Opcode::S_ANDN2_WREXEC_B64 ||
+			           CFG::MayWriteScalarRegister(inst, ExecCode, 64u) ||
 			           CFG::MayWriteScalarRegister(inst, ExecCode + 1u, 64u)) {
 				mask->full = false;
 			}

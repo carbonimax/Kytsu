@@ -920,6 +920,148 @@ std::vector<TestCase> Rdna2Vop2Cases() {
   return tests;
 }
 
+// D = EXEC = the new mask, SCC = it is not zero; the next vector write sees it. The B32 forms leave
+// EXEC_HI and the SGPR after D alone.
+TestCase WriteExecForms(bool b64) {
+  using O = ShaderOpcode;
+  struct Input {
+    uint64_t exec, source;
+  };
+  constexpr Input inputs[] = {{0xff00ff00f0f0f0f0ull, 0x0ff00ff0ccccccccull},
+                              {0xffffffffffffffffull, 0xffffffffffffffffull},
+                              {0x00000000ffffffffull, 0ull},
+                              {0x0123456789abcdefull, 0x0123456789abcdefull}};
+  constexpr u32 sentinel = 0x13579bdfu;
+  const u32 threads = b64 ? 64 : 32;
+  TestCase test;
+  test.name = b64 ? "Rdna2WriteExecB64" : "Rdna2WriteExecB32";
+  auto &code = test.code;
+  // The operands come from the buffer: words 0-15 are the masks.
+  for (const auto &in : inputs) {
+    for (const uint64_t value : {in.exec, in.source}) {
+      test.initial.insert(test.initial.end(),
+                          {static_cast<u32>(value), static_cast<u32>(value >> 32u)});
+    }
+  }
+  test.expected = test.initial;
+  for (u32 i = 0; i < test.initial.size(); ++i) {
+    AppendVMovU32(&code, 3, i * 4);
+    AppendBufferLoadDword(&code, 4, 3);
+    code.push_back(EncodeVop1(0x02, 60 + i, Vgpr(4))); // v_readfirstlane_b32
+  }
+  for (const bool second : {false, true}) {
+    const u32 opcode = (b64 ? 0x39u : 0x46u) + (second ? 1u : 0u);
+    for (u32 row = 0; row < std::size(inputs); ++row) {
+      const auto &in = inputs[row];
+      const uint64_t full = second ? in.source & ~in.exec : ~in.source & in.exec;
+      const uint64_t result = b64 ? full : (full & 0xffffffffull) | (in.exec & ~0xffffffffull);
+      const u32 scc = (b64 ? full : full & 0xffffffffull) != 0 ? 1u : 0u;
+      AppendVMovU32(&code, 2, 0);
+      AppendSMovLiteral(&code, 3, sentinel);
+      code.push_back(EncodeSopc(0x06, InlineU32(0), InlineU32(scc))); // The opposite SCC.
+      code.push_back(EncodeSMovB32(126, 60 + row * 4));
+      code.push_back(EncodeSMovB32(127, 61 + row * 4));
+      code.push_back(EncodeSop1(opcode, 2, 62 + row * 4));
+      const u32 snapshots[] = {2, 3, 126, 127, 253};
+      for (u32 i = 0; i < std::size(snapshots); ++i) {
+        code.push_back(EncodeSMovB32(20 + i, snapshots[i]));
+      }
+      AppendVMovU32(&code, 2, 1);
+      code.push_back(EncodeSop1(0x04, 126, 193u));
+      const u32 expected[] = {static_cast<u32>(result),
+                              b64 ? static_cast<u32>(result >> 32u) : sentinel,
+                              static_cast<u32>(result), static_cast<u32>(result >> 32u), scc};
+      for (u32 i = 0; i < std::size(expected); ++i) {
+        AppendStoreSgprAtLaneDwordOffset(&code, 20 + i, 0, static_cast<u32>(test.expected.size()));
+        test.expected.insert(test.expected.end(), threads, expected[i]);
+      }
+      AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, static_cast<u32>(test.expected.size()));
+      for (u32 lane = 0; lane < threads; ++lane) {
+        test.expected.push_back(static_cast<u32>((result >> lane) & 1u));
+      }
+    }
+  }
+  AppendEnd(&code);
+  test.initial.resize(test.expected.size());
+  test.opcodes = {b64 ? O::S_ANDN1_WREXEC_B64 : O::S_ANDN1_WREXEC_B32,
+                  b64 ? O::S_ANDN2_WREXEC_B64 : O::S_ANDN2_WREXEC_B32,
+                  O::S_MOV_B32, O::S_MOV_B64, O::S_CMP_EQ_U32, O::V_READFIRSTLANE_B32, O::V_MOV_B32,
+                  O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = b64 ? 64 : 32;
+  test.has_compute_info = true;
+  return test;
+}
+
+std::vector<TestCase> Rdna2ScalarCases() {
+  using O = ShaderOpcode;
+  std::vector<TestCase> tests;
+  tests.push_back(WriteExecForms(true));
+  tests.push_back(WriteExecForms(false));
+
+  // One row at a time: three source words, then the result and SCC.
+  TestCase bfe;
+  bfe.name = "Rdna2SBfeI64";
+  const auto extract = [](uint64_t value, u32 field) {
+    const u32 offset = field & 0x3fu, width = (field >> 16u) & 0x7fu;
+    const auto shifted = static_cast<int64_t>(value) >> offset;
+    if (width == 0) {
+      return uint64_t{0};
+    }
+    if (width >= 64) {
+      return static_cast<uint64_t>(shifted);
+    }
+    const uint64_t bits = static_cast<uint64_t>(shifted) & ((uint64_t{1} << width) - 1u);
+    return ((bits >> (width - 1u)) & 1u) != 0 ? bits | (~uint64_t{0} << width) : bits;
+  };
+  auto &code = bfe.code;
+  const auto store = [&](uint64_t result) { // s[10:11], SCC
+    code.push_back(EncodeSMovB32(12, 253));
+    for (u32 i = 0; i < 3; ++i) {
+      code.push_back(EncodeVop1(0x01, 5, 10 + i));
+      AppendStoreVgpr(&code, 5, static_cast<u32>(bfe.expected.size()));
+      bfe.expected.push_back(i == 0   ? static_cast<u32>(result)
+                             : i == 1 ? static_cast<u32>(result >> 32u)
+                                      : u32{result != 0});
+    }
+  };
+  for (const uint64_t value : {0x0123456789abcdefull, 0xfedcba9876543210ull, 0x8000000000000000ull,
+                               0x00000000ffffffffull}) {
+    for (const u32 offset : {0u, 1u, 31u, 32u, 63u}) {
+      for (const u32 width : {0u, 1u, 31u, 32u, 33u, 63u, 64u, 127u}) {
+        // The bits outside the two fields are ignored.
+        const u32 field = 0xff80ffc0u | offset | (width << 16u);
+        for (const u32 word : {static_cast<u32>(value), static_cast<u32>(value >> 32u), field}) {
+          const auto index = static_cast<u32>(bfe.expected.size());
+          AppendVMovU32(&code, 3, index * 4);
+          AppendBufferLoadDword(&code, 4, 3);
+          code.push_back(EncodeVop1(0x02, 6 + index % 6, Vgpr(4)));
+          bfe.expected.push_back(word);
+        }
+        const auto result = extract(value, field);
+        code.push_back(EncodeSopc(0x06, InlineU32(0), InlineU32(result != 0)));
+        code.push_back(EncodeSop2(0x2a, 10, 6, 8));
+        bfe.initial.insert(bfe.initial.end(), bfe.expected.end() - 3, bfe.expected.end());
+        store(result);
+        bfe.initial.resize(bfe.expected.size());
+      }
+    }
+  }
+  // A literal source is sign extended. s8 still selects every bit from bit 63 up.
+  code.push_back(EncodeSop2(0x2a, 10, 255, 8));
+  code.push_back(0x80000001u);
+  store(extract(0xffffffff80000001ull, 0xffffffffu));
+  AppendEnd(&code);
+  bfe.initial.resize(bfe.expected.size());
+  bfe.opcodes = {O::S_BFE_I64, O::S_MOV_B32, O::S_CMP_EQ_U32, O::V_READFIRSTLANE_B32, O::V_MOV_B32,
+                 O::BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  tests.push_back(std::move(bfe));
+  return tests;
+}
+
 // Encodings that must keep stopping with a message.
 void CheckRdna2Unsupported(const char *name, const std::vector<u32> &words) {
   namespace D = ShaderRecompiler::Decoder;
@@ -939,6 +1081,7 @@ constexpr Rdna2Family Rdna2Families[] = {
     {"ds", Rdna2DsCases},
     {"dot", Rdna2DotCases},
     {"vop2", Rdna2Vop2Cases},
+    {"scalar", Rdna2ScalarCases},
 };
 
 void CheckRdna2Limits() {

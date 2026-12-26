@@ -202,14 +202,17 @@ void Translator::SimpleInteger(const Decoder::Instruction& inst, IR::ValueOpcode
 	}
 }
 
+// Signed 64-bit sources sign-extend literals; generic B64 operands zero-extend them.
+IR::U64 Translator::ReadI64(const Decoder::Operand& operand) {
+	return operand.kind == Decoder::OperandKind::LiteralConstant
+	           ? ir.ConstructU64(
+	                 ReadU32(operand),
+	                 IR::U32(IR::Value((operand.value & 0x80000000u) ? 0xffffffffu : 0u)))
+	           : ReadU64(operand);
+}
+
 void Translator::S_ASHR_I64(const Decoder::Instruction& inst) {
-	// Signed 64-bit sources sign-extend literals; generic B64 operands zero-extend them.
-	const auto source =
-	    inst.src0.kind == Decoder::OperandKind::LiteralConstant
-	        ? ir.ConstructU64(
-	              ReadU32(inst.src0),
-	              IR::U32(IR::Value((inst.src0.value & 0x80000000u) ? 0xffffffffu : 0u)))
-	        : ReadU64(inst.src0);
+	const auto source = ReadI64(inst.src0);
 	const auto result =
 	    ir.Emit(IR::ValueOpcode::ShiftRightArithmetic64, {source, ReadU32(inst.src1)});
 	WriteOperand(inst.dst, result);
@@ -606,6 +609,30 @@ void Translator::S_BFE_U64(const Decoder::Instruction& inst) {
 	const auto mask    = ir.ConstructU64(RightMask32(low_count), RightMask32(high_count));
 	const auto shifted = IR::U64(ir.Emit(IR::ValueOpcode::ShiftRightLogical64, {source, offset}));
 	const auto result  = ir.Emit(IR::ValueOpcode::BitwiseAnd64, {shifted, mask});
+	WriteOperand(DestinationOperand(inst), result);
+	ir.SetScc(IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
+}
+
+void Translator::S_BFE_I64(const Decoder::Instruction& inst) {
+	const auto source = ReadI64(inst.src0);
+	const auto field  = ReadU32(inst.src1);
+	const auto offset =
+	    IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract, {field, IR::Value(0u), IR::Value(6u)}));
+	const auto count =
+	    IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract, {field, IR::Value(16u), IR::Value(7u)}));
+	const auto zero = IR::U32(IR::Value(0u));
+	// Move the field's top bit to bit 63 and back. Widths of 64 and more keep every bit; the zero
+	// width, whose shift would be 64, is masked out.
+	const auto unused = ir.BitwiseAnd(
+	    ir.ISub(IR::U32(IR::Value(64u)),
+	            IR::U32(ir.Emit(IR::ValueOpcode::UMin32, {count, IR::Value(64u)}))),
+	    IR::U32(IR::Value(63u)));
+	const auto shifted = ir.Emit(IR::ValueOpcode::ShiftRightArithmetic64, {source, offset});
+	const auto top     = ir.Emit(IR::ValueOpcode::ShiftLeftLogical64, {shifted, unused});
+	const auto value   = ir.Emit(IR::ValueOpcode::ShiftRightArithmetic64, {top, unused});
+	const auto keep    = ir.Select(ir.IEqual(count, zero), zero, IR::U32(IR::Value(0xffffffffu)));
+	const auto result =
+	    ir.Emit(IR::ValueOpcode::BitwiseAnd64, {value, ir.ConstructU64(keep, keep)});
 	WriteOperand(DestinationOperand(inst), result);
 	ir.SetScc(IR::U1(ir.Emit(IR::ValueOpcode::INotEqual64, {result, IR::Value(uint64_t {0})})));
 }
