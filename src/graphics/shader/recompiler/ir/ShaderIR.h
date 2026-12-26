@@ -267,6 +267,12 @@ struct SamplerResource {
 	bool     gather_lod            = false;
 	// Every image it samples is a cube, bound as a 2D array of faces.
 	bool     cube_faces            = false;
+	bool     texel_coords          = false; // An instruction takes coordinates in texels itself.
+	bool     unnormalized          = false; // Coordinates are texels of the level sampled.
+	// Of a sampler that takes texels: what bounds the level, as in its descriptor. MIN_LOD and
+	// MAX_LOD, zero without mips, and LOD_BIAS.
+	uint32_t texel_lods            = 0;
+	uint32_t texel_lod_bias        = 0;
 
 	bool operator==(const SamplerResource& other) const = default;
 };
