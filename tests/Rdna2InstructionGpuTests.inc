@@ -1017,6 +1017,45 @@ std::vector<TestCase> Rdna2AtomicCases() {
                    AtomicCompares(pairs), 0,
                    [](uint64_t rank) { return Contend{(rank + 1u) * Both, rank * Both}; }});
 
+  const auto umin = [](uint64_t a, uint64_t b, uint64_t) { return std::min(a, b); };
+  const auto add = [](uint64_t a, uint64_t b, uint64_t) { return a + b; };
+  const auto bit_and = [](uint64_t a, uint64_t b, uint64_t) { return a & b; };
+  const auto bit_or = [](uint64_t a, uint64_t b, uint64_t) { return a | b; };
+  const auto shared64 = [&](const char *name, const char *contention, u32 opcode, O decoded, O returned,
+                            auto update, uint64_t shared, std::function<Contend(uint64_t)> contend) {
+    forms.push_back({name, contention, true, opcode, opcode + 0x20, decoded, returned, 2, 1, update, pairs,
+                     shared, std::move(contend)});
+  };
+  shared64("Rdna2DsAddU64", "Rdna2DsAddU64Contention", 0x40, O::DS_ADD_U64, O::DS_ADD_RTN_U64, add,
+           0xfffffffdull, amount);
+  shared64("Rdna2DsSubU64", "Rdna2DsSubU64Contention", 0x41, O::DS_SUB_U64, O::DS_SUB_RTN_U64, sub,
+           0x30000001dull, amount);
+  shared64("Rdna2DsMinI64", "Rdna2DsMinI64Contention", 0x45, O::DS_MIN_I64, O::DS_MIN_RTN_I64, smin,
+           0x1100000000ull, spread);
+  shared64("Rdna2DsMaxI64", "Rdna2DsMaxI64Contention", 0x46, O::DS_MAX_I64, O::DS_MAX_RTN_I64, smax,
+           0xfffffff000000000ull, spread);
+  shared64("Rdna2DsMinU64", "Rdna2DsMinU64Contention", 0x47, O::DS_MIN_U64, O::DS_MIN_RTN_U64, umin,
+           0xfffffffff0000000ull, spread);
+  shared64("Rdna2DsMaxU64", "Rdna2DsMaxU64Contention", 0x48, O::DS_MAX_U64, O::DS_MAX_RTN_U64, umax, 5,
+           spread);
+  shared64("Rdna2DsAndB64", "Rdna2DsAndB64Contention", 0x49, O::DS_AND_B64, O::DS_AND_RTN_B64, bit_and,
+           ~0ull, [](uint64_t rank) { return Contend{~(1ull << rank), 0}; });
+  shared64("Rdna2DsOrB64", "Rdna2DsOrB64Contention", 0x4a, O::DS_OR_B64, O::DS_OR_RTN_B64, bit_or, 0, bit);
+  shared64("Rdna2DsXorB64", "Rdna2DsXorB64Contention", 0x4b, O::DS_XOR_B64, O::DS_XOR_RTN_B64, bit_xor,
+           0x5555555533333333ull, bit);
+  // There is no exchange without a returned value: both forms are the same opcode.
+  forms.push_back({"Rdna2DsWrxchgB64", "Rdna2DsWrxchgB64Contention", true, 0x6d, 0x6d,
+                   O::DS_WRXCHG_RTN_B64, O::DS_WRXCHG_RTN_B64, 2, 1,
+                   [](uint64_t, uint64_t data, uint64_t) { return data; }, pairs, 0,
+                   [](uint64_t rank) { return Contend{(rank + 1u) * Both, 0}; }});
+  forms.push_back({"Rdna2DsCmpstB64", "Rdna2DsCmpstB64Contention", true, 0x50, 0x70, O::DS_CMPST_B64,
+                   O::DS_CMPST_RTN_B64, 2, 2,
+                   [](uint64_t memory, uint64_t compare, uint64_t data) {
+                     return memory == compare ? data : memory;
+                   },
+                   AtomicCompares(pairs), 0,
+                   [](uint64_t rank) { return Contend{rank * Both, (rank + 1u) * Both}; }});
+
   std::vector<TestCase> tests;
   for (const auto &form : forms) {
     tests.push_back(AtomicLanes(form));
@@ -1627,7 +1666,9 @@ void CheckRdna2Limits() {
   // RDNA2 has no SDWA or DPP form of the f64 class compare.
   CheckRdna2Unsupported("V_CMP_CLASS_F64 SDWA", {EncodeVopc(0xa8, 249, 3), EncodeVopcSdwa(1)});
   CheckRdna2Unsupported("V_CMP_CLASS_F64 DPP", {EncodeVopc(0xa8, 250, 3), EncodeVop1Dpp(1, 0xe4)});
-  for (const u32 opcode : {0x02, 0x10, 0x11, 0x15, 0x22, 0x2c, 0x2e, 0x2f, 0x31, 0x32, 0x33, 0x55}) {
+  for (const u32 opcode : {0x02, 0x10, 0x11, 0x15, 0x22, 0x2c, 0x2e, 0x2f, 0x31, 0x32, 0x33, 0x55, 0x41,
+                           0x45, 0x46, 0x47, 0x48, 0x49, 0x4b, 0x50, 0x60, 0x61, 0x65, 0x66, 0x67, 0x69,
+                           0x6a, 0x6b, 0x6d}) {
     CheckRdna2Unsupported("DS atomic GDS", {EncodeDs0(opcode, 0, true), EncodeDs1Ex(3, 2, 1, 0)});
   }
   // AMD's documents disagree on the high half of V_SAT_PK_U8_I16.

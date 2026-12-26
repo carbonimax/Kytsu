@@ -208,6 +208,13 @@ SharedAccess SharedAccessOf(ValueOpcode opcode) {
 		case ValueOpcode::SharedAtomicSwap32:
 		case ValueOpcode::SharedAtomicIAdd32:
 		case ValueOpcode::SharedAtomicIAdd64:
+		case ValueOpcode::SharedAtomicSwap64:
+		case ValueOpcode::SharedAtomicISub64:
+		case ValueOpcode::SharedAtomicSMin64:
+		case ValueOpcode::SharedAtomicUMin64:
+		case ValueOpcode::SharedAtomicSMax64:
+		case ValueOpcode::SharedAtomicAnd64:
+		case ValueOpcode::SharedAtomicXor64:
 		case ValueOpcode::SharedAtomicISub32:
 		case ValueOpcode::SharedAtomicInc32:
 		case ValueOpcode::SharedAtomicDec32:
@@ -238,6 +245,13 @@ SharedAccess SharedAccessOf(ValueOpcode opcode) {
 uint32_t SharedComponentCount(ValueOpcode opcode) {
 	switch (opcode) {
 		case ValueOpcode::SharedAtomicIAdd64:
+		case ValueOpcode::SharedAtomicSwap64:
+		case ValueOpcode::SharedAtomicISub64:
+		case ValueOpcode::SharedAtomicSMin64:
+		case ValueOpcode::SharedAtomicUMin64:
+		case ValueOpcode::SharedAtomicSMax64:
+		case ValueOpcode::SharedAtomicAnd64:
+		case ValueOpcode::SharedAtomicXor64:
 		case ValueOpcode::SharedAtomicOr64:
 		case ValueOpcode::SharedAtomicUMax64:
 		case ValueOpcode::SharedAtomicCmpSwap64:

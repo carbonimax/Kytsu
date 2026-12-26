@@ -41,6 +41,13 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 		Fail(program,
 		     "shader requires shaderBufferInt64Atomics, which is not enabled on the host GPU");
 	}
+	// LDS kept in a storage buffer uses the buffer feature.
+	if (program.info.shared_int64_atomics &&
+	    !(state.lds_storage_class == spv::StorageClassStorageBuffer
+	          ? host_features.buffer_int64_atomics
+	          : host_features.shared_int64_atomics)) {
+		Fail(program, "shader requires 64-bit shared atomics, which are not enabled on the host GPU");
+	}
 	if (!host_features.cull_distance &&
 	    std::ranges::any_of(program.info.outputs, [](const auto& output) {
 		    return output.kind == IR::StageOutputKind::CullDistance;

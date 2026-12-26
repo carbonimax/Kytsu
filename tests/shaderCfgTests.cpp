@@ -12169,6 +12169,10 @@ void TestOptionalShaderHostFeatures() {
   options.host_features.buffer_int64_atomics = false;
   ExpectFatal([&] { (void)RecompileForTest(atomic_shader, options); },
               "64-bit buffer atomics were emitted without host support");
+  const uint32_t shared_atomic_shader[] = {EncodeDs0(0x60), EncodeDs1(2, 1, 0), EncodeSopp(0x01)};
+  options.host_features.shared_int64_atomics = false;
+  ExpectFatal([&] { (void)RecompileForTest(shared_atomic_shader, options); },
+              "64-bit shared atomics were emitted without host support");
   ShaderVertexInputInfo vertex{};
   vertex.pa_cl_vs_out_cntl = (1u << 22u) | (1u << 8u);
   options = MakeCompileOptions(ShaderType::Vertex);

@@ -860,7 +860,7 @@ struct PipelineCache::ProgramCache {
    for(const auto& permutation:entry->second.permutations) if(permutation.specialization==cpu.specialization) return bind(permutation);
   }
   ShaderRecompiler::CompileOptions options{};options.stage=ShaderType::Compute;options.shader_hash=params.hash;options.wave_size=input.wave_size;options.user_data=std::span(cpu.user_data).first(cpu.user_data_count);options.input_info.compute=&input;options.profile=&profile;options.dump_ir=false;options.early_dump=false;options.dump_label="ShaderRecompiler CS guest owned";
-  options.host_features={graphics.shader_buffer_int64_atomics_enabled,graphics.shader_cull_distance_enabled,graphics.subgroup_size,graphics.vertex_subgroups_supported,graphics.shader_resource_min_lod_enabled};
+  options.host_features={graphics.shader_buffer_int64_atomics_enabled,graphics.shader_cull_distance_enabled,graphics.subgroup_size,graphics.vertex_subgroups_supported,graphics.shader_resource_min_lod_enabled,graphics.shader_shared_int64_atomics_enabled};
   const auto source=ShaderRecompiler::PrepareShaderSource(params.code,options);
   if(source.unsupported_call_pc!=UINT32_MAX || !source.calls.empty()) throw std::runtime_error("GUEST_COMPUTE_REFUSED prepared_program");
   auto translated=ShaderRecompiler::TranslateProgram(params.code,options);
@@ -1004,7 +1004,8 @@ struct PipelineCache::ProgramCache {
 			options.dump_label  = label;
 			options.host_features = {graphics.shader_buffer_int64_atomics_enabled,
 			                         graphics.shader_cull_distance_enabled, graphics.subgroup_size,
-			                         graphics.vertex_subgroups_supported, graphics.shader_resource_min_lod_enabled};
+			                         graphics.vertex_subgroups_supported, graphics.shader_resource_min_lod_enabled,
+			                         graphics.shader_shared_int64_atomics_enabled};
 		};
         const auto check_guest_plan=[&](const ShaderRecompiler::IR::ResourcePlan& plan) {
             // Descriptor and SRT reads go through guest_reads; the batch admits the resulting buffers and images.

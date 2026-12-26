@@ -1022,9 +1022,26 @@ void IncludeInstructionVectorRegisters(const Decoder::Instruction& inst, uint32_
 			case Decoder::Opcode::DS_ADD_U64:
 			case Decoder::Opcode::DS_OR_B64:
 			case Decoder::Opcode::DS_MAX_RTN_U64:
+			case Decoder::Opcode::DS_SUB_U64:
+			case Decoder::Opcode::DS_SUB_RTN_U64:
+			case Decoder::Opcode::DS_MIN_I64:
+			case Decoder::Opcode::DS_MIN_RTN_I64:
+			case Decoder::Opcode::DS_MAX_I64:
+			case Decoder::Opcode::DS_MAX_RTN_I64:
+			case Decoder::Opcode::DS_MIN_U64:
+			case Decoder::Opcode::DS_MIN_RTN_U64:
+			case Decoder::Opcode::DS_MAX_U64:
+			case Decoder::Opcode::DS_AND_B64:
+			case Decoder::Opcode::DS_AND_RTN_B64:
+			case Decoder::Opcode::DS_OR_RTN_B64:
+			case Decoder::Opcode::DS_XOR_B64:
+			case Decoder::Opcode::DS_XOR_RTN_B64:
+			case Decoder::Opcode::DS_ADD_RTN_U64:
+			case Decoder::Opcode::DS_WRXCHG_RTN_B64:
 			case Decoder::Opcode::DS_WRITE_B64:
 			case Decoder::Opcode::DS_WRITE_B96:
 			case Decoder::Opcode::DS_WRITE_B128: include_vector(inst.src1, inst.data_dwords); break;
+			case Decoder::Opcode::DS_CMPST_B64:
 			case Decoder::Opcode::DS_CMPST_RTN_B64:
 				include_vector(inst.src1, 2u);
 				include_vector(inst.src2, 2u);

@@ -1105,10 +1105,16 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicIAdd64, false);
 		case Decoder::Opcode::DS_ADD_RTN_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicIAdd32, true);
+		case Decoder::Opcode::DS_ADD_RTN_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicIAdd64, true);
 		case Decoder::Opcode::DS_SUB_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicISub32, false);
+		case Decoder::Opcode::DS_SUB_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicISub64, false);
 		case Decoder::Opcode::DS_SUB_RTN_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicISub32, true);
+		case Decoder::Opcode::DS_SUB_RTN_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicISub64, true);
 		case Decoder::Opcode::DS_INC_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicInc32, false);
 		case Decoder::Opcode::DS_INC_RTN_U32:
@@ -1119,18 +1125,32 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicDec32, true);
 		case Decoder::Opcode::DS_MIN_I32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMin32, false);
+		case Decoder::Opcode::DS_MIN_I64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMin64, false);
 		case Decoder::Opcode::DS_MIN_RTN_I32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMin32, true);
+		case Decoder::Opcode::DS_MIN_RTN_I64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMin64, true);
 		case Decoder::Opcode::DS_MAX_I32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMax32, false);
+		case Decoder::Opcode::DS_MAX_I64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMax64, false);
 		case Decoder::Opcode::DS_MAX_RTN_I32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMax32, true);
+		case Decoder::Opcode::DS_MAX_RTN_I64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSMax64, true);
 		case Decoder::Opcode::DS_MIN_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicUMin32, false);
+		case Decoder::Opcode::DS_MIN_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicUMin64, false);
 		case Decoder::Opcode::DS_MIN_RTN_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicUMin32, true);
+		case Decoder::Opcode::DS_MIN_RTN_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicUMin64, true);
 		case Decoder::Opcode::DS_MAX_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicUMax32, false);
+		case Decoder::Opcode::DS_MAX_U64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicUMax64, false);
 		case Decoder::Opcode::DS_MAX_RTN_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicUMax32, true);
 		case Decoder::Opcode::DS_MAX_RTN_U64:
@@ -1141,28 +1161,42 @@ void Translator::EmitMemory(const Decoder::Instruction& inst) {
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicCmpSwap64, true);
 		case Decoder::Opcode::DS_AND_B32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicAnd32, false);
+		case Decoder::Opcode::DS_AND_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicAnd64, false);
 		case Decoder::Opcode::DS_AND_RTN_B32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicAnd32, true);
+		case Decoder::Opcode::DS_AND_RTN_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicAnd64, true);
 		case Decoder::Opcode::DS_OR_B32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicOr32, false);
 		case Decoder::Opcode::DS_OR_B64:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicOr64, false);
 		case Decoder::Opcode::DS_OR_RTN_B32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicOr32, true);
+		case Decoder::Opcode::DS_OR_RTN_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicOr64, true);
 		case Decoder::Opcode::DS_XOR_B32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicXor32, false);
+		case Decoder::Opcode::DS_XOR_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicXor64, false);
 		case Decoder::Opcode::DS_XOR_RTN_B32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicXor32, true);
+		case Decoder::Opcode::DS_XOR_RTN_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicXor64, true);
 		case Decoder::Opcode::DS_MSKOR_B32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicMaskedOr32, false);
 		case Decoder::Opcode::DS_WRXCHG_RTN_B32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSwap32, true);
+		case Decoder::Opcode::DS_WRXCHG_RTN_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicSwap64, true);
 		case Decoder::Opcode::DS_RSUB_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicRSub32, false);
 		case Decoder::Opcode::DS_RSUB_RTN_U32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicRSub32, true);
 		case Decoder::Opcode::DS_CMPST_B32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicCmpSwap32, false);
+		case Decoder::Opcode::DS_CMPST_B64:
+			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicCmpSwap64, false);
 		case Decoder::Opcode::DS_CMPST_F32:
 			return DS_ATOMIC(inst, IR::ValueOpcode::SharedAtomicFCmpSwap32, false);
 		case Decoder::Opcode::DS_CMPST_RTN_F32:

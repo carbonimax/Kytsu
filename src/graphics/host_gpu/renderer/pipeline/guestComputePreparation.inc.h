@@ -23,7 +23,7 @@ LibKernel::Memory::DirectCpuStatus PipelineCache::PrepareGuestComputeCpu(const H
 	options.stage=ShaderType::Compute; options.shader_hash=params.hash; options.wave_size=input.wave_size;
 	options.user_data=std::span(params.user_data).first(params.user_data_count); options.input_info.compute=&input;
 	options.dump_ir=false; options.early_dump=false;
-	options.host_features={m_graphics.shader_buffer_int64_atomics_enabled,m_graphics.shader_cull_distance_enabled,m_graphics.subgroup_size,m_graphics.vertex_subgroups_supported,m_graphics.shader_resource_min_lod_enabled};
+	options.host_features={m_graphics.shader_buffer_int64_atomics_enabled,m_graphics.shader_cull_distance_enabled,m_graphics.subgroup_size,m_graphics.vertex_subgroups_supported,m_graphics.shader_resource_min_lod_enabled,m_graphics.shader_shared_int64_atomics_enabled};
 	std::vector<uint32_t> key;
 	BuildStageStaticKey(input,key);
 	key.push_back(input.lds_storage);
