@@ -8,12 +8,13 @@
 // size = end - begin wrapped, e.g. vaddr 0x571b2dc00 size 0xfffffffffffff400).
 
 #include "common/alignment.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 
 #include <cstdint>
 
 namespace Libs::Graphics {
 
-inline constexpr uint64_t kTrackPage = 4096;
+inline constexpr uint64_t kTrackPage = TRACKER_PAGE_SIZE;
 
 struct TrackedEdge {
 	uint64_t address     = 0; // first byte passed to the page manager
