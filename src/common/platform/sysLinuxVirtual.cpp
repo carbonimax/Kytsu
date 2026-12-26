@@ -57,8 +57,8 @@ static bool allocate_no_replace(uintptr_t addr, size_t size, int protect) {
 #endif
 
 bool ReserveFixedNoReplace(uint64_t address, uint64_t size) {
-#if defined(__APPLE__) && defined(__aarch64__)
 	const HostChange change;
+#if defined(__APPLE__) && defined(__aarch64__)
 	return allocate_no_replace(static_cast<uintptr_t>(address), size, PROT_NONE);
 #elif defined(MAP_FIXED_NOREPLACE)
 	void* ptr = mmap(reinterpret_cast<void*>(address), size, PROT_NONE,
@@ -74,8 +74,8 @@ bool ReserveFixedNoReplace(uint64_t address, uint64_t size) {
 }
 
 bool AllocFixed(uint64_t address, uint64_t size, Mode mode) {
-#if defined(__APPLE__) && defined(__aarch64__)
 	const HostChange change;
+#if defined(__APPLE__) && defined(__aarch64__)
 	return allocate_no_replace(static_cast<uintptr_t>(address), size, get_protection_flag(mode));
 #else
 	auto* addr  = reinterpret_cast<void*>(static_cast<uintptr_t>(address));
@@ -95,15 +95,13 @@ bool AllocFixed(uint64_t address, uint64_t size, Mode mode) {
 }
 
 bool Free(uint64_t address, uint64_t size) {
-#if defined(__APPLE__) && defined(__aarch64__)
 	const HostChange change;
-#endif
 	return munmap(reinterpret_cast<void*>(static_cast<uintptr_t>(address)), size) == 0;
 }
 
 bool Protect(uint64_t address, uint64_t size, Mode mode) {
-#if defined(__APPLE__) && defined(__aarch64__)
 	const HostChange change;
+#if defined(__APPLE__) && defined(__aarch64__)
 	const auto page_size = static_cast<uint64_t>(::getpagesize());
 	if (size == 0 || address > UINT64_MAX - size || address + size > UINT64_MAX - (page_size - 1)) {
 		return false;

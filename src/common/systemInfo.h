@@ -7,6 +7,8 @@ namespace Common {
 
 struct SystemInfo {
 	std::string ProcessorName;
+	// How guest x86-64 code runs: FEX (ARM64 build), Rosetta (x86-64 build translated on an ARM host) or Native.
+	std::string ExecutionMode;
 };
 
 [[nodiscard]] SystemInfo GetSystemInfo();

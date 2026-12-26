@@ -34,6 +34,7 @@ bool SystemContentParamSfoGetString(const char*, std::string* value) {
 	return true;
 }
 void SymbolDatabase::Add(const SymbolResolve&, uint64_t, const std::string&) {}
+void SymbolDatabase::Add(const SymbolResolve&, uint64_t, const std::string&, uint64_t, const HleSignature*, const HleType*) {}
 namespace Timer {
 double GetTimeMs() {
 	return 0.0;

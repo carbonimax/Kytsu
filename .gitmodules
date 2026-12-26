@@ -45,3 +45,8 @@
 [submodule "3rdparty/openal-soft"]
 	path = 3rdparty/openal-soft
 	url = https://github.com/kcat/openal-soft.git
+[submodule "3rdparty/fex-darwin/FEX"]
+	path = 3rdparty/fex-darwin/FEX
+	url = https://github.com/carbonimax/FEX.git
+	branch = kytsu/darwin
+	update = none

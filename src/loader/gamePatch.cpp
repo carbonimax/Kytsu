@@ -1,6 +1,8 @@
 #include "loader/gamePatch.h"
+#include <mutex>
 
 #include "common/assert.h"
+#include "common/guestMemory.h"
 #include "common/stringUtils.h"
 #include "common/virtualMemory.h"
 #include "kernel/memory.h"
@@ -42,6 +44,9 @@ struct Plan {
 
 using Json = nlohmann::json;
 
+std::recursive_mutex g_patch_mutex;
+bool g_patch_effect_started=false;
+thread_local bool g_frozen_no_patch=false;
 std::unique_ptr<Plan> g_pending_plan;
 std::vector<uint64_t> g_applied_cave_pages;
 
@@ -191,8 +196,7 @@ bool TranslateAndValidate(Plan* plan, const Program& program, uint64_t source_ba
 		Translate(program, source_base, write.source_address, &write.target_address);
 		if (!IsZero(write.off) &&
 		    (!IsInsideProgram(program, write.target_address, write.off.size()) ||
-		     std::memcmp(reinterpret_cast<const void*>(write.target_address), write.off.data(),
-		                 write.off.size()) != 0)) {
+		     std::memcmp(Common::GuestMemory::Pointer<const void>(write.target_address, write.off.size()), write.off.data(), write.off.size()) != 0)) {
 			return false;
 		}
 	}
@@ -215,7 +219,7 @@ bool Matches(Plan* plan, const Program& program, uint64_t* source_base) {
 			continue;
 		}
 
-		const auto* begin = reinterpret_cast<const uint8_t*>(program.base_vaddr + segment.p_vaddr);
+		const auto* begin = Common::GuestMemory::Pointer<const uint8_t>(program.base_vaddr + segment.p_vaddr, segment.p_filesz);
 		const auto* end   = begin + segment.p_filesz;
 		for (auto* current = begin; current < end;) {
 			const auto* found = std::search(current, end, anchor->off.begin(), anchor->off.end());
@@ -288,10 +292,8 @@ bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
 			        !IsInsideProgram(program, write.target_address, write.on.size())) != external) {
 				continue;
 			}
-			std::memcpy(reinterpret_cast<void*>(write.target_address), write.on.data(),
-			            write.on.size());
-			if (!Common::VirtualMemory::FlushInstructionCache(write.target_address,
-			                                                  write.on.size())) {
+			std::memcpy(Common::GuestMemory::Pointer<void>(write.target_address, write.on.size()), write.on.data(), write.on.size());
+			if (!Common::VirtualMemory::FlushInstructionCache(Common::GuestMemory::HostAddress(write.target_address, write.on.size()), write.on.size())) {
 				return Fail(error, "could not finalize cheat write");
 			}
 		}
@@ -303,6 +305,8 @@ bool ApplyWrites(Plan* plan, const Program& program, std::string* error) {
 
 bool Apply(const std::filesystem::path& plan_path, Program* main_program,
            const std::vector<Program*>& programs) {
+ std::lock_guard patch(g_patch_mutex);
+ if(g_frozen_no_patch) return false;
 	Plan        plan;
 	std::string error;
 	if (!LoadPlan(plan_path, &plan, &error) || !ValidateGame(plan, main_program, &error)) {
@@ -327,6 +331,8 @@ bool Apply(const std::filesystem::path& plan_path, Program* main_program,
 }
 
 bool ApplyPending(Program* program) {
+ std::lock_guard patch(g_patch_mutex);
+ if(g_frozen_no_patch) return false;
 	uint64_t source_base = 0;
 	if (g_pending_plan == nullptr || program == nullptr || program->elf == nullptr ||
 	    !Matches(g_pending_plan.get(), *program, &source_base)) {
@@ -337,7 +343,8 @@ bool ApplyPending(Program* program) {
 	         static_cast<unsigned long long>(source_base));
 
 	std::string error;
-	if (!ApplyWrites(g_pending_plan.get(), *program, &error)) {
+	g_patch_effect_started=true;
+ if (!ApplyWrites(g_pending_plan.get(), *program, &error)) {
 		ReleaseCaves(&g_pending_plan->cave_pages);
 		g_pending_plan.reset();
 		::printf("Game cheat error: %s\n", error.c_str());
@@ -353,11 +360,22 @@ bool ApplyPending(Program* program) {
 }
 
 void Clear() {
+ std::lock_guard patch(g_patch_mutex);
+ if(g_frozen_no_patch) EXIT("FROZEN_PATCH_REENTRY\n");
 	if (g_pending_plan != nullptr) {
 		ReleaseCaves(&g_pending_plan->cave_pages);
 	}
 	g_pending_plan.reset();
 	ReleaseCaves(&g_applied_cave_pages);
+}
+
+const char* WithNoPatch(const std::function<const char*()>& body) {
+ std::unique_lock patch(g_patch_mutex,std::try_to_lock);
+ if(!patch.owns_lock()) return "FROZEN_PATCH_BUSY";
+ if(g_patch_effect_started || g_pending_plan || !g_applied_cave_pages.empty()) return "FROZEN_PATCH_PRESENT";
+ g_frozen_no_patch=true;
+ struct End { ~End() { g_frozen_no_patch=false; } } end;
+ return body();
 }
 
 } // namespace Loader::GamePatch

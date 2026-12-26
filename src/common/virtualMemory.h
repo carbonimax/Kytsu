@@ -3,30 +3,31 @@
 
 #include "common/common.h"
 
-#if defined(__APPLE__) && defined(__aarch64__)
 #include <atomic>
-#endif
 
 namespace Common {
 
 namespace VirtualMemory {
 
-#if defined(__APPLE__) && defined(__aarch64__)
 // Every host protection or mapping change of guest memory runs inside a HostChange: `running` counts the changes in
 // progress, `finished` the completed ones. A memo of host rights (HLE pointer checks) is valid only while running is 0
 // and finished is unchanged since a query that no change overlapped. Atomics only: Protect runs from the fault path.
+// Only the Darwin arm64 FEX guest reads them (its HLE rights memo); elsewhere a HostChange counts nothing.
 inline std::atomic<uint64_t> host_change_running {0};
 inline std::atomic<uint64_t> host_change_finished {0};
 struct HostChange {
+#if defined(__APPLE__) && defined(__aarch64__)
 	HostChange() { host_change_running.fetch_add(1, std::memory_order_seq_cst); }
 	~HostChange() {
 		host_change_finished.fetch_add(1, std::memory_order_seq_cst);
 		host_change_running.fetch_sub(1, std::memory_order_seq_cst);
 	}
+#else
+	HostChange() {} // user-provided: const instances stay valid
+#endif
 	HostChange(const HostChange&)            = delete;
 	HostChange& operator=(const HostChange&) = delete;
 };
-#endif
 
 enum class Mode : uint32_t {
 	NoAccess         = 0,
