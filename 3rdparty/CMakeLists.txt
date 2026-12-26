@@ -63,9 +63,11 @@ FetchContent_Declare(openxr
 	GIT_TAG f2448a8797c85814aa892efc1ab8707900fbcc78 # release-1.1.63
 	GIT_SHALLOW FALSE)
 FetchContent_MakeAvailable(openxr)
-# The loader uses exceptions internally.
+# The loader uses exceptions internally. With its default -fno-rtti it emits hidden copies of
+# std::exception's typeinfo, which the static link adopts for the whole executable, so our
+# catch (const std::exception&) no longer matches exceptions thrown by libc++.
 if(NOT KYTY_CLANG_CL)
-	target_compile_options(openxr_loader PRIVATE -fexceptions)
+	target_compile_options(openxr_loader PRIVATE -fexceptions -frtti)
 endif()
 install(FILES "${openxr_SOURCE_DIR}/LICENSE" DESTINATION "licenses/openxr")
 
