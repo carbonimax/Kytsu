@@ -12126,15 +12126,15 @@ void TestResourceLimitIsTransactional() {
                   accepted.AddMemory(accepted_memory, index * 4u));
   }
   accepted.PlanAndTrack();
-  Check(accepted.program.info.buffers.size() == 64u &&
-            accepted.program.descriptor_sources.size() == 64u &&
-            accepted.program.memory_info.back().resource == 63u,
-        "compute shader did not retain all 64 distinct buffers");
+  Check(accepted.program.info.buffers.size() == ShaderInfo::MaxBufferRoots &&
+            accepted.program.descriptor_sources.size() == ShaderInfo::MaxBufferRoots &&
+            accepted.program.memory_info.back().resource == ShaderInfo::MaxBufferRoots - 1u,
+        "compute shader did not retain every distinct buffer");
   ShaderComputeInputInfo compute{};
   CollectShaderInfo(accepted.program, {.compute = &compute});
   Check(std::ranges::all_of(accepted.program.info.buffers,
                           [](const auto &buffer) { return buffer.live; }),
-        "shader info truncated the 64 live buffers");
+        "shader info truncated the live buffers");
 
   Fixture fixture;
   MemoryInfo memory;
