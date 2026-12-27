@@ -776,6 +776,12 @@ uint32_t StoreTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t d
 	return texel;
 }
 
+bool SameConversion(const IR::ImageResource& lhs, const IR::ImageResource& rhs) {
+	return lhs.conversion_format == rhs.conversion_format &&
+	       (lhs.conversion_format == Prospero::BufferFormat::kInvalid ||
+	        lhs.shader_swizzle == rhs.shader_swizzle);
+}
+
 template <typename Emit>
 auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t result_type,
                      const Emit& emit) {
@@ -829,6 +835,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		// A null-fallback candidate reads zeros without a descriptor: never share its access.
 		return !first.null_fallback && !second.null_fallback &&
 		       first.dimension == second.dimension && first.cube == second.cube &&
+		       SameConversion(first, second) &&
 		       IR::DescriptorBindingForImage(first) == IR::DescriptorBindingForImage(second) &&
 		       (inst.GetOpcode() != IR::ValueOpcode::ImageWrite ||
 		        first.shader_swizzle == second.shader_swizzle) &&
@@ -889,7 +896,9 @@ uint32_t EmitImageResult(ValueEmitContext& ctx, const IR::Inst& inst, const Emit
 	const bool scalar = dref && !gather;
 	// Null candidates return register zeros before a real candidate's format/swizzle conversion.
 	const bool mixed = std::ranges::any_of(image.indirect_resources, [&](uint32_t resource) {
-		return state.program.info.images[resource].null_fallback || state.program.info.images[resource].numeric_class != image.numeric_class;
+		const auto& candidate = state.program.info.images[resource];
+		return candidate.null_fallback || candidate.numeric_class != image.numeric_class ||
+		       !SameConversion(candidate, image);
 	});
 	const auto native_type = [&](uint32_t resource) {
 		return scalar ? TypeF32(state) : ImageVectorType(
@@ -1173,17 +1182,19 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			return;
 		}
 		if (op == IR::ValueOpcode::ImageGatherRaw) {
-			uint32_t component_or_dref;
+			uint32_t reference = 0;
 			if (dref) {
-				component_or_dref = layout.dref != NoImageComponent
-				                        ? AddressF32(ctx, mem, *address, layout.dref)
-				                        : ZeroF32(state);
-			} else {
-				component_or_dref = ConstantU32(state, ImageGatherSource(state, mem));
+				reference = layout.dref != NoImageComponent
+				                ? AddressF32(ctx, mem, *address, layout.dref)
+				                : ZeroF32(state);
 			}
 			const auto samplers = LoadImageSamplers(ctx, inst);
 			const auto EmitGather = [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
 				const auto& candidate = state.program.info.images[resource];
+				auto        candidate_mem = mem;
+				candidate_mem.resource    = resource;
+				const auto component_or_dref =
+				    dref ? reference : ConstantU32(state, ImageGatherSource(state, candidate_mem));
 				const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
 				const auto manual = dref ? candidate.manual_compare : 0u;
 				const auto dimension = candidate.dimension;

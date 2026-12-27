@@ -352,11 +352,6 @@ bool ResolveSetpcJumpTable(const Decoder::Program& program, uint32_t setpc_index
 	if (!ResolveJumpTableEntryCount(program, load_index, load.src1, 3u, &entry_count)) {
 		return false;
 	}
-	uint32_t selector_code = UINT32_MAX;
-	if (!ScalarOperandCode(load.src1, selector_code) ||
-	    ScalarCodeWrittenInRange(program, load_index + 1u, setpc_index, selector_code)) {
-		return false;
-	}
 
 	const uint32_t target_base = InstructionEndPc(getpc);
 	const size_t   table_word  = table_pc / 4u;
@@ -386,7 +381,7 @@ bool ResolveSetpcJumpTable(const Decoder::Program& program, uint32_t setpc_index
 
 	info.indirect            = true;
 	info.pc_sgpr             = pc_reg;
-	info.selector_code       = selector_code;
+	info.selector_code       = offset_low_code;
 	info.table_load_pc       = load.pc;
 	info.target_pcs          = std::move(targets);
 	info.selector_values     = std::move(selector_values);
@@ -441,13 +436,6 @@ bool ResolveSetpcDwordJumpTable(const Decoder::Program& program, uint32_t setpc_
 	if (!ResolveJumpTableEntryCount(program, load_index, load.src1, 2u, &entry_count)) {
 		return false;
 	}
-	// Code-table loads are not translated, so a selector that is also the load destination
-	// keeps its scaled index at the branch.
-	uint32_t selector_code = UINT32_MAX;
-	if (!ScalarOperandCode(load.src1, selector_code) ||
-	    ScalarCodeWrittenInRange(program, load_index + 1u, setpc_index, selector_code)) {
-		return false;
-	}
 
 	const size_t table_word = table_pc / 4u;
 	if ((table_pc & 3u) != 0 || table_word > program.code.size() ||
@@ -474,7 +462,7 @@ bool ResolveSetpcDwordJumpTable(const Decoder::Program& program, uint32_t setpc_
 
 	info.indirect            = true;
 	info.pc_sgpr             = pc_reg;
-	info.selector_code       = selector_code;
+	info.selector_code       = offset_code;
 	info.table_load_pc       = load.pc;
 	info.target_pcs          = std::move(targets);
 	info.selector_values     = std::move(selector_values);

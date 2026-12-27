@@ -787,6 +787,11 @@ void Translator::WriteVectorMask(const Decoder::Operand& operand, IR::U1 value) 
 	WriteMask(operand, active, VectorMask(active));
 }
 
+void Translator::TranslateCodeTableLoad(const Decoder::Instruction& inst) {
+	current_pc = inst.pc;
+	WriteRawU32(inst.dst, ReadRawU32(inst.src1));
+}
+
 void Translator::AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlock& source,
                                     IR::Block& info) {
 	const auto native_condition = [&](CFG::BranchCondition kind) -> IR::U1 {
@@ -1739,6 +1744,7 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
+				translator.TranslateCodeTableLoad(instruction);
 				continue;
 			}
 			const auto* embedded = FindEmbeddedFetchLoad(options.embedded_fetch, instruction.pc);

@@ -61783,6 +61783,43 @@ void CheckIndirectImageKeySwitch(VulkanHarness &vulkan) {
                 "mixed image classes lost raw result bits or expanded per image");
         typed.numeric_class = Prospero::TextureNumericClass::Float;
         if (!fetch) compiled.program.info.samplers.pop_back();
+        const auto plain = std::pair{typed.conversion_format, typed.shader_swizzle};
+        typed.conversion_format = Prospero::BufferFormat::k8_8UScaled;
+        typed.shader_swizzle = 04545u;
+        compiled.program.shader_info_complete = false;
+        CollectShaderInfo(compiled.program, {.compute = &compute});
+        compiled.spirv = ShaderRecompiler::Spirv::EmitProgram(compiled.program, {.compute = &compute});
+        ValidateSpirv("IndirectImageMixedConversion", compiled.spirv);
+        constexpr float channel_step = 20.0f;
+        const auto channels = [&](u32 texels, float red) {
+          std::vector<u32> pixels;
+          for (u32 word = 0; word < texels * 4u; ++word)
+            pixels.push_back(std::bit_cast<u32>(red + float(word % 4u) * channel_step));
+          return pixels;
+        };
+        const auto rows = mode == Access::Fetch1D ? 1u : 2u;
+        auto scaled_textures = textures;
+        scaled_textures[3] = vulkan.CreateImageMips(test.name, 2, rows, vk::Format::eR32G32B32A32Sfloat,
+            vk::ImageUsageFlagBits::eSampled, {channels(2u * rows, 3.0f), channels(1u, 13.0f)},
+            4u, vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageType::e2D,
+            vk::ImageViewType::e2D, 1u);
+        auto scaled = test;
+        for (u32 lane = 0; lane < ordinals.size(); ++lane) {
+          if (selected_resources[compiled.resources.flattened_srt[1u + lane]] == 3u)
+            scaled.expected[lane] = std::bit_cast<u32>(
+                (std::bit_cast<float>(test.expected[lane]) + channel_step) * 255.0f);
+        }
+        Require(test.name, "converted entry is selected", scaled.expected != test.expected,
+                "no lane selects the converted entry");
+        auto scaled_buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size());
+        vulkan.Dispatch(scaled, compiled, scaled_buffer, nullptr, nullptr, nullptr, nullptr,
+                        fetch ? vk::Sampler{} : native_sampler, scaled_textures);
+        const auto scaled_actual =
+            vulkan.ReadBuffer(test.name, scaled_buffer, scaled.expected.size());
+        vulkan.DestroyBuffer(&scaled_buffer);
+        vulkan.DestroyImage(&scaled_textures[3]);
+        CompareWords(scaled, "entry with its own conversion", scaled.expected, scaled_actual);
+        std::tie(typed.conversion_format, typed.shader_swizzle) = plain;
         compiled.program.shader_info_complete = false;
         CollectShaderInfo(compiled.program, {.compute = &compute});
       }
@@ -64774,6 +64811,60 @@ TestCase MultipleWorkitemsGlobalId() {
   return test;
 }
 
+// Each workgroup jumps through a table read from the code with its own index. The index register is
+// overwritten between the table load and the branch.
+TestCase JumpTableIndexReusedBeforeBranch() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code = {
+      EncodeSop2(0x07, 106, 0, InlineU32(2)),   // s_min_u32 vcc_lo, s0, 2
+      EncodeSop2(0x1e, 106, 106, InlineU32(2)), // s_lshl_b32 vcc_lo, vcc_lo, 2
+      EncodeSop1(0x1f, 4, 0),                   // s_getpc_b64 s[4:5]
+      EncodeSop2(0x00, 4, 4, 255),              // s_add_u32 s4, s4, literal
+      0u,                                       // table address, below
+      EncodeSop2(0x04, 5, 5, InlineU32(0)),     // s_addc_u32 s5, s5, 0
+      EncodeSmem0(0x00, 6, 2),                  // s_load_dword s6, s[4:5], vcc_lo
+      106u << 25u,
+      EncodeSMovB32(106, InlineU32(0)),         // vcc_lo no longer holds the index
+      EncodeSop2(0x01, 4, 4, 6),                // s_sub_u32 s4, s4, s6
+      EncodeSop2(0x05, 5, 5, InlineU32(0)),     // s_subb_u32 s5, s5, 0
+      EncodeSop1(0x20, 0, 4),                   // s_setpc_b64 s[4:5]
+  };
+  std::vector<u32> cases;
+  for (u32 i = 0; i < 3; i++) {
+    cases.push_back(static_cast<u32>(code.size()));
+    AppendVMovU32(&code, 1, 10 + i);
+    code.push_back(EncodeSopp(0x02, (2 - i) * 2)); // s_branch to the store
+  }
+  code.push_back(EncodeVop1(0x01, 3, 0));
+  code.push_back(EncodeVop2(0x1a, 3, InlineU32(2), 3));
+  AppendBufferStoreDword(&code, 1, 3);
+  AppendEnd(&code);
+  const auto table = static_cast<u32>(code.size());
+  code[4] = (table - 3) * 4; // from the instruction after s_getpc_b64
+  for (const auto target : cases) {
+    code.push_back((table - target) * 4);
+  }
+
+  TestCase test;
+  test.name = "JumpTableIndexReusedBeforeBranch";
+  test.code = code;
+  test.expected = {10, 11, 12, 12};
+  test.opcodes = {O::S_MIN_U32, O::S_LSHL_B32, O::S_GETPC_B64, O::S_ADD_U32,
+                  O::S_ADDC_U32, O::S_LOAD_DWORD, O::S_MOV_B32, O::S_SUB_U32,
+                  O::S_SUBB_U32, O::S_SETPC_B64, O::V_MOV_B32, O::S_BRANCH,
+                  O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 1;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.group_id[0] = true;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.workgroup_register = 0;
+  test.has_compute_info = true;
+  test.dispatch_x = 4;
+  return test;
+}
+
 TestCase DispatcherIrreducibleControlFlow() {
   using O = ShaderOpcode;
 
@@ -65563,6 +65654,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(ImageAtomicGlc0DoesNotReturnOldValue);
   AddCase(MultipleWorkitemsGlobalId);
   AddCase(DispatcherIrreducibleControlFlow);
+  AddCase(JumpTableIndexReusedBeforeBranch);
 
   for (const auto &family : Rdna2Families) {
     for (auto &test : family.second()) {
@@ -75116,6 +75208,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, VectorVop3BCarryOutWritesSgprMask());
     RunCase(&vulkan, VectorVop3BCarryOutUsesEncodedSdst());
     RunCase(&vulkan, DispatcherIrreducibleControlFlow());
+    RunCase(&vulkan, JumpTableIndexReusedBeforeBranch());
     RunCase(&vulkan, ScalarSaveExecOps());
     RunCase(&vulkan, ScalarOrn2SaveexecUsesSourceOrNotExec());
     RunCase(&vulkan, ScalarOrn2SaveexecB32(32, 32));
