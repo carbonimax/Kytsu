@@ -933,6 +933,7 @@ void GuestGpu::Submit(std::span<const uint32_t> commands, std::shared_ptr<const 
 	submission.queue_id = 0;
 	submission.commands = commands;
 	submission.identity_pm4 = std::move(identity_pm4);
+	NoteFirstWords(submission);
 	Enqueue(std::move(submission));
 }
 
@@ -947,7 +948,41 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands,
 	submission.queue_id = 1 + compute_queue;
 	submission.commands = commands;
 	submission.identity_pm4 = std::move(identity_pm4);
+	NoteFirstWords(submission);
 	Enqueue(std::move(submission));
+}
+
+void GuestGpu::NoteFirstWords(Submission& submission) const {
+	const auto words = submission.commands.first(std::min(submission.commands.size(), submission.first_words.size()));
+	// GPU-written commands are left out: reading them here would fault on the submitting thread.
+	// The tracker accepts only guest addresses; the GPU cannot have written elsewhere.
+	const GuestRange range {reinterpret_cast<uint64_t>(words.data()), words.size_bytes()};
+	if (Common::GuestMemory::FexDomain() ||
+	    (range.Valid() && m_renderer.GetBufferCache().IsRegionGpuModified(range.address, range.size))) {
+		return;
+	}
+	std::copy(words.begin(), words.end(), submission.first_words.begin());
+	submission.first_word_count = static_cast<uint32_t>(words.size());
+	submission.submitted_at     = std::chrono::steady_clock::now();
+}
+
+void GuestGpu::CheckFirstWords(const Submission& submission) {
+	for (uint32_t i = 0; i < submission.first_word_count; i++) {
+		const auto now = submission.commands[i];
+		if (now == submission.first_words[i]) {
+			continue;
+		}
+		if (m_changed_submissions.fetch_add(1, std::memory_order_relaxed) < 16) {
+			const std::chrono::duration<double, std::milli> age = std::chrono::steady_clock::now() - submission.submitted_at;
+			// A REWIND's word, patched to let the queue go on, is a legitimate change.
+			LOGF("CP: submission changed before its execution: queue=%" PRIu32 " address=0x%016" PRIx64 " dw=%zu word=%" PRIu32
+			     " submitted=0x%08" PRIx32 " now=0x%08" PRIx32 " first=0x%08" PRIx32 " age=%.2f ms\n",
+			     submission.queue_id == 0 ? 0 : ComputeQueueBase + submission.queue_id - 1,
+			     reinterpret_cast<uint64_t>(submission.commands.data()), submission.commands.size(), i,
+			     submission.first_words[i], now, submission.first_words[0], age.count());
+		}
+		return;
+	}
 }
 
 void GuestGpu::SubmitGuestRootGraphics(std::shared_ptr<const LibKernel::Memory::DirectPm4ReadLease> root) {
@@ -1235,6 +1270,20 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 	return false;
 }
 
+static std::atomic<uint64_t> g_own_label_passes {0};
+
+uint64_t CommandProcessor::OwnLabelPasses() noexcept {
+	return g_own_label_passes.load(std::memory_order_relaxed);
+}
+
+void CommandProcessor::RememberLabelWrite(uint64_t address, const void* value, uint64_t size) {
+	m_label_write = {};
+	if (size <= sizeof(m_label_write.value)) {
+		m_label_write = {.address = address, .size = size};
+		std::memcpy(&m_label_write.value, value, size);
+	}
+}
+
 template <typename T>
 void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t wait_op) {
     if (Common::GuestMemory::base) {
@@ -1288,9 +1337,19 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
+	const auto own_offset = reinterpret_cast<uint64_t>(addr) - m_label_write.address;
+	const bool own_passes = own_offset < m_label_write.size && sizeof(T) <= m_label_write.size - own_offset &&
+	                        TestWaitRegMemValue(static_cast<T>(m_label_write.value >> (own_offset * 8u)), ref, mask, func);
+	if (!own_passes) {
+		m_label_write = {}; // this wait is met by another agent
+	}
 	bool       from_pending = false;
 	const auto value        = ReadFrontValue<T>(addr, &from_pending);
 	if (!TestWaitRegMemValue(value, ref, mask, func)) {
+		if (own_passes) {
+			g_own_label_passes.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		SuspendPm4();
 	} else if (from_pending && EopAtGpuMode() == 1 && !TestWaitRegMemValue(*addr, ref, mask, func)) {
 		g_eop_stats.front_passes.fetch_add(1, std::memory_order_relaxed);
@@ -1573,6 +1632,7 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 	const auto address = dst;
 	const auto bytes =
 	    write_one_address ? uint64_t {sizeof(uint32_t)} : uint64_t {dw_num} * sizeof(uint32_t);
+	RememberLabelWrite(address, write_one_address ? &src[dw_num - 1] : src, bytes);
 	// KYTY_LATE_READ_PROF: a command-processor write, not a guest one (logged before and after).
 	LateRead::NoteBackingWrite(address, bytes, true);
 	// Destinations whose bytes the GPU owns: write through the command stream.
@@ -2282,6 +2342,7 @@ bool GuestGpu::Process(Submission& submission) {
 
 	switch (submission.type) {
 		case SubmissionType::Commands: {
+			if (first_slice) CheckFirstWords(submission);
 			// Identity view: the root cursor takes the submit's registration; it ends when the CP leaves the root (end or chain).
 			if (submission.identity_pm4 && submission.execution.m_buffer_stack.empty())
 				submission.execution.m_buffer_stack.push_back({submission.commands, 0, std::move(submission.identity_pm4)});
@@ -2389,6 +2450,10 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 			execution.m_compute_continuation_probe.reset();
 		}
 		if (!execution.HasGuestRoot()) g_gpu_state->PublishParkedGuestCompute();
+	}
+	// Yielding to compute is this emulator's choice: only then does a slice go on with the remembered label.
+	if (!execution.m_yielded) {
+		m_label_write = {};
 	}
 	execution.m_suspended     = false;
 	execution.m_wait_reason   = {};
@@ -2518,6 +2583,21 @@ static bool IsPipelinedPacket(uint32_t opcode, uint32_t custom) {
 		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
 		case Pm4::IT_SET_SH_REG_INDIRECT:
 		case Pm4::IT_SET_UCONFIG_REG_INDIRECT: return true;
+		default: return false;
+	}
+}
+
+// Packets that keep the label the queue wrote last for a later wait: they write no guest memory and
+// order the queue with no other agent. A wait decides itself.
+static bool KeepsLabelWrite(uint32_t opcode, uint32_t custom) {
+	switch (opcode) {
+		case Pm4::IT_NOP: return custom == Pm4::R_ZERO || custom == Pm4::R_PUSH_MARKER || custom == Pm4::R_POP_MARKER;
+		case Pm4::IT_SET_CONTEXT_REG:
+		case Pm4::IT_SET_SH_REG:
+		case Pm4::IT_SET_UCONFIG_REG:
+		case Pm4::IT_SET_UCONFIG_REG_INDEX:
+		case Pm4::IT_WAIT_REG_MEM:
+		case Pm4::IT_WAIT_REG_MEM_64: return true;
 		default: return false;
 	}
 }
@@ -3217,6 +3297,9 @@ void CommandProcessor::ProcessPm4Loop(Pm4Execution& execution) {
 			PerfStats::Add(PerfStats::Counter::IdleSubmits, 1);
 			BufferFlush();
 		}
+		if (Common::GuestMemory::base == 0 && GetScheduler().Active()) {
+			m_renderer.GetTextureCache().ReleaseRetiredImages();
+		}
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
 			execution.m_buffer_stack.pop_back();
@@ -3522,6 +3605,9 @@ void CommandProcessor::ProcessPm4Loop(Pm4Execution& execution) {
 			CpSplitProf::Drain(CpSplitProf::Cause::Flip);
 		} else {
 			CpSplitProf::Packet(opcode, KYTY_PM4_R(packet_header));
+		}
+		if (flip_block || !KeepsLabelWrite(opcode, KYTY_PM4_R(packet_header))) {
+			m_label_write = {};
 		}
 		if (flip_block || !IsPipelinedPacket(opcode, KYTY_PM4_R(packet_header))) {
 			const bool indirect_draw = !flip_block && (opcode == Pm4::IT_DRAW_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_INDIRECT ||
@@ -4731,6 +4817,9 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// KYTY_LATE_READ_PROF: checked before this signal reaches the guest.
 	m_renderer.GetBufferCache().SealLateReads();
 
+	if (data_sel == 1 || data_sel == 2) {
+		RememberLabelWrite(reinterpret_cast<uint64_t>(address), &data, data_sel == 1 ? sizeof(uint32_t) : sizeof(uint64_t));
+	}
 	const int eop_mode = EopAtGpuMode();
 	if (eop_mode == 1) {
 		ReleaseMemAtGpu(data_sel, interrupt, address, data, interrupt_context_id);

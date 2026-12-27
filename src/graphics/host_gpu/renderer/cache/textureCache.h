@@ -324,6 +324,15 @@ public:
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
+	// GPU thread, between packets: replaced images wait for the GPU outside the garbage collector's
+	// account; past a quarter of its pressure level, waits for the GPU and releases them.
+	void ReleaseRetiredImages();
+	struct RetiredReleases {
+		std::atomic<uint64_t> count       = 0;
+		std::atomic<uint64_t> max_pending = 0; // bytes
+		std::atomic<uint64_t> wait_us     = 0;
+	};
+	[[nodiscard]] const RetiredReleases& GetRetiredReleases() const noexcept { return m_retired_releases; }
 	// The calling thread holds m_lock (see TrackingSpinLock::HeldBySelf).
 	[[nodiscard]] bool LockHeldBySelf() const noexcept { return m_lock.HeldBySelf(); }
 
@@ -454,6 +463,7 @@ private:
 	void                      DeleteImage(ImageId id, bool retired = false);
 	void                      FreeImage(ImageId id, bool retired = false);
 	void                      ReleaseFirstSample(Image& image);
+	void                      DeferImageRelease(ImageId id, uint64_t size);
 	// Inline: ~300 000 calls per frame in a level, nearly all within a tick that already touched the image.
 	void TouchImage(Image& image) {
 		if (image.registered) {
@@ -621,6 +631,9 @@ private:
 	std::vector<WriteBack>                            m_write_backs;
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	uint64_t                                          m_total_used_memory  = 0;
+	std::atomic<uint64_t>                             m_retired_memory     = 0; // images whose release waits for the GPU
+	uint64_t                                          m_retired_floor      = 0; // GPU thread: what the last wait left
+	RetiredReleases                                   m_retired_releases;       // written by the GPU thread
 	uint64_t                                          m_trigger_gc_memory  = 0;
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t         m_critical_gc_memory     = 3ull * 1024 * 1024 * 1024;

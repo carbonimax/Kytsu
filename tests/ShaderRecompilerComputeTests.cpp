@@ -423,6 +423,20 @@ struct TextureCacheTestAccess {
     cache.m_gc_tick += frames;
   }
 
+  static void SetPressureLevel(TextureCache &cache, uint64_t level) {
+    cache.m_pressure_gc_memory = level;
+  }
+  static size_t SlotImages(TextureCache &cache) {
+    size_t count = 0;
+    cache.m_slot_images.ForEach([&](ImageId, const Image &) { count++; });
+    return count;
+  }
+  static uint64_t AccountedSize(TextureCache &cache, ImageId id) {
+    return cache.m_slot_images[id].AccountedSize();
+  }
+  // Replaced images whose release a wait for the GPU does not bring.
+  static void HoldRetired(TextureCache &cache, uint64_t bytes) { cache.m_retired_memory += bytes; }
+
   static uint64_t TotalUsedMemory(const TextureCache &cache) {
     return cache.m_total_used_memory;
   }
@@ -4640,6 +4654,56 @@ public:
 
     context.ShutdownGpu();
     m_runtime_context.device.destroySemaphore(gate, nullptr);
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  void CheckChangedSubmission() {
+    constexpr const char *name = "ChangedSubmission";
+    EnsureRuntimeContext();
+    auto &context = Renderer();
+    context.InitializeGpu(nullptr);
+    auto &gpu = context.GetGpu();
+    const auto write = [](std::span<uint32_t, 5> packet, const uint32_t *destination, uint32_t value) {
+      const auto address = reinterpret_cast<uint64_t>(destination);
+      packet[0] = KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0);
+      packet[1] = 0;
+      packet[2] = static_cast<uint32_t>(address);
+      packet[3] = static_cast<uint32_t>(address >> 32u);
+      packet[4] = value;
+    };
+    // A queue stopped on a pending rewind holds the next submission, whose memory is then reused.
+    for (const uint32_t queue : {0u, 0x20u}) {
+      for (const uint32_t word : {0u, 4u, 9u, UINT32_MAX}) {
+        const auto before = gpu.ChangedSubmissions();
+        std::array<uint32_t, 2> blocked{0xc0005900u, 0u};
+        uint32_t first_value = 0, second_value = 0;
+        std::array<uint32_t, 10> held{};
+        write(std::span(held).first<5>(), &first_value, 1);
+        write(std::span(held).last<5>(), &second_value, 2);
+        const auto submit = [&](std::span<const uint32_t> commands) {
+          queue == 0 ? gpu.Submit(commands) : gpu.SubmitCompute(queue, commands);
+        };
+        submit(blocked);
+        Require(name, "blocked queue", !gpu.WaitForIdle(50), "the pending rewind did not block its queue");
+        submit(held);
+        Require(name, "held submission", !gpu.WaitForIdle(50) && first_value == 0,
+                "a submission overtook the blocked one");
+        if (word == 0) {
+          held[0] |= 2u; // shader type: the same packet
+        } else if (word != UINT32_MAX) {
+          held[word] += 10;
+        }
+        std::atomic_ref(blocked[1]).store(0x80000000u);
+        gpu.Wake();
+        gpu.WaitForIdle();
+        // Only the first eight words are compared, and the words found are the ones that run.
+        Require(name, "count", gpu.ChangedSubmissions() - before == (word < 8 ? 1u : 0u),
+                "a submission changed while it was queued was missed, or an unchanged one was reported");
+        Require(name, "execution", first_value == (word == 4 ? 11u : 1u) && second_value == (word == 9 ? 12u : 2u),
+                "reporting a changed submission changed what runs");
+      }
+    }
+    context.ShutdownGpu();
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -17176,6 +17240,145 @@ public:
   }
 
   // Upstream KytyPS5 PR #2716 (Nawid3333): a grown array uploads only its new layers.
+  void CheckRetiredImageRelease() {
+    constexpr const char *name = "RetiredImageRelease";
+    constexpr uintptr_t base = 0x0000000205300000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint32_t extent = 64, levels = 2, first_layers = 2, max_layers = 8;
+    constexpr uint64_t release_never = UINT64_MAX;
+    constexpr uint64_t release_always = 0;
+    constexpr uint64_t retired_pressure_share = 4;
+    EnsureRuntimeContext();
+    TileSurfaceLayout surface{};
+    TileMipLayout mips[16];
+    Require(name, "array layout",
+            TileGetTiledTextureLayout({Prospero::BufferFormat::k32UInt,
+                                       Prospero::TileMode::kStandard64KB,
+                                       TileSurfaceDimension::Dim2D, extent, extent, 1,
+                                       levels, max_layers},
+                                      surface, mips) &&
+                surface.total_size == surface.block_slice_size * max_layers &&
+                surface.total_size <= allocation_size,
+            "fixture slices do not fit the test allocation");
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "retired-release direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "retired-release fixed mapping failed");
+    std::memset(mapped, 0, static_cast<size_t>(allocation_size));
+
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &texture_cache = context.GetTextureCache();
+      context.MapMemory(base, allocation_size);
+      // Each growth replaces the previous image.
+      const auto find_array = [&](uint32_t array_layers) {
+        auto desc = MakeLinearDesc(
+            base, surface.block_slice_size * array_layers, vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {extent, extent, 1}, array_layers, sizeof(uint32_t), 1);
+        desc.info.tile_mode = Prospero::TileMode::kStandard64KB;
+        desc.info.resources.levels = levels;
+        desc.view_info.level_count = levels;
+        desc.info.UpdateSize();
+        const auto id = texture_cache.FindImage(desc);
+        (void)texture_cache.FindTexture(id, desc);
+        return id;
+      };
+      CommandProcessor processor(context, 0);
+      const auto next_packet = [&] {
+        const std::array<uint32_t, 2> nop{KYTY_PM4(2, Pm4::IT_NOP, 0), 0};
+        Pm4Execution execution;
+        Require(name, "packet",
+                processor.Process(execution, nop) == Pm4ProcessResult::Complete,
+                "a NOP packet did not complete");
+      };
+      const auto set_level = [&](uint64_t level) {
+        TextureCacheTestAccess::SetPressureLevel(texture_cache, level);
+      };
+      const auto size_of = [&](ImageId id) {
+        return TextureCacheTestAccess::AccountedSize(texture_cache, id);
+      };
+      const auto image_count = [&] { return TextureCacheTestAccess::SlotImages(texture_cache); };
+
+      const auto first_id = find_array(first_layers);
+      vk::ClearValue clear{};
+      clear.color.uint32[0] = 0x12345678u;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), first_id,
+          {vk::ImageAspectFlagBits::eColor, 0, levels, 0, first_layers}, clear);
+      const auto images = image_count();
+      set_level(release_never);
+      (void)find_array(3);
+      next_packet();
+      Require(name, "below the release level", image_count() == images + 1,
+              "a packet waited for the GPU to free a replaced image below the release level");
+      set_level(release_always);
+      const auto replaced_id = find_array(4);
+      next_packet();
+      Require(name, "above the release level", image_count() == images,
+              "the next packet kept replaced images past the release level");
+      set_level(retired_pressure_share * size_of(replaced_id));
+      const auto at_level_id = find_array(5);
+      next_packet();
+      Require(name, "at the release level", image_count() == images + 1,
+              "a packet waited for the GPU although the replaced images only reached the "
+              "release level");
+      set_level(retired_pressure_share * size_of(at_level_id));
+      (void)find_array(6);
+      next_packet();
+      Require(name, "replaced images summing above the release level", image_count() == images,
+              "a packet kept replaced images whose sizes together passed the release level");
+
+      // Memory a wait cannot free is waited for once, and does not hide later images.
+      set_level(release_always);
+      TextureCacheTestAccess::HoldRetired(texture_cache, 1u << 20u);
+      next_packet();
+      const auto tick = scheduler.CurrentTick();
+      const auto waits = texture_cache.GetRetiredReleases().count.load();
+      next_packet();
+      Require(name, "no repeated wait",
+              scheduler.CurrentTick() == tick &&
+                  texture_cache.GetRetiredReleases().count == waits,
+              "every packet waits for replaced images that the GPU does not release");
+      (void)find_array(7);
+      next_packet();
+      Require(name, "release after a wait that freed nothing",
+              image_count() == images && texture_cache.GetRetiredReleases().count == waits + 1,
+              "a wait that freed nothing kept later replaced images from being released");
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "retired-release direct mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "retired-release direct-memory allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckTextureArrayGrowth() {
     CheckArrayGrowth("TextureArrayGrowth", Prospero::TileMode::kStandard64KB,
                      0x0000000205200000ull);
@@ -72041,6 +72244,23 @@ void CheckHostGpuClock() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// A label write, then a stream long enough for another agent to reset the label, then the packets
+// that agent opens once it has.
+struct OwnLabelStream {
+  OwnLabelStream(std::span<const uint32_t> set, std::span<const uint32_t> rest) {
+    commands.assign(set.begin(), set.end());
+    commands.resize(commands.size() + (size_t{1} << 20u), 0x80000000u);
+    skip = commands.size();
+    commands.push_back(KYTY_PM4(static_cast<uint32_t>(rest.size()) + 1u, Pm4::IT_NOP, 0));
+    commands.insert(commands.end(), rest.begin(), rest.end());
+  }
+
+  void OpenRest() { std::atomic_ref(commands[skip]).store(0x80000000u); }
+
+  std::vector<uint32_t> commands;
+  size_t skip = 0;
+};
+
 // A flip block copies GPU-written storage images back, publishes the dumped
 // occlusion counters, then flips; a wait for a shown buffer names it by its
 // label and returns once its flip is presented, and a blank one waits for
@@ -72257,6 +72477,66 @@ void CheckPm4Flip() {
               VideoOut::VideoOutGetEventData(&event, &flipped_arg) == 0 &&
               flipped_arg == compute_arg,
           "the compute flip packet is not the native one or did not flip");
+
+  const auto passes_after_reset = [&](std::span<const uint32_t> between, bool submits) {
+    for (int attempt = 0; attempt < 20; attempt++) {
+      std::atomic<uint64_t> own_label{0};
+      uint32_t passed = 0;
+      const auto low = [](const void *value) {
+        return static_cast<uint32_t>(reinterpret_cast<uint64_t>(value));
+      };
+      const auto high = [](const void *value) {
+        return static_cast<uint32_t>(reinterpret_cast<uint64_t>(value) >> 32u);
+      };
+      const std::vector<uint32_t> set{KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00100200u,
+                                      low(&own_label), high(&own_label), 1, 0};
+      const std::array<uint32_t, 14> check{
+          KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0), 0x113u, low(&own_label), high(&own_label), 1, 0,
+          UINT32_MAX, UINT32_MAX, 0x19, KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x00100200u,
+          low(&passed), high(&passed), 1};
+      std::vector<uint32_t> rest(between.begin(), between.end());
+      rest.insert(rest.end(), check.begin(), check.end());
+      OwnLabelStream stream(set, rest);
+      auto result = Pm4ProcessResult::Blocked;
+      std::jthread other_agent([&] {
+        while (own_label == 0) {
+        }
+        own_label = 0;
+        if (submits) {
+          gpu.SendCommandSync([&] {
+            auto &scheduler = renderer.GetCommandScheduler();
+            scheduler.Wait(scheduler.CurrentTick());
+            stream.OpenRest();
+          });
+        } else {
+          stream.OpenRest();
+        }
+      });
+      gpu.SendCommandSync([&] {
+        CommandProcessor processor(renderer, 0);
+        processor.BufferInit();
+        Pm4Execution execution;
+        result = processor.Process(execution, stream.commands);
+        processor.BufferFlush();
+      });
+      if (result == Pm4ProcessResult::Blocked || passed == 1) {
+        return passed == 1;
+      }
+    }
+    Fail(name, "label reset", "the other agent never reset the label before the wait");
+  };
+  Require(name, "own label", passes_after_reset({}, false),
+          "a wait missed the queue's own label write that another agent reset");
+  Require(name, "own label before a flip wait",
+          !passes_after_reset(std::span{commands}.subspan(8 + 64, Pm4::WAIT_FLIP_DONE_PACKET_DW), false),
+          "a wait used a label write from before a wait for a flip");
+  timeout = 2'000'000;
+  Require(name, "own label before a flip",
+          !passes_after_reset(std::span{commands}.subspan(8, Pm4::FLIP_PACKET_DW), false) &&
+              EventQueue::KernelWaitEqueue(flips, &event, 1, &count, &timeout) == 0,
+          "a wait used a label write from before a flip");
+  Require(name, "own label and another thread's submission", passes_after_reset({}, true),
+          "another thread's submission made a wait miss the queue's own label write");
 
   // Vblanks while the event is undelivered count in that one event.
   Require(name, "vblank event",
@@ -72806,6 +73086,207 @@ void CheckFlipRate() {
   EventQueue::KernelDeleteEqueue(flips);
   renderer.ShutdownGpu();
   VideoOut::VideoOutShutdown();
+  std::printf("[host]    %-32s ok\n", name);
+}
+
+void CheckPm4WaitAfterOwnLabelWrite(RenderContext &renderer) {
+  constexpr const char *name = "Pm4WaitAfterOwnLabelWrite";
+  CommandProcessor processor(renderer, 0);
+  processor.BufferInit();
+  using Stream = std::vector<uint32_t>;
+  using Streams = std::initializer_list<Stream>;
+  std::atomic<uint64_t> label{0};
+  std::atomic<uint64_t> other{0};
+  uint32_t done = 0;
+  const auto low = [](const void *value) {
+    return static_cast<uint32_t>(reinterpret_cast<uint64_t>(value));
+  };
+  const auto high = [](const void *value) {
+    return static_cast<uint32_t>(reinterpret_cast<uint64_t>(value) >> 32u);
+  };
+  const auto write = [&](const void *address, uint64_t value) {
+    return Stream{KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00100200u, low(address), high(address),
+                  static_cast<uint32_t>(value), static_cast<uint32_t>(value >> 32u)};
+  };
+  const auto write32 = [&](const void *address, uint32_t value) {
+    return Stream{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x00100200u, low(address), high(address),
+                  value};
+  };
+  const auto release = [&](const void *address, uint32_t value) {
+    return Stream{KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x514u, 0x40010000u, low(address),
+                  high(address), value, 0, 0};
+  };
+  const auto wait = [&](const void *address, uint32_t value, bool prefetch_parser = true) {
+    return Stream{KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0), prefetch_parser ? 0x113u : 0x13u,
+                  low(address), high(address), value, 0, UINT32_MAX, UINT32_MAX, 0x19};
+  };
+  const auto wait32 = [&](const void *address, uint32_t value) {
+    return Stream{KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x113u, low(address), high(address), value,
+                  UINT32_MAX, 0x19};
+  };
+  const auto joined = [&](Streams parts) {
+    Stream commands;
+    for (const auto &part : parts) {
+      commands.insert(commands.end(), part.begin(), part.end());
+    }
+    const auto finish = write32(&done, 7);
+    commands.insert(commands.end(), finish.begin(), finish.end());
+    return commands;
+  };
+  const auto finishes = [&](Pm4Execution &execution, const Stream &commands) {
+    done = 0;
+    return processor.Process(execution, commands) == Pm4ProcessResult::Complete && done == 7;
+  };
+  const auto completes = [&](Pm4Execution &execution, Streams parts) {
+    return finishes(execution, joined(parts));
+  };
+  const auto completes_after_reset = [&](const Stream &set, const Stream &between,
+                                         const Stream &own_wait) {
+    for (int attempt = 0; attempt < 20; attempt++) {
+      label = 0;
+      done = 0;
+      OwnLabelStream stream(set, joined({between, own_wait, own_wait}));
+      std::atomic<bool> watching{false};
+      std::jthread other_agent([&] {
+        watching = true;
+        while (label == 0) {
+        }
+        label = 0;
+        stream.OpenRest();
+      });
+      while (!watching) {
+      }
+      Pm4Execution execution;
+      const auto result = processor.Process(execution, stream.commands);
+      if (result == Pm4ProcessResult::Blocked || done == 7) {
+        return done == 7;
+      }
+    }
+    Fail(name, "reset", "the other agent never reset the label before the waits");
+  };
+
+  const Stream marker{0xc0027904u, 0x342u, 0xc8020002u, 0u};
+  for (const auto &set : {write(&label, 1), release(&label, 1)}) {
+    for (const auto &own_wait : {wait(&label, 1), wait(&label, 1, false), wait32(&label, 1)}) {
+      Require(name, "reset after the write", completes_after_reset(set, marker, own_wait),
+              "a wait missed the queue's own label write that another agent reset");
+    }
+  }
+  const auto *const upper_half = reinterpret_cast<const std::byte *>(&label) + sizeof(uint32_t);
+  Require(name, "upper half of a label",
+          completes_after_reset(write(&label, uint64_t{3} << 32u), marker, wait32(upper_half, 3)),
+          "a 32-bit wait missed the upper half of the queue's own label write");
+
+  Require(name, "label written at a fixed address",
+          completes_after_reset({KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00110200u, low(&label),
+                                 high(&label), 0, 1},
+                                marker, wait32(&label, 1)),
+          "a wait missed the last value the queue wrote to a fixed address");
+
+  Require(name, "half of a label",
+          !completes_after_reset(write32(&label, 1), marker, wait(&label, 1)),
+          "a 64-bit wait passed on a label the queue wrote only half of");
+  other = 1;
+  const std::array others{
+      std::pair{"flush", Stream{KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0), 0x407u}},
+      std::pair{"wait", wait(&other, 1)},
+      std::pair{"write", write(&other, 1)},
+      std::pair{"rewind", Stream{0xc0005900u, 0x80000000u}},
+  };
+  for (const auto &[step, packets] : others) {
+    Require(name, step, !completes_after_reset(write(&label, 1), packets, wait(&label, 1)),
+            "a wait used a label write from before a packet that may order it with another agent");
+  }
+
+  label = 0;
+  other = 0;
+  Pm4Execution handshake;
+  const auto handshake_packets = joined({write(&label, 1), wait(&other, 1), wait(&label, 1)});
+  Require(name, "handshake", !finishes(handshake, handshake_packets) && label == 1,
+          "the other agent's part did not block");
+  label = 0;
+  other = 1;
+  Require(name, "handshake", !finishes(handshake, handshake_packets),
+          "a wait used a label write from before a blocked wait");
+  label = 1;
+  Require(name, "handshake", finishes(handshake, handshake_packets),
+          "a wait did not read the label after a blocked wait");
+
+  Pm4Execution replaced;
+  Require(name, "own reset",
+          !completes(replaced, {write(&label, 1), write(&label, 0), wait(&label, 1)}),
+          "a wait used a label write the queue itself replaced");
+  other = 0;
+  Pm4Execution neighbour;
+  Require(name, "another label", !completes(neighbour, {write(&label, 1), wait(&other, 1)}),
+          "a wait passed on a write to another label");
+  Pm4Execution previous;
+  Require(name, "first submission",
+          processor.Process(previous, write(&label, 1)) == Pm4ProcessResult::Complete && label == 1,
+          "a label write did not complete");
+  label = 0;
+  Pm4Execution next;
+  Require(name, "next submission", !completes(next, {wait(&label, 1)}),
+          "a wait used a label write of an earlier submission");
+  // A GDS write names its DWORD in the low bits: the same number is not a memory address.
+  std::vector<std::atomic<uint64_t>> pool(0x20000 / sizeof(uint64_t));
+  auto &gds_label = pool[((0u - reinterpret_cast<uint64_t>(pool.data())) & 0xffffu) / sizeof(uint64_t)];
+  Pm4Execution gds;
+  Require(name, "GDS offset",
+          !completes(gds, {{KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00100300u, low(&gds_label),
+                            high(&gds_label), 1, 0},
+                           wait(&gds_label, 1)}) &&
+              gds_label == 0,
+          "a wait took a GDS write for a write of its label");
+  // Later tests expect a zeroed GDS.
+  Pm4Execution clear;
+  Require(name, "GDS clear",
+          completes(clear, {{KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00100300u, low(&gds_label),
+                             high(&gds_label), 0, 0}}),
+          "the GDS write did not complete");
+  renderer.GetCommandScheduler().Finish();
+  std::printf("[host]    %-32s ok\n", name);
+}
+
+// The queue yields to compute right before a wait; the compute work resets the label.
+void CheckPm4OwnLabelAcrossYield(RenderContext &renderer) {
+  constexpr const char *name = "Pm4OwnLabelAcrossYield";
+  renderer.InitializeGpu(nullptr);
+  auto &gpu = renderer.GetGpu();
+  std::atomic<uint64_t> label{0};
+  uint32_t done = 0;
+  const auto low = [](const void *value) {
+    return static_cast<uint32_t>(reinterpret_cast<uint64_t>(value));
+  };
+  const auto high = [](const void *value) {
+    return static_cast<uint32_t>(reinterpret_cast<uint64_t>(value) >> 32u);
+  };
+  const std::array<uint32_t, 20> graphics{
+      KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00100200u, low(&label), high(&label), 1, 0,
+      KYTY_PM4(9, Pm4::IT_WAIT_REG_MEM_64, 0), 0x113u, low(&label), high(&label), 1, 0,
+      UINT32_MAX, UINT32_MAX, 0x19,
+      KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x00100200u, low(&done), high(&done), 7};
+  const std::array<uint32_t, 6> reset{
+      KYTY_PM4(6, Pm4::IT_WRITE_DATA, 0), 0x00100200u, low(&label), high(&label), 0, 0};
+  const auto before = CommandProcessor::OwnLabelPasses();
+  // Which queue starts depends on the previous round.
+  for (int round = 0; round < 20 && CommandProcessor::OwnLabelPasses() == before; round++) {
+    done = 0;
+    std::binary_semaphore entered{0}, resume{0};
+    gpu.SendCommand([&] {
+      entered.release();
+      resume.acquire();
+    });
+    entered.acquire();
+    gpu.Submit(graphics);
+    gpu.SubmitCompute(0x20, reset);
+    resume.release();
+    Require(name, "wait", gpu.WaitForIdle(200) && done == 7,
+            "a yield to compute between a label write and its wait blocked the queue");
+  }
+  Require(name, "yield", CommandProcessor::OwnLabelPasses() != before,
+          "compute never ran between the label write and its wait");
+  renderer.ShutdownGpu();
   std::printf("[host]    %-32s ok\n", name);
 }
 
@@ -74988,11 +75469,14 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--gpu-command-lane-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckGpuCommandLane();
+    vulkan.CheckChangedSubmission();
     vulkan.CheckScalarLeafCall();
     vulkan.CheckMultiTargetTableCall();
     CheckAgcSystemTable(vulkan.RuntimeRenderer());
     CheckPm4IndirectControlFlow(vulkan.RuntimeRenderer());
     CheckPm4WaitResume(vulkan.RuntimeRenderer());
+    CheckPm4WaitAfterOwnLabelWrite(vulkan.RuntimeRenderer());
+    CheckPm4OwnLabelAcrossYield(vulkan.RuntimeRenderer());
     CheckPm4RewindResume(vulkan.RuntimeRenderer());
     return 0;
   }
@@ -75218,6 +75702,8 @@ int main(int argc, char **argv) {
     CheckPm4AcquireMemPackets(vulkan.RuntimeRenderer());
     CheckPm4WaitPackets(vulkan.RuntimeRenderer());
     CheckPm4WaitResume(vulkan.RuntimeRenderer());
+    CheckPm4WaitAfterOwnLabelWrite(vulkan.RuntimeRenderer());
+    CheckPm4OwnLabelAcrossYield(vulkan.RuntimeRenderer());
     CheckPm4LodStatsBoundTextures(vulkan, true);
     CheckPm4MemSemaphore(vulkan.RuntimeRenderer());
     CheckPm4WorkloadBlocks(vulkan.RuntimeRenderer());
@@ -75246,6 +75732,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--image-upload-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckLargeSparseImageUpload();
+    vulkan.CheckRetiredImageRelease();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-unmap-only") == 0) {
@@ -75674,6 +76161,8 @@ int main(int argc, char **argv) {
   CheckPm4ContextStateOperations(vulkan.RuntimeRenderer());
   CheckPm4IndirectControlFlow(vulkan.RuntimeRenderer());
   CheckPm4WaitResume(vulkan.RuntimeRenderer());
+  CheckPm4WaitAfterOwnLabelWrite(vulkan.RuntimeRenderer());
+  CheckPm4OwnLabelAcrossYield(vulkan.RuntimeRenderer());
   CheckPm4LodStatsBoundTextures(vulkan, true);
   CheckPm4MemSemaphore(vulkan.RuntimeRenderer());
   CheckPm4WorkloadBlocks(vulkan.RuntimeRenderer());
@@ -75756,6 +76245,7 @@ int main(int argc, char **argv) {
   vulkan.CheckFaultBufferScan();
   vulkan.CheckFaultRecordsOverflow();
   vulkan.CheckLargeSparseImageUpload();
+  vulkan.CheckRetiredImageRelease();
   vulkan.CheckTextureArrayGrowth();
   vulkan.CheckUnifiedTextureCacheFlow();
   vulkan.CheckUnifiedImageViewCache();
@@ -75806,6 +76296,7 @@ int main(int argc, char **argv) {
   }
   vulkan.CheckGpuSuspendPoint();
   vulkan.CheckGpuCommandLane();
+  vulkan.CheckChangedSubmission();
   vulkan.CheckScalarLeafCall();
   vulkan.CheckMultiTargetTableCall();
   // Last: its window installs global GPU resources.

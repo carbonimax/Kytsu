@@ -87,6 +87,10 @@ public:
 	// Diagnostics: one line per queued submission (queue, commands, depth, next packet dwords).
 	[[nodiscard]] std::string DescribeQueued();
 	[[nodiscard]] int GetFrameNum() const;
+	// Submissions whose first words changed between the submit and their execution.
+	[[nodiscard]] uint64_t ChangedSubmissions() const noexcept {
+		return m_changed_submissions.load(std::memory_order_relaxed);
+	}
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 	// Inside a packet handler called by the command processor's packet loop (not the CP pipeline
@@ -137,9 +141,16 @@ private:
 		bool                      blocked         = false;
 		uint64_t                  flip_request_id = 0;
 		bool                      yielded         = false;
+		// The first words as submitted (none when unread), to tell a command buffer reused too early.
+		std::array<uint32_t, 8>               first_words {};
+		uint32_t                              first_word_count = 0;
+		std::chrono::steady_clock::time_point submitted_at {};
 	};
 
 	void              Enqueue(Submission submission);
+	void              NoteFirstWords(Submission& submission) const;
+	// Reports a change only: the submission runs as it is now.
+	void              CheckFirstWords(const Submission& submission);
 	void              PublishParkedGuestCompute();
 	bool              Process(Submission& submission);
 	// GPU capture: the frame boundary (`frame_end`) or a scope boundary (GpuCapture::ScopeBoundary).
@@ -177,6 +188,7 @@ private:
 	uint64_t        m_submit_id = 0;
 	uint64_t        m_parked_guest_compute_submit = 0; // GPU thread only.
 	std::atomic_int m_done_num = 0;
+	std::atomic_uint64_t m_changed_submissions {0};
 	FlipGcPolicy    m_flip_gc; // GPU thread
 	std::jthread    m_thread;
 
