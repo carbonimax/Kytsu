@@ -1211,7 +1211,7 @@ target_sources(user_service_tests PRIVATE "${KYTY_TESTS_DIR}/TimeZoneTests.cpp")
 # These tests use exceptions.
 if(NOT KYTY_CLANG_CL)
 	foreach(kyty_exception_test scalar_provenance_tests resource_tracking_tests shader_optimization_tests avplayer_file_tests
-			virtual_memory_allocation_tests)
+			virtual_memory_allocation_tests shader_recompiler_compute_tests)
 		target_compile_options(${kyty_exception_test} PRIVATE -fexceptions)
 	endforeach()
 endif()

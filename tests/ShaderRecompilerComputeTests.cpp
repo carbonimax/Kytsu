@@ -1236,10 +1236,19 @@ std::string Hex(u32 value) {
   return buffer;
 }
 
+// The --rdna2-* modes run every case: there a failed check ends its case, not the program.
+// shortcut: EXIT in the emulator still ends the program, and a failed case leaks its Vulkan objects;
+// run each case in its own process if either hides later cases.
+struct CaseFailure {};
+bool g_fail_throws = false;
+
 [[noreturn]] void Fail(const char *shader_name, const char *stage,
                        const std::string &message) {
   std::fprintf(stderr, "ShaderRecompilerComputeTests: %s failed at %s: %s\n",
                shader_name, stage, message.c_str());
+  if (g_fail_throws) {
+    throw CaseFailure{};
+  }
   std::abort();
 }
 
@@ -73933,16 +73942,34 @@ int main(int argc, char **argv) {
     const std::string selected(argv[1] + 8);
     VulkanHarness vulkan;
     u32 ran = 0;
+    std::vector<std::string> failed;
+    const auto run = [&failed](const char *name, const auto &check) {
+      g_fail_throws = true;
+      try {
+        check();
+      } catch (const CaseFailure &) {
+        failed.emplace_back(name);
+      }
+      g_fail_throws = false;
+    };
     for (const auto &[family, cases] : Rdna2Families) {
       if (selected == "all-only" || selected == std::string(family) + "-only") {
         for (const auto &test : cases()) {
-          RunCase(&vulkan, test);
+          run(test.name, [&] { RunCase(&vulkan, test); });
         }
         ran++;
       }
     }
-    CheckRdna2Limits();
+    run("Rdna2Limits", [] { CheckRdna2Limits(); });
     Require("Rdna2Instructions", "family", ran != 0, "unknown family: " + selected);
+    if (!failed.empty()) {
+      std::fprintf(stderr, "ShaderRecompilerComputeTests: %zu failed:", failed.size());
+      for (const auto &name : failed) {
+        std::fprintf(stderr, " %s", name.c_str());
+      }
+      std::fprintf(stderr, "\n");
+      return 1;
+    }
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--s-memrealtime-spirv-only") == 0) {
