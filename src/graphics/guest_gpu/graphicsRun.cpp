@@ -1268,6 +1268,20 @@ bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t f
 	return false;
 }
 
+static std::atomic<uint64_t> g_own_label_passes {0};
+
+uint64_t CommandProcessor::OwnLabelPasses() noexcept {
+	return g_own_label_passes.load(std::memory_order_relaxed);
+}
+
+void CommandProcessor::RememberLabelWrite(uint64_t address, const void* value, uint64_t size) {
+	m_label_write = {};
+	if (size <= sizeof(m_label_write.value)) {
+		m_label_write = {.address = address, .size = size};
+		std::memcpy(&m_label_write.value, value, size);
+	}
+}
+
 template <typename T>
 void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, uint32_t wait_op) {
     if (Common::GuestMemory::base) {
@@ -1321,9 +1335,19 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		EXIT("unsupported wait_reg_mem operation: 0x%08" PRIx32 "\n", wait_op);
 	}
 
+	const auto own_offset = reinterpret_cast<uint64_t>(addr) - m_label_write.address;
+	const bool own_passes = own_offset < m_label_write.size && sizeof(T) <= m_label_write.size - own_offset &&
+	                        TestWaitRegMemValue(static_cast<T>(m_label_write.value >> (own_offset * 8u)), ref, mask, func);
+	if (!own_passes) {
+		m_label_write = {}; // this wait is met by another agent
+	}
 	bool       from_pending = false;
 	const auto value        = ReadFrontValue<T>(addr, &from_pending);
 	if (!TestWaitRegMemValue(value, ref, mask, func)) {
+		if (own_passes) {
+			g_own_label_passes.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		SuspendPm4();
 	} else if (from_pending && EopAtGpuMode() == 1 && !TestWaitRegMemValue(*addr, ref, mask, func)) {
 		g_eop_stats.front_passes.fetch_add(1, std::memory_order_relaxed);
@@ -1606,6 +1630,7 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 	const auto address = dst;
 	const auto bytes =
 	    write_one_address ? uint64_t {sizeof(uint32_t)} : uint64_t {dw_num} * sizeof(uint32_t);
+	RememberLabelWrite(address, write_one_address ? &src[dw_num - 1] : src, bytes);
 	// KYTY_LATE_READ_PROF: a command-processor write, not a guest one (logged before and after).
 	LateRead::NoteBackingWrite(address, bytes, true);
 	// Destinations whose bytes the GPU owns: write through the command stream.
@@ -2424,6 +2449,10 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 		}
 		if (!execution.HasGuestRoot()) g_gpu_state->PublishParkedGuestCompute();
 	}
+	// Yielding to compute is this emulator's choice: only then does a slice go on with the remembered label.
+	if (!execution.m_yielded) {
+		m_label_write = {};
+	}
 	execution.m_suspended     = false;
 	execution.m_wait_reason   = {};
 	execution.m_waiting_for_memory_operation = false;
@@ -2552,6 +2581,21 @@ static bool IsPipelinedPacket(uint32_t opcode, uint32_t custom) {
 		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
 		case Pm4::IT_SET_SH_REG_INDIRECT:
 		case Pm4::IT_SET_UCONFIG_REG_INDIRECT: return true;
+		default: return false;
+	}
+}
+
+// Packets that keep the label the queue wrote last for a later wait: they write no guest memory and
+// order the queue with no other agent. A wait decides itself.
+static bool KeepsLabelWrite(uint32_t opcode, uint32_t custom) {
+	switch (opcode) {
+		case Pm4::IT_NOP: return custom == Pm4::R_ZERO || custom == Pm4::R_PUSH_MARKER || custom == Pm4::R_POP_MARKER;
+		case Pm4::IT_SET_CONTEXT_REG:
+		case Pm4::IT_SET_SH_REG:
+		case Pm4::IT_SET_UCONFIG_REG:
+		case Pm4::IT_SET_UCONFIG_REG_INDEX:
+		case Pm4::IT_WAIT_REG_MEM:
+		case Pm4::IT_WAIT_REG_MEM_64: return true;
 		default: return false;
 	}
 }
@@ -3559,6 +3603,9 @@ void CommandProcessor::ProcessPm4Loop(Pm4Execution& execution) {
 			CpSplitProf::Drain(CpSplitProf::Cause::Flip);
 		} else {
 			CpSplitProf::Packet(opcode, KYTY_PM4_R(packet_header));
+		}
+		if (flip_block || !KeepsLabelWrite(opcode, KYTY_PM4_R(packet_header))) {
+			m_label_write = {};
 		}
 		if (flip_block || !IsPipelinedPacket(opcode, KYTY_PM4_R(packet_header))) {
 			const bool indirect_draw = !flip_block && (opcode == Pm4::IT_DRAW_INDIRECT || opcode == Pm4::IT_DRAW_INDEX_INDIRECT ||
@@ -4768,6 +4815,9 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// KYTY_LATE_READ_PROF: checked before this signal reaches the guest.
 	m_renderer.GetBufferCache().SealLateReads();
 
+	if (data_sel == 1 || data_sel == 2) {
+		RememberLabelWrite(reinterpret_cast<uint64_t>(address), &data, data_sel == 1 ? sizeof(uint32_t) : sizeof(uint64_t));
+	}
 	const int eop_mode = EopAtGpuMode();
 	if (eop_mode == 1) {
 		ReleaseMemAtGpu(data_sel, interrupt, address, data, interrupt_context_id);

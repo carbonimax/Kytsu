@@ -12,6 +12,7 @@
 #include "common/timer.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -868,6 +869,7 @@ void WindowContext::Run() {
 		}
 		ProcessEvent(timer.GetTimeS());
 	}
+	LOGF("CP: %" PRIu64 " waits passed only on their own queue's label\n", CommandProcessor::OwnLabelPasses());
 }
 
 static void WindowCreate(WindowContext& context) {
