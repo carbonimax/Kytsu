@@ -2189,7 +2189,7 @@ static bool AsyncClearStale() {
 }
 
 // Whether the draw's viewport and scissor cover its whole color targets: not one tile of an atlas, whose other
-// tiles must stay.
+// tiles must stay. Never a layered target: the draw may leave layers out, and only the first one is tracked.
 static bool DrawCoversTargets(const CommandBuffer& buffer, const DrawRenderState& state) {
 	const auto& ctx      = buffer.GetRegisters();
 	const auto& vp       = ctx.GetScreenViewport();
@@ -2200,7 +2200,8 @@ static bool DrawCoversTargets(const CommandBuffer& buffer, const DrawRenderState
 		const auto spans   = [](float offset, float scale, uint32_t size) {
 			return offset - std::abs(scale) <= 0.5f && offset + std::abs(scale) >= static_cast<float>(size) - 0.5f;
 		};
-		return scissor.left <= 0 && scissor.top <= 0 && scissor.right >= static_cast<int>(extent.width) &&
+		return color.desc.view_info.layer_count == 1 && scissor.left <= 0 && scissor.top <= 0 &&
+		       scissor.right >= static_cast<int>(extent.width) &&
 		       scissor.bottom >= static_cast<int>(extent.height) &&
 		       (ctx.GetClipControl().clip_disable || (spans(viewport.xoffset, viewport.xscale, extent.width) &&
 		                                              spans(viewport.yoffset, viewport.yscale, extent.height)));
