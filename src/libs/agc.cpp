@@ -4649,7 +4649,8 @@ bool KYTY_SYSV_ABI AgcDriverIsCaptureInProgress() {
 int KYTY_SYSV_ABI AgcDriverRegisterDefaultOwner() {
 	PRINT_NAME();
 
-	return static_cast<int>(0x8a6c9018u);
+	// A guest treats a failure here as fatal; there is no owner bookkeeping to do.
+	return OK;
 }
 
 bool AgcDriverRendererPresent() { return g_renderer!=nullptr; }

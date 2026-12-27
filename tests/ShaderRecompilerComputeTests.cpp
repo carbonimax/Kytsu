@@ -19812,6 +19812,64 @@ public:
                 "native material selection or per-binding byte offsets corrupted a target or neighboring byte");
       }
 
+      // 100 buffers from their own table entries, not candidates of one selected buffer.
+      constexpr u32 direct_count = 100, direct_slot = 256;
+      constexpr auto direct_table = base + 0x1000, direct_output = base + 0x10000;
+      Require(name, "direct buffers fixture reset", context.InvalidateMemory(base, 0x50000),
+              "direct buffer fixtures escaped the existing mapped allocation");
+      std::vector<u32> direct_shader;
+      std::vector<u32> direct_records(direct_count * 4u);
+      std::vector<u32> direct_expected(direct_count * direct_slot / 4u, sentinel);
+      const std::vector<u32> direct_untouched(direct_expected);
+      for (u32 i = 0; i < direct_count; ++i) {
+        ShaderBufferResource descriptor{};
+        descriptor.UpdateAddress48(direct_output + i * direct_slot);
+        descriptor.fields[2] = 4u;
+        descriptor.fields[3] = DstSel(4, 5, 6, 7) |
+            (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+        std::copy_n(descriptor.fields, 4, direct_records.begin() + i * 4u);
+        direct_expected[i * direct_slot / 4u] = 1000u + i;
+        direct_shader.insert(direct_shader.end(), {EncodeSmem0(0x02, 8), EncodeSmem1(i * 16u, 125),
+                                                   EncodeSopp(0x0c, 0)});
+        AppendVMovLiteral(&direct_shader, 1, 1000u + i);
+        direct_shader.insert(direct_shader.end(), {EncodeMubuf0(0x1c, 0, false, false),
+                                                   EncodeMubuf1(1, 2, 0)});
+      }
+      AppendEnd(&direct_shader);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(direct_shader.data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<u32>(direct_shader.size() * sizeof(u32))});
+      LibKernel::Memory::WriteBacking(direct_table, direct_records.data(), direct_records.size() * 4u);
+      LibKernel::Memory::WriteBacking(direct_output, direct_untouched.data(), direct_untouched.size() * 4u);
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(direct_shader.data()),
+                           .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                           .wave_size = 64, .user_sgpr = 2});
+      shaders.SetCsUserSgpr(0, static_cast<u32>(direct_table));
+      shaders.SetCsUserSgpr(1, static_cast<u32>(direct_table >> 32u));
+      ShaderComputeInputInfo direct_input{};
+      std::ranges::fill(direct_input.workgroup_counts, 1u);
+      (void)context.GetPipelineCache().GetComputeProgram(
+          shaders.GetCs(), direct_input);
+      const auto &direct_program = *direct_input.stage.program;
+      Require(name, "100 direct buffers",
+              direct_program.bindings.descriptor_counts[static_cast<size_t>(
+                  ShaderRecompiler::IR::DescriptorBindingKind::Buffers)] == direct_count,
+              "the shader does not bind each of its buffers");
+      std::vector<vk::DescriptorSetLayoutBinding> direct_layout;
+      AddLayoutBindings(direct_layout, direct_program, vk::ShaderStageFlagBits::eCompute);
+      // MoltenVK has fewer storage buffers per stage, as above.
+      if (!FindDescriptorStageExcess(direct_layout,
+                                     m_runtime_context.GetPhysicalDeviceProperties().limits)) {
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        cache.ReadMemory(direct_output, direct_expected.size() * 4u);
+        std::vector<u32> direct_actual(direct_expected.size());
+        Require(name, "a store through each of 100 buffers",
+                LibKernel::Memory::TryReadBacking(direct_output, direct_actual.data(),
+                                                  direct_actual.size() * 4u) &&
+                    direct_actual == direct_expected,
+                "a store went to the wrong buffer or did not happen");
+      }
+
       // Exchange values across two waves in the last 512 bytes of each
       // workgroup's 64-KiB LDS, on a host restricted to 48-KiB native shared memory.
       constexpr auto lds_output = base + 0xb0000;
