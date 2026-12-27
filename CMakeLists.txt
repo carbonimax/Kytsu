@@ -1496,6 +1496,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --present-array-layer-only)
 	add_test(NAME pm4_reset_queue
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --reset-queue-only)
+	add_test(NAME image_upload_and_release
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-upload-only)
 	add_test(NAME image_allocation_pressure
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-allocation-pressure-only)
 	add_test(NAME video_out_hdr10_to_sdr

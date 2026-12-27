@@ -523,7 +523,7 @@ void TextureCache::DeleteImage(ImageId id, bool retired) {
 	}
 	UnregisterImage(id);
 	if (m_scheduler.Active() && !release_now) {
-		m_scheduler.DeferRelease([this, id] { m_slot_images.erase(id); });
+		DeferImageRelease(id, image.AccountedSize());
 	} else {
 		m_slot_images.erase(id);
 	}
@@ -534,11 +534,44 @@ void TextureCache::ReleaseFirstSample(Image& image) {
 	if (!companion) {
 		return;
 	}
-	m_total_used_memory -= m_slot_images[companion].AccountedSize() / image.info.samples;
+	const auto size = m_slot_images[companion].AccountedSize() / image.info.samples;
+	m_total_used_memory -= size;
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferRelease([this, companion] { m_slot_images.erase(companion); });
+		DeferImageRelease(companion, size);
 	} else {
 		m_slot_images.erase(companion);
+	}
+}
+
+void TextureCache::DeferImageRelease(ImageId id, uint64_t size) {
+	m_retired_memory.fetch_add(size, std::memory_order_relaxed);
+	m_scheduler.DeferRelease([this, id, size] {
+		m_retired_memory.fetch_sub(size, std::memory_order_relaxed);
+		m_slot_images.erase(id);
+	});
+}
+
+void TextureCache::ReleaseRetiredImages() {
+	const auto retired = m_retired_memory.load(std::memory_order_relaxed);
+	m_retired_floor    = std::min(m_retired_floor, retired);
+	if (retired - m_retired_floor <= m_pressure_gc_memory / 4) {
+		return;
+	}
+	const auto start = std::chrono::steady_clock::now();
+	m_scheduler.Finish();
+	// Where releases follow the submission's fence, Finish can return just before it signals.
+	m_scheduler.WaitRetired(m_scheduler.CurrentTick() - 1);
+	m_scheduler.PopPendingOperations();
+	// What the wait could not free must not make every packet wait again.
+	m_retired_floor     = m_retired_memory.load(std::memory_order_relaxed);
+	const auto wait     = std::chrono::steady_clock::now() - start;
+	const auto wait_us  = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(wait).count());
+	auto&      total    = m_retired_releases;
+	total.wait_us      += wait_us;
+	total.max_pending   = std::max(total.max_pending.load(), retired);
+	if (total.count++ < 16) {
+		LOGF("TextureCache: waited %" PRIu64 " us to release %" PRIu64 " MiB of replaced images (%" PRIu64 " MiB remain)\n",
+		     wait_us, retired >> 20u, m_retired_floor >> 20u);
 	}
 }
 

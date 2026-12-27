@@ -25,6 +25,7 @@
 #include "loader/systemContent.h"
 
 #include <SDL3/SDL.h>
+#include <cinttypes>
 #include <cstdlib>
 #include <filesystem>
 #include <fmt/format.h>
@@ -958,6 +959,10 @@ void WindowRun() {
 	EXIT_IF(g_window == nullptr);
 
 	g_window->Run();
+	// The process ends without shutting the renderer down.
+	const auto& releases = g_window->render_context->GetTextureCache().GetRetiredReleases();
+	LOGF("TextureCache: %" PRIu64 " waits to release replaced images (%" PRIu64 " us, at most %" PRIu64 " MiB pending)\n",
+	     releases.count.load(), releases.wait_us.load(), releases.max_pending.load() >> 20u);
 	WindowSavePipelineCache();
 }
 

@@ -3217,6 +3217,9 @@ void CommandProcessor::ProcessPm4Loop(Pm4Execution& execution) {
 			PerfStats::Add(PerfStats::Counter::IdleSubmits, 1);
 			BufferFlush();
 		}
+		if (Common::GuestMemory::base == 0 && GetScheduler().Active()) {
+			m_renderer.GetTextureCache().ReleaseRetiredImages();
+		}
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
 			execution.m_buffer_stack.pop_back();

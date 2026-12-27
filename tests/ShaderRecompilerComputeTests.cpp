@@ -423,6 +423,20 @@ struct TextureCacheTestAccess {
     cache.m_gc_tick += frames;
   }
 
+  static void SetPressureLevel(TextureCache &cache, uint64_t level) {
+    cache.m_pressure_gc_memory = level;
+  }
+  static size_t SlotImages(TextureCache &cache) {
+    size_t count = 0;
+    cache.m_slot_images.ForEach([&](ImageId, const Image &) { count++; });
+    return count;
+  }
+  static uint64_t AccountedSize(TextureCache &cache, ImageId id) {
+    return cache.m_slot_images[id].AccountedSize();
+  }
+  // Replaced images whose release a wait for the GPU does not bring.
+  static void HoldRetired(TextureCache &cache, uint64_t bytes) { cache.m_retired_memory += bytes; }
+
   static uint64_t TotalUsedMemory(const TextureCache &cache) {
     return cache.m_total_used_memory;
   }
@@ -17176,6 +17190,145 @@ public:
   }
 
   // Upstream KytyPS5 PR #2716 (Nawid3333): a grown array uploads only its new layers.
+  void CheckRetiredImageRelease() {
+    constexpr const char *name = "RetiredImageRelease";
+    constexpr uintptr_t base = 0x0000000205300000ull;
+    constexpr uint64_t allocation_size = 0x100000;
+    constexpr uint64_t allocation_alignment = 0x10000;
+    constexpr uint32_t extent = 64, levels = 2, first_layers = 2, max_layers = 8;
+    constexpr uint64_t release_never = UINT64_MAX;
+    constexpr uint64_t release_always = 0;
+    constexpr uint64_t retired_pressure_share = 4;
+    EnsureRuntimeContext();
+    TileSurfaceLayout surface{};
+    TileMipLayout mips[16];
+    Require(name, "array layout",
+            TileGetTiledTextureLayout({Prospero::BufferFormat::k32UInt,
+                                       Prospero::TileMode::kStandard64KB,
+                                       TileSurfaceDimension::Dim2D, extent, extent, 1,
+                                       levels, max_layers},
+                                      surface, mips) &&
+                surface.total_size == surface.block_slice_size * max_layers &&
+                surface.total_size <= allocation_size,
+            "fixture slices do not fit the test allocation");
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_alignment, 0, &direct_offset) == 0,
+            "retired-release direct-memory allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_alignment) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "retired-release fixed mapping failed");
+    std::memset(mapped, 0, static_cast<size_t>(allocation_size));
+
+    {
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      auto &texture_cache = context.GetTextureCache();
+      context.MapMemory(base, allocation_size);
+      // Each growth replaces the previous image.
+      const auto find_array = [&](uint32_t array_layers) {
+        auto desc = MakeLinearDesc(
+            base, surface.block_slice_size * array_layers, vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {extent, extent, 1}, array_layers, sizeof(uint32_t), 1);
+        desc.info.tile_mode = Prospero::TileMode::kStandard64KB;
+        desc.info.resources.levels = levels;
+        desc.view_info.level_count = levels;
+        desc.info.UpdateSize();
+        const auto id = texture_cache.FindImage(desc);
+        (void)texture_cache.FindTexture(id, desc);
+        return id;
+      };
+      CommandProcessor processor(context, 0);
+      const auto next_packet = [&] {
+        const std::array<uint32_t, 2> nop{KYTY_PM4(2, Pm4::IT_NOP, 0), 0};
+        Pm4Execution execution;
+        Require(name, "packet",
+                processor.Process(execution, nop) == Pm4ProcessResult::Complete,
+                "a NOP packet did not complete");
+      };
+      const auto set_level = [&](uint64_t level) {
+        TextureCacheTestAccess::SetPressureLevel(texture_cache, level);
+      };
+      const auto size_of = [&](ImageId id) {
+        return TextureCacheTestAccess::AccountedSize(texture_cache, id);
+      };
+      const auto image_count = [&] { return TextureCacheTestAccess::SlotImages(texture_cache); };
+
+      const auto first_id = find_array(first_layers);
+      vk::ClearValue clear{};
+      clear.color.uint32[0] = 0x12345678u;
+      TextureCacheTestAccess::ClearImage(
+          texture_cache, scheduler.Current(), first_id,
+          {vk::ImageAspectFlagBits::eColor, 0, levels, 0, first_layers}, clear);
+      const auto images = image_count();
+      set_level(release_never);
+      (void)find_array(3);
+      next_packet();
+      Require(name, "below the release level", image_count() == images + 1,
+              "a packet waited for the GPU to free a replaced image below the release level");
+      set_level(release_always);
+      const auto replaced_id = find_array(4);
+      next_packet();
+      Require(name, "above the release level", image_count() == images,
+              "the next packet kept replaced images past the release level");
+      set_level(retired_pressure_share * size_of(replaced_id));
+      const auto at_level_id = find_array(5);
+      next_packet();
+      Require(name, "at the release level", image_count() == images + 1,
+              "a packet waited for the GPU although the replaced images only reached the "
+              "release level");
+      set_level(retired_pressure_share * size_of(at_level_id));
+      (void)find_array(6);
+      next_packet();
+      Require(name, "replaced images summing above the release level", image_count() == images,
+              "a packet kept replaced images whose sizes together passed the release level");
+
+      // Memory a wait cannot free is waited for once, and does not hide later images.
+      set_level(release_always);
+      TextureCacheTestAccess::HoldRetired(texture_cache, 1u << 20u);
+      next_packet();
+      const auto tick = scheduler.CurrentTick();
+      const auto waits = texture_cache.GetRetiredReleases().count.load();
+      next_packet();
+      Require(name, "no repeated wait",
+              scheduler.CurrentTick() == tick &&
+                  texture_cache.GetRetiredReleases().count == waits,
+              "every packet waits for replaced images that the GPU does not release");
+      (void)find_array(7);
+      next_packet();
+      Require(name, "release after a wait that freed nothing",
+              image_count() == images && texture_cache.GetRetiredReleases().count == waits + 1,
+              "a wait that freed nothing kept later replaced images from being released");
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      LibKernel::Memory::InstallGpuResources(nullptr);
+    }
+
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "retired-release direct mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "retired-release direct-memory allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckTextureArrayGrowth() {
     CheckArrayGrowth("TextureArrayGrowth", Prospero::TileMode::kStandard64KB,
                      0x0000000205200000ull);
@@ -75246,6 +75399,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--image-upload-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckLargeSparseImageUpload();
+    vulkan.CheckRetiredImageRelease();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-unmap-only") == 0) {
@@ -75756,6 +75910,7 @@ int main(int argc, char **argv) {
   vulkan.CheckFaultBufferScan();
   vulkan.CheckFaultRecordsOverflow();
   vulkan.CheckLargeSparseImageUpload();
+  vulkan.CheckRetiredImageRelease();
   vulkan.CheckTextureArrayGrowth();
   vulkan.CheckUnifiedTextureCacheFlow();
   vulkan.CheckUnifiedImageViewCache();
