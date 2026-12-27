@@ -3370,7 +3370,7 @@ void TextureCache::CommitGpuWrite(Image& image, uint32_t base_level, uint32_t le
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
-                                        uint32_t packed_clear) {
+                                        uint32_t packed_clear, bool* idle) {
 	if (command.IsInvalid() || !GuestRange {address, size}.Valid()) {
 		EXIT("TextureCache: invalid image clear\n");
 	}
@@ -3439,6 +3439,9 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 	ClearImage(command, selected, image.backing.format,
 	           {aspect, subresources.base_level, subresources.level_count,
 	            subresources.base_layer, subresources.layer_count}, clear);
+	if (idle != nullptr) {
+		*idle = m_gc_tick - image.tick_accessed_last > 1;
+	}
 	if (stencil_id) {
 		TrackImage(stencil_id);
 		CommitGpuWrite(m_slot_images[stencil_id]);
@@ -3891,7 +3894,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, uint
 
 // A partial write into a readable GPU-written image first publishes the image, so its other texels
 // survive; any other image the write reaches re-uploads from the buffer cache at its next use.
-void TextureCache::PrepareBufferWrite(uint64_t address, uint64_t size, uint8_t reason) {
+void TextureCache::PrepareBufferWrite(uint64_t address, uint64_t size, uint8_t reason, bool cleared) {
 	std::scoped_lock                lock {m_lock};
 	Common::SmallVector<ImageId, 8> ids;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { ids.push_back(id); });
@@ -3899,10 +3902,23 @@ void TextureCache::PrepareBufferWrite(uint64_t address, uint64_t size, uint8_t r
 		auto&       image    = m_slot_images[id];
 		const auto& data     = image.info.data;
 		const bool  readable = !image.depth_id && CanDownload(image);
+		if (cleared && data == GuestRange {address, size}) {
+			// The image equals its memory: writing it back later would undo what the guest puts there next.
+			if (readable && !image.info.HasStencil() && !m_readback_linear_images &&
+			    !m_readback_tiled_images) {
+				image.ClearGpuModified();
+			}
+			continue;
+		}
 		if (!readable && data.address != address) {
 			continue;
 		}
 		const bool covered = address <= data.address && data.End() <= address + size;
+		// An image that reaches past the fill keeps its pixels: the cleared image can be a stale one
+		// inside a target still in use, which would show the fill once read back from the buffer.
+		if (cleared && !covered) {
+			continue;
+		}
 		if (readable && !covered && image.SafeToDownload() && BcAlias::Publish(*this, image)) {
 			continue;
 		}
