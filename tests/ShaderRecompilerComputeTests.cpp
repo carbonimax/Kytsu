@@ -4657,6 +4657,56 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  void CheckChangedSubmission() {
+    constexpr const char *name = "ChangedSubmission";
+    EnsureRuntimeContext();
+    auto &context = Renderer();
+    context.InitializeGpu(nullptr);
+    auto &gpu = context.GetGpu();
+    const auto write = [](std::span<uint32_t, 5> packet, const uint32_t *destination, uint32_t value) {
+      const auto address = reinterpret_cast<uint64_t>(destination);
+      packet[0] = KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0);
+      packet[1] = 0;
+      packet[2] = static_cast<uint32_t>(address);
+      packet[3] = static_cast<uint32_t>(address >> 32u);
+      packet[4] = value;
+    };
+    // A queue stopped on a pending rewind holds the next submission, whose memory is then reused.
+    for (const uint32_t queue : {0u, 0x20u}) {
+      for (const uint32_t word : {0u, 4u, 9u, UINT32_MAX}) {
+        const auto before = gpu.ChangedSubmissions();
+        std::array<uint32_t, 2> blocked{0xc0005900u, 0u};
+        uint32_t first_value = 0, second_value = 0;
+        std::array<uint32_t, 10> held{};
+        write(std::span(held).first<5>(), &first_value, 1);
+        write(std::span(held).last<5>(), &second_value, 2);
+        const auto submit = [&](std::span<const uint32_t> commands) {
+          queue == 0 ? gpu.Submit(commands) : gpu.SubmitCompute(queue, commands);
+        };
+        submit(blocked);
+        Require(name, "blocked queue", !gpu.WaitForIdle(50), "the pending rewind did not block its queue");
+        submit(held);
+        Require(name, "held submission", !gpu.WaitForIdle(50) && first_value == 0,
+                "a submission overtook the blocked one");
+        if (word == 0) {
+          held[0] |= 2u; // shader type: the same packet
+        } else if (word != UINT32_MAX) {
+          held[word] += 10;
+        }
+        std::atomic_ref(blocked[1]).store(0x80000000u);
+        gpu.Wake();
+        gpu.WaitForIdle();
+        // Only the first eight words are compared, and the words found are the ones that run.
+        Require(name, "count", gpu.ChangedSubmissions() - before == (word < 8 ? 1u : 0u),
+                "a submission changed while it was queued was missed, or an unchanged one was reported");
+        Require(name, "execution", first_value == (word == 4 ? 11u : 1u) && second_value == (word == 9 ? 12u : 2u),
+                "reporting a changed submission changed what runs");
+      }
+    }
+    context.ShutdownGpu();
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   void CheckGpuCommandLane() {
     EnsureRuntimeContext();
     auto &context = Renderer();
@@ -75141,6 +75191,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--gpu-command-lane-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckGpuCommandLane();
+    vulkan.CheckChangedSubmission();
     vulkan.CheckScalarLeafCall();
     vulkan.CheckMultiTargetTableCall();
     CheckAgcSystemTable(vulkan.RuntimeRenderer());
@@ -75961,6 +76012,7 @@ int main(int argc, char **argv) {
   }
   vulkan.CheckGpuSuspendPoint();
   vulkan.CheckGpuCommandLane();
+  vulkan.CheckChangedSubmission();
   vulkan.CheckScalarLeafCall();
   vulkan.CheckMultiTargetTableCall();
   // Last: its window installs global GPU resources.

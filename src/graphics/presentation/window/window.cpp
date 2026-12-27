@@ -10,6 +10,7 @@
 #include "common/systemInfo.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -964,6 +965,8 @@ void WindowRun() {
 	LOGF("TextureCache: %" PRIu64 " waits to release replaced images (%" PRIu64 " us, at most %" PRIu64 " MiB pending)\n",
 	     releases.count.load(), releases.wait_us.load(), releases.max_pending.load() >> 20u);
 	WindowSavePipelineCache();
+	LOGF("CP: %" PRIu64 " submissions changed before their execution\n",
+	     g_window->render_context->GetGpu().ChangedSubmissions());
 }
 
 void WindowSavePipelineCache() {

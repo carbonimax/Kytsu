@@ -933,6 +933,7 @@ void GuestGpu::Submit(std::span<const uint32_t> commands, std::shared_ptr<const 
 	submission.queue_id = 0;
 	submission.commands = commands;
 	submission.identity_pm4 = std::move(identity_pm4);
+	NoteFirstWords(submission);
 	Enqueue(std::move(submission));
 }
 
@@ -947,7 +948,39 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands,
 	submission.queue_id = 1 + compute_queue;
 	submission.commands = commands;
 	submission.identity_pm4 = std::move(identity_pm4);
+	NoteFirstWords(submission);
 	Enqueue(std::move(submission));
+}
+
+void GuestGpu::NoteFirstWords(Submission& submission) const {
+	const auto words = submission.commands.first(std::min(submission.commands.size(), submission.first_words.size()));
+	// GPU-written commands are left out: reading them here would fault on the submitting thread.
+	if (Common::GuestMemory::FexDomain() ||
+	    m_renderer.GetBufferCache().IsRegionGpuModified(reinterpret_cast<uint64_t>(words.data()), words.size_bytes())) {
+		return;
+	}
+	std::copy(words.begin(), words.end(), submission.first_words.begin());
+	submission.first_word_count = static_cast<uint32_t>(words.size());
+	submission.submitted_at     = std::chrono::steady_clock::now();
+}
+
+void GuestGpu::CheckFirstWords(const Submission& submission) {
+	for (uint32_t i = 0; i < submission.first_word_count; i++) {
+		const auto now = submission.commands[i];
+		if (now == submission.first_words[i]) {
+			continue;
+		}
+		if (m_changed_submissions.fetch_add(1, std::memory_order_relaxed) < 16) {
+			const std::chrono::duration<double, std::milli> age = std::chrono::steady_clock::now() - submission.submitted_at;
+			// A REWIND's word, patched to let the queue go on, is a legitimate change.
+			LOGF("CP: submission changed before its execution: queue=%" PRIu32 " address=0x%016" PRIx64 " dw=%zu word=%" PRIu32
+			     " submitted=0x%08" PRIx32 " now=0x%08" PRIx32 " first=0x%08" PRIx32 " age=%.2f ms\n",
+			     submission.queue_id == 0 ? 0 : ComputeQueueBase + submission.queue_id - 1,
+			     reinterpret_cast<uint64_t>(submission.commands.data()), submission.commands.size(), i,
+			     submission.first_words[i], now, submission.first_words[0], age.count());
+		}
+		return;
+	}
 }
 
 void GuestGpu::SubmitGuestRootGraphics(std::shared_ptr<const LibKernel::Memory::DirectPm4ReadLease> root) {
@@ -2282,6 +2315,7 @@ bool GuestGpu::Process(Submission& submission) {
 
 	switch (submission.type) {
 		case SubmissionType::Commands: {
+			if (first_slice) CheckFirstWords(submission);
 			// Identity view: the root cursor takes the submit's registration; it ends when the CP leaves the root (end or chain).
 			if (submission.identity_pm4 && submission.execution.m_buffer_stack.empty())
 				submission.execution.m_buffer_stack.push_back({submission.commands, 0, std::move(submission.identity_pm4)});
