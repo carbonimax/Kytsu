@@ -955,8 +955,10 @@ void GuestGpu::SubmitCompute(uint32_t queue, std::span<const uint32_t> commands,
 void GuestGpu::NoteFirstWords(Submission& submission) const {
 	const auto words = submission.commands.first(std::min(submission.commands.size(), submission.first_words.size()));
 	// GPU-written commands are left out: reading them here would fault on the submitting thread.
+	// The tracker accepts only guest addresses; the GPU cannot have written elsewhere.
+	const GuestRange range {reinterpret_cast<uint64_t>(words.data()), words.size_bytes()};
 	if (Common::GuestMemory::FexDomain() ||
-	    m_renderer.GetBufferCache().IsRegionGpuModified(reinterpret_cast<uint64_t>(words.data()), words.size_bytes())) {
+	    (range.Valid() && m_renderer.GetBufferCache().IsRegionGpuModified(range.address, range.size))) {
 		return;
 	}
 	std::copy(words.begin(), words.end(), submission.first_words.begin());
