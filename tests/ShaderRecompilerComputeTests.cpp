@@ -64811,6 +64811,60 @@ TestCase MultipleWorkitemsGlobalId() {
   return test;
 }
 
+// Each workgroup jumps through a table read from the code with its own index. The index register is
+// overwritten between the table load and the branch.
+TestCase JumpTableIndexReusedBeforeBranch() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code = {
+      EncodeSop2(0x07, 106, 0, InlineU32(2)),   // s_min_u32 vcc_lo, s0, 2
+      EncodeSop2(0x1e, 106, 106, InlineU32(2)), // s_lshl_b32 vcc_lo, vcc_lo, 2
+      EncodeSop1(0x1f, 4, 0),                   // s_getpc_b64 s[4:5]
+      EncodeSop2(0x00, 4, 4, 255),              // s_add_u32 s4, s4, literal
+      0u,                                       // table address, below
+      EncodeSop2(0x04, 5, 5, InlineU32(0)),     // s_addc_u32 s5, s5, 0
+      EncodeSmem0(0x00, 6, 2),                  // s_load_dword s6, s[4:5], vcc_lo
+      106u << 25u,
+      EncodeSMovB32(106, InlineU32(0)),         // vcc_lo no longer holds the index
+      EncodeSop2(0x01, 4, 4, 6),                // s_sub_u32 s4, s4, s6
+      EncodeSop2(0x05, 5, 5, InlineU32(0)),     // s_subb_u32 s5, s5, 0
+      EncodeSop1(0x20, 0, 4),                   // s_setpc_b64 s[4:5]
+  };
+  std::vector<u32> cases;
+  for (u32 i = 0; i < 3; i++) {
+    cases.push_back(static_cast<u32>(code.size()));
+    AppendVMovU32(&code, 1, 10 + i);
+    code.push_back(EncodeSopp(0x02, (2 - i) * 2)); // s_branch to the store
+  }
+  code.push_back(EncodeVop1(0x01, 3, 0));
+  code.push_back(EncodeVop2(0x1a, 3, InlineU32(2), 3));
+  AppendBufferStoreDword(&code, 1, 3);
+  AppendEnd(&code);
+  const auto table = static_cast<u32>(code.size());
+  code[4] = (table - 3) * 4; // from the instruction after s_getpc_b64
+  for (const auto target : cases) {
+    code.push_back((table - target) * 4);
+  }
+
+  TestCase test;
+  test.name = "JumpTableIndexReusedBeforeBranch";
+  test.code = code;
+  test.expected = {10, 11, 12, 12};
+  test.opcodes = {O::S_MIN_U32, O::S_LSHL_B32, O::S_GETPC_B64, O::S_ADD_U32,
+                  O::S_ADDC_U32, O::S_LOAD_DWORD, O::S_MOV_B32, O::S_SUB_U32,
+                  O::S_SUBB_U32, O::S_SETPC_B64, O::V_MOV_B32, O::S_BRANCH,
+                  O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  test.compute_info.threads_num[0] = 1;
+  test.compute_info.threads_num[1] = 1;
+  test.compute_info.threads_num[2] = 1;
+  test.compute_info.group_id[0] = true;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.workgroup_register = 0;
+  test.has_compute_info = true;
+  test.dispatch_x = 4;
+  return test;
+}
+
 TestCase DispatcherIrreducibleControlFlow() {
   using O = ShaderOpcode;
 
@@ -65600,6 +65654,7 @@ std::vector<TestCase> MakeCases() {
   AddCase(ImageAtomicGlc0DoesNotReturnOldValue);
   AddCase(MultipleWorkitemsGlobalId);
   AddCase(DispatcherIrreducibleControlFlow);
+  AddCase(JumpTableIndexReusedBeforeBranch);
 
   for (const auto &family : Rdna2Families) {
     for (auto &test : family.second()) {
@@ -75153,6 +75208,7 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, VectorVop3BCarryOutWritesSgprMask());
     RunCase(&vulkan, VectorVop3BCarryOutUsesEncodedSdst());
     RunCase(&vulkan, DispatcherIrreducibleControlFlow());
+    RunCase(&vulkan, JumpTableIndexReusedBeforeBranch());
     RunCase(&vulkan, ScalarSaveExecOps());
     RunCase(&vulkan, ScalarOrn2SaveexecUsesSourceOrNotExec());
     RunCase(&vulkan, ScalarOrn2SaveexecB32(32, 32));

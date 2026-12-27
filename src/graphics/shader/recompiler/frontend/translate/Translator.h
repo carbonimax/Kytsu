@@ -39,6 +39,9 @@ public:
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
 	                            uint32_t component_count, const ShaderBufferResource& resource);
+	// A jump table read from the code: the destination gets the scaled index instead of the entry,
+	// so the indirect branch still finds it when the index register is reused in between.
+	void TranslateCodeTableLoad(const Decoder::Instruction& inst);
 	void AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlock& source,
 	                        IR::Block& info);
 

@@ -14277,7 +14277,8 @@ void TestMeshTaskLaunchGrid() {
   }
 }
 
-void TestNewShaderRecompilerSetpcJumpTable() {
+// `after_load`: an instruction between the table load and the branch.
+void TestNewShaderRecompilerSetpcJumpTable(uint32_t after_load) {
   const uint32_t shader[] = {
       EncodeSop2(0x07, 0, 0, 129), // s_min_u32 s0, s0, 1
       EncodeSop2(0x1e, 0, 0, 131), // s_lshl_b32 s0, s0, 3
@@ -14287,7 +14288,7 @@ void TestNewShaderRecompilerSetpcJumpTable() {
       EncodeSop2(0x04, 9, 9, 128), // s_addc_u32 s9, s9, 0
       EncodeSmem0(0x01, 4, 4),
       0u,                          // s_load_dwordx2 s[4:5], s[8:9], s0
-      EncodeSopp(0x0c, 0),         // s_waitcnt 0
+      after_load,
       EncodeSop1(0x1f, 10, 0),     // s_getpc_b64 s[10:11]
       EncodeSop2(0x00, 10, 10, 4), // s_add_u32 s10, s10, s4
       EncodeSop2(0x04, 11, 11, 5), // s_addc_u32 s11, s11, s5
@@ -14380,7 +14381,7 @@ void TestNewShaderRecompilerPrunesUnreachableSetpcMetadata() {
 
 // offset_sgpr 106 aliases the vcc_lo selector, like PPSA34015's
 // s_load_dword s17, s[22:23], s17.
-void TestNewShaderRecompilerSetpcDwordJumpTable(uint32_t offset_sgpr) {
+void TestNewShaderRecompilerSetpcDwordJumpTable(uint32_t offset_sgpr, uint32_t after_load) {
   const uint32_t shader[] = {
       EncodeSopp(0x02, 1),             // skip one unreachable block
       EncodeSMovB32(100, 129),         // unreachable
@@ -14392,7 +14393,7 @@ void TestNewShaderRecompilerSetpcDwordJumpTable(uint32_t offset_sgpr) {
       EncodeSop2(0x04, 5, 5, 128), // s_addc_u32 s5, s5, 0
       EncodeSmem0(0x00, offset_sgpr, 2),
       (106u << 25u) | 4u,  // s_load_dword offset, s[4:5], vcc_lo offset:4
-      EncodeSopp(0x0c, 0), // s_waitcnt 0
+      after_load,
       EncodeSop2(0x01, 4, 4, offset_sgpr), // s_sub_u32 s4, s4, offset
       EncodeSop2(0x05, 5, 5, 128),         // s_subb_u32 s5, s5, 0
       EncodeSop1(0x20, 0, 4),              // s_setpc_b64 s[4:5]
@@ -20559,10 +20560,12 @@ int main(int argc, char **argv) {
   TestMeshWave32PackedSubgroupIsolation(true);
   TestEmbeddedFetchPreservesSharedScalarLoad();
   TestEmbeddedVertexFormatSwizzle();
-  TestNewShaderRecompilerSetpcJumpTable();
+  TestNewShaderRecompilerSetpcJumpTable(EncodeSopp(0x0c, 0)); // s_waitcnt 0
+  TestNewShaderRecompilerSetpcJumpTable(EncodeSMovB32(0, 128)); // the index register is reused
   TestNewShaderRecompilerPrunesUnreachableSetpcMetadata();
-  TestNewShaderRecompilerSetpcDwordJumpTable(6);
-  TestNewShaderRecompilerSetpcDwordJumpTable(106);
+  TestNewShaderRecompilerSetpcDwordJumpTable(6, EncodeSopp(0x0c, 0)); // s_waitcnt 0
+  TestNewShaderRecompilerSetpcDwordJumpTable(106, EncodeSopp(0x0c, 0));
+  TestNewShaderRecompilerSetpcDwordJumpTable(6, EncodeSMovB32(106, 128)); // the index register is reused
   TestTypedEntryStateIsMinimal();
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
   TestFinalSsaRejectsRegisterStatePseudos();
