@@ -379,6 +379,7 @@ struct Presenter::Impl {
 	Common::Mutex         present_mutex;
 	std::array<Layer, 2>  layers {};
 	std::atomic<uint64_t> presented_overlay_revision {0};
+	std::atomic_bool      unshown {false}; // The layers changed without being presented.
 };
 
 vk::SurfaceFormatKHR Swapchain::SelectFormat() {
@@ -1124,9 +1125,9 @@ bool Presenter::IsHdrSupported() const noexcept {
 	return m_impl->swapchain.IsHdrSupported();
 }
 
-bool Presenter::NeedsSystemOverlayRefresh() const noexcept {
+bool Presenter::NeedsRefresh() const noexcept {
 	const auto visual = GetSystemOverlayVisualState();
-	return visual.active ||
+	return m_impl->unshown.load(std::memory_order_acquire) || visual.active ||
 	       visual.revision != m_impl->presented_overlay_revision.load(std::memory_order_acquire);
 }
 
@@ -1139,7 +1140,8 @@ void Presenter::Present(Frame& frame) {
 	Present(std::span(&layer, 1));
 }
 
-void Presenter::Present(std::span<const Layer> layers, std::optional<int64_t> guest_flip) {
+void Presenter::Present(std::span<const Layer> layers, std::optional<int64_t> guest_flip,
+                        bool show) {
 	Common::LockGuard lock(m_impl->present_mutex);
 	for (const auto& layer: layers) {
 		EXIT_IF(layer.bus < 0 || layer.bus >= static_cast<int>(m_impl->layers.size()));
@@ -1149,7 +1151,11 @@ void Presenter::Present(std::span<const Layer> layers, std::optional<int64_t> gu
 		}
 		previous = layer;
 	}
-	m_impl->Present(guest_flip);
+	if (show) {
+		m_impl->Present(guest_flip);
+	} else {
+		m_impl->unshown.store(true, std::memory_order_release);
+	}
 }
 
 void Presenter::ClearLayer(int bus) {
@@ -1169,6 +1175,7 @@ void Presenter::Impl::Present(std::optional<int64_t> guest_flip) {
 	using Common::DebugCounters::Counter;
 	using Common::DebugCounters::ScopedTimer;
 	ScopedTimer present_time(Counter::PresentNs);
+	unshown.store(false, std::memory_order_release);
 
 	const auto overlay_visual = GetSystemOverlayVisualState();
 	// Keep black/blank flips in the current color space; only real main-bus frames switch it.
