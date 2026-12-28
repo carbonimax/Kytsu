@@ -260,6 +260,10 @@ public:
 	void     SaveProgram(Program* program, const std::filesystem::path& elf_name);
 	void     UnloadProgram(Program* program);
 
+	/// Whether an address lies between the first and the last byte of the modules loaded so far.
+	/// Takes no lock: signal handlers and APCs call it.
+	[[nodiscard]] static bool IsGuestCodeAddress(uint64_t address);
+
 	[[nodiscard]] uint64_t GetEntry();
 	[[nodiscard]] uint64_t GetProcParam();
 

@@ -12,11 +12,15 @@
 #include "loader/symbolDatabase.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <thread>
 
 namespace Libs {
 void InitLibKernel_1(Loader::SymbolDatabase* symbols);
@@ -274,6 +278,83 @@ TEST(RuntimeLinker, UnloadsAModuleThatDestroyedItsLocks) {
 	EXPECT_EQ(reinterpret_cast<uintptr_t>(locks->cond), 1u);
 	EXPECT_EQ(reinterpret_cast<uintptr_t>(locks->rwlock), 1u);
 }
+
+#if defined(__x86_64__) || defined(_M_X64)
+struct SpinTarget {
+	std::atomic<uint64_t>        progress {0}; // the module code uses the first two fields
+	std::atomic<uint32_t>        stop {0};
+	std::atomic<std::thread::id> id {};
+	uint64_t                     code = 0;
+};
+static_assert(offsetof(SpinTarget, stop) == 8);
+
+std::atomic<std::thread::id> g_signal_thread {};
+std::atomic<int>             g_signal_count {0};
+
+void KYTY_SYSV_ABI NoteSignalThread(int /*signum*/, void* /*context*/) {
+	g_signal_thread = std::this_thread::get_id();
+	g_signal_count++;
+}
+
+void* KYTY_SYSV_ABI RunSpinTarget(void* arg) {
+	auto& target = *static_cast<SpinTarget*>(arg);
+	target.id    = std::this_thread::get_id();
+	reinterpret_cast<void(KYTY_SYSV_ABI*)(SpinTarget*)>(target.code)(&target);
+	return nullptr;
+}
+
+template <typename Predicate>
+bool WaitWithDeadline(Predicate ready) {
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	while (!ready()) {
+		if (std::chrono::steady_clock::now() >= deadline) {
+			return false;
+		}
+		std::this_thread::yield();
+	}
+	return true;
+}
+
+// Modules load 256 MiB or more apart, so the ninth one is past 0x980000000.
+TEST(RuntimeLinker, SignalsRunOnTheTargetInEveryModule) {
+	using namespace Libs::LibKernel;
+	SymbolDatabase symbols;
+	Libs::InitLibKernel_1(&symbols);
+	const auto* install_symbol = symbols.FindByNid("WkwEd3N7w0Y", SymbolType::Func);
+	const auto* remove_symbol  = symbols.FindByNid("Qhv5ARAoOEc", SymbolType::Func);
+	const auto* raise_symbol   = symbols.FindByNid("il03nluKfMk", SymbolType::Func);
+	ASSERT_TRUE(install_symbol != nullptr && remove_symbol != nullptr && raise_symbol != nullptr);
+	const auto install = reinterpret_cast<int(KYTY_SYSV_ABI*)(int, void*)>(install_symbol->vaddr);
+	const auto remove  = reinterpret_cast<int(KYTY_SYSV_ABI*)(int)>(remove_symbol->vaddr);
+	const auto raise   = reinterpret_cast<int(KYTY_SYSV_ABI*)(Pthread, int)>(raise_symbol->vaddr);
+	ASSERT_EQ(install(30, reinterpret_cast<void*>(NoteSignalThread)), OK);
+
+	// loop: inc qword [rdi]; cmp dword [rdi+8], 0; je loop; ret
+	constexpr std::array<uint8_t, 10> SPIN {0x48, 0xff, 0x07, 0x83, 0x7f, 0x08, 0x00, 0x74, 0xf7, 0xc3};
+	uint64_t base = 0;
+	for (int i = 0; i < 16 && base < 0x980000000; i++) {
+		base = LoadModule(("kyty_signal_" + std::to_string(i) + ".prx").c_str())->base_vaddr;
+		std::memcpy(reinterpret_cast<void*>(base), SPIN.data(), SPIN.size());
+
+		SpinTarget target;
+		target.code         = base;
+		const int  before   = g_signal_count;
+		Pthread    thread   = nullptr;
+		ASSERT_EQ(PthreadCreate(&thread, nullptr, RunSpinTarget, &target, "SpinTarget"), OK);
+		const bool started  = WaitWithDeadline([&] { return target.progress > 0; });
+		const int  raised   = raise(thread, 30);
+		const bool handled  = WaitWithDeadline([&] { return g_signal_count > before; });
+		const auto progress = target.progress.load();
+		const bool resumed  = WaitWithDeadline([&] { return target.progress > progress; });
+		target.stop         = 1;
+		EXPECT_EQ(PthreadJoin(thread, nullptr), OK);
+		EXPECT_TRUE(started && raised == OK && handled && resumed) << std::hex << base;
+		EXPECT_EQ(g_signal_thread.load(), target.id.load()) << std::hex << base;
+	}
+	EXPECT_GE(base, 0x980000000u);
+	EXPECT_EQ(remove(30), OK);
+}
+#endif
 
 } // namespace
 

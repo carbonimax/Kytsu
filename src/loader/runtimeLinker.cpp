@@ -346,6 +346,21 @@ static uint64_t SystemReserved() { return Common::GuestMemory::guest_identity ? 
 static uint64_t g_desired_base_addr = SYSTEM_RESERVED + CODE_BASE_OFFSET; // RuntimeLinker() sets it again from SystemReserved()
 static uint64_t g_invalid_memory    = 0;
 
+static std::atomic<uint64_t> g_code_end {0}; // Highest end of a loaded module.
+static_assert(std::atomic<uint64_t>::is_always_lock_free);
+
+static void PublishCodeEnd(const Program& program) {
+	const auto end = program.base_vaddr + program.mapped_size;
+	if (end > g_code_end.load(std::memory_order_relaxed)) { // Loads hold the linker's lock.
+		g_code_end.store(end, std::memory_order_release);
+	}
+}
+
+bool RuntimeLinker::IsGuestCodeAddress(uint64_t address) {
+	return address >= SystemReserved() + CODE_BASE_OFFSET &&
+	       address < g_code_end.load(std::memory_order_acquire);
+}
+
 static Program* g_tls_main_program = nullptr;
 #if defined(KYTY_FEX_GUEST)
 static uint64_t g_guest_stack_top = 0;
@@ -731,10 +746,8 @@ static bool IsReadableRange(uint64_t addr, uint64_t size);
 
 static int WalkGuestStack(uint64_t rbp, uint64_t rsp, void** stack, int capacity) {
 	constexpr uintptr_t STACK_SIZE = 1024u * 1024u;
-	const uintptr_t     code_start = SystemReserved() + CODE_BASE_OFFSET;
 	const uintptr_t     stack_end  = rsp + STACK_SIZE;
-	if (stack == nullptr || capacity <= 0 || rsp == 0 || rbp < rsp || stack_end < rsp ||
-	    g_desired_base_addr <= code_start) {
+	if (stack == nullptr || capacity <= 0 || rsp == 0 || rbp < rsp || stack_end < rsp) {
 		return 0;
 	}
 
@@ -745,7 +758,7 @@ static int WalkGuestStack(uint64_t rbp, uint64_t rsp, void** stack, int capacity
 		const auto frame_addr = reinterpret_cast<uintptr_t>(frame);
 		if (frame_addr < rsp || frame_addr > stack_end - sizeof(GuestStackFrame) ||
 		    !IsReadableRange(frame_addr, sizeof(GuestStackFrame)) ||
-		    frame->return_address < code_start || frame->return_address >= g_desired_base_addr) {
+		    !RuntimeLinker::IsGuestCodeAddress(frame->return_address)) {
 			break;
 		}
 		stack[depth++] = reinterpret_cast<void*>(frame->return_address);
@@ -2488,6 +2501,7 @@ void RuntimeLinker::Clear() {
 	}
 	g_tls_main_program  = nullptr;
 	g_desired_base_addr = SystemReserved() + CODE_BASE_OFFSET;
+	g_code_end          = 0;
 	m_symbols.reset();
 #if defined(KYTY_FEX_GUEST)
  }
@@ -3042,6 +3056,7 @@ const char* RuntimeLinker::AdoptPreparedCandidate(const FexGuest::LoaderAuthorit
   Libs::LibKernel::Memory::ChargeFlexibleMemory(flexible);
   owner->flexible_size=flexible; owner->base_vaddr=staging.base; owner->base_size=candidate.size;
   owner->base_size_aligned=staging.size; owner->mapped_size=staging.size;
+  PublishCodeEnd(*owner);
   owner->elf=std::move(candidate.elf); owner->dynamic_info=std::move(candidate.info);
   owner->unique_id=++g_program_id_seq;
   g_desired_base_addr=desired+increment;
@@ -3686,6 +3701,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program, Libs::LibKernel::Memor
 	    g_desired_base_addr, program->mapped_size, Common::VirtualMemory::Mode::ExecuteReadWrite,
 	    Common::PathToString(program->file_name.filename()).c_str());
 	EXIT_IF(program->base_vaddr == 0);
+	PublishCodeEnd(*program);
 	program->flexible_size = CalcFlexibleMemorySize(phdr, ehdr->e_phnum);
 	Libs::LibKernel::Memory::ChargeFlexibleMemory(program->flexible_size);
 #if defined(KYTY_FEX_TEST_HOOKS)

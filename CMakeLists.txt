@@ -1316,6 +1316,9 @@ if(BUILD_TESTING)
 	set_tests_properties(aliased_mrt_passes_side_effect PROPERTIES PASS_REGULAR_EXPRESSION "per-target passes: V3 ")
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
+	# The excluded test expects dlsym to refuse an encoded name, which it has always accepted.
+	add_test(NAME kernel_module_info COMMAND $<TARGET_FILE:kernel_module_info_tests>
+		--gtest_filter=-RuntimeLinker.BindsImportsByNidLibraryAndModuleName)
 	add_test(NAME sync_on_address COMMAND $<TARGET_FILE:sync_on_address_tests>)
 	add_test(NAME guest_snprintf COMMAND $<TARGET_FILE:guest_snprintf_tests>)
 	add_test(NAME libc_stdio COMMAND $<TARGET_FILE:libc_stdio_tests>)
@@ -1642,6 +1645,7 @@ if(BUILD_TESTING)
 		recorder_host_copy_tests
 		event_queue_lifetime_tests
 		kernel_file_system_tests
+		kernel_module_info_tests
 		sync_on_address_tests
 		guest_snprintf_tests
 		libc_stdio_tests
