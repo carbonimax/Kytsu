@@ -14,6 +14,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -355,6 +356,94 @@ TEST(RuntimeLinker, SignalsRunOnTheTargetInEveryModule) {
 	EXPECT_EQ(remove(30), OK);
 }
 #endif
+
+// FreeBSD _umtx_op: the fourth argument is the size of the timeout structure.
+TEST(Umtx, TakesEveryTimeoutFormAndRefusesInvalidRequests) {
+	using namespace Libs::LibKernel;
+	using Clock = std::chrono::steady_clock;
+	using namespace std::chrono_literals;
+	struct UmtxTime {
+		KernelTimespec timeout;
+		uint32_t       flags;
+		uint32_t       clock_id;
+	};
+	constexpr int      WAIT = 2, WAKE = 3, WAIT_UINT = 11, WAIT_UINT_PRIVATE = 15, WAKE_PRIVATE = 16;
+	constexpr uint32_t ABSTIME = 1, MONOTONIC = 4;
+	SymbolDatabase     symbols;
+	Libs::InitLibKernel_1(&symbols);
+	const auto* symbol = symbols.FindByNid("04AjkP0jO9U", SymbolType::Func);
+	ASSERT_NE(symbol, nullptr);
+	const auto umtx_op =
+	    reinterpret_cast<int(KYTY_SYSV_ABI*)(void*, int, uint64_t, void*, const void*)>(symbol->vaddr);
+	// 0, or the POSIX error of a call that returned -1.
+	const auto call = [&](void* address, int op, uint64_t value, uint64_t size, const void* timeout) {
+		const int result = umtx_op(address, op, value, reinterpret_cast<void*>(size), timeout);
+		return result == -1 ? *Libs::Posix::GetErrorAddr() : result;
+	};
+
+	uint64_t       word = 5;
+	KernelTimespec brief {0, 2000000};
+	for (const uint64_t size: {0, 8, 16}) {
+		EXPECT_EQ(call(&word, WAIT, 5, size, &brief), Libs::Posix::POSIX_ETIMEDOUT) << size;
+		EXPECT_EQ(call(&word, WAIT, 6, size, &brief), 0) << size;
+	}
+	EXPECT_EQ(call(&word, WAIT, 6, sizeof(UmtxTime), nullptr), 0);
+	EXPECT_EQ(call(&word, WAKE, 1, 16, nullptr), 0);
+
+	UmtxTime time {{0, 20000000}, 0, MONOTONIC};
+	auto     start = Clock::now();
+	EXPECT_EQ(call(&word, WAIT, 5, sizeof(time), &time), Libs::Posix::POSIX_ETIMEDOUT);
+	EXPECT_GE(Clock::now() - start, 15ms);
+
+	// An absolute time taken for a duration would wait for as long as the host has been running.
+	KernelTimespec now {};
+	ASSERT_EQ(KernelClockGettime(MONOTONIC, &now), OK);
+	const int64_t end = now.tv_sec * 1000000000 + now.tv_nsec + 20000000;
+	time              = {{end / 1000000000, end % 1000000000}, ABSTIME, MONOTONIC};
+	std::atomic<int> waited {-1};
+	start = Clock::now();
+	std::thread waiter([&] { waited = call(&word, WAIT, 5, sizeof(time), &time); });
+	const auto  give_up = start + 5s;
+	while (waited < 0 && Clock::now() < give_up) {
+		std::this_thread::sleep_for(1ms);
+	}
+	const auto elapsed = Clock::now() - start;
+	(void)call(&word, WAKE, INT_MAX, 0, nullptr);
+	waiter.join();
+	EXPECT_EQ(waited, Libs::Posix::POSIX_ETIMEDOUT);
+	EXPECT_GE(elapsed, 10ms);
+	EXPECT_LT(elapsed, 5s);
+	EXPECT_EQ(call(&word, WAIT, 5, sizeof(time), &time), Libs::Posix::POSIX_ETIMEDOUT); // now past
+	EXPECT_EQ(call(&word, WAIT, 6, sizeof(time), &time), 0);
+
+	time.clock_id = 12345;
+	EXPECT_EQ(call(&word, WAIT, 5, sizeof(time), &time), Libs::Posix::POSIX_EINVAL);
+	for (const KernelTimespec bad: {KernelTimespec {-1, 0}, {0, -1}, {0, 1000000000}}) {
+		EXPECT_EQ(call(&word, WAIT, 5, sizeof(bad), &bad), Libs::Posix::POSIX_EINVAL);
+	}
+
+	// The 32-bit forms leave the next word out of the comparison.
+	alignas(8) std::array<uint32_t, 2> words {7, 9};
+	for (const int op: {WAIT_UINT, WAIT_UINT_PRIVATE}) {
+		EXPECT_EQ(call(words.data(), op, 7, 16, &brief), Libs::Posix::POSIX_ETIMEDOUT) << op;
+		EXPECT_EQ(call(words.data(), op, 8, 16, &brief), 0) << op;
+	}
+	waited = -1;
+	std::thread sleeper([&] { waited = call(words.data(), WAIT_UINT_PRIVATE, 7, 0, nullptr); });
+	const auto  wake_deadline = Clock::now() + 5s;
+	while (waited < 0 && Clock::now() < wake_deadline) {
+		EXPECT_EQ(call(words.data(), WAKE_PRIVATE, 1, 0, nullptr), 0);
+		std::this_thread::sleep_for(1ms);
+	}
+	EXPECT_EQ(waited, 0);
+	std::atomic_ref<uint32_t> {words[0]}.store(0); // ends the wait if the wake did not
+	sleeper.join();
+
+	EXPECT_EQ(call(&word, 0, 0, 0, nullptr), Libs::Posix::POSIX_EOPNOTSUPP);
+	for (const int op: {-1, 27, 1000}) {
+		EXPECT_EQ(call(&word, op, 0, 0, nullptr), Libs::Posix::POSIX_EINVAL) << op;
+	}
+}
 
 } // namespace
 

@@ -469,6 +469,11 @@ int Wait64(volatile uint64_t* address, uint64_t expected, const uint32_t* timeou
 	return WaitImpl(address, expected, MakeDeadline(timeout_micros), signal_poll);
 }
 
+int Wait32(volatile uint32_t* address, uint32_t expected, std::chrono::nanoseconds timeout,
+           signal_poll_func_t signal_poll) {
+	return WaitImpl(address, expected, MakeDeadline(timeout), signal_poll);
+}
+
 int Wait64(volatile uint64_t* address, uint64_t expected, std::chrono::nanoseconds timeout,
            signal_poll_func_t signal_poll) {
 	return WaitImpl(address, expected, MakeDeadline(timeout), signal_poll);
