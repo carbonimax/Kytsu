@@ -59,6 +59,7 @@ namespace Libs::AprShared { void RetireGuestFiles(); }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
+#include <winternl.h>
 // common/file.h declares members with these names and removes the aliases before doing so;
 // including windows.h afterwards would put them back.
 #ifdef CreateDirectory
@@ -696,6 +697,61 @@ std::string DecodeHostFilename(std::string_view host_name) {
 	return out;
 }
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// Whether one query proves that path is below dir without any link on the way, up to its first
+// missing part. False means "not proven". Nothing is remembered, so later links are seen.
+static bool IsBelowWithoutLinks(const std::filesystem::path& dir, const std::filesystem::path& path) {
+	struct NetworkOpenInformation { // FILE_NETWORK_OPEN_INFORMATION
+		LARGE_INTEGER times_and_sizes[6];
+		ULONG         attributes;
+		ULONG         reserved;
+	};
+	using QueryFunc = NTSTATUS(NTAPI*)(const OBJECT_ATTRIBUTES*, NetworkOpenInformation*);
+	static const auto query = reinterpret_cast<QueryFunc>(
+	    ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "NtQueryFullAttributesFile"));
+	constexpr ULONG DontReparse  = 0x1000; // OBJ_DONT_REPARSE: fail on a path that goes through a link.
+	constexpr auto  NameNotFound = static_cast<NTSTATUS>(0xc0000034);
+	constexpr auto  PathNotFound = static_cast<NTSTATUS>(0xc000003a);
+
+	// The names Win32 opens: absolute, and elsewhere when a name stands for a device such as NUL.
+	const auto full_name = [](const std::filesystem::path& name) {
+		std::array<wchar_t, 1024> buffer; // NOLINT: filled below
+		const auto length = ::GetFullPathNameW(name.c_str(), static_cast<DWORD>(buffer.size()),
+		                                       buffer.data(), nullptr);
+		std::wstring full(buffer.data(), length < buffer.size() ? length : 0);
+		while (full.ends_with(L'\\')) {
+			full.pop_back();
+		}
+		return full;
+	};
+	const auto root = full_name(dir);
+	const auto name = full_name(path);
+	if (query == nullptr || root.size() < 2 || root[1] != L':' || !name.starts_with(root) ||
+	    (name.size() > root.size() && name[root.size()] != L'\\')) {
+		return false;
+	}
+
+	// The drive letter is itself a link, so the query needs the device it stands for.
+	std::array<wchar_t, MAX_PATH> device {};
+	if (::QueryDosDeviceW(root.substr(0, 2).c_str(), device.data(), MAX_PATH) == 0 ||
+	    !std::wstring_view(device.data()).starts_with(L"\\Device\\")) {
+		return false;
+	}
+	std::wstring   object = device.data() + name.substr(2);
+	UNICODE_STRING text {};
+	text.Buffer        = object.data();
+	text.Length        = static_cast<USHORT>(object.size() * sizeof(wchar_t));
+	text.MaximumLength = text.Length;
+	OBJECT_ATTRIBUTES attributes {};
+	InitializeObjectAttributes(&attributes, &text, OBJ_CASE_INSENSITIVE | DontReparse, nullptr, nullptr);
+	NetworkOpenInformation info {};
+	const auto             status = query(&attributes, &info);
+	// A link in the last part is not followed, so it is reported by its attribute.
+	return status == 0 ? (info.attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0
+	                   : status == NameNotFound || status == PathNotFound;
+}
+#endif
+
 // Whether a host path is still inside the mounted folder once every host link is followed. depth is
 // the number of components below the mount, so a folder missing on the host is not an escape.
 static bool StaysInMount(const std::filesystem::path& real_dir, std::filesystem::path path,
@@ -703,6 +759,7 @@ static bool StaysInMount(const std::filesystem::path& real_dir, std::filesystem:
 	if (real_dir.empty()) {
 		return true; // some virtual disks cannot name the real path of any file
 	}
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::HostLinkWalks);
 	for (; depth > 0; --depth, path = path.parent_path()) {
 		std::error_code ec;
 		const auto      real = std::filesystem::canonical(path, ec);
@@ -756,6 +813,12 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 		}
 #else
 		host_path = ResolvePathIgnoringCase(host_path);
+#endif
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		// The folder as resolved when mounted: a link mounted then and replaced since is not proven here.
+		if (IsBelowWithoutLinks(p.real_dir, host_path)) {
+			return host_path;
+		}
 #endif
 		if (!StaysInMount(p.real_dir, host_path,
 		                  std::distance(native_rel_path.begin(), native_rel_path.end()))) {

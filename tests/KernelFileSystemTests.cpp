@@ -3,6 +3,7 @@
 
 #include "common/emulatorConfig.h"
 #include "common/archive.h"
+#include "common/debugCounters.h"
 #include "common/file.h"
 #include "ArchiveTestFixture.h"
 #include "FileTimeTestUtil.h"
@@ -1788,6 +1789,88 @@ void CheckHostLinks(const std::filesystem::path &root) {
     std::filesystem::remove(link);
   }
   std::filesystem::remove_all(mount);
+}
+
+// A plain path costs no walk of its links, yet a link that appears later is still refused.
+void CheckLinksCreatedLater(const std::filesystem::path &root) {
+  using Common::DebugCounters::Counter;
+  const auto outside = root / "later-outside";
+  // Spelled without links or short names, as the mount compares it.
+  const auto mount = std::filesystem::canonical(root) / "later-mount";
+  const auto alias = root / "later-alias";
+  std::filesystem::create_directories(outside / "sub");
+  std::filesystem::create_directories(mount / "folder" / "sub");
+  Common::File fixture;
+  for (const auto &file : {outside / "sub" / "data", mount / "folder" / "sub" / "data"}) {
+    Check(fixture.Create(file), "create a file on each side of the mount");
+    fixture.Close();
+  }
+
+  for (const bool read_only : {true, false}) {
+    FileSystem::Mount(mount, "/later", read_only);
+    Common::DebugCounters::SetEnabled(true);
+    const auto walks = Common::DebugCounters::Get(Counter::HostLinkWalks);
+    const auto lookups = [&] {
+      for (const char *path : {"/later", "/later/folder", "/later/folder/sub/data",
+                               "/later/folder/none", "/later/none/none"}) {
+        Check(!FileSystem::GetRealFilename(path).empty(), "a plain path resolves");
+      }
+    };
+    lookups();
+    lookups();
+#ifdef _WIN32
+    Check(Common::DebugCounters::Get(Counter::HostLinkWalks) == walks,
+          "a path without links needs no link walk");
+#endif
+    Common::DebugCounters::SetEnabled(false);
+
+    // Swap a folder, and a missing name, for links after both were looked up.
+    std::filesystem::rename(mount / "folder", mount / "kept");
+    CreateFolderLink(mount / "folder", outside);
+    CreateFolderLink(mount / "none", outside);
+    for (const char *path : {"/later/folder", "/later/folder/sub", "/later/folder/sub/data",
+                             "/later/folder/new", "/later/none", "/later/none/sub/data"}) {
+      Check(FileSystem::GetRealFilename(path).empty(), "a link created later is refused");
+    }
+    Check(!FileSystem::GetRealFilename("/later/kept/sub/data").empty(),
+          "its plain neighbour still resolves");
+    std::filesystem::remove(mount / "folder");
+    std::filesystem::remove(mount / "none");
+    CreateFolderLink(mount / "folder", root / "later-nowhere");
+    Check(FileSystem::GetRealFilename("/later/folder").empty() &&
+              FileSystem::GetRealFilename("/later/folder/new").empty(),
+          "a dangling link created later is refused");
+    std::filesystem::remove(mount / "folder");
+    std::filesystem::rename(mount / "kept", mount / "folder");
+    lookups();
+
+    // The mounted folder itself becomes a link elsewhere: its paths leave the folder mounted.
+    std::filesystem::rename(mount, root / "later-moved");
+    CreateFolderLink(mount, outside);
+    Check(FileSystem::GetRealFilename("/later/sub/data").empty(),
+          "a mounted folder replaced by a link is refused");
+    FileSystem::Umount("/later");
+    FileSystem::Mount(mount, "/later", read_only);
+    Check(!FileSystem::GetRealFilename("/later/sub/data").empty(),
+          "a new mount through the link resolves");
+    FileSystem::Umount("/later");
+    std::filesystem::remove(mount);
+    std::filesystem::rename(root / "later-moved", mount);
+
+    // A link that was mounted becomes a plain folder: it is no longer the folder mounted.
+    CreateFolderLink(alias, mount);
+    FileSystem::Mount(alias, "/later", read_only);
+    Check(!FileSystem::GetRealFilename("/later/folder/sub/data").empty(),
+          "a folder mounted through a link resolves");
+    std::filesystem::remove(alias);
+    std::filesystem::create_directories(alias / "folder");
+    Check(FileSystem::GetRealFilename("/later/folder").empty(),
+          "a mounted link replaced by a plain folder is refused");
+    FileSystem::Umount("/later");
+    std::filesystem::remove_all(alias);
+  }
+  std::filesystem::remove_all(mount);
+  std::filesystem::remove_all(outside);
 }
 
 // FreeBSD keeps a file open until the call using it ends, whoever closes its descriptor meanwhile.
@@ -4262,6 +4345,7 @@ int main(int argc, char** argv) {
   TestSessionSignalingDescriptors();
   CheckMountRoot(temporary.Path());
   CheckHostLinks(temporary.Path());
+  CheckLinksCreatedLater(temporary.Path());
   CheckUnmappedPaths(temporary.Path());
   CheckArchiveMount(temporary.Path());
   CheckReadOnlyAppFolder(temporary.Path());
