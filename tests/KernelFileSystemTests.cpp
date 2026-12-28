@@ -31,6 +31,7 @@ int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 
 #include <chrono>
 #include <csignal>
@@ -1787,6 +1788,75 @@ void CheckHostLinks(const std::filesystem::path &root) {
     std::filesystem::remove(link);
   }
   std::filesystem::remove_all(mount);
+}
+
+// FreeBSD keeps a file open until the call using it ends, whoever closes its descriptor meanwhile.
+void TestCloseDuringRead() {
+  namespace Kernel = Libs::LibKernel;
+  constexpr int Rounds = 3000;
+  constexpr const char *path = "/savedata0/close-race.dat";
+  std::vector<char> content(16 * 1024);
+  for (size_t i = 0; i < content.size(); ++i) {
+    content[i] = static_cast<char>(i * 7);
+  }
+  int fd = FileSystem::KernelOpen(path, 0x0601, 0777);
+  Check(fd >= 3 && FileSystem::KernelWrite(fd, content.data(), content.size()) ==
+                       static_cast<int64_t>(content.size()) &&
+            FileSystem::KernelClose(fd) == OK,
+        "create the close race fixture");
+
+  std::atomic<int> descriptor {3};
+  std::atomic<bool> stop {false};
+  std::atomic<int> reads {0};
+  std::atomic<int> wrong {0};
+  std::barrier round(2);
+  int second_result = OK;
+  std::thread reader([&] {
+    std::vector<char> data(content.size());
+    while (!stop) {
+      const auto size = FileSystem::KernelPread(descriptor, data.data(), data.size(), 0);
+      if (size == static_cast<int64_t>(content.size()) && data == content) {
+        ++reads;
+      } else if (size != Kernel::KERNEL_ERROR_EBADF) {
+        ++wrong;
+      }
+      FileSystem::FileStat stat {};
+      const int result = FileSystem::KernelFstat(descriptor, &stat);
+      wrong += result != OK && result != Kernel::KERNEL_ERROR_EBADF;
+    }
+  });
+  std::thread closer([&] {
+    for (int i = 0; i < Rounds; ++i) {
+      round.arrive_and_wait();
+      second_result = FileSystem::KernelClose(descriptor);
+      round.arrive_and_wait();
+    }
+  });
+  int single_closes = 0;
+  for (int i = 0; i < Rounds; ++i) {
+    fd = FileSystem::KernelOpen(path, 0, 0);
+    descriptor = fd;
+    const int seen = reads;
+    for (int spin = 0; spin < 2000 && reads == seen; ++spin) {
+      std::this_thread::yield();
+    }
+    round.arrive_and_wait();
+    const int result = FileSystem::KernelClose(fd);
+    round.arrive_and_wait();
+    single_closes += (result == OK && second_result == Kernel::KERNEL_ERROR_EBADF) ||
+                     (second_result == OK && result == Kernel::KERNEL_ERROR_EBADF);
+  }
+  closer.join();
+  stop = true;
+  reader.join();
+  Check(reads > 0 && wrong == 0, "a read racing a close completes or reports a bad descriptor");
+  Check(single_closes == Rounds, "only one of two simultaneous closes succeeds");
+  std::array<char, 1> byte {};
+  Check(FileSystem::KernelPread(fd, byte.data(), 1, 0) == Kernel::KERNEL_ERROR_EBADF &&
+            FileSystem::KernelRead(fd, byte.data(), 1) == Kernel::KERNEL_ERROR_EBADF &&
+            FileSystem::KernelClose(fd) == Kernel::KERNEL_ERROR_EBADF &&
+            FileSystem::KernelUnlink(path) == OK,
+        "a closed descriptor is refused and its file is released");
 }
 
 void CheckMountRoot(const std::filesystem::path &root) {
@@ -4208,6 +4278,7 @@ int main(int argc, char** argv) {
   TestUtimes();
   TestChmod(temporary.Path());
   TestFsync();
+  TestCloseDuringRead();
   TestSaveTruncate();
   TestSaveWritev();
   TestAioBatches();
