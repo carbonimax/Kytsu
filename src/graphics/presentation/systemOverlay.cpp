@@ -622,6 +622,20 @@ ImGuiKey ControllerButtonToKey(int button) {
 	}
 }
 
+// Keyboard keys that drive a system dialog, as the controller button they stand for.
+int DialogKeyToButton(SDL_Keycode key) {
+	switch (key) {
+		case SDLK_RETURN:
+		case SDLK_KP_ENTER: return SDL_GAMEPAD_BUTTON_SOUTH;
+		case SDLK_ESCAPE: return SDL_GAMEPAD_BUTTON_EAST;
+		case SDLK_LEFT: return SDL_GAMEPAD_BUTTON_DPAD_LEFT;
+		case SDLK_RIGHT: return SDL_GAMEPAD_BUTTON_DPAD_RIGHT;
+		case SDLK_UP: return SDL_GAMEPAD_BUTTON_DPAD_UP;
+		case SDLK_DOWN: return SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+		default: return SDL_GAMEPAD_BUTTON_INVALID;
+	}
+}
+
 PFN_vkVoidFunction LoadVulkanFunction(const char* name, void* user_data) {
 	auto& graphics = *static_cast<GraphicContext*>(user_data);
 	return graphics.instance.getProcAddr(name);
@@ -768,10 +782,16 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 		return false;
 	}
 	if (keyboard_event && session.kind == OverlayKind::Dialog) {
-		if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
-		    (event.key.key == SDLK_RETURN || event.key.key == SDLK_KP_ENTER ||
-		     event.key.key == SDLK_ESCAPE)) {
-			SystemDialog::HostClose(generation);
+		const bool down = event.type == SDL_EVENT_KEY_DOWN;
+		if ((down || event.type == SDL_EVENT_KEY_UP) && !event.key.repeat) {
+			const int  button = DialogKeyToButton(event.key.key);
+			const bool close =
+			    down && (button == SDL_GAMEPAD_BUTTON_SOUTH || button == SDL_GAMEPAD_BUTTON_EAST);
+			// Error and sign-in close here; a message needs to know which button is selected.
+			if (button != SDL_GAMEPAD_BUTTON_INVALID &&
+			    !(close && SystemDialog::HostClose(generation))) {
+				QueueInput({InputKind::Button, session, button, down ? 1.0f : 0.0f, 0.0f});
+			}
 		}
 		return true;
 	}
@@ -1166,7 +1186,58 @@ struct SystemOverlay::Impl {
 		vulkan_initialized = true;
 	}
 
-	void DrainInput(OverlaySession session) {
+	void MoveChoice(const SystemDialog::Content& content, int step) {
+		if (step < 0 && message_choice > 0) {
+			message_choice--;
+		} else if (step > 0 && message_choice + 1 < content.choices.size()) {
+			message_choice++;
+		}
+	}
+
+	// The direction held on the pad or stick, repeated by DrawMessage. The first step is immediate.
+	void HoldDirection(const SystemDialog::Content& content, int* held, int step) {
+		if (std::exchange(*held, step) != step) {
+			held_time = 0.0f;
+			MoveChoice(content, step);
+		}
+	}
+
+	// Presses are handled one by one, in order, so that a press that confirms always applies to the
+	// button that was selected when it was made.
+	void PressMessageButton(const SystemDialog::HostSnapshot& dialog, int button, bool down) {
+		const auto& content = *dialog.content;
+		switch (button) {
+			case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+			case SDL_GAMEPAD_BUTTON_DPAD_UP:
+				HoldDirection(content, &pad_step, down ? -1 : 0);
+				break;
+			case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
+			case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+				HoldDirection(content, &pad_step, down ? 1 : 0);
+				break;
+			case SDL_GAMEPAD_BUTTON_SOUTH:
+				if (down) {
+					SystemDialog::HostChoose(dialog.generation, message_choice);
+				}
+				break;
+			case SDL_GAMEPAD_BUTTON_EAST:
+				if (down && content.cancel) {
+					SystemDialog::HostChoose(dialog.generation, *content.cancel);
+				}
+				break;
+			default: break;
+		}
+	}
+
+	void ResetDirections() {
+		left_stick = right_stick = {};
+		pad_step = stick_step = 0;
+	}
+
+	void DrainInput(const OverlaySnapshot& snapshot) {
+		const auto& session = snapshot.session;
+		const bool  message =
+		    session.kind == OverlayKind::Dialog && snapshot.dialog.content != nullptr;
 		std::deque<InputEvent> events;
 		bool                   reset = false;
 		{
@@ -1180,7 +1251,7 @@ struct SystemOverlay::Impl {
 			io.ClearEventsQueue();
 			io.ClearInputKeys();
 			io.ClearInputMouse();
-			right_stick = {};
+			ResetDirections();
 		}
 		for (const auto& event: events) {
 			if (event.session != session) {
@@ -1196,6 +1267,9 @@ struct SystemOverlay::Impl {
 							Ime::HostBackspace(session.generation);
 						}
 					}
+					if (message) {
+						PressMessageButton(snapshot.dialog, event.id, down);
+					}
 					const ImGuiKey key = ControllerButtonToKey(event.id);
 					if (key != ImGuiKey_None) {
 						io.AddKeyEvent(key, down);
@@ -1204,6 +1278,15 @@ struct SystemOverlay::Impl {
 				}
 				case InputKind::Axis: {
 					const float value = event.x / (event.x < 0.0f ? 32768.0f : 32767.0f);
+					if (message && (event.id == SDL_GAMEPAD_AXIS_LEFTX ||
+					                event.id == SDL_GAMEPAD_AXIS_LEFTY)) {
+						(event.id == SDL_GAMEPAD_AXIS_LEFTX ? left_stick.x : left_stick.y) = value;
+						const float tilt = std::abs(left_stick.x) > std::abs(left_stick.y)
+						                       ? left_stick.x
+						                       : left_stick.y;
+						HoldDirection(*snapshot.dialog.content, &stick_step,
+						              tilt < -0.5f ? -1 : (tilt > 0.5f ? 1 : 0));
+					}
 					if (event.id == SDL_GAMEPAD_AXIS_LEFTX) {
 						io.AddKeyAnalogEvent(ImGuiKey_GamepadLStickLeft, value < -0.25f,
 						                     std::max(-value, 0.0f));
@@ -1234,7 +1317,7 @@ struct SystemOverlay::Impl {
 				case InputKind::ResetController:
 					io.ClearEventsQueue();
 					io.ClearInputKeys();
-					right_stick = {};
+					ResetDirections();
 					break;
 			}
 		}
@@ -1458,6 +1541,123 @@ struct SystemOverlay::Impl {
 		if (accepted) {
 			SystemDialog::HostClose(snapshot.generation);
 		}
+	}
+
+	// A message with the buttons the title asked for. The selection is ours, not ImGui's: it has to
+	// start on the button the title asked for, even when the window replaces another one.
+	void DrawMessage(const SystemDialog::HostSnapshot& snapshot, vk::Extent2D extent) {
+		const auto&  content = *snapshot.content;
+		const ImVec2 display(static_cast<float>(extent.width), static_cast<float>(extent.height));
+		const float  scale = std::max(std::min(display.x / 1280.0f, display.y / 720.0f), 0.5f);
+		if (const int step = pad_step != 0 ? pad_step : stick_step; step != 0) {
+			const auto& io     = ImGui::GetIO();
+			const float before = std::exchange(held_time, held_time + io.DeltaTime);
+			if (ImGui::CalcTypematicRepeatAmount(before, held_time, io.KeyRepeatDelay,
+			                                     io.KeyRepeatRate) > 0) {
+				MoveChoice(content, step);
+			}
+		}
+
+		ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, display,
+		                                              IM_COL32(0, 0, 0, 160));
+		ImGui::SetNextWindowPos({display.x * 0.5f, display.y * 0.5f}, ImGuiCond_Always,
+		                        {0.5f, 0.5f});
+		ImGui::SetNextWindowSize(
+		    {std::max(std::min(720.0f * scale, display.x - 32.0f), 1.0f), 0.0f}, ImGuiCond_Always);
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {24.0f * scale, 24.0f * scale});
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {12.0f * scale, 16.0f * scale});
+		ImGui::PushFont(nullptr, 20.0f * scale);
+		constexpr ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+		                                   ImGuiWindowFlags_NoSavedSettings |
+		                                   ImGuiWindowFlags_AlwaysAutoResize |
+		                                   ImGuiWindowFlags_NoNav;
+		ImGui::Begin("##Message", nullptr, flags);
+		ImGui::TextUnformatted(content.title.c_str());
+		ImGui::Separator();
+		if (!content.text.empty()) {
+			DrawMessageText(content.text, display.y * 0.5f, scale);
+		}
+		std::optional<size_t> clicked;
+		DrawMessageButtons(content, scale, &clicked);
+		ImGui::End();
+		ImGui::PopFont();
+		ImGui::PopStyleVar(2);
+		focus_pending = false;
+		if (clicked) {
+			SystemDialog::HostChoose(snapshot.generation, *clicked);
+		}
+	}
+
+	// A long text scrolls with the right stick or the mouse wheel.
+	void DrawMessageText(const std::string& text, float max_height, float scale) {
+		ImGui::SetNextWindowSizeConstraints({0.0f, 0.0f}, {FLT_MAX, max_height});
+		ImGui::BeginChild("##Text", {0.0f, 0.0f}, ImGuiChildFlags_AutoResizeY,
+		                  ImGuiWindowFlags_NoNav);
+		ImGui::PushTextWrapPos(0.0f);
+		ImGui::TextUnformatted(text.c_str(), text.c_str() + text.size());
+		ImGui::PopTextWrapPos();
+		if (focus_pending) {
+			ImGui::SetScrollY(0.0f);
+		} else if (right_stick.y != 0.0f) {
+			ImGui::SetScrollY(ImGui::GetScrollY() +
+			                  right_stick.y * 600.0f * scale * ImGui::GetIO().DeltaTime);
+		}
+		ImGui::EndChild();
+	}
+
+	// One row of buttons, or one button per line when the labels are too long for that.
+	void DrawMessageButtons(const SystemDialog::Content& content, float scale,
+	                        std::optional<size_t>* clicked) {
+		const size_t count     = content.choices.size();
+		const float  available = ImGui::GetContentRegionAvail().x;
+		const float  spacing   = ImGui::GetStyle().ItemSpacing.x;
+		const float  padding   = 32.0f * scale;
+		float        width     = 140.0f * scale;
+		for (const auto& choice: content.choices) {
+			width = std::max(width, ImGui::CalcTextSize(choice.label.c_str()).x + padding);
+		}
+		const float row = width * static_cast<float>(count) + spacing * (count > 0 ? count - 1 : 0);
+		const bool  one_row = row <= available;
+		if (!one_row) {
+			width = available;
+		} else if (count > 0) {
+			ImGui::SetCursorPosX((ImGui::GetWindowSize().x - row) * 0.5f);
+		}
+		for (size_t i = 0; i < count; ++i) {
+			if (i > 0 && one_row) {
+				ImGui::SameLine();
+			}
+			const auto& label  = content.choices[i].label;
+			const auto  size   = ImGui::CalcTextSize(label.c_str());
+			const float height = std::max(44.0f * scale, size.y + 16.0f * scale);
+			if (DrawChoice(i, {width, height})) {
+				*clicked = i;
+			}
+			const ImVec2 min = ImGui::GetItemRectMin();
+			const ImVec2 max = ImGui::GetItemRectMax();
+			// Drawn apart: a title's label may hold "##", which ImGui would hide.
+			auto* draw = ImGui::GetWindowDrawList();
+			draw->PushClipRect(min, max, true);
+			draw->AddText({min.x + std::max((width - size.x) * 0.5f, padding * 0.5f),
+			               min.y + (height - size.y) * 0.5f},
+			              IM_COL32(255, 255, 255, 255), label.c_str());
+			draw->PopClipRect();
+		}
+	}
+
+	// A choice without its label; the selected one is lit and framed.
+	bool DrawChoice(size_t index, ImVec2 size) {
+		const bool selected = index == message_choice;
+		ImGui::PushStyleColor(ImGuiCol_Button,
+		                      selected ? IM_COL32(48, 112, 200, 255) : IM_COL32(60, 64, 74, 255));
+		ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 255));
+		ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, selected ? 2.0f : 0.0f);
+		ImGui::PushID(static_cast<int>(index));
+		const bool clicked = ImGui::Button("##Choice", size);
+		ImGui::PopID();
+		ImGui::PopStyleVar();
+		ImGui::PopStyleColor(2);
+		return clicked;
 	}
 
 	void EmitTouchParticles(ImVec2 from, ImVec2 to, Clock::time_point now) {
@@ -1849,13 +2049,19 @@ struct SystemOverlay::Impl {
 			                (snapshot.ime.option & Ime::OPTION_NO_AUTO_CAPITALIZE) == 0;
 			symbol_mode   = false;
 			panel_offset  = {};
-			right_stick   = {};
-			auto& io      = ImGui::GetIO();
+			ResetDirections();
+			message_choice =
+			    session.kind == OverlayKind::Dialog && snapshot.dialog.content != nullptr
+			        ? snapshot.dialog.content->focus
+			        : 0;
+			auto& io = ImGui::GetIO();
 			io.ClearEventsQueue();
 			io.ClearInputKeys();
 			io.ClearInputMouse();
+			// A press made before the window is on screen must not answer it.
+			ClearInputEvents();
 		}
-		DrainInput(snapshot.session);
+		DrainInput(snapshot);
 
 		auto& io       = ImGui::GetIO();
 		io.DisplaySize = {static_cast<float>(frame_extent.width),
@@ -1871,7 +2077,10 @@ struct SystemOverlay::Impl {
 		const float performance_bottom = DrawPerformanceOverlay(graphics, frame_extent);
 		GetOverlaySnapshot(&snapshot);
 		if (has_overlay && snapshot.session == prepared_session) {
-			if (snapshot.session.kind == OverlayKind::Dialog) {
+			if (snapshot.session.kind == OverlayKind::Dialog &&
+			    snapshot.dialog.content != nullptr) {
+				DrawMessage(snapshot.dialog, frame_extent);
+			} else if (snapshot.session.kind == OverlayKind::Dialog) {
 				DrawDialog(snapshot.dialog, frame_extent);
 			} else {
 				DrawIme(snapshot.ime, frame_extent);
@@ -1934,6 +2143,11 @@ struct SystemOverlay::Impl {
 	float                                 button_height      = 42.0f;
 	ImVec2                                panel_offset {};
 	ImVec2                                right_stick {};
+	ImVec2                                        left_stick {};
+	size_t                                        message_choice = 0;
+	int                                           pad_step       = 0;
+	int                                           stick_step     = 0;
+	float                                         held_time      = 0.0f;
 	OverlaySession                              session;
 	std::unique_ptr<ImTextureData>              trophy_notification_image;
 	std::unique_ptr<ImTextureData>              hand_cursor_image;

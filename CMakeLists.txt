@@ -994,6 +994,9 @@ add_executable(save_data_dialog_tests EXCLUDE_FROM_ALL
 target_link_libraries(save_data_dialog_tests common fmt::fmt)
 target_include_directories(save_data_dialog_tests PRIVATE ${inc_headers})
 
+add_kyty_full_emulator_test(system_dialog_overlay_tests
+	"${KYTY_TESTS_DIR}/SystemDialogOverlayTests.cpp")
+
 add_kyty_full_emulator_test(http_uri_parse_tests
 	"${KYTY_TESTS_DIR}/HttpUriParseTests.cpp")
 
@@ -1341,6 +1344,9 @@ if(BUILD_TESTING)
 	add_test(NAME ces COMMAND $<TARGET_FILE:ces_tests>)
 	add_test(NAME rtc_format COMMAND $<TARGET_FILE:rtc_format_tests>)
 	add_test(NAME save_data_dialog COMMAND $<TARGET_FILE:save_data_dialog_tests>)
+	add_test(NAME system_dialog_overlay COMMAND $<TARGET_FILE:system_dialog_overlay_tests>)
+	# 77: no Vulkan device to draw with.
+	set_tests_properties(system_dialog_overlay PROPERTIES SKIP_RETURN_CODE 77)
 	add_test(NAME http_uri_parse COMMAND $<TARGET_FILE:http_uri_parse_tests>)
 	add_test(NAME http2_abort_request COMMAND $<TARGET_FILE:http2_abort_request_tests>)
 	add_test(NAME net_request COMMAND $<TARGET_FILE:net_request_tests>)
@@ -1667,6 +1673,7 @@ if(BUILD_TESTING)
 		ces_tests
 		rtc_format_tests
 		save_data_dialog_tests
+		system_dialog_overlay_tests
 		http_uri_parse_tests
 		http2_abort_request_tests
 		net_request_tests
