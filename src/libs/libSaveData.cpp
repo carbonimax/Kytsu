@@ -763,6 +763,18 @@ int KYTY_SYSV_ABI SaveDataDirNameSearch(const SaveDataDirNameSearchCond* cond,
 	return OK;
 }
 
+bool SaveDataGetDisplayParam(int32_t user_id, const SceSaveDataTitleId* title_id,
+                             const SceSaveDataDirName& dir_name, SaveDataParam* param) {
+	if ((title_id != nullptr && !valid_path_component(title_id->data)) ||
+	    !valid_path_component(dir_name.data)) {
+		return false;
+	}
+	Common::LockGuard lock(g_mount_mutex);
+	return load_save_param(save_directory(title_id != nullptr ? title_id->data : get_title_id(),
+	                                      dir_name.data, user_id),
+	                       param) == OK;
+}
+
 static int save_data_mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result, const char** refusal, uint64_t* generation) {
 	if (mount == nullptr || mount_result == nullptr || mount->dir_name == nullptr) {
 		return SAVE_DATA_ERROR_PARAMETER;

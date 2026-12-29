@@ -9,15 +9,19 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "libs/dialog.h"
+#include "libs/saveDataMemoryTypes.h"
 
 #define STB_IMAGE_WRITE_STATIC
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
 #include <SDL3/SDL.h>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -26,6 +30,7 @@ using namespace Libs::Graphics;
 namespace {
 
 namespace Msg  = Libs::Dialog::MsgDialog;
+namespace Save = Libs::Dialog::SaveDataDialog;
 namespace Host = Libs::Dialog::SystemDialog;
 
 constexpr int      SKIPPED = 77;
@@ -502,6 +507,188 @@ void TestMessages(Screen& screen) {
 	Check(Msg::MsgDialogTerminate() == 0, "terminate messages");
 }
 
+struct SaveNewItem {
+	const char* title;
+	const void* icon;
+	size_t      icon_size;
+	uint8_t     reserved[32];
+};
+
+struct SaveItems {
+	int32_t                                   user_id;
+	uint32_t                                  pad0;
+	const Libs::SaveData::SceSaveDataTitleId* title_id;
+	const Libs::SaveData::SceSaveDataDirName* dir_names;
+	uint32_t                                  dir_names_num;
+	uint32_t                                  pad1;
+	const SaveNewItem*                        new_item;
+	int32_t                                   focus_pos;
+	uint32_t                                  pad2;
+	const Libs::SaveData::SceSaveDataDirName* focus_dir_name;
+	int32_t                                   item_style;
+	uint8_t                                   reserved[36];
+};
+
+struct SaveSystemMessage {
+	int32_t  type;
+	uint32_t pad;
+	uint64_t value;
+	uint8_t  reserved[32];
+};
+
+struct SaveParam {
+	uint8_t                  base[48];
+	int32_t                  size;
+	int32_t                  mode;
+	int32_t                  display_type;
+	uint32_t                 pad0;
+	void*                    animation;
+	const SaveItems*         items;
+	void*                    user_message;
+	const SaveSystemMessage* system_message;
+	void*                    error_code;
+	void*                    progress_bar;
+	void*                    user_data;
+	void*                    option;
+	void*                    wizard;
+	uint8_t                  reserved[16];
+};
+
+struct SaveResult {
+	int32_t                             mode;
+	int32_t                             result;
+	int32_t                             button_id;
+	uint32_t                            pad0;
+	Libs::SaveData::SceSaveDataDirName* dir_name;
+	void*                               param;
+	void*                               user_data;
+	uint8_t                             reserved[32];
+};
+
+void CheckSave(int status, int result, int button, const char* dir, const std::string& what) {
+	Libs::SaveData::SceSaveDataDirName name {};
+	SaveResult                         out {};
+	out.dir_name = &name;
+	(void)Save::SaveDataDialogGetResult(&out);
+	Check(Save::SaveDataDialogUpdateStatus() == status && out.result == result &&
+	          out.button_id == button && std::strcmp(name.data, dir) == 0,
+	      what + ": status " + std::to_string(Save::SaveDataDialogGetStatus()) + " result " +
+	          std::to_string(out.result) + " button " + std::to_string(out.button_id) + " dir " +
+	          name.data);
+}
+
+// A save folder as the emulator writes it, below the current folder.
+void WriteSave(const char* dir, const char* title, const char* sub_title, const char* detail,
+               int age_hours) {
+	namespace fs = std::filesystem;
+	Libs::SaveData::SaveDataParam param {};
+	std::snprintf(param.title, sizeof(param.title), "%s", title);
+	std::snprintf(param.sub_title, sizeof(param.sub_title), "%s", sub_title);
+	std::snprintf(param.detail, sizeof(param.detail), "%s", detail);
+	const auto path = fs::path("_SaveData") / "TEST00000" / dir / "sce_sys" / "param.bin";
+	fs::create_directories(path.parent_path());
+	{
+		std::ofstream file(path, std::ios::binary);
+		file.write(reinterpret_cast<const char*>(&param), sizeof(param));
+	}
+	fs::last_write_time(path, fs::file_time_type::clock::now() - std::chrono::hours {age_hours});
+}
+
+void TestSaveDialogs(Screen& screen) {
+	WriteSave("SLOT0", "Autosave", "Chapter 3 - The harbor", "Played 12:40", 5);
+	WriteSave("SLOT1", "Slot 1", "Chapter 2 - The forest", "Played 08:15\nDifficulty: hard", 30);
+	WriteSave("SLOT2", "Slot 2 \xE2\x80\x93 \xC3\xA9t\xC3\xA9", "Chapter 1", "", 1);
+	const Libs::SaveData::SceSaveDataTitleId        title {.data = "TEST00000", .padding = {}};
+	std::vector<Libs::SaveData::SceSaveDataDirName> names(4);
+	for (int i = 0; i < 4; i++) { // SLOT3 has no folder.
+		std::snprintf(names[i].data, sizeof(names[i].data), "SLOT%d", i);
+	}
+	const SaveNewItem new_item {
+	    .title = "New save", .icon = nullptr, .icon_size = 0, .reserved = {}};
+	SaveItems items {};
+	items.user_id       = 1000;
+	items.title_id      = &title;
+	items.dir_names     = names.data();
+	items.dir_names_num = 4;
+	items.new_item      = &new_item;
+	SaveParam param {};
+	param.size         = sizeof(param);
+	param.mode         = 1;
+	param.display_type = 1;
+	param.items        = &items;
+	Check(Save::SaveDataDialogInitialize() == 0, "initialize saves");
+
+	const auto open = [&](const char* image) {
+		Check(Save::SaveDataDialogOpen(&param) == 0, "open save dialog");
+		screen.Settle();
+		screen.Save(image);
+	};
+	open("save-list-new-save");
+	Check(!screen.TitleVisibleAt(5, 5), "the list darkens the title");
+	Host::HostSnapshot shown {};
+	Check(Host::GetHostSnapshot(&shown) && shown.content->choices.size() == 6 &&
+	          shown.content->choices[1].label == "Autosave" &&
+	          shown.content->choices[1].details.starts_with(
+	              "Chapter 3 - The harbor\nPlayed 12:40\n20") &&
+	          shown.content->choices[4].label == "SLOT3",
+	      "the list shows what the save files say");
+	Check(Tap(SDL_GAMEPAD_BUTTON_SOUTH), "Cross is kept from the title");
+	screen.Settle();
+	CheckSave(3, 0, 0, "", "Cross at once makes a new save");
+	Check(screen.TitleVisibleAt(5, 5), "the list is gone after the answer");
+
+	items.focus_pos = 4; // The newest save.
+	open("save-list-focus-newest");
+	Tap(SDL_GAMEPAD_BUTTON_DPAD_UP);
+	Tap(SDL_GAMEPAD_BUTTON_SOUTH);
+	screen.Settle();
+	CheckSave(3, 0, 0, "SLOT1", "Up from the newest save");
+
+	param.display_type = 2;
+	open("save-list-load");
+	Tap(SDLK_ESCAPE);
+	screen.Settle();
+	CheckSave(3, 1, 0, "", "Escape cancels the list");
+
+	names.resize(40);
+	for (int i = 0; i < 40; i++) {
+		std::snprintf(names[i].data, sizeof(names[i].data), "SLOT%d", i % 3);
+	}
+	items.dir_names     = names.data();
+	items.dir_names_num = 40;
+	items.focus_pos     = 3; // The last save.
+	open("save-list-long");
+	Pad(SDL_GAMEPAD_BUTTON_DPAD_DOWN, true);
+	for (int frame = 0; frame < 5; frame++) {
+		screen.Settle();
+	}
+	Pad(SDL_GAMEPAD_BUTTON_DPAD_DOWN, false);
+	screen.Settle();
+	screen.Save("save-list-long-cancel");
+	Tap(SDL_GAMEPAD_BUTTON_SOUTH);
+	screen.Settle();
+	CheckSave(3, 1, 0, "", "Down from the last save reaches Cancel and stops there");
+
+	items.dir_names_num = 0;
+	items.new_item      = nullptr;
+	open("save-list-empty");
+	Tap(SDL_GAMEPAD_BUTTON_SOUTH);
+	screen.Settle();
+	CheckSave(3, 1, 0, "", "an empty list can only be left");
+
+	SaveSystemMessage message {};
+	message.type         = 3;
+	items.dir_names_num  = 1;
+	param.mode           = 3;
+	param.display_type   = 1;
+	param.system_message = &message;
+	open("save-overwrite");
+	Tap(SDL_GAMEPAD_BUTTON_SOUTH);
+	screen.Settle();
+	CheckSave(3, 0, 2, "SLOT0", "Cross at once does not overwrite");
+	Check(Save::SaveDataDialogTerminate() == 0, "terminate saves");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -531,6 +718,16 @@ int main(int argc, char** argv) {
 	{
 		Screen screen(device, save ? argv[2] : "");
 		TestMessages(screen);
+		const auto folder =
+		    std::filesystem::temp_directory_path() /
+		    ("kyty_dialog_" +
+		     std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+		std::filesystem::create_directories(folder);
+		const auto before = std::filesystem::current_path();
+		std::filesystem::current_path(folder);
+		TestSaveDialogs(screen);
+		std::filesystem::current_path(before);
+		std::filesystem::remove_all(folder);
 		screen.Release();
 	}
 	ShutdownSystemOverlayInput();

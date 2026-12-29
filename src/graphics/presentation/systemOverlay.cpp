@@ -1192,6 +1192,7 @@ struct SystemOverlay::Impl {
 		} else if (step > 0 && message_choice + 1 < content.choices.size()) {
 			message_choice++;
 		}
+		scroll_pending = true;
 	}
 
 	// The direction held on the pad or stick, repeated by DrawMessage. The first step is immediate.
@@ -1578,7 +1579,14 @@ struct SystemOverlay::Impl {
 			DrawMessageText(content.text, display.y * 0.5f, scale);
 		}
 		std::optional<size_t> clicked;
-		DrawMessageButtons(content, scale, &clicked);
+		size_t                entries = 0;
+		while (entries < content.choices.size() && content.choices[entries].entry) {
+			entries++;
+		}
+		if (entries > 0) {
+			DrawMessageList(content, entries, display.y * 0.55f, scale, &clicked);
+		}
+		DrawMessageButtons(content, entries, scale, &clicked);
 		ImGui::End();
 		ImGui::PopFont();
 		ImGui::PopStyleVar(2);
@@ -1605,16 +1613,63 @@ struct SystemOverlay::Impl {
 		ImGui::EndChild();
 	}
 
+	// The saves, in a list that follows the selected one.
+	void DrawMessageList(const SystemDialog::Content& content, size_t entries, float max_height,
+	                     float scale, std::optional<size_t>* clicked) {
+		constexpr float MAX_DETAIL_LINES = 4.0f;
+		const float     detail_size      = 16.0f * scale;
+		const float     padding          = 12.0f * scale;
+		ImGui::SetNextWindowSizeConstraints({0.0f, 0.0f}, {FLT_MAX, max_height});
+		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {0.0f, 6.0f * scale});
+		ImGui::BeginChild("##List", {0.0f, 0.0f}, ImGuiChildFlags_AutoResizeY,
+		                  ImGuiWindowFlags_NoNav);
+		for (size_t i = 0; i < entries; ++i) {
+			const auto& choice       = content.choices[i];
+			const float label_height = ImGui::CalcTextSize(choice.label.c_str()).y;
+			const float details_height =
+			    choice.details.empty() ? 0.0f
+			                           : std::min(ImGui::GetFont()
+			                                          ->CalcTextSizeA(detail_size, FLT_MAX, 0.0f,
+			                                                          choice.details.c_str())
+			                                          .y,
+			                                      MAX_DETAIL_LINES * detail_size);
+			if (DrawChoice(i, {ImGui::GetContentRegionAvail().x,
+			                   label_height + details_height + 2.0f * padding})) {
+				*clicked = i;
+			}
+			const ImVec2 min = ImGui::GetItemRectMin();
+			const ImVec2 max = ImGui::GetItemRectMax();
+			if (i == message_choice && scroll_pending) {
+				const float top = ImGui::GetWindowPos().y;
+				scroll_pending  = min.y < top || max.y > top + ImGui::GetWindowSize().y;
+				if (scroll_pending) {
+					ImGui::SetScrollHereY(0.5f);
+				}
+			}
+			auto* draw = ImGui::GetWindowDrawList();
+			draw->PushClipRect({min.x + padding, min.y + padding * 0.5f},
+			                   {max.x - padding, max.y - padding * 0.5f}, true);
+			draw->AddText({min.x + padding, min.y + padding}, IM_COL32(255, 255, 255, 255),
+			              choice.label.c_str());
+			draw->AddText(nullptr, detail_size, {min.x + padding, min.y + padding + label_height},
+			              IM_COL32(200, 205, 215, 255), choice.details.c_str());
+			draw->PopClipRect();
+		}
+		ImGui::EndChild();
+		ImGui::PopStyleVar();
+	}
+
 	// One row of buttons, or one button per line when the labels are too long for that.
-	void DrawMessageButtons(const SystemDialog::Content& content, float scale,
+	void DrawMessageButtons(const SystemDialog::Content& content, size_t first, float scale,
 	                        std::optional<size_t>* clicked) {
-		const size_t count     = content.choices.size();
+		const size_t count     = content.choices.size() - first;
 		const float  available = ImGui::GetContentRegionAvail().x;
 		const float  spacing   = ImGui::GetStyle().ItemSpacing.x;
 		const float  padding   = 32.0f * scale;
 		float        width     = 140.0f * scale;
-		for (const auto& choice: content.choices) {
-			width = std::max(width, ImGui::CalcTextSize(choice.label.c_str()).x + padding);
+		for (size_t i = first; i < content.choices.size(); ++i) {
+			width =
+			    std::max(width, ImGui::CalcTextSize(content.choices[i].label.c_str()).x + padding);
 		}
 		const float row = width * static_cast<float>(count) + spacing * (count > 0 ? count - 1 : 0);
 		const bool  one_row = row <= available;
@@ -1623,8 +1678,8 @@ struct SystemOverlay::Impl {
 		} else if (count > 0) {
 			ImGui::SetCursorPosX((ImGui::GetWindowSize().x - row) * 0.5f);
 		}
-		for (size_t i = 0; i < count; ++i) {
-			if (i > 0 && one_row) {
+		for (size_t i = first; i < content.choices.size(); ++i) {
+			if (i > first && one_row) {
 				ImGui::SameLine();
 			}
 			const auto& label  = content.choices[i].label;
@@ -2043,7 +2098,8 @@ struct SystemOverlay::Impl {
 		const auto prepared_session = snapshot.session;
 		EnsureVulkan(format, image_count);
 		if (session != snapshot.session) {
-			session       = snapshot.session;
+			session        = snapshot.session;
+			scroll_pending = true;
 			focus_pending = true;
 			shift         = session.kind == OverlayKind::Ime &&
 			                (snapshot.ime.option & Ime::OPTION_NO_AUTO_CAPITALIZE) == 0;
@@ -2145,6 +2201,7 @@ struct SystemOverlay::Impl {
 	ImVec2                                right_stick {};
 	ImVec2                                        left_stick {};
 	size_t                                        message_choice = 0;
+	bool                                          scroll_pending = false;
 	int                                           pad_step       = 0;
 	int                                           stick_step     = 0;
 	float                                         held_time      = 0.0f;

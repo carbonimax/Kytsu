@@ -82,11 +82,14 @@ namespace SystemDialog {
 
 enum class Kind { Error, Signin, Message };
 
-// A button, and the answer the title gets when the player picks it.
+// A button or a save of the list, and the answer the title gets when the player picks it.
 struct Choice {
 	std::string label;
+	std::string details; // the lines under the name of a save
+	std::string dir_name;
 	int32_t     result    = 0;
 	int32_t     button_id = 0;
+	bool        entry     = false; // a line of the list, above the buttons
 };
 
 struct Content {

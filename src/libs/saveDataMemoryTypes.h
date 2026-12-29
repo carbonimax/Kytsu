@@ -142,6 +142,11 @@ static_assert(sizeof(SaveDataMount3)==80 && alignof(SaveDataMount3)==8 && offset
 static_assert(sizeof(SaveDataMountResult)==64 && alignof(SaveDataMountResult)==8 && offsetof(SaveDataMountResult,mount_point)==0 && offsetof(SaveDataMountResult,required_blocks)==16 && offsetof(SaveDataMountResult,unused)==24 && offsetof(SaveDataMountResult,mount_status)==28 && offsetof(SaveDataMountResult,reserved)==32 && offsetof(SaveDataMountResult,pad)==60);
 static_assert(std::is_trivially_copyable_v<SaveDataTransferringMount> && std::is_trivially_copyable_v<SaveDataMountResult>);
 
+// The name, details and date the save data dialog shows for a save. The title ID may be null for
+// the running title. False when the save does not exist or its metadata cannot be read.
+bool SaveDataGetDisplayParam(int32_t user_id, const SceSaveDataTitleId* title_id,
+                             const SceSaveDataDirName& dir_name, SaveDataParam* param);
+
 #if defined(KYTY_FEX_GUEST)
 int SaveDataMount3Private(const SaveDataMount3* mount, SaveDataMountResult* result, const char** refusal, uint64_t* generation);
 void SaveDataCancelMountPrivate(const SaveDataMountPoint& point, uint64_t generation);

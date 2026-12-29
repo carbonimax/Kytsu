@@ -5,12 +5,14 @@
 #include "common/stringUtils.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#include "libs/saveDataMemoryTypes.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <utility>
 
@@ -47,6 +49,7 @@ std::mutex  g_dialog_mutex;
 DialogState g_error;
 DialogState g_signin;
 DialogState g_message;
+DialogState g_save;
 uint64_t    g_dialog_generation        = 0;
 uint64_t    g_dialog_revision          = 0;
 int32_t     g_error_code               = 0;
@@ -155,6 +158,10 @@ bool GetHostSnapshot(HostSnapshot* snapshot) {
 		*snapshot = {Kind::Message, g_message.generation, 0, g_message.content};
 		return true;
 	}
+	if (IsVisible(g_save)) {
+		*snapshot = {Kind::Message, g_save.generation, 0, g_save.content};
+		return true;
+	}
 	return false;
 }
 
@@ -162,7 +169,8 @@ VisualState GetVisualState() noexcept {
 	std::scoped_lock lock(g_dialog_mutex);
 	const bool       signin    = g_signin.status == DIALOG_STATUS_RUNNING;
 	const bool       system_ui = g_error.status == DIALOG_STATUS_RUNNING || signin;
-	return {system_ui || IsVisible(g_message), system_ui, signin, g_dialog_revision};
+	return {system_ui || IsVisible(g_message) || IsVisible(g_save), system_ui, signin,
+	        g_dialog_revision};
 }
 
 void SetVisibilityCallback(void (*callback)()) {
@@ -182,7 +190,7 @@ bool HostClose(uint64_t generation) {
 
 bool HostChoose(uint64_t generation, size_t choice) {
 	std::unique_lock lock(g_dialog_mutex);
-	auto&            dialog = g_message;
+	auto&            dialog = IsVisible(g_message) ? g_message : g_save;
 	if (!IsVisible(dialog) || generation != dialog.generation ||
 	    choice >= dialog.content->choices.size()) {
 		return false;
@@ -499,13 +507,19 @@ constexpr int SAVE_STATUS_INITIALIZED = 1;
 constexpr int SAVE_STATUS_RUNNING     = 2;
 constexpr int SAVE_STATUS_FINISHED    = 3;
 constexpr int SAVE_MODE_LIST          = 1;
+constexpr int SAVE_MODE_USER_MSG      = 2;
+constexpr int SAVE_MODE_SYSTEM_MSG    = 3;
+constexpr int SAVE_MODE_ERROR_CODE    = 4;
 constexpr int SAVE_MODE_PROGRESS_BAR  = 5;
-constexpr int SAVE_RESULT_OK          = 0;
-constexpr int SAVE_BUTTON_ID_OK       = 1;
+constexpr int SAVE_DISPLAY_SAVE       = 1;
+constexpr int SAVE_DISPLAY_LOAD       = 2;
+constexpr int SAVE_DISPLAY_DELETE     = 3;
 
 constexpr int SAVE_DATA_DIALOG_ERROR_PARAM_INVALID = static_cast<int>(0x81360003u);
 
-constexpr size_t MAX_PROGRESS_BAR_TARGETS = 4;
+constexpr size_t   MAX_PROGRESS_BAR_TARGETS = 4;
+constexpr uint32_t MAX_LIST_ENTRIES         = 1024; // the most a title can have
+constexpr uint64_t SAVE_BLOCK_KIB           = 32;
 
 struct SaveDataDialogParam {
 	uint8_t  base_param[48];
@@ -526,26 +540,64 @@ struct SaveDataDialogParam {
 };
 static_assert(sizeof(SaveDataDialogParam) == 152);
 
-struct SaveDataDirName {
-	char data[32];
+using SaveDataDirName = SaveData::SceSaveDataDirName;
+
+struct SaveDataDialogNewItem {
+	const char* title;
+	const void* icon;
+	size_t      icon_size;
+	uint8_t     reserved[32];
 };
-static_assert(sizeof(SaveDataDirName) == 32);
+static_assert(sizeof(SaveDataDialogNewItem) == 56);
 
 struct SaveDataDialogItems {
-	int32_t                user_id;
-	uint32_t               pad0;
-	const void*            title_id;
-	const SaveDataDirName* dir_names;
-	uint32_t               dir_names_num;
-	uint32_t               pad1;
-	const void*            new_item;
-	int32_t                focus_pos;
-	uint32_t               pad2;
-	const SaveDataDirName* focus_dir_name;
-	int32_t                item_style;
-	uint8_t                reserved[36];
+	int32_t                             user_id;
+	uint32_t                            pad0;
+	const SaveData::SceSaveDataTitleId* title_id;
+	const SaveDataDirName*              dir_names;
+	uint32_t                            dir_names_num;
+	uint32_t                            pad1;
+	const SaveDataDialogNewItem*        new_item;
+	int32_t                             focus_pos;
+	uint32_t                            pad2;
+	const SaveDataDirName*              focus_dir_name;
+	int32_t                             item_style;
+	uint8_t                             reserved[36];
 };
 static_assert(sizeof(SaveDataDialogItems) == 96);
+
+struct SaveDataDialogUserMessage {
+	int32_t     button_type;
+	int32_t     message_type;
+	const char* message;
+	uint8_t     reserved[32];
+};
+static_assert(sizeof(SaveDataDialogUserMessage) == 48);
+
+struct SaveDataDialogSystemMessage {
+	int32_t  type;
+	uint32_t pad;
+	uint64_t value;
+	uint8_t  reserved[32];
+};
+static_assert(sizeof(SaveDataDialogSystemMessage) == 48);
+
+struct SaveDataDialogErrorCode {
+	uint32_t code;
+	uint8_t  reserved[32];
+};
+static_assert(sizeof(SaveDataDialogErrorCode) == 36);
+
+// The entry that starts selected.
+enum class SaveDataFocus : int32_t {
+	ListHead   = 0,
+	ListTail   = 1,
+	DataHead   = 2,
+	DataTail   = 3,
+	DataLatest = 4,
+	DataOldest = 5,
+	DirName    = 6,
+};
 
 struct SaveDataDialogResult {
 	int32_t  mode;
@@ -559,27 +611,273 @@ struct SaveDataDialogResult {
 };
 static_assert(sizeof(SaveDataDialogResult) == 72);
 
-// The title may poll the dialog from another thread than the one that opens it.
-static std::mutex g_save_dialog_mutex;
-static int        g_save_status         = SAVE_STATUS_NONE;
-static bool       g_save_running_polled = false;
-static int        g_save_mode           = 0;
-static void*      g_save_user_data      = nullptr;
-static char       g_save_dir_name[sizeof(SaveDataDirName::data)] {};
-static uint32_t   g_save_progress_bar[MAX_PROGRESS_BAR_TARGETS] {};
+// Guarded by g_dialog_mutex, with g_save.
+static bool     g_save_running_polled = false;
+static int      g_save_mode           = 0;
+static void*    g_save_user_data      = nullptr;
+static uint32_t g_save_progress_bar[MAX_PROGRESS_BAR_TARGETS] {};
 
 static void ResetSaveDialog(int status) {
-	g_save_status         = status;
+	std::unique_lock lock(g_dialog_mutex);
 	g_save_running_polled = false;
 	g_save_mode           = 0;
 	g_save_user_data      = nullptr;
-	g_save_dir_name[0]    = '\0';
+	g_save.answer         = {};
 	std::fill(std::begin(g_save_progress_bar), std::end(g_save_progress_bar), 0u);
+	SetDialogStatus(g_save, status, lock);
+}
+
+// A text array of the title or of a save file, which may lack its terminator.
+template <size_t N>
+static std::string BoundedText(const char (&text)[N]) {
+	return {text, std::find(text, text + N, '\0')};
+}
+
+static std::string DateText(int64_t seconds) {
+	const std::time_t time = static_cast<std::time_t>(seconds);
+	std::tm           local {};
+#if defined(_WIN32)
+	if (localtime_s(&local, &time) != 0) {
+#else
+	if (localtime_r(&time, &local) == nullptr) {
+#endif
+		return {};
+	}
+	char text[32] {};
+	std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", &local);
+	return text;
+}
+
+struct SaveEntry {
+	Choice  choice;
+	int64_t mtime = 0;
+};
+
+// A save without readable metadata is shown by its directory name.
+static SaveEntry MakeEntry(const SaveDataDialogItems& items, const SaveDataDirName& name) {
+	SaveEntry entry;
+	entry.choice.dir_name = BoundedText(name.data);
+	entry.choice.entry    = true;
+	SaveData::SaveDataParam param {};
+	if (SaveData::SaveDataGetDisplayParam(items.user_id, items.title_id, name, &param)) {
+		entry.mtime        = param.mtime;
+		entry.choice.label = BoundedText(param.title);
+		for (const auto& line: {BoundedText(param.sub_title), BoundedText(param.detail),
+		                        param.mtime != 0 ? DateText(param.mtime) : std::string()}) {
+			if (!line.empty()) {
+				entry.choice.details += (entry.choice.details.empty() ? "" : "\n") + line;
+			}
+		}
+	}
+	if (entry.choice.label.empty()) {
+		entry.choice.label = entry.choice.dir_name;
+	}
+	return entry;
+}
+
+// The entry the title wants selected. When that is unclear, "new save" or else "Cancel", never an
+// existing save: the title may overwrite the one it gets back.
+static size_t ListFocus(const SaveDataDialogItems* items, const std::vector<SaveEntry>& saves,
+                        bool has_new) {
+	const size_t first  = has_new ? 1 : 0;
+	const size_t unsure = has_new ? 0 : saves.size();
+	if (items == nullptr || saves.empty()) {
+		return unsure;
+	}
+	const auto older = [](const SaveEntry& a, const SaveEntry& b) { return a.mtime < b.mtime; };
+	switch (static_cast<SaveDataFocus>(items->focus_pos)) {
+		case SaveDataFocus::ListHead:
+		// Stays on "new save" when there is one, rather than on a save that could be overwritten.
+		case SaveDataFocus::DataHead: return 0;
+		case SaveDataFocus::ListTail:
+		case SaveDataFocus::DataTail: return first + saves.size() - 1;
+		case SaveDataFocus::DataLatest:
+			return first + (std::max_element(saves.begin(), saves.end(), older) - saves.begin());
+		case SaveDataFocus::DataOldest:
+			return first + (std::min_element(saves.begin(), saves.end(), older) - saves.begin());
+		case SaveDataFocus::DirName:
+			if (items->focus_dir_name != nullptr) {
+				const auto name = BoundedText(items->focus_dir_name->data);
+				for (size_t i = 0; i < saves.size(); i++) {
+					if (saves[i].choice.dir_name == name) {
+						return first + i;
+					}
+				}
+			}
+			return unsure;
+	}
+	return unsure;
+}
+
+static void AddList(Content& content, const SaveDataDialogParam& param) {
+	const auto* items = static_cast<const SaveDataDialogItems*>(param.items);
+	const bool  has_new =
+	    items != nullptr && items->new_item != nullptr && param.disp_type == SAVE_DISPLAY_SAVE;
+	if (has_new) {
+		// The empty directory name is how the title knows that a new save was picked.
+		const char* title = items->new_item->title;
+		content.choices.push_back(
+		    {.label = title != nullptr && *title != '\0' ? title : "New save", .entry = true});
+	}
+	std::vector<SaveEntry> saves;
+	if (items != nullptr && items->dir_names != nullptr) {
+		for (uint32_t i = 0; i < std::min(items->dir_names_num, MAX_LIST_ENTRIES); i++) {
+			if (items->dir_names[i].data[0] != '\0') {
+				saves.push_back(MakeEntry(*items, items->dir_names[i]));
+			}
+		}
+	}
+	content.focus = ListFocus(items, saves, has_new);
+	for (auto& save: saves) {
+		content.choices.push_back(std::move(save.choice));
+	}
+	switch (param.disp_type) {
+		case SAVE_DISPLAY_SAVE: content.text = "Select where to save."; break;
+		case SAVE_DISPLAY_LOAD: content.text = "Select the save to load."; break;
+		case SAVE_DISPLAY_DELETE: content.text = "Select the save to delete."; break;
+		default: content.text = "Select a save."; break;
+	}
+	if (content.choices.empty()) {
+		content.text = "There is no save.";
+	}
+	// Always offered, even when the title disables the back button: the player must be able to
+	// leave without choosing a save.
+	AddCancel(content, "Cancel");
+}
+
+static const char* SaveActionName(int disp_type) {
+	switch (disp_type) {
+		case SAVE_DISPLAY_SAVE: return "save";
+		case SAVE_DISPLAY_LOAD: return "load";
+		case SAVE_DISPLAY_DELETE: return "delete";
+		default: return nullptr;
+	}
+}
+
+// The text and buttons of the messages the console words itself. False for an unknown one.
+static bool AddSystemMessage(Content& content, const SaveDataDialogSystemMessage& message,
+                             int disp_type) {
+	const auto kib  = std::to_string(message.value * SAVE_BLOCK_KIB);
+	const auto show = [&](std::string text, ButtonType buttons) {
+		content.text = std::move(text);
+		AddButtons(content, buttons);
+		return true;
+	};
+	switch (message.type) {
+		case 1: return show("There is no save.", ButtonType::Ok);
+		case 2:
+			if (const char* action = SaveActionName(disp_type); action != nullptr) {
+				return show(std::string("Do you want to ") + action + " this data?",
+				            ButtonType::YesNoFocusNo);
+			}
+			return false;
+		case 3: return show("Do you want to overwrite this save?", ButtonType::YesNoFocusNo);
+		case 4:
+			return show("There is not enough space to save. Missing: " + kib + " KiB.",
+			            ButtonType::Ok);
+		case 5: return show("Please wait...", ButtonType::None);
+		case 6: return show("This save is corrupted.", ButtonType::Ok);
+		case 7: return show("Done.", ButtonType::Ok);
+		case 8:
+			return show("There is not enough space to save. Missing: " + kib +
+			                " KiB. You can continue without saving.",
+			            ButtonType::Ok);
+		case 10: return show("The corrupted save was deleted.", ButtonType::Ok);
+		case 11: return show("The corrupted save was replaced by a new one.", ButtonType::Ok);
+		case 13:
+			return show("This save is corrupted. Restore its backup?",
+			            ButtonType::OkCancelFocusCancel);
+		case 14:
+			return show("The saves take too much space. Delete some to continue.", ButtonType::Ok);
+		default: return false;
+	}
+}
+
+static bool AddMessage(Content& content, const SaveDataDialogParam& param) {
+	switch (param.mode) {
+		case SAVE_MODE_USER_MSG: {
+			const auto* user = static_cast<const SaveDataDialogUserMessage*>(param.user_msg_param);
+			if (user == nullptr) {
+				return false;
+			}
+			content.text    = user->message != nullptr ? user->message : "";
+			const auto type = static_cast<ButtonType>(user->button_type);
+			AddButtons(content, type <= ButtonType::OkCancel ? type : static_cast<ButtonType>(-1));
+			// The title cannot ask for a focus here: start where one press loses nothing.
+			content.focus = content.choices.empty() ? 0 : content.choices.size() - 1;
+			return true;
+		}
+		case SAVE_MODE_SYSTEM_MSG: {
+			const auto* system =
+			    static_cast<const SaveDataDialogSystemMessage*>(param.sys_msg_param);
+			return system != nullptr && AddSystemMessage(content, *system, param.disp_type);
+		}
+		case SAVE_MODE_ERROR_CODE: {
+			const auto* error = static_cast<const SaveDataDialogErrorCode*>(param.error_code_param);
+			if (error == nullptr) {
+				return false;
+			}
+			char code[64] {};
+			std::snprintf(code, sizeof(code), "An error has occurred.\nError code: 0x%08X",
+			              error->code);
+			content.text = code;
+			AddButtons(content, ButtonType::Ok);
+			return true;
+		}
+		default: return false;
+	}
+}
+
+// What the player sees, or null when the request cannot be shown.
+static std::shared_ptr<const Content> MakeContent(const SaveDataDialogParam& param) {
+	auto content   = std::make_shared<Content>();
+	content->title = "Saved data";
+	if (param.mode == SAVE_MODE_LIST) {
+		AddList(*content, param);
+		return content;
+	}
+	if (!AddMessage(*content, param)) {
+		return nullptr;
+	}
+	// The question is about one save: show which, and give its name back with every answer.
+	const auto* items = static_cast<const SaveDataDialogItems*>(param.items);
+	if (items != nullptr && items->dir_names != nullptr && items->dir_names_num != 0 &&
+	    items->dir_names[0].data[0] != '\0') {
+		const auto save = MakeEntry(*items, items->dir_names[0]).choice;
+		content->text += "\n\n" + save.label + (save.details.empty() ? "" : "\n" + save.details);
+		for (auto& choice: content->choices) {
+			choice.dir_name = save.dir_name;
+		}
+	}
+	return content;
+}
+
+// The save an unattended session gets: the focused directory, then the entry at the focus value,
+// then the first named one.
+static std::string AutoDirName(const SaveDataDialogItems* items) {
+	if (items == nullptr) {
+		return {};
+	}
+	if (items->focus_dir_name != nullptr && items->focus_dir_name->data[0] != '\0') {
+		return BoundedText(items->focus_dir_name->data);
+	}
+	if (items->dir_names == nullptr) {
+		return {};
+	}
+	if (items->focus_pos >= 0 && static_cast<uint32_t>(items->focus_pos) < items->dir_names_num &&
+	    items->dir_names[items->focus_pos].data[0] != '\0') {
+		return BoundedText(items->dir_names[items->focus_pos].data);
+	}
+	for (uint32_t i = 0; i < items->dir_names_num; i++) {
+		if (items->dir_names[i].data[0] != '\0') {
+			return BoundedText(items->dir_names[i].data);
+		}
+	}
+	return {};
 }
 
 int KYTY_SYSV_ABI SaveDataDialogInitialize() {
 	PRINT_NAME();
-	std::scoped_lock lock(g_save_dialog_mutex);
 
 	ResetSaveDialog(SAVE_STATUS_INITIALIZED);
 
@@ -588,119 +886,114 @@ int KYTY_SYSV_ABI SaveDataDialogInitialize() {
 
 int KYTY_SYSV_ABI SaveDataDialogGetStatus() {
 	PRINT_NAME();
-	std::scoped_lock lock(g_save_dialog_mutex);
+	std::scoped_lock lock(g_dialog_mutex);
 
-	return g_save_status;
+	return g_save.status;
 }
 
 int KYTY_SYSV_ABI SaveDataDialogUpdateStatus() {
 	PRINT_NAME();
-	std::scoped_lock lock(g_save_dialog_mutex);
+	std::scoped_lock lock(g_dialog_mutex);
 
-	// Some games require a RUNNING update before FINISHED. A progress bar has no button: it
-	// runs until the title closes it.
-	if (g_save_status == SAVE_STATUS_RUNNING && g_save_mode != SAVE_MODE_PROGRESS_BAR) {
+	// Without a window, the answer is already there, but some games require a RUNNING update before
+	// FINISHED. A progress bar has no button: it runs until the title closes it.
+	if (g_save.status == SAVE_STATUS_RUNNING && g_save.hidden &&
+	    g_save_mode != SAVE_MODE_PROGRESS_BAR) {
 		if (g_save_running_polled) {
-			g_save_status = SAVE_STATUS_FINISHED;
+			g_save.status = SAVE_STATUS_FINISHED;
 		}
 		g_save_running_polled = true;
 	}
 
-	return g_save_status;
+	return g_save.status;
 }
 
 int KYTY_SYSV_ABI SaveDataDialogGetResult(void* result) {
 	PRINT_NAME();
-	std::scoped_lock lock(g_save_dialog_mutex);
+	std::scoped_lock lock(g_dialog_mutex);
 
 	if (result == nullptr) {
 		return SAVE_DATA_DIALOG_ERROR_PARAM_INVALID;
 	}
-	{
-		auto* r      = static_cast<SaveDataDialogResult*>(result);
-		r->mode      = g_save_mode;
-		r->result    = SAVE_RESULT_OK;
-		r->button_id = g_save_mode == SAVE_MODE_LIST ? 0 : SAVE_BUTTON_ID_OK;
-		r->pad0      = 0;
-		r->param     = nullptr;
-		r->user_data = g_save_user_data;
-		std::memset(r->reserved, 0, sizeof(r->reserved));
-		// An empty directory selects a new save. Clear the caller's output too,
-		// otherwise it can retain a directory from a previous dialog result.
-		if (r->dir_name != nullptr) {
-			std::snprintf(static_cast<SaveDataDirName*>(r->dir_name)->data,
-			              sizeof(SaveDataDirName::data), "%s", g_save_dir_name);
-		}
+	auto* r      = static_cast<SaveDataDialogResult*>(result);
+	r->mode      = g_save_mode;
+	r->result    = g_save.answer.result;
+	r->button_id = g_save.answer.button_id;
+	r->pad0      = 0;
+	r->param     = nullptr;
+	r->user_data = g_save_user_data;
+	std::memset(r->reserved, 0, sizeof(r->reserved));
+	// An empty directory selects a new save. Clear the caller's output too,
+	// otherwise it can retain a directory from a previous dialog result.
+	if (r->dir_name != nullptr) {
+		std::snprintf(static_cast<SaveDataDirName*>(r->dir_name)->data,
+		              sizeof(SaveDataDirName::data), "%s", g_save.answer.dir_name.c_str());
 	}
 
-	return OK;
+	return IsVisible(g_save) ? DIALOG_ERROR_NOT_FINISHED : OK;
 }
 
 int KYTY_SYSV_ABI SaveDataDialogOpen(const void* param) {
 	PRINT_NAME();
-	std::scoped_lock lock(g_save_dialog_mutex);
 
 	if (param == nullptr) {
 		return SAVE_DATA_DIALOG_ERROR_PARAM_INVALID;
 	}
 	const auto* p = static_cast<const SaveDataDialogParam*>(param);
-	{
-		g_save_mode        = p->mode;
-		g_save_user_data   = p->user_data;
-		g_save_dir_name[0] = '\0';
-		std::fill(std::begin(g_save_progress_bar), std::end(g_save_progress_bar), 0u);
-		LOGF("\t size           = %d\n"
-		     "\t mode           = %d\n"
-		     "\t disp_type      = %d\n"
-		     "\t items          = 0x%016" PRIx64 "\n"
-		     "\t user_msg_param = 0x%016" PRIx64 "\n"
-		     "\t sys_msg_param  = 0x%016" PRIx64 "\n"
-		     "\t prog_bar_param = 0x%016" PRIx64 "\n"
-		     "\t user_data      = 0x%016" PRIx64 "\n",
-		     p->size, p->mode, p->disp_type, reinterpret_cast<uint64_t>(p->items),
-		     reinterpret_cast<uint64_t>(p->user_msg_param),
-		     reinterpret_cast<uint64_t>(p->sys_msg_param),
-		     reinterpret_cast<uint64_t>(p->prog_bar_param),
-		     reinterpret_cast<uint64_t>(p->user_data));
+	LOGF("\t size           = %d\n"
+	     "\t mode           = %d\n"
+	     "\t disp_type      = %d\n"
+	     "\t items          = 0x%016" PRIx64 "\n"
+	     "\t user_msg_param = 0x%016" PRIx64 "\n"
+	     "\t sys_msg_param  = 0x%016" PRIx64 "\n"
+	     "\t prog_bar_param = 0x%016" PRIx64 "\n"
+	     "\t user_data      = 0x%016" PRIx64 "\n",
+	     p->size, p->mode, p->disp_type, reinterpret_cast<uint64_t>(p->items),
+	     reinterpret_cast<uint64_t>(p->user_msg_param),
+	     reinterpret_cast<uint64_t>(p->sys_msg_param),
+	     reinterpret_cast<uint64_t>(p->prog_bar_param), reinterpret_cast<uint64_t>(p->user_data));
 
-		// The focused directory wins, then the focused list entry, then the first named one.
-		const auto* items = static_cast<const SaveDataDialogItems*>(p->items);
-		const char* name  = nullptr;
-		if (items != nullptr && items->focus_dir_name != nullptr &&
-		    items->focus_dir_name->data[0] != '\0') {
-			name = items->focus_dir_name->data;
-		} else if (items != nullptr && items->dir_names != nullptr) {
-			if (items->focus_pos >= 0 &&
-			    static_cast<uint32_t>(items->focus_pos) < items->dir_names_num &&
-			    items->dir_names[items->focus_pos].data[0] != '\0') {
-				name = items->dir_names[items->focus_pos].data;
-			}
-			for (uint32_t i = 0; name == nullptr && i < items->dir_names_num; i++) {
-				if (items->dir_names[i].data[0] != '\0') {
-					name = items->dir_names[i].data;
-				}
-			}
+	std::shared_ptr<const Content> content;
+	// Until the player answers.
+	Choice answer {.result = DIALOG_RESULT_USER_CANCELED};
+	if (const bool bar = p->mode == SAVE_MODE_PROGRESS_BAR; bar || AutoAnswer()) {
+		answer = {.dir_name  = AutoDirName(static_cast<const SaveDataDialogItems*>(p->items)),
+		          .button_id = p->mode == SAVE_MODE_LIST ? DIALOG_BUTTON_INVALID : DIALOG_BUTTON_1};
+		if (!bar) {
+			Log::WriteToConsoleAndLog("Save data dialog: automatic answer \"OK\", save \"" +
+			                          answer.dir_name + "\" (KYTY_DIALOG_AUTO_ANSWER)\n");
 		}
-		if (name != nullptr) {
-			std::snprintf(g_save_dir_name, sizeof(g_save_dir_name), "%.*s",
-			              static_cast<int>(sizeof(SaveDataDirName::data)), name);
-		}
+	} else if (content = MakeContent(*p); content == nullptr) {
+		Log::WriteToConsoleAndLog("Save data dialog: unknown request (mode " +
+		                          std::to_string(p->mode) + "), answered \"cancelled\"\n");
 	}
 
-	g_save_status         = SAVE_STATUS_RUNNING;
+	std::unique_lock lock(g_dialog_mutex);
+	g_save_mode      = p->mode;
+	g_save_user_data = p->user_data;
+	std::fill(std::begin(g_save_progress_bar), std::end(g_save_progress_bar), 0u);
 	g_save_running_polled = false;
+	g_save.answer         = std::move(answer);
+	g_save.content        = std::move(content);
+	const bool hidden     = g_save.content == nullptr;
+	SetDialogStatus(g_save, SAVE_STATUS_RUNNING, lock, hidden);
 
 	return OK;
 }
 
 int KYTY_SYSV_ABI SaveDataDialogClose(const void* close_param) {
 	PRINT_NAME();
-	std::scoped_lock lock(g_save_dialog_mutex);
 
 	LOGF("\t close_param = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(close_param));
 
-	g_save_status         = SAVE_STATUS_FINISHED;
+	std::unique_lock lock(g_dialog_mutex);
+	// Closed by the title before the player answered: the answer stays "cancelled", except for a
+	// message without a button, which is made to be closed that way.
+	if (IsVisible(g_save) && g_save.content->choices.empty()) {
+		g_save.answer.result = DIALOG_RESULT_OK;
+	}
 	g_save_running_polled = false;
+	SetDialogStatus(g_save, SAVE_STATUS_FINISHED, lock);
 
 	return OK;
 }
@@ -713,7 +1006,6 @@ int KYTY_SYSV_ABI SaveDataDialogIsReadyToDisplay() {
 
 int KYTY_SYSV_ABI SaveDataDialogTerminate() {
 	PRINT_NAME();
-	std::scoped_lock lock(g_save_dialog_mutex);
 
 	ResetSaveDialog(SAVE_STATUS_NONE);
 
@@ -730,7 +1022,7 @@ int KYTY_SYSV_ABI SaveDataDialogProgressBarInc(int target, uint32_t delta) {
 	if (target < 0 || static_cast<size_t>(target) >= MAX_PROGRESS_BAR_TARGETS) {
 		return SAVE_DATA_DIALOG_ERROR_PARAM_INVALID;
 	}
-	std::scoped_lock lock(g_save_dialog_mutex);
+	std::scoped_lock lock(g_dialog_mutex);
 	const uint64_t next         = uint64_t {g_save_progress_bar[target]} + delta;
 	g_save_progress_bar[target] = static_cast<uint32_t>(std::min<uint64_t>(next, 100u));
 
@@ -747,7 +1039,7 @@ int KYTY_SYSV_ABI SaveDataDialogProgressBarSetValue(int target, uint32_t rate) {
 	if (target < 0 || static_cast<size_t>(target) >= MAX_PROGRESS_BAR_TARGETS) {
 		return SAVE_DATA_DIALOG_ERROR_PARAM_INVALID;
 	}
-	std::scoped_lock lock(g_save_dialog_mutex);
+	std::scoped_lock lock(g_dialog_mutex);
 	g_save_progress_bar[target] = std::min(rate, 100u);
 
 	return OK;
@@ -757,7 +1049,7 @@ uint32_t SaveDataDialogGetProgressBarValue(int target) {
 	if (target < 0 || static_cast<size_t>(target) >= MAX_PROGRESS_BAR_TARGETS) {
 		return 0;
 	}
-	std::scoped_lock lock(g_save_dialog_mutex);
+	std::scoped_lock lock(g_dialog_mutex);
 	return g_save_progress_bar[target];
 }
 
