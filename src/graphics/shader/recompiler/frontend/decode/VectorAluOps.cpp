@@ -15,7 +15,6 @@ enum class Vop2SdwaProfile {
 	Float16,
 	PackedFloat16,
 	IntegerPartialDestination,
-	ReverseRightShift,
 	Count,
 };
 
@@ -44,9 +43,9 @@ constexpr Vop2OpcodeInfo VOP2_OPCODE_LIST[] = {
     {0x13u, Opcode::V_MIN_U32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x14u, Opcode::V_MAX_U32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x15u, Opcode::V_LSHR_B32},
-    {0x16u, Opcode::V_LSHRREV_B32, Vop2SdwaProfile::ReverseRightShift},
+    {0x16u, Opcode::V_LSHRREV_B32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x17u, Opcode::V_ASHR_I32},
-    {0x18u, Opcode::V_ASHRREV_I32, Vop2SdwaProfile::ReverseRightShift},
+    {0x18u, Opcode::V_ASHRREV_I32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x19u, Opcode::V_LSHL_B32},
     {0x1au, Opcode::V_LSHLREV_B32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x1bu, Opcode::V_AND_B32, Vop2SdwaProfile::IntegerPartialDestination},
@@ -417,8 +416,7 @@ bool IsVop2LiteralMadOpcode(uint32_t opcode) {
 }
 
 bool IsUnsupportedVop3EncodedVop2Alias(uint32_t opcode) {
-	return IsVop2LiteralMadOpcode(opcode) || opcode == 0x02u || opcode == 0x0du || opcode == 0x39u ||
-	       opcode == 0x3au;
+	return IsVop2LiteralMadOpcode(opcode) || opcode == 0x02u || opcode == 0x0du;
 }
 
 bool IsVop3EncodedVopc(uint32_t opcode) {
@@ -484,6 +482,13 @@ bool IsNativeVop3F16TernaryOpcode(Opcode opcode) {
 	return opcode == Opcode::V_MIN3_F16 || opcode == Opcode::V_MAX3_F16 ||
 	       opcode == Opcode::V_MED3_F16 || opcode == Opcode::V_FMA_F16 ||
 	       opcode == Opcode::V_DIV_FIXUP_F16;
+}
+
+bool IsNativeVop3F16BinaryOpcode(Opcode opcode) {
+	return opcode == Opcode::V_ADD_F16 || opcode == Opcode::V_SUB_F16 ||
+	       opcode == Opcode::V_SUBREV_F16 || opcode == Opcode::V_MUL_F16 ||
+	       opcode == Opcode::V_FMAC_F16 || opcode == Opcode::V_MAX_F16 ||
+	       opcode == Opcode::V_MIN_F16;
 }
 
 bool IsNativeVop3B16TernaryOpcode(Opcode opcode) {
@@ -973,7 +978,6 @@ constexpr Vop2SdwaRule VOP2_SDWA_RULES[] = {
      true, true},
     {SdwaSelAll(), SdwaSelAll(), SdwaSelAll(), true, true},
     {SdwaSelAll(), SdwaSelAll(), SdwaSelAll(), true, false},
-    {SdwaSelFull(), SdwaSelAll(), SdwaSelAll(), false, false},
 };
 static_assert(sizeof(VOP2_SDWA_RULES) / sizeof(VOP2_SDWA_RULES[0]) ==
               static_cast<size_t>(Vop2SdwaProfile::Count));
@@ -1381,7 +1385,7 @@ bool SupportsNativeVop3SourceModifiers(Opcode opcode) {
 	if (IsVopcFloatCompareOpcode(opcode)) {
 		return true;
 	}
-	if (IsNativeVop3F16TernaryOpcode(opcode)) {
+	if (IsNativeVop3F16TernaryOpcode(opcode) || IsNativeVop3F16BinaryOpcode(opcode)) {
 		return true;
 	}
 	switch (opcode) {
@@ -1470,8 +1474,10 @@ bool IsSadOpcode(Opcode opcode) {
 
 bool SupportsNativeVop3Clamp(Opcode opcode) {
 	return SupportsNativeVop3ResultModifiers(opcode) || UsesInexactClampControl(opcode) ||
-	       IsSadOpcode(opcode) ||
+	       IsSadOpcode(opcode) || IsNativeVop3F16BinaryOpcode(opcode) ||
 	       opcode == Opcode::V_ADD_NC_I32 || opcode == Opcode::V_SUB_NC_I32 ||
+	       opcode == Opcode::V_ADD_NC_U32 || opcode == Opcode::V_SUB_NC_U32 ||
+	       opcode == Opcode::V_SUBREV_NC_U32 ||
 	       opcode == Opcode::V_MAD_I16 || opcode == Opcode::V_MAD_U16 ||
 	       opcode == Opcode::V_MAD_U32_U16 || opcode == Opcode::V_MAD_I32_I16 ||
 	       opcode == Opcode::V_MIN3_I16 || opcode == Opcode::V_MAX3_I16 ||
@@ -1521,6 +1527,9 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mi
 		case Opcode::V_LDEXP_F64:
 			return (abs & ~1u) != 0u || op_sel != 0u || clamp != 0u || omod != 0u ||
 			       (neg & ~1u) != 0u;
+		case Opcode::V_ADD_NC_U32:
+		case Opcode::V_SUB_NC_U32:
+		case Opcode::V_SUBREV_NC_U32:
 		case Opcode::V_ADD_NC_I32:
 		case Opcode::V_SUB_NC_I32: return abs != 0u || op_sel != 0u || omod != 0u || neg != 0u;
 		case Opcode::V_MAD_U32_U16:

@@ -551,12 +551,9 @@ void Translator::EmitVector(const Decoder::Instruction& inst) {
 			return SimpleInteger(inst, IR::ValueOpcode::UMulHi, IR::Type::U32, false, false, false);
 		case O::V_MUL_HI_I32:
 			return SimpleInteger(inst, IR::ValueOpcode::SMulHi, IR::Type::U32, false, false, false);
-		case O::V_ADD_NC_U32:
-			return SimpleInteger(inst, IR::ValueOpcode::IAdd32, IR::Type::U32, false, false, false);
-		case O::V_SUB_NC_U32:
-			return SimpleInteger(inst, IR::ValueOpcode::ISub32, IR::Type::U32, false, false, false);
-		case O::V_SUBREV_NC_U32:
-			return SimpleInteger(inst, IR::ValueOpcode::ISub32, IR::Type::U32, true, false, false);
+		case O::V_ADD_NC_U32: return V_ADD_SUB_NC_U32(inst, false, false);
+		case O::V_SUB_NC_U32: return V_ADD_SUB_NC_U32(inst, true, false);
+		case O::V_SUBREV_NC_U32: return V_ADD_SUB_NC_U32(inst, true, true);
 		case O::V_MIN_I32:
 			return SimpleInteger(inst, IR::ValueOpcode::SMin32, IR::Type::U32, false, false, false);
 		case O::V_MAX_I32:

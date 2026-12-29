@@ -12,7 +12,7 @@ struct LaneTable {
   std::vector<ShaderOpcode> opcodes;
   std::vector<std::vector<u32>> rows; // The sources, then the initial destinations.
   u32 sources = 0;
-  u32 float_mode = 0xf0; // Keep every denormal, round to nearest even. F64 needs 0xc0.
+  u32 float_mode = 0xf0; // Keep every denormal, round to nearest even. F64 also runs in 0xc0.
   // Emits the instructions with EXEC = Exec, then (optional) code with every lane enabled.
   std::function<void(std::vector<u32> *)> emit;
   std::function<void(std::vector<u32> *)> after;
@@ -1246,6 +1246,51 @@ std::vector<TestCase> Rdna2DotCases() {
 std::vector<TestCase> Rdna2Vop2Cases() {
   using O = ShaderOpcode;
   std::vector<TestCase> tests;
+  // The right shifts of a byte or word, written to every byte and word of the destination.
+  constexpr const char *shift_names[2][3] = {
+      {"Rdna2LshrrevSdwaPad", "Rdna2LshrrevSdwaSext", "Rdna2LshrrevSdwaPreserve"},
+      {"Rdna2AshrrevSdwaPad", "Rdna2AshrrevSdwaSext", "Rdna2AshrrevSdwaPreserve"}};
+  for (const u32 sign : {0u, 1u}) {
+    for (const u32 unused : {0u, 1u, 2u}) {
+      LaneTable shift;
+      shift.name = shift_names[sign][unused];
+      shift.opcodes = {sign != 0 ? O::V_ASHRREV_I32 : O::V_LSHRREV_B32};
+      shift.sources = 2;
+      for (const u32 value : {0x00000000u, 0x80000001u, 0x12345678u, 0xa1b2c3d4u, 0x7f80ff00u, 0xffffffffu}) {
+        for (const u32 count : {0u, 1u, 7u, 8u, 15u, 16u, 31u, 32u, 39u, 255u}) {
+          shift.rows.push_back({~count << 16u | count << 8u | 0x5au, value, 0xa1b2c3d4u, 0x5e6f7081u,
+                                0xa1b2c3d4u, 0x5e6f7081u, 0xa1b2c3d4u, 0x5e6f7081u, 0x5e6f7081u});
+        }
+      }
+      shift.emit = [=](std::vector<u32> *code) {
+        const u32 opcode = sign != 0 ? 0x18 : 0x16;
+        for (u32 selector = 0; selector < 6; ++selector) { // Count = byte 1, value = the full register.
+          code->push_back(EncodeVop2(opcode, 20 + selector, 249, 2));
+          code->push_back(EncodeVop2Sdwa(1, selector, unused, 1));
+        }
+        code->push_back(EncodeVop2(opcode, 26, 249, 2)); // The high word in and out.
+        code->push_back(EncodeVop2Sdwa(1, 5, unused, 1, 5, 0, sign));
+      };
+      shift.reference = [=](const u32 *source, u32 *dest, bool active, u32) {
+        const u32 count = (source[0] >> 8u) & 31u;
+        const auto shifted = [&](u32 value) {
+          return sign != 0 ? static_cast<u32>(static_cast<int32_t>(value) >> count) : value >> count;
+        };
+        const u32 high = sign != 0 ? static_cast<u32>(static_cast<int32_t>(source[1]) >> 16) : source[1] >> 16u;
+        for (u32 i = 0; active && i < 7; ++i) {
+          const u32 selector = std::min(i, 5u), result = shifted(i == 6 ? high : source[1]);
+          const u32 offset = selector < 4 ? selector * 8u : (selector - 4u) * 16u;
+          const u32 field = selector < 4 ? 0xffu : 0xffffu;
+          u32 filled = result & field;
+          if (unused == 1 && (filled & (field ^ (field >> 1u))) != 0) {
+            filled |= ~field;
+          }
+          dest[i] = (filled << offset) | (unused == 2 ? dest[i] & ~(field << offset) : 0u);
+        }
+      };
+      tests.push_back(MakeLaneTable(shift));
+    }
+  }
   LaneTable ldexp;
   ldexp.name = "Rdna2LdexpF16";
   ldexp.opcodes = {O::V_LDEXP_F16};
@@ -1685,6 +1730,98 @@ std::vector<TestCase> Rdna2Vop3Cases() {
   };
   tests.push_back(MakeLaneTable(sum));
 
+  LaneTable saturated;
+  saturated.name = "Rdna2AddSubNcU32Clamp";
+  saturated.opcodes = {O::V_ADD_NC_U32, O::V_SUB_NC_U32, O::V_SUBREV_NC_U32};
+  saturated.sources = 2;
+  for (u32 a : integers) {
+    for (u32 b : integers) {
+      saturated.rows.push_back({a, b, 1, 2, 3, 4, 5, 6});
+    }
+  }
+  saturated.emit = [](std::vector<u32> *code) {
+    for (u32 i = 0; i < 3; ++i) {
+      AppendVop3(code, 0x125 + i, 20 + i * 2, Vgpr(1), Vgpr(2));
+      AppendVop3(code, 0x125 + i, 21 + i * 2, Vgpr(1), Vgpr(2), 0, 0, 0, true);
+    }
+  };
+  saturated.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+    const int64_t a = source[0], b = source[1];
+    const int64_t exact[] = {a + b, a - b, b - a};
+    for (u32 i = 0; active && i < 3; ++i) {
+      dest[i * 2] = static_cast<u32>(exact[i]);
+      dest[i * 2 + 1] = static_cast<u32>(std::clamp<int64_t>(exact[i], 0, UINT32_MAX));
+    }
+  };
+  tests.push_back(MakeLaneTable(saturated));
+
+  // The long form of the f16 VOP2 operations, with the sign modifiers and clamp.
+  for (const bool clamp : {false, true}) {
+    LaneTable half;
+    half.name = clamp ? "Rdna2BinaryF16Clamp" : "Rdna2BinaryF16SourceModifiers";
+    half.opcodes = {O::V_ADD_F16, O::V_SUB_F16, O::V_SUBREV_F16, O::V_MUL_F16,
+                    O::V_FMAC_F16, O::V_MAX_F16, O::V_MIN_F16};
+    half.sources = 2;
+    constexpr u32 values[] = {0x3c00, 0x4000, 0xb800, 0x4200, 0xc100, 0x3555, 0x3bff, 0x0201, 0x8301, 0x7bff};
+    for (const u32 a : values) {
+      for (const u32 b : values) {
+        half.rows.push_back({0x12340000u | a, 0xabcd0000u | b, 0xaaaa5555u, 0xaaaa5555u, 0xaaaa5555u,
+                             0xaaaa5555u, 0xaaaa3800u, 0xaaaa5555u, 0xaaaa5555u});
+      }
+    }
+    constexpr std::array<u32, 7> opcodes = {0x132, 0x133, 0x134, 0x135, 0x136, 0x139, 0x13a};
+    half.emit = [=](std::vector<u32> *code) {
+      for (u32 i = 0; i < opcodes.size(); ++i) { // -src0, |src1|
+        AppendVop3(code, opcodes[i], 20 + i, Vgpr(1), Vgpr(2), 0, 2, 0, clamp, 0, 1);
+      }
+    };
+    half.reference = [=](const u32 *source, u32 *dest, bool active, u32) {
+      const double a = -HalfValue(source[0] & 0xffffu), b = std::fabs(HalfValue(source[1] & 0xffffu));
+      const double exact[] = {a + b, a - b, b - a, a * b, a * b + 0.5, std::max(a, b), std::min(a, b)};
+      for (u32 i = 0; active && i < std::size(exact); ++i) {
+        dest[i] = (dest[i] & 0xffff0000u) | HalfBits(clamp ? std::clamp(exact[i], 0.0, 1.0) : exact[i]);
+      }
+    };
+    tests.push_back(MakeLaneTable(half));
+  }
+
+  // Mode 0xf0 also keeps the f32 denormals; the f64 results are those of mode 0xc0.
+  LaneTable wide;
+  wide.name = "Rdna2F64KeepingF32Denormals";
+  wide.opcodes = {O::V_ADD_F64, O::V_MUL_F64, O::V_ADD_F32};
+  wide.sources = 5;
+  for (const uint64_t a : DoubleEdges) {
+    for (const uint64_t b : DoubleEdges) {
+      const double x = std::bit_cast<double>(a), y = std::bit_cast<double>(b);
+      if (std::isfinite(x) && std::isfinite(y)) {
+        wide.rows.push_back({static_cast<u32>(a), static_cast<u32>(a >> 32u), static_cast<u32>(b),
+                             static_cast<u32>(b >> 32u), 0x00400001u, 1, 2, 3, 4, 5});
+      }
+    }
+  }
+  wide.emit = [](std::vector<u32> *code) {
+    AppendVop3(code, 0x164, 20, Vgpr(1), Vgpr(3));
+    AppendVop3(code, 0x165, 22, Vgpr(1), Vgpr(3));
+    code->push_back(EncodeVop2(0x03, 24, InlineU32(0), 5));
+  };
+  wide.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+    const auto read = [&](u32 word) {
+      return std::bit_cast<double>(source[word] | (uint64_t{source[word + 1]} << 32u));
+    };
+    const double results[] = {read(0) + read(2), read(0) * read(2)};
+    for (u32 i = 0; active && i < 2; ++i) {
+      const auto bits = std::bit_cast<uint64_t>(results[i]);
+      dest[i * 2] = static_cast<u32>(bits);
+      dest[i * 2 + 1] = static_cast<u32>(bits >> 32u);
+    }
+    dest[4] = active ? source[4] : dest[4];
+  };
+  wide.finish = [](TestCase *test) {
+    test->requires_f32_denorm_preserve = true;
+    test->required_spirv = {"DenormPreserve 32"};
+  };
+  tests.push_back(MakeLaneTable(wide));
+
   // The 65-bit signed sum: 64 bits in the VGPR pair, the sign bit in the SGPR pair.
   LaneTable mad;
   mad.name = "Rdna2MadI64I32";
@@ -1892,6 +2029,9 @@ void CheckRdna2Limits() {
   }
   CheckRdna2Unsupported("V_DIV_FIXUP_F16 clamp", {EncodeVop3Word0(0x35f, 3, 0, 0, true),
                                                   EncodeVop3Word1(Vgpr(0), Vgpr(1), Vgpr(2))});
+  // The effect of omod on a half depends on the denormal mode.
+  CheckRdna2Unsupported("V_ADD_F16 omod",
+                        {EncodeVop3Word0(0x132, 3), EncodeVop3Word1(Vgpr(0), Vgpr(1), 0, 1)});
   // V_MULLIT_F32 and the f64 division helpers: the guide does not define their results.
   for (const u32 opcode : {0x150u, 0x160u, 0x16eu, 0x170u}) {
     CheckRdna2Unsupported("undefined VOP3",
