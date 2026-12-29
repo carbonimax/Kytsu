@@ -4,7 +4,11 @@
 #include "common/abi.h"
 #include "common/common.h"
 
+#include <cstddef>
+#include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 
 namespace Libs::Dialog {
 
@@ -76,16 +80,33 @@ std::string UserMessageText(const void* param);
 
 namespace SystemDialog {
 
-enum class Kind { Error, Signin };
+enum class Kind { Error, Signin, Message };
+
+// A button, and the answer the title gets when the player picks it.
+struct Choice {
+	std::string label;
+	int32_t     result    = 0;
+	int32_t     button_id = 0;
+};
+
+struct Content {
+	std::string           title;
+	std::string           text;
+	std::vector<Choice>   choices; // empty: the window stays until the title closes it
+	size_t                focus = 0;
+	std::optional<size_t> cancel; // the choice behind Circle and Escape
+};
 
 struct HostSnapshot {
-	Kind     kind;
-	uint64_t generation;
-	int32_t  error_code;
+	Kind                           kind;
+	uint64_t                       generation;
+	int32_t                        error_code;
+	std::shared_ptr<const Content> content; // Kind::Message only
 };
 
 struct VisualState {
 	bool     active;
+	bool     system_ui; // error and sign-in: the title sees the system UI over it
 	bool     background;
 	uint64_t revision;
 };
@@ -94,6 +115,7 @@ bool        GetHostSnapshot(HostSnapshot* snapshot);
 VisualState GetVisualState() noexcept;
 void        SetVisibilityCallback(void (*callback)());
 bool        HostClose(uint64_t generation);
+bool        HostChoose(uint64_t generation, size_t choice);
 
 } // namespace SystemDialog
 

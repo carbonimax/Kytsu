@@ -193,7 +193,7 @@ static int KYTY_SYSV_ABI SystemServiceGetStatus(SystemServiceStatus* status) {
 
 	const auto dialog                  = Dialog::SystemDialog::GetVisualState();
 	*status                            = SystemServiceStatus();
-	status->is_system_ui_overlaid      = dialog.active;
+	status->is_system_ui_overlaid      = dialog.system_ui;
 	status->is_in_background_execution = dialog.background;
 	{
 		std::scoped_lock lock(g_event_mutex);

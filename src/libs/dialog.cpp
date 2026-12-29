@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <utility>
 
 // NOLINTNEXTLINE(modernize-concat-nested-namespaces)
 namespace Libs::Dialog {
@@ -20,26 +21,50 @@ namespace {
 constexpr int DIALOG_STATUS_RUNNING  = 2;
 constexpr int DIALOG_STATUS_FINISHED = 3;
 
+// Answers shared by the message and save data dialogs (CommonDialog values, also used by the
+// commerce and sign-in dialogs).
+constexpr int DIALOG_RESULT_OK            = 0;
+constexpr int DIALOG_RESULT_USER_CANCELED = 1;
+constexpr int DIALOG_BUTTON_INVALID       = 0;
+constexpr int DIALOG_BUTTON_1             = 1; // also OK and Yes
+constexpr int DIALOG_BUTTON_2             = 2; // also No
+constexpr int DIALOG_ERROR_NOT_FINISHED   = static_cast<int>(0x80B80005u);
+
+using SystemDialog::Choice;
+using SystemDialog::Content;
+
 struct DialogState {
 	int      status     = 0;
 	uint64_t generation = 0;
+	bool     hidden     = false; // runs without a window (progress bars)
+	// Message and save data dialogs only.
+	std::shared_ptr<const Content> content;
+	Choice                         answer;
 };
 
 std::mutex  g_dialog_mutex;
 DialogState g_error;
 DialogState g_signin;
+DialogState g_message;
 uint64_t    g_dialog_generation        = 0;
 uint64_t    g_dialog_revision          = 0;
 int32_t     g_error_code               = 0;
 void (*g_dialog_visibility_callback)() = nullptr;
 
-void SetDialogStatus(DialogState& dialog, int status, std::unique_lock<std::mutex>& lock) {
-	const bool visibility_changed =
-	    (dialog.status == DIALOG_STATUS_RUNNING) != (status == DIALOG_STATUS_RUNNING);
-	dialog.status = status;
+bool IsVisible(const DialogState& dialog) {
+	return dialog.status == DIALOG_STATUS_RUNNING && !dialog.hidden;
+}
+
+void SetDialogStatus(DialogState& dialog, int status, std::unique_lock<std::mutex>& lock,
+                     bool hidden = false) {
+	const bool was_visible = IsVisible(dialog);
+	dialog.status          = status;
+	dialog.hidden          = hidden;
+	// Opening a dialog over its running predecessor also counts: the old window's answer is stale.
+	const bool visibility_changed = was_visible || IsVisible(dialog);
 	if (visibility_changed) {
 		g_dialog_revision++;
-		if (status == DIALOG_STATUS_RUNNING) {
+		if (IsVisible(dialog)) {
 			dialog.generation = ++g_dialog_generation;
 		}
 	}
@@ -50,6 +75,60 @@ void SetDialogStatus(DialogState& dialog, int status, std::unique_lock<std::mute
 	}
 }
 
+// Button sets of a message; the save data dialog uses the same values up to OkCancel.
+enum class ButtonType : int32_t {
+	Ok                  = 0,
+	YesNo               = 1,
+	None                = 2,
+	OkCancel            = 3,
+	Wait                = 5,
+	WaitCancel          = 6,
+	YesNoFocusNo        = 7,
+	OkCancelFocusCancel = 8,
+	TwoButtons          = 9,
+};
+
+void AddCancel(Content& content, const char* label) {
+	content.cancel = content.choices.size();
+	content.choices.push_back({.label     = label,
+	                           .result    = DIALOG_RESULT_USER_CANCELED,
+	                           .button_id = DIALOG_BUTTON_INVALID});
+}
+
+void AddButtons(Content& content, ButtonType type, const char* first = nullptr,
+                const char* second = nullptr) {
+	const auto add = [&](const char* label, int button_id) {
+		content.choices.push_back({.label = label, .button_id = button_id});
+	};
+	switch (type) {
+		case ButtonType::Ok: add("OK", DIALOG_BUTTON_1); return;
+		case ButtonType::YesNo:
+		case ButtonType::YesNoFocusNo:
+			add("Yes", DIALOG_BUTTON_1);
+			add("No", DIALOG_BUTTON_2);
+			content.focus = type == ButtonType::YesNoFocusNo ? 1 : 0;
+			return;
+		case ButtonType::OkCancel:
+		case ButtonType::OkCancelFocusCancel:
+			add("OK", DIALOG_BUTTON_1);
+			AddCancel(content, "Cancel");
+			content.focus = type == ButtonType::OkCancelFocusCancel ? 1 : 0;
+			return;
+		case ButtonType::None:
+		case ButtonType::Wait: return; // The title closes it.
+		case ButtonType::WaitCancel: AddCancel(content, "Cancel"); return;
+		case ButtonType::TwoButtons:
+			if (first != nullptr && second != nullptr) {
+				add(first, DIALOG_BUTTON_1);
+				add(second, DIALOG_BUTTON_2);
+				return;
+			}
+			break;
+	}
+	// Unknown buttons: the player can only leave the message, never confirm it.
+	AddCancel(content, "Close");
+}
+
 } // namespace
 
 namespace SystemDialog {
@@ -57,11 +136,15 @@ namespace SystemDialog {
 bool GetHostSnapshot(HostSnapshot* snapshot) {
 	std::scoped_lock lock(g_dialog_mutex);
 	if (g_signin.status == DIALOG_STATUS_RUNNING) {
-		*snapshot = {Kind::Signin, g_signin.generation, 0};
+		*snapshot = {Kind::Signin, g_signin.generation, 0, nullptr};
 		return true;
 	}
 	if (g_error.status == DIALOG_STATUS_RUNNING) {
-		*snapshot = {Kind::Error, g_error.generation, g_error_code};
+		*snapshot = {Kind::Error, g_error.generation, g_error_code, nullptr};
+		return true;
+	}
+	if (IsVisible(g_message)) {
+		*snapshot = {Kind::Message, g_message.generation, 0, g_message.content};
 		return true;
 	}
 	return false;
@@ -69,8 +152,9 @@ bool GetHostSnapshot(HostSnapshot* snapshot) {
 
 VisualState GetVisualState() noexcept {
 	std::scoped_lock lock(g_dialog_mutex);
-	const bool       signin = g_signin.status == DIALOG_STATUS_RUNNING;
-	return {g_error.status == DIALOG_STATUS_RUNNING || signin, signin, g_dialog_revision};
+	const bool       signin    = g_signin.status == DIALOG_STATUS_RUNNING;
+	const bool       system_ui = g_error.status == DIALOG_STATUS_RUNNING || signin;
+	return {system_ui || IsVisible(g_message), system_ui, signin, g_dialog_revision};
 }
 
 void SetVisibilityCallback(void (*callback)()) {
@@ -84,6 +168,18 @@ bool HostClose(uint64_t generation) {
 	if (dialog.status != DIALOG_STATUS_RUNNING || generation != dialog.generation) {
 		return false;
 	}
+	SetDialogStatus(dialog, DIALOG_STATUS_FINISHED, lock);
+	return true;
+}
+
+bool HostChoose(uint64_t generation, size_t choice) {
+	std::unique_lock lock(g_dialog_mutex);
+	auto&            dialog = g_message;
+	if (!IsVisible(dialog) || generation != dialog.generation ||
+	    choice >= dialog.content->choices.size()) {
+		return false;
+	}
+	dialog.answer = dialog.content->choices[choice];
 	SetDialogStatus(dialog, DIALOG_STATUS_FINISHED, lock);
 	return true;
 }
@@ -665,11 +761,9 @@ LIB_NAME("MsgDialog.native", "MsgDialog");
 
 constexpr int STATUS_NONE        = 0;
 constexpr int STATUS_INITIALIZED = 1;
-constexpr int STATUS_RUNNING     = 2;
-constexpr int STATUS_FINISHED    = 3;
-constexpr int RESULT_OK          = 0;
-constexpr int BUTTON_ID_OK       = 1;
+constexpr int MODE_USER_MSG      = 1;
 constexpr int MODE_PROGRESS_BAR  = 2;
+constexpr int MODE_SYSTEM_MSG    = 3;
 
 struct MsgDialogParam {
 	uint8_t  base_param[48];
@@ -684,17 +778,28 @@ struct MsgDialogParam {
 	uint32_t pad1;
 };
 
+struct MsgDialogButtonsParam {
+	const char* msg1;
+	const char* msg2;
+	uint8_t     reserved[32];
+};
+
+static_assert(sizeof(MsgDialogButtonsParam) == 48);
+
 struct MsgDialogUserMessageParam {
-	int32_t     button_type;
-	uint32_t    pad;
-	const char* msg;
-	void*       buttons_param;
-	uint8_t     reserved[24];
+	int32_t                      button_type;
+	uint32_t                     pad;
+	const char*                  msg;
+	const MsgDialogButtonsParam* buttons_param;
+	uint8_t                      reserved[24];
 };
 
 static_assert(sizeof(MsgDialogUserMessageParam) == 48);
 
-constexpr int32_t MODE_USER_MSG = 1;
+struct MsgDialogSystemMessageParam {
+	int32_t type;
+	uint8_t reserved[32];
+};
 
 struct MsgDialogResult {
 	int32_t mode;
@@ -703,14 +808,18 @@ struct MsgDialogResult {
 	uint8_t reserved[32];
 };
 
-static int g_status = STATUS_NONE;
-static int g_mode   = 0;
+static int g_mode = 0; // guarded by g_dialog_mutex
+
+static void SetStatus(int status) {
+	std::unique_lock lock(g_dialog_mutex);
+	g_mode = 0;
+	SetDialogStatus(g_message, status, lock);
+}
 
 int KYTY_SYSV_ABI MsgDialogInitialize() {
 	PRINT_NAME();
 
-	g_status = STATUS_INITIALIZED;
-	g_mode   = 0;
+	SetStatus(STATUS_INITIALIZED);
 
 	return OK;
 }
@@ -724,12 +833,49 @@ std::string UserMessageText(const void* param) {
 	return user->msg != nullptr ? std::string(user->msg) : std::string();
 }
 
+static const char* SystemMessageText(int32_t type) {
+	switch (type) {
+		case 0: return "There is no content in the store yet.";
+		case 1: return "Chat is restricted for this account.";
+		case 2: return "User-generated content is restricted for this account.";
+		case 4: return "The camera is not connected.";
+		case 5: return "Your profile picture and name are not shared.";
+		default: return nullptr;
+	}
+}
+
+// What the player sees, or null when the request cannot be shown.
+static std::shared_ptr<const Content> MakeContent(const MsgDialogParam& param) {
+	auto content   = std::make_shared<Content>();
+	content->title = "Message";
+	if (param.mode == MODE_USER_MSG && param.user_msg_param != nullptr) {
+		const auto* user    = static_cast<const MsgDialogUserMessageParam*>(param.user_msg_param);
+		const auto* buttons = user->buttons_param;
+		const auto  type    = static_cast<ButtonType>(user->button_type);
+		const bool  custom  = type == ButtonType::TwoButtons && buttons != nullptr;
+		content->text       = UserMessageText(&param);
+		AddButtons(*content, type, custom ? buttons->msg1 : nullptr,
+		           custom ? buttons->msg2 : nullptr);
+		return content;
+	}
+	if (param.mode == MODE_SYSTEM_MSG && param.sys_msg_param != nullptr) {
+		const auto type =
+		    static_cast<const MsgDialogSystemMessageParam*>(param.sys_msg_param)->type;
+		if (const auto* text = SystemMessageText(type); text != nullptr) {
+			content->text = text;
+			AddButtons(*content, ButtonType::Ok);
+			return content;
+		}
+	}
+	return nullptr;
+}
+
 int KYTY_SYSV_ABI MsgDialogOpen(const void* param) {
 	PRINT_NAME();
 
-	const auto* p = static_cast<const MsgDialogParam*>(param);
+	const auto*                    p = static_cast<const MsgDialogParam*>(param);
+	std::shared_ptr<const Content> content;
 	if (p != nullptr) {
-		g_mode = p->mode;
 		LOGF("\t size           = 0x%016" PRIx64 "\n"
 		     "\t mode           = %d\n"
 		     "\t user_msg_param = 0x%016" PRIx64 "\n"
@@ -739,12 +885,26 @@ int KYTY_SYSV_ABI MsgDialogOpen(const void* param) {
 		     p->size, p->mode, reinterpret_cast<uint64_t>(p->user_msg_param),
 		     reinterpret_cast<uint64_t>(p->prog_bar_param),
 		     reinterpret_cast<uint64_t>(p->sys_msg_param), p->user_id);
-		if (const auto text = UserMessageText(p); !text.empty()) {
-			Log::WriteToConsoleAndLog("Message dialog: " + text + "\n");
+		if (p->mode != MODE_PROGRESS_BAR) {
+			content = MakeContent(*p);
+			if (content == nullptr) {
+				Log::WriteToConsoleAndLog("Message dialog: unknown request (mode " +
+				                          std::to_string(p->mode) + "), answered \"cancelled\"\n");
+			} else if (!content->text.empty()) {
+				Log::WriteToConsoleAndLog("Message dialog: " + content->text + "\n");
+			}
 		}
 	}
 
-	g_status = (p != nullptr && p->mode == MODE_PROGRESS_BAR) ? STATUS_RUNNING : STATUS_FINISHED;
+	std::unique_lock lock(g_dialog_mutex);
+	g_mode            = p != nullptr ? p->mode : 0;
+	const bool bar    = g_mode == MODE_PROGRESS_BAR;
+	g_message.content = std::move(content);
+	// Until the player answers. A progress bar has no window and keeps its fixed answer.
+	g_message.answer   = bar ? Choice {.button_id = DIALOG_BUTTON_1}
+	                         : Choice {.result = DIALOG_RESULT_USER_CANCELED};
+	const bool running = bar || g_message.content != nullptr;
+	SetDialogStatus(g_message, running ? DIALOG_STATUS_RUNNING : DIALOG_STATUS_FINISHED, lock, bar);
 
 	return OK;
 }
@@ -752,33 +912,35 @@ int KYTY_SYSV_ABI MsgDialogOpen(const void* param) {
 int KYTY_SYSV_ABI MsgDialogUpdateStatus() {
 	PRINT_NAME();
 
-	return g_status;
+	std::scoped_lock lock(g_dialog_mutex);
+	return g_message.status;
 }
 
 int KYTY_SYSV_ABI MsgDialogGetStatus() {
 	PRINT_NAME();
 
-	return g_status;
+	std::scoped_lock lock(g_dialog_mutex);
+	return g_message.status;
 }
 
 int KYTY_SYSV_ABI MsgDialogGetResult(void* result) {
 	PRINT_NAME();
 
+	std::scoped_lock lock(g_dialog_mutex);
 	if (result != nullptr) {
 		auto* r      = static_cast<MsgDialogResult*>(result);
 		r->mode      = g_mode;
-		r->result    = RESULT_OK;
-		r->button_id = BUTTON_ID_OK;
+		r->result    = g_message.answer.result;
+		r->button_id = g_message.answer.button_id;
 	}
 
-	return OK;
+	return IsVisible(g_message) ? DIALOG_ERROR_NOT_FINISHED : OK;
 }
 
 int KYTY_SYSV_ABI MsgDialogTerminate() {
 	PRINT_NAME();
 
-	g_status = STATUS_NONE;
-	g_mode   = 0;
+	SetStatus(STATUS_NONE);
 
 	return OK;
 }
@@ -786,7 +948,11 @@ int KYTY_SYSV_ABI MsgDialogTerminate() {
 int KYTY_SYSV_ABI MsgDialogClose() {
 	PRINT_NAME();
 
-	g_status = STATUS_FINISHED;
+	std::unique_lock lock(g_dialog_mutex);
+	if (IsVisible(g_message)) {
+		g_message.answer = {.result = DIALOG_RESULT_OK}; // Closed by the title: no button chosen.
+	}
+	SetDialogStatus(g_message, DIALOG_STATUS_FINISHED, lock);
 
 	return OK;
 }

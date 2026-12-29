@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -180,6 +181,166 @@ bool TestMsgDialogUserText() {
 	passed               = CheckText(param, "", "null user message param") && passed;
 	return passed;
 }
+
+namespace Msg  = Libs::Dialog::MsgDialog;
+namespace Host = Libs::Dialog::SystemDialog;
+
+struct MsgButtons {
+	const char* first;
+	const char* second;
+	uint8_t     reserved[32];
+};
+
+struct MsgSystemMessage {
+	int32_t type;
+	uint8_t reserved[32];
+};
+
+struct MsgResult {
+	int32_t mode      = -1;
+	int32_t result    = -1;
+	int32_t button_id = -1;
+	uint8_t reserved[32] {};
+};
+
+constexpr int ERROR_NOT_FINISHED = static_cast<int>(0x80B80005u);
+constexpr int CHOICE_NONE        = -1;
+
+bool CheckMsgResult(int code, int result, int button, const char* stage) {
+	MsgResult out;
+	bool      passed = CheckStatus(Msg::MsgDialogGetResult(&out), code, stage);
+	passed           = CheckStatus(out.result, result, stage) && passed;
+	return CheckStatus(out.button_id, button, stage) && passed;
+}
+
+// Labels are joined with '|'; '*' marks the focus and '-' the cancel choice.
+std::string Describe(const Host::Content& content) {
+	std::string text;
+	for (size_t i = 0; i < content.choices.size(); ++i) {
+		text += i == 0 ? "" : "|";
+		text += i == content.focus ? "*" : "";
+		text += content.cancel == i ? "-" : "";
+		text += content.choices[i].label;
+	}
+	return text;
+}
+
+// Opens the message, checks what the player sees, then picks a choice (or closes it as the title).
+bool TestMsgAnswer(const MsgParam& param, const char* text, const char* buttons, int choice,
+                   int result, int button) {
+	bool passed = CheckStatus(Msg::MsgDialogInitialize(), 0, buttons);
+	passed      = CheckStatus(Msg::MsgDialogOpen(&param), 0, buttons) && passed;
+	for (int poll = 0; poll < 3; ++poll) {
+		passed = CheckStatus(Msg::MsgDialogUpdateStatus(), 2, buttons) && passed;
+	}
+	passed = CheckMsgResult(ERROR_NOT_FINISHED, 1, 0, buttons) && passed;
+
+	Host::HostSnapshot shown {};
+	if (!Host::GetHostSnapshot(&shown) || shown.kind != Host::Kind::Message ||
+	    shown.content == nullptr || shown.content->text != text ||
+	    Describe(*shown.content) != buttons || !Host::GetVisualState().active ||
+	    Host::GetVisualState().system_ui) {
+		std::fprintf(stderr, "SaveDataDialogTests: %s: got \"%s\" %s\n", buttons,
+		             shown.content ? shown.content->text.c_str() : "",
+		             shown.content ? Describe(*shown.content).c_str() : "no window");
+		return false;
+	}
+	const auto count = shown.content->choices.size();
+	passed = !Host::HostChoose(shown.generation, count) && !Host::HostClose(shown.generation) &&
+	         !Host::HostChoose(shown.generation + 1, 0) && passed;
+	passed = CheckStatus(Msg::MsgDialogGetStatus(), 2, buttons) && passed;
+	if (choice == CHOICE_NONE) {
+		passed = CheckStatus(Msg::MsgDialogClose(), 0, buttons) && passed;
+	} else {
+		passed = Host::HostChoose(shown.generation, static_cast<size_t>(choice)) && passed;
+	}
+	passed = CheckStatus(Msg::MsgDialogUpdateStatus(), 3, buttons) && passed;
+	passed = !Host::GetVisualState().active && !Host::HostChoose(shown.generation, 0) && passed;
+	passed = CheckMsgResult(0, result, button, buttons) && passed;
+	// A late close by the title must not replace the player's answer.
+	passed = CheckStatus(Msg::MsgDialogClose(), 0, buttons) && passed;
+	return CheckMsgResult(0, result, button, buttons) && passed;
+}
+
+bool TestMsgDialogAnswers() {
+	const char*    text = "Delete this level?";
+	MsgUserMessage user {};
+	user.msg = text;
+	MsgParam param {};
+	param.size           = sizeof(MsgParam);
+	param.mode           = 1;
+	param.user_msg_param = &user;
+	const auto test      = [&](int type, const char* buttons, int choice, int result, int button) {
+		user.button_type = type;
+		return TestMsgAnswer(param, text, buttons, choice, result, button);
+	};
+	bool passed = test(0, "*OK", 0, 0, 1);
+	passed      = test(0, "*OK", CHOICE_NONE, 0, 0) && passed;
+	passed      = test(1, "*Yes|No", 0, 0, 1) && passed;
+	passed      = test(1, "*Yes|No", 1, 0, 2) && passed;
+	passed      = test(2, "", CHOICE_NONE, 0, 0) && passed;
+	passed      = test(3, "*OK|-Cancel", 0, 0, 1) && passed;
+	passed      = test(3, "*OK|-Cancel", 1, 1, 0) && passed;
+	passed      = test(5, "", CHOICE_NONE, 0, 0) && passed;
+	passed      = test(6, "*-Cancel", 0, 1, 0) && passed;
+	passed      = test(7, "Yes|*No", 1, 0, 2) && passed;
+	passed      = test(8, "OK|*-Cancel", 0, 0, 1) && passed;
+	passed      = test(99, "*-Close", 0, 1, 0) && passed;
+	passed      = test(9, "*-Close", 0, 1, 0) && passed; // The labels are missing.
+	MsgButtons labels {.first = "Keep", .second = "Discard", .reserved = {}};
+	user.buttons_param = &labels;
+	passed             = test(9, "*Keep|Discard", 1, 0, 2) && passed;
+
+	MsgSystemMessage system {};
+	system.type         = 4;
+	param.mode          = 3;
+	param.sys_msg_param = &system;
+	passed = TestMsgAnswer(param, "The camera is not connected.", "*OK", 0, 0, 1) && passed;
+
+	// What cannot be shown is over at once and never confirmed.
+	system.type = 77;
+	passed      = CheckStatus(Msg::MsgDialogOpen(&param), 0, "unknown system message") && passed;
+	passed      = CheckStatus(Msg::MsgDialogGetStatus(), 3, "unknown system message") && passed;
+	passed      = CheckMsgResult(0, 1, 0, "unknown system message") && passed;
+	return passed;
+}
+
+bool TestMsgDialogReopenAndProgress() {
+	MsgUserMessage user {};
+	user.msg = "First";
+	MsgParam param {};
+	param.size           = sizeof(MsgParam);
+	param.mode           = 1;
+	param.user_msg_param = &user;
+	Host::HostSnapshot first {};
+	Host::HostSnapshot second {};
+	bool               passed = Msg::MsgDialogOpen(&param) == 0 && Host::GetHostSnapshot(&first);
+	user.msg                  = "Second";
+	passed = Msg::MsgDialogOpen(&param) == 0 && Host::GetHostSnapshot(&second) && passed;
+	// An answer to the first window must not reach the second one.
+	passed = passed && second.content->text == "Second" && first.content->text == "First" &&
+	         !Host::HostChoose(first.generation, 0) && Host::HostChoose(second.generation, 0);
+
+	param.mode = 2;
+	passed     = CheckStatus(Msg::MsgDialogOpen(&param), 0, "message progress bar") && passed;
+	passed     = CheckStatus(Msg::MsgDialogUpdateStatus(), 2, "message progress bar") && passed;
+	passed     = !Host::GetVisualState().active && !Host::GetHostSnapshot(&first) && passed;
+	passed     = CheckMsgResult(0, 0, 1, "running message progress bar") && passed;
+	passed     = CheckStatus(Msg::MsgDialogClose(), 0, "message progress bar") && passed;
+	passed     = CheckStatus(Msg::MsgDialogGetStatus(), 3, "message progress bar") && passed;
+	passed     = CheckMsgResult(0, 0, 1, "closed message progress bar") && passed;
+
+	param.mode = 1;
+	passed     = Msg::MsgDialogOpen(&param) == 0 && Host::GetVisualState().active && passed;
+	passed     = CheckStatus(Msg::MsgDialogTerminate(), 0, "terminate message") && passed;
+	passed     = CheckStatus(Msg::MsgDialogGetStatus(), 0, "terminate message") && passed;
+	if (!passed || Host::GetVisualState().active) {
+		std::fprintf(stderr, "SaveDataDialogTests: message reopen or progress bar\n");
+		return false;
+	}
+	return true;
+}
+
 struct DialogDirName {
 	char data[32];
 };
@@ -348,6 +509,8 @@ int main(int argc, char** argv) {
 	passed = CheckLatestStatus("second poll after Open") && passed;
 	if (!consistency_only) {
 		passed = TestMsgDialogUserText() && passed;
+		passed = TestMsgDialogAnswers() && passed;
+		passed = TestMsgDialogReopenAndProgress() && passed;
 		passed = TestRunningThenFinished(param) && passed;
 		passed = TestCloseAndReset(param) && passed;
 		passed = TestInvalidArguments() && passed;
