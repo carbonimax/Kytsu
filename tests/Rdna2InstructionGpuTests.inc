@@ -12,7 +12,7 @@ struct LaneTable {
   std::vector<ShaderOpcode> opcodes;
   std::vector<std::vector<u32>> rows; // The sources, then the initial destinations.
   u32 sources = 0;
-  u32 float_mode = 0xf0; // Keep every denormal, round to nearest even. F64 needs 0xc0.
+  u32 float_mode = 0xf0; // Keep every denormal, round to nearest even. F64 also runs in 0xc0.
   // Emits the instructions with EXEC = Exec, then (optional) code with every lane enabled.
   std::function<void(std::vector<u32> *)> emit;
   std::function<void(std::vector<u32> *)> after;
@@ -1784,6 +1784,43 @@ std::vector<TestCase> Rdna2Vop3Cases() {
     };
     tests.push_back(MakeLaneTable(half));
   }
+
+  // Mode 0xf0 also keeps the f32 denormals; the f64 results are those of mode 0xc0.
+  LaneTable wide;
+  wide.name = "Rdna2F64KeepingF32Denormals";
+  wide.opcodes = {O::V_ADD_F64, O::V_MUL_F64, O::V_ADD_F32};
+  wide.sources = 5;
+  for (const uint64_t a : DoubleEdges) {
+    for (const uint64_t b : DoubleEdges) {
+      const double x = std::bit_cast<double>(a), y = std::bit_cast<double>(b);
+      if (std::isfinite(x) && std::isfinite(y)) {
+        wide.rows.push_back({static_cast<u32>(a), static_cast<u32>(a >> 32u), static_cast<u32>(b),
+                             static_cast<u32>(b >> 32u), 0x00400001u, 1, 2, 3, 4, 5});
+      }
+    }
+  }
+  wide.emit = [](std::vector<u32> *code) {
+    AppendVop3(code, 0x164, 20, Vgpr(1), Vgpr(3));
+    AppendVop3(code, 0x165, 22, Vgpr(1), Vgpr(3));
+    code->push_back(EncodeVop2(0x03, 24, InlineU32(0), 5));
+  };
+  wide.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+    const auto read = [&](u32 word) {
+      return std::bit_cast<double>(source[word] | (uint64_t{source[word + 1]} << 32u));
+    };
+    const double results[] = {read(0) + read(2), read(0) * read(2)};
+    for (u32 i = 0; active && i < 2; ++i) {
+      const auto bits = std::bit_cast<uint64_t>(results[i]);
+      dest[i * 2] = static_cast<u32>(bits);
+      dest[i * 2 + 1] = static_cast<u32>(bits >> 32u);
+    }
+    dest[4] = active ? source[4] : dest[4];
+  };
+  wide.finish = [](TestCase *test) {
+    test->requires_f32_denorm_preserve = true;
+    test->required_spirv = {"DenormPreserve 32"};
+  };
+  tests.push_back(MakeLaneTable(wide));
 
   // The 65-bit signed sum: 64 bits in the VGPR pair, the sign bit in the SGPR pair.
   LaneTable mad;
