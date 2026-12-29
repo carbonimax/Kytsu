@@ -55,8 +55,11 @@ static_assert(std::is_trivially_copyable_v<PermlaneFlags>);
 struct IntegerCompareFlags {
 	bool register_index = false;
 	// V_MOVRELS: registers in the half this test selects; 0 when it holds the v0 of an M0 past them.
-	uint32_t register_span = 0;
+	uint16_t register_span = 0;
+	// Address of the MOVREL this test belongs to.
+	uint32_t pc = 0;
 };
+static_assert(sizeof(IntegerCompareFlags) <= sizeof(uint64_t));
 
 struct FPCompareFlags {
 	bool flush_input_denorms = false;

@@ -667,8 +667,9 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		IR::RemoveIdentities(program);
 		IR::EliminateDeadCode(program.blocks);
 	};
-	// The array keeps every register of its window alive. When bounds of M0 leave each MOVREL a few
-	// candidates (the array starts at a window of 16), selects between those are cheaper.
+	// The array keeps every register of its window alive, and costs a scratch access for each read or
+	// write once the driver spills it. When bounds of M0 leave each MOVREL a few candidates (the array
+	// starts at a window of 16), selects between those are cheaper, however many MOVRELs share an M0.
 	if (ir.vgpr_array_count != 0 && IR::MovRelCountedLoops()) {
 		translate_options.vgpr_array = false;
 		auto selects = Frontend::TranslateProgram(decoded, cfg, translate_options);
