@@ -257,3 +257,244 @@
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // A 64x64 color, depth and stencil target drawn with a shader that needs no buffers: vertices 0-3
+  // are a strip over columns 0-15, 4-7 one over columns 32-47 (only the low three bits count).
+  struct CorrectionDraws {
+    static constexpr uintptr_t base = 0x0000000205000000ull;
+    static constexpr uint64_t allocation_size = 0x200000;
+    static constexpr uint32_t extent = 64;
+    static constexpr uint64_t depth_address = base + 0x40000;
+    static constexpr uint64_t stencil_address = base + 0x80000;
+    static constexpr float stored_depth = 0.25f;
+    static constexpr uint8_t stored_stencil = 0x11;
+
+    VulkanHarness &harness;
+    const char *name;
+    int64_t direct_offset = -1;
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    std::optional<RenderContext> context;
+    uint64_t indices = base + 0x100000; // each draw has its own: draws may share one copy of an address
+
+    CorrectionDraws(VulkanHarness &owner, const char *test_name, uint32_t layers = 1)
+        : harness(owner), name(test_name) {
+      harness.EnsureRuntimeContext();
+      void *mapped = reinterpret_cast<void *>(base);
+      Require(name, "mapping",
+              LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x200000, 0,
+                  &direct_offset) == 0 &&
+                  LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                           direct_offset, 0x200000) == 0 &&
+                  mapped == reinterpret_cast<void *>(base),
+              "draw allocation failed");
+      std::memset(mapped, 0, allocation_size);
+      std::fill_n(reinterpret_cast<float *>(depth_address), 0x40000 / sizeof(float), stored_depth);
+      std::memset(reinterpret_cast<void *>(stencil_address), stored_stencil, 0x40000);
+      static const std::vector<u32> vertex_code = [] {
+        std::vector<u32> code;
+        code.push_back(EncodeVop2(0x1b, 1, InlineU32(1), 5));
+        code.push_back(EncodeVop1(0x06, 1, Vgpr(1)));
+        code.push_back(EncodeVop2(0x16, 2, InlineU32(1), 5));
+        code.push_back(EncodeVop2(0x1b, 2, InlineU32(1), 2));
+        code.push_back(EncodeVop1(0x06, 2, Vgpr(2)));
+        code.push_back(EncodeVop2(0x16, 3, InlineU32(2), 5));
+        code.push_back(EncodeVop2(0x1b, 3, InlineU32(1), 3));
+        code.push_back(EncodeVop1(0x06, 3, Vgpr(3)));
+        AppendVMovLiteral(&code, 7, 0x3f000000u); // 0.5
+        AppendVMovLiteral(&code, 8, 0xbf800000u); // -1
+        code.push_back(EncodeVop2(0x08, 1, Vgpr(7), 1));
+        code.push_back(EncodeVop2(0x03, 1, Vgpr(3), 1));
+        code.push_back(EncodeVop2(0x03, 1, Vgpr(8), 1));
+        code.push_back(EncodeVop2(0x03, 2, Vgpr(2), 2));
+        code.push_back(EncodeVop2(0x03, 2, Vgpr(8), 2));
+        AppendVMovU32(&code, 0, 0);
+        AppendVMovLiteral(&code, 6, 0x3f800000u);
+        code.push_back(EncodeExp0(0x0c, 0xf, false));
+        code.push_back(EncodeExp1(1, 2, 0, 6));
+        code.push_back(EncodeExp0(0x20, 0xf));
+        code.push_back(EncodeExp1(1, 2, 0, 6));
+        AppendEnd(&code);
+        return code;
+      }();
+      static const std::vector<u32> pixel_code = [] {
+        std::vector<u32> code;
+        AppendVMovLiteral(&code, 0, 0x3f800000u);
+        code.push_back(EncodeExp0(0x00, 0xf, true, false, true));
+        code.push_back(EncodeExp1(0, 0, 0, 0));
+        AppendEnd(&code);
+        return code;
+      }();
+      static ShaderUserData vertex_user_data{};
+      const auto vertex_address = reinterpret_cast<uint64_t>(vertex_code.data());
+      const auto pixel_address = reinterpret_cast<uint64_t>(pixel_code.data());
+      ShaderMapUserData(vertex_address,
+                        {.type = Prospero::ShaderBinaryType::kGs, .user_data = &vertex_user_data,
+                         .code_size_bytes = static_cast<u32>(vertex_code.size() * sizeof(u32))});
+      ShaderMapUserData(pixel_address,
+                        {.type = Prospero::ShaderBinaryType::kPs,
+                         .code_size_bytes = static_cast<u32>(pixel_code.size() * sizeof(u32))});
+      registers.SetViewportTransformControl(0x300);
+      registers.SetViewportScaleOffset(0, extent / 2, extent / 2, extent / 2, extent / 2, 1, 0);
+      registers.SetViewportZMax(0, 1);
+      registers.SetScreenScissor(0, 0, extent, extent);
+      registers.SetGenericScissor(0, 0, extent, extent, false);
+      registers.SetViewportScissorTL(0, 0, 0, false);
+      registers.SetViewportScissorBR(0, extent, extent);
+      Scissor(0, 0, extent, extent);
+      registers.SetRenderTargetMask(0xf);
+      registers.SetShaderMask(0xf);
+      registers.SetPsInControl(0x8000);
+      registers.SetColorBase(0, {.addr = base});
+      registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k8_8_8_8,
+                                 .channel_type = Prospero::ChannelType::kUNorm,
+                                 .channel_order = Prospero::ChannelOrder::kStandard});
+      registers.SetColorAttrib2(0, {.height = extent - 1, .width = extent - 1});
+      registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kRenderTarget, .dimension = 1});
+      registers.SetTargetOutputMode(0, 9);
+      HW::DepthRenderTarget target{};
+      target.z_info.format = Prospero::DepthFormat::kZ32F;
+      target.stencil_info.format = Prospero::StencilFormat::k8UInt;
+      target.stencil_info.htile_stencil_disabled = true;
+      target.z_read_base_addr = target.z_write_base_addr = depth_address;
+      target.stencil_read_base_addr = target.stencil_write_base_addr = stencil_address;
+      target.size = {extent - 1, extent - 1, true};
+      target.depth_view.slice_max = layers - 1;
+      registers.SetDepthRenderTarget(target);
+      user_config.SetPrimitiveType(Prospero::PrimitiveType::kTriStrip);
+      shaders.SetEsShaderBase(vertex_address);
+      shaders.SetPsShaderBase(pixel_address);
+      context.emplace(harness.m_runtime_context);
+      context->GetCommandScheduler().Begin(registers, user_config, shaders);
+      context->MapMemory(base, allocation_size);
+    }
+
+    ~CorrectionDraws() {
+      context->UnmapMemory(base, allocation_size);
+      context->GetCommandScheduler().Finish();
+      RequireVulkanSuccess(harness.m_device.waitIdle(), "vkDeviceWaitIdle");
+      context.reset();
+      Require(name, "release",
+              LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                  LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+              "draw allocation release failed");
+    }
+
+    void Scissor(int left, int top, int right, int bottom) {
+      registers.SetWindowScissor(left, top, right, bottom, false);
+    }
+
+    template <typename T> void Draw(Prospero::IndexType type, std::initializer_list<T> values) {
+      std::memcpy(reinterpret_cast<void *>(indices), values.begin(), values.size() * sizeof(T));
+      RenderExecutorTestAccess::DrawIndex(
+          context->GetRenderExecutor(), context->GetCommandScheduler().Current(),
+          {.index_count = static_cast<uint32_t>(values.size()),
+           .index_addr = reinterpret_cast<const void *>(indices),
+           .instance_count = 1,
+           .index_type_and_size = static_cast<uint32_t>(type)});
+      indices += 0x10000;
+    }
+
+    std::vector<u32> Color() {
+      RenderColorInfo color{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(
+          context->GetRenderExecutor(), context->GetCommandScheduler().Current(), color, 0);
+      Require(name, "color target", static_cast<bool>(color.image_id), "no color target is bound");
+      auto texels = harness.ReadCachedTexel(name, *context, color.image_id, {}, {extent, extent, 1});
+      RenderExecutorTestAccess::ResetBindings(context->GetRenderExecutor());
+      return texels;
+    }
+
+    // Depth as float bits, or stencil bytes.
+    std::vector<u32> Depth(uint32_t layer = 0, bool stencil = false) {
+      const auto control = registers.GetDepthControl();
+      auto tests = control;
+      tests.z_enable = tests.stencil_enable = true;
+      registers.SetDepthControl(tests);
+      RenderDepthInfo depth{};
+      auto &scheduler = context->GetCommandScheduler();
+      RenderExecutorTestAccess::ResolveRenderDepthTarget(context->GetRenderExecutor(),
+                                                         scheduler.Current(), depth);
+      registers.SetDepthControl(control);
+      Require(name, "depth target", static_cast<bool>(depth.image_id), "no depth target is bound");
+      if (!stencil) {
+        auto texels = harness.ReadCachedTexel(name, *context, depth.image_id, {}, {extent, extent, 1},
+                                              layer);
+        RenderExecutorTestAccess::ResetBindings(context->GetRenderExecutor());
+        return texels;
+      }
+      auto probe = harness.CreateHostBuffer(name, extent * extent,
+                                            vk::BufferUsageFlagBits::eTransferDst, {});
+      const vk::BufferImageCopy copy{0, 0, 0, {vk::ImageAspectFlagBits::eStencil, 0, layer, 1}, {},
+                                     {extent, extent, 1}};
+      scheduler.Current().EndRendering();
+      context->GetTextureCache().GetImage(depth.image_id)
+          .Download(std::span{&copy, 1}, probe.buffer, 0, probe.size);
+      scheduler.Finish();
+      RequireVulkanSuccess(harness.m_device.waitIdle(), "vkDeviceWaitIdle");
+      const auto words = harness.ReadBuffer(name, probe, extent * extent / 4);
+      harness.DestroyBuffer(&probe);
+      RenderExecutorTestAccess::ResetBindings(context->GetRenderExecutor());
+      std::vector<u32> texels(extent * extent);
+      for (size_t i = 0; i < texels.size(); i++) texels[i] = (words[i / 4] >> (i % 4 * 8)) & 0xffu;
+      return texels;
+    }
+
+    // texel(x, y) gives the value expected there.
+    void Expect(const char *label, const std::vector<u32> &texels, auto &&texel) {
+      uint32_t wrong = 0;
+      for (uint32_t y = 0; y < extent; y++) {
+        for (uint32_t x = 0; x < extent; x++) {
+          const u32 expected = texel(x, y);
+          if (texels[y * extent + x] != expected && wrong++ < 4) {
+            std::printf("[gpu]     %s %s: (%u,%u) is %08x, expected %08x\n", name, label, x, y,
+                        texels[y * extent + x], expected);
+          }
+        }
+      }
+      Require(name, label, wrong == 0, "the target does not hold the expected texels");
+    }
+
+    static bool FirstStrip(uint32_t x) { return x < 16; }
+    static bool SecondStrip(uint32_t x) { return x >= 32 && x < 48; }
+  };
+
+  // A depth or stencil clear by register reaches the draw's scissor, on every layer of the view.
+  void CheckScissoredDepthClear() {
+    CorrectionDraws draws(*this, "ScissoredDepthClear", 2);
+    const auto bits = [](float value) { return std::bit_cast<u32>(value); };
+    const auto clear = [&](float depth, uint8_t stencil, std::array<int, 4> rect) {
+      draws.registers.SetDepthClearValue(depth);
+      draws.registers.SetStencilClearValue(stencil);
+      draws.Scissor(rect[0], rect[1], rect[2], rect[3]);
+      draws.Draw<uint16_t>(Prospero::IndexType::kIndex16, {0, 1, 2, 3});
+    };
+    const auto inside = [](std::array<int, 4> rect, uint32_t x, uint32_t y) {
+      return int(x) >= rect[0] && int(y) >= rect[1] && int(x) < rect[2] && int(y) < rect[3];
+    };
+    constexpr std::array<int, 4> first{8, 16, 24, 40}, second{40, 0, 56, 8}, empty{30, 30, 30, 30};
+    draws.registers.SetRenderTargetMask(0);
+    draws.registers.SetRenderControl({.depth_clear_enable = true, .stencil_clear_enable = true});
+    // In one pass: nothing reads the target in between.
+    clear(0.75f, 0x5a, first);
+    clear(0.5f, 0xc3, second);
+    clear(1.0f, 0xff, empty);
+    for (uint32_t layer = 0; layer < 2; layer++) {
+      draws.Expect("scissored depth clears", draws.Depth(layer), [&](uint32_t x, uint32_t y) {
+        return inside(first, x, y) ? bits(0.75f) : inside(second, x, y) ? bits(0.5f)
+                                                 : bits(CorrectionDraws::stored_depth);
+      });
+      draws.Expect("scissored stencil clears", draws.Depth(layer, true), [&](uint32_t x, uint32_t y) {
+        return inside(first, x, y) ? 0x5au : inside(second, x, y) ? 0xc3u
+                                           : u32{CorrectionDraws::stored_stencil};
+      });
+    }
+    clear(0.875f, 0x77, {0, 0, 64, 64});
+    for (uint32_t layer = 0; layer < 2; layer++) {
+      draws.Expect("whole depth clear", draws.Depth(layer), [&](uint32_t, uint32_t) { return bits(0.875f); });
+      draws.Expect("whole stencil clear", draws.Depth(layer, true), [](uint32_t, uint32_t) { return 0x77u; });
+    }
+    std::printf("[gpu]     %-32s ok\n", draws.name);
+  }
+

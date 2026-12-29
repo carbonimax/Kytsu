@@ -677,6 +677,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			meta_aspects &= ~vk::ImageAspectFlags {vk::ImageAspectFlagBits::eStencil};
 		}
 		depth.load_clear_aspects = DepthLoadClearAspects(depth, false);
+		vk::ImageAspectFlags htile_clears;
+		if (depth.guest_htile_clear) {
+			htile_clears = vk::ImageAspectFlagBits::eDepth;
+		}
 		const auto meta_layers = std::min(state.num_layers, depth.desc.view_info.layer_count);
 		// A load clear in a pass rendering fewer layers than the view also cleared the other
 		// layers (seen on AMD): use it only when the pass renders the whole view.
@@ -684,12 +688,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		                            meta_aspects, {depth.depth_clear_value, depth.stencil_clear_value},
 		                            meta_layers == depth.desc.view_info.layer_count)) {
 			depth.load_clear_aspects |= meta_aspects;
+			htile_clears |= meta_aspects;
 		}
 		auto& image = cache.GetImage(depth.image_id);
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
-		if (depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) {
-			image.depth_clear_seq = image.gpu_write_seq;
-		}
 		const auto draw_writes = depth.AttachmentWriteAspects();
 		vk::ImageAspectFlags sampled_aspects;
 		for (const auto* stage: stages) {
@@ -748,6 +750,23 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		state.num_layers          = std::min(state.num_layers,
 		                                     ClampLayersToBacking(image, view.base_layer, view.layer_count,
 		                                                          depth.desc.info.data.address, "depth"));
+		// An HTile clear covers whole layers; a register clear only reaches the draw's scissor.
+		// shortcut: viewport 0's scissor, take each viewport's when a clear draw selects others.
+		const auto& regs = buffer.GetRegisters();
+		const auto  rect = calc_final_scissor(regs.GetScreenViewport(), regs.GetScanModeControl(),
+		                                      {state.width, state.height}, 0);
+		depth.rect_clear_aspects = {};
+		if (rect.left > 0 || rect.top > 0 || rect.right < static_cast<int>(state.width) ||
+		    rect.bottom < static_cast<int>(state.height)) {
+			depth.rect_clear_aspects = depth.load_clear_aspects & ~htile_clears;
+			depth.clear_rect.offset  = vk::Offset2D {rect.left, rect.top};
+			depth.clear_rect.extent  = vk::Extent2D {static_cast<uint32_t>(std::max(rect.right - rect.left, 0)),
+			                                         static_cast<uint32_t>(std::max(rect.bottom - rect.top, 0))};
+		}
+		const auto load_clears = depth.load_clear_aspects & ~depth.rect_clear_aspects;
+		if (load_clears & vk::ImageAspectFlagBits::eDepth) {
+			image.depth_clear_seq = image.gpu_write_seq;
+		}
 		auto&      attachment     = state.depth_stencil_attachment;
 		attachment.image_view     = image_view;
 		attachment.image_layout   = layout;
@@ -756,10 +775,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		attachment.clear_value[1] = depth.stencil_clear_value;
 		attachment.has_depth      = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eDepth);
 		attachment.depth_clear =
-		    static_cast<bool>(depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth);
+		    static_cast<bool>(load_clears & vk::ImageAspectFlagBits::eDepth);
 		attachment.has_stencil    = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eStencil);
 		attachment.stencil_clear =
-		    static_cast<bool>(depth.load_clear_aspects & vk::ImageAspectFlagBits::eStencil);
+		    static_cast<bool>(load_clears & vk::ImageAspectFlagBits::eStencil);
 	}
 	if (color_count == 0 && !depth.image_id) {
 		const auto& limits = buffer.GetGraphics().GetPhysicalDeviceProperties().limits;
@@ -2625,6 +2644,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 				                        &layers);
 			}
 			buffer.BeginRendering(targets[window]);
+			if (depth.rect_clear_aspects && depth.clear_rect.extent.width != 0 && depth.clear_rect.extent.height != 0) {
+				const auto& words = targets[window].depth_stencil_attachment.clear_value;
+				vk::ClearAttachment clear {depth.rect_clear_aspects};
+				clear.clearValue.depthStencil = vk::ClearDepthStencilValue {std::bit_cast<float>(words[0]), words[1]};
+				const vk::ClearRect area {depth.clear_rect, 0, targets[window].num_layers};
+				vk_buffer.clearAttachments(1, &clear, 1, &area);
+			}
 			if (window == 0) {
 				vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 			}

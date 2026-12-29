@@ -75919,6 +75919,11 @@ int main(int argc, char **argv) {
     vulkan.CheckEvictedHtileState();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--scissored-depth-clear-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckScissoredDepthClear();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckUnifiedTextureCacheFlow();
