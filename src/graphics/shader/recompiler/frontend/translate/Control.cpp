@@ -483,7 +483,9 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 			const auto upper = ir.ULessThan(IR::U32(IR::Value(i * span - 1u)), m0);
 			const bool past_end = i + 1u == level.size();
 			upper.Instruction()->SetFlags(IR::IntegerCompareFlags {
-			    .register_index = true, .register_span = past_end || !MovrelStride() ? 0u : span});
+			    .register_index = true,
+			    .register_span  = static_cast<uint16_t>(past_end || !MovrelStride() ? 0u : span),
+			    .pc             = inst.pc});
 			level[i / 2]     = ir.Select(upper, level[i], level[i - 1]);
 		}
 		if (level.size() % 2u != 0u) {
@@ -537,7 +539,7 @@ void Translator::V_MOVRELD_B32(const Decoder::Instruction& inst) {
 	for (uint32_t index = base; index < tuple_end; index++) {
 		const auto reg   = static_cast<IR::VectorReg>(index);
 		const auto match = ir.IEqual(m0, IR::U32(IR::Value(index - base)));
-		match.Instruction()->SetFlags(IR::IntegerCompareFlags {.register_index = true});
+		match.Instruction()->SetFlags(IR::IntegerCompareFlags {.register_index = true, .pc = inst.pc});
 		const auto write = ir.LogicalAnd(exec, match);
 		ir.SetVectorReg(reg, ir.Select(write, value, ir.GetVectorReg(reg)));
 	}

@@ -143,7 +143,7 @@ TEST(MovRelPruning, StepFoldsTestsTowardsEitherHalf) {
 	const Value lane(&block.AppendNewInst(ValueOpcode::LaneId));
 	const Value field(&block.AppendNewInst(ValueOpcode::BitwiseAnd32, {lane, Value(7u)}));
 	const Value m0(&block.AppendNewInst(ValueOpcode::IMul32, {field, Value(5u)}));
-	const auto  test = [&](Value index, uint32_t first, uint32_t span) {
+	const auto  test = [&](Value index, uint32_t first, uint16_t span) {
 		auto& compare = block.AppendNewInst(ValueOpcode::ULessThan32, {Value(first - 1u), index});
 		compare.SetFlags(IntegerCompareFlags {.register_index = true, .register_span = span});
 		return &block.AppendNewInst(ValueOpcode::SelectU32, {Value(&compare), Value(7u), Value(8u)});
@@ -166,7 +166,7 @@ TEST(MovRelPruning, StepFoldsTestsTowardsEitherHalf) {
 TEST(MovRelPruning, StrideFoldsTestsInsideAVector) {
 	Block       block;
 	const Value index(&block.AppendNewInst(ValueOpcode::LaneId));
-	const auto  test = [&](Value m0, uint32_t first, uint32_t span) {
+	const auto  test = [&](Value m0, uint32_t first, uint16_t span) {
 		auto& compare = block.AppendNewInst(ValueOpcode::ULessThan32, {Value(first - 1u), m0});
 		compare.SetFlags(IntegerCompareFlags {.register_index = true, .register_span = span});
 		return &block.AppendNewInst(ValueOpcode::SelectU32, {Value(&compare), Value(7u), Value(8u)});
@@ -185,6 +185,20 @@ TEST(MovRelPruning, StrideFoldsTestsInsideAVector) {
 	EXPECT_NE(between->Arg(0), Value(false));
 	EXPECT_NE(past_end->Arg(0), Value(false));
 	EXPECT_NE(unknown->Arg(0), Value(false));
+}
+
+// Reads that share an M0 do not add up: each has its own selects.
+TEST(MovRelPruning, CountsTheTestsOfOneMovRel) {
+	Block       block;
+	const Value index(&block.AppendNewInst(ValueOpcode::LaneId));
+	for (uint32_t read = 0; read < 4; ++read) {
+		for (uint32_t reg = 0; reg < 5 + read; ++reg) {
+			auto& compare = block.AppendNewInst(ValueOpcode::IEqual32, {index, Value(reg)});
+			compare.SetFlags(IntegerCompareFlags {.register_index = true, .pc = 4u * read});
+			block.AppendNewInst(ValueOpcode::SelectU32, {Value(&compare), Value(7u), Value(8u)});
+		}
+	}
+	EXPECT_EQ(PruneMovRelCandidates({&block}), 8u);
 }
 
 enum class CountedLoop { Bounded, NotLive, NoCounter, InnerLoop };

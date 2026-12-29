@@ -139,10 +139,10 @@ public:
 			location->range = {widen ? UINT32_MAX : next.maximum, next.bits, next.step};
 			for (auto* reader: location->readers) Queue(*reader);
 		}
-		uint32_t                                  most = 0;
-		std::unordered_map<const Inst*, uint32_t> left;
+		uint32_t                               most = 0;
+		std::unordered_map<uint32_t, uint32_t> left;
 		for (auto* compare: compares) {
-			const auto span = compare->Flags<IntegerCompareFlags>().register_span;
+			const auto [index, span, pc] = compare->Flags<IntegerCompareFlags>();
 			const auto m0   = Index(*compare);
 			compare->SetFlags(IntegerCompareFlags {});
 			if (m_locations.at({compare, false}).range.maximum == 0) {
@@ -151,8 +151,7 @@ public:
 				// Nor can M0 be in the lower half: only the upper one is left.
 				compare->ReplaceUsesWith(Value(true));
 			} else {
-				const auto* m0 = compare->Arg(IndexOperand(*compare)).Resolve().TryInstruction();
-				most           = std::max(most, ++left[m0]);
+				most = std::max(most, ++left[pc]);
 			}
 		}
 		return most;

@@ -44528,6 +44528,74 @@ TestCase Vop1MoveRelCountedLoop(bool constant_limit) {
   return test;
 }
 
+enum class MoveRelIndex { Step, Sum, Wraps, Unbounded };
+
+// Eight V_MOVRELS from v12-v19 and a V_MOVRELD from v12 share one M0 in a waterfall, over a window that
+// ends at v75. M0 is a field of three bits times 5 (0 to 35), or the sum of two such products (0 to 40):
+// few enough registers for selects. A sum that can wrap and an M0 straight from memory can reach
+// anything, so they keep the register array: past v75 a read gives v0 and a write is dropped.
+TestCase Vop1MoveRelIndex(MoveRelIndex index) {
+  using O = ShaderOpcode;
+  TestCase test;
+  test.name = index == MoveRelIndex::Step    ? "Vop1MoveRelIndexStep"
+              : index == MoveRelIndex::Sum   ? "Vop1MoveRelIndexSum"
+              : index == MoveRelIndex::Wraps ? "Vop1MoveRelIndexWraps"
+                                             : "Vop1MoveRelIndexUnbounded";
+  test.compute_info.wave_size = test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.has_compute_info = true;
+  auto &code = test.code;
+  for (u32 reg = 12; reg < 76; ++reg) AppendVMovU32(&code, reg, reg);
+  AppendVMovU32(&code, 7, 1000);
+  AppendVMovU32(&code, 3, 0);
+  code.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 0));
+  AppendBufferLoadDword(&code, 6, 2);
+  if (index == MoveRelIndex::Unbounded) {
+    code.push_back(EncodeVop1(0x01, 5, Vgpr(6)));
+  } else {
+    AppendVop3(&code, 0x148, 5, Vgpr(6), InlineU32(12), InlineU32(3));  // V_BFE_U32
+    code.push_back(EncodeVop2(0x0b, 5, InlineU32(5), 5));               // V_MUL_U32_U24
+  }
+  if (index == MoveRelIndex::Sum) {
+    AppendVop3(&code, 0x148, 4, Vgpr(6), InlineU32(20), InlineU32(1));
+    code.push_back(EncodeVop2(0x0b, 4, InlineU32(5), 4));
+    code.push_back(EncodeVop2(0x25, 5, Vgpr(4), 5));
+  } else if (index == MoveRelIndex::Wraps) {
+    code.insert(code.end(), {EncodeVop2(0x25, 5, 255, 5), 0u - 5u});
+  }
+  code.insert(code.end(), {EncodeSop1(0x04, 14, 126), EncodeSop1(0x04, 6, 126)});
+  const auto loop = code.size();
+  code.insert(code.end(), {EncodeVop1(0x02, 8, Vgpr(5)), EncodeVopc(0xd2, 8, 5), EncodeSMovB32(124, 8)});
+  for (u32 read = 0; read < 8; ++read)
+    code.insert(code.end(), {EncodeVop1(0x43, 4, Vgpr(12 + read)), EncodeVop2(0x25, 3, Vgpr(4), 3)});
+  code.insert(code.end(), {EncodeVop1(0x42, 12, Vgpr(7)), EncodeSop2(0x15, 6, 6, 126), EncodeSop1(0x04, 126, 6)});
+  code.push_back(EncodeSopp(0x05, static_cast<int16_t>(loop - code.size() - 1u)));
+  code.push_back(EncodeSop1(0x04, 126, 14));
+  // The first register M0 reaches, one between two multiples of 5, and the last of each kind.
+  const std::array<u32, 5> written {12, 13, 47, 52, 75};
+  for (const u32 reg: written) code.push_back(EncodeVop2(0x25, 3, Vgpr(reg), 3));
+  AppendBufferStoreDword(&code, 3, 2);
+  AppendEnd(&code);
+  for (u32 id = 0; id < 64; ++id) {
+    const u32 field = id % 8, bit = id / 8 % 2;
+    const std::array<u32, 8> any {0, 1, 40, 56, 63, 64, 0x100, UINT32_MAX};
+    const u32 m0 = index == MoveRelIndex::Step    ? field * 5
+                   : index == MoveRelIndex::Sum   ? (field + bit) * 5
+                   : index == MoveRelIndex::Wraps ? field * 5 - 5
+                                                  : any[field];
+    // The bits around the fields are set: they must not reach M0.
+    test.initial.push_back(index == MoveRelIndex::Unbounded ? m0 : 0xffef8fffu | field << 12 | bit << 20);
+    u32 sum = 0;
+    for (u32 read = 0; read < 8; ++read) sum += m0 < 64 - read ? 12 + read + m0 : id;
+    for (const u32 reg: written) sum += m0 == reg - 12 ? 1000 : reg;
+    test.expected.push_back(sum);
+  }
+  (index == MoveRelIndex::Step || index == MoveRelIndex::Sum ? test.forbidden_spirv : test.required_spirv) = {"vgpr_array"};
+  test.opcodes = {O::V_MOVRELS_B32, O::V_MOVRELD_B32, O::V_READFIRSTLANE_B32};
+  return test;
+}
+
 TestCase Vop1MoveRelDestination() {
   using O = ShaderOpcode;
 
@@ -65193,6 +65261,8 @@ std::vector<TestCase> MakeCases() {
   AddCase(Vop1MoveRelSourceWaterfall);
   for (const auto variant : first_lane_indexes) cases.push_back(Vop1MoveRelFirstLaneIndex(variant));
   for (const bool constant : {true, false}) cases.push_back(Vop1MoveRelCountedLoop(constant));
+  for (const auto index: {MoveRelIndex::Step, MoveRelIndex::Sum, MoveRelIndex::Wraps, MoveRelIndex::Unbounded})
+    cases.push_back(Vop1MoveRelIndex(index));
   AddCase(Vop1MoveRelDestination);
   AddCase(Vop1SwapAllLanes);
   AddCase(Vop1SwapPartialExec);
@@ -74294,6 +74364,8 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, Vop1MoveRelWindowDescriptor());
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
     for (const bool constant : {true, false}) RunCase(&vulkan, Vop1MoveRelCountedLoop(constant));
+    for (const auto index: {MoveRelIndex::Step, MoveRelIndex::Sum, MoveRelIndex::Wraps, MoveRelIndex::Unbounded})
+      RunCase(&vulkan, Vop1MoveRelIndex(index));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--flat-page-once-only") == 0) {
@@ -76086,6 +76158,8 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     for (const auto variant : first_lane_indexes) RunCase(&vulkan, Vop1MoveRelFirstLaneIndex(variant));
     for (const bool constant : {true, false}) RunCase(&vulkan, Vop1MoveRelCountedLoop(constant));
+    for (const auto index: {MoveRelIndex::Step, MoveRelIndex::Sum, MoveRelIndex::Wraps, MoveRelIndex::Unbounded})
+      RunCase(&vulkan, Vop1MoveRelIndex(index));
     RunCase(&vulkan, VectorReadlaneSelectsTwoKeysWithinWave());
     return 0;
   }
