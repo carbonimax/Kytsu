@@ -167,7 +167,7 @@ public:
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
 	void NotifyGpuCommandQueued();
-	bool Flip();
+	bool Flip(bool show); // show: present the image now.
 	bool IsSafeForRendering(VideoOutConfig& cfg, int index);
 
 private:
@@ -760,15 +760,10 @@ void VideoOutDriver::Impl::VblankEnd() {
 	}
 }
 
-void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+void RunVblankLoop(const std::stop_token& token,
+                   const std::function<std::chrono::nanoseconds()>& period,
+                   const std::function<void(bool show, bool late)>& tick) {
 	using Clock = std::chrono::steady_clock;
-
-	// KYTY_VBLANK_FOLLOW_DISPLAY (default 1, 0 = off): tick at the rate of the display showing the window
-	// when it is within 0.5 % of the configured one (59.94 against 60 Hz). A 60.00 Hz tick against a
-	// 59.94 Hz display loses one vblank in FIFO (a doubled frame) every ~17 s. Other rates are kept.
-	const char* follow_env     = std::getenv("KYTY_VBLANK_FOLLOW_DISPLAY");
-	const bool  follow_display = follow_env == nullptr || std::strcmp(follow_env, "0") != 0;
-	int64_t     logged_period  = 0;
 
 	std::chrono::nanoseconds total_wait {};
 	while (!token.stop_requested()) {
@@ -783,6 +778,27 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		total_wait -= frame_begin - sleep_begin;
 
 		// The refresh rate is re-read every vblank: it can change while the thread runs.
+		const auto current = period();
+		tick(total_wait > -current, total_wait.count() < 0);
+
+		// Ticks lost to a longer stall are not caught up.
+		constexpr std::chrono::nanoseconds MAX_BEHIND = std::chrono::milliseconds(100);
+		total_wait = std::max(total_wait + current - (Clock::now() - frame_begin), -MAX_BEHIND);
+		if (total_wait.count() < 0) {
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
+		}
+	}
+}
+
+void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+	// KYTY_VBLANK_FOLLOW_DISPLAY (default 1, 0 = off): tick at the rate of the display showing the window
+	// when it is within 0.5 % of the configured one (59.94 against 60 Hz). A 60.00 Hz tick against a
+	// 59.94 Hz display loses one vblank in FIFO (a doubled frame) every ~17 s. Other rates are kept.
+	const char* follow_env     = std::getenv("KYTY_VBLANK_FOLLOW_DISPLAY");
+	const bool  follow_display = follow_env == nullptr || std::strcmp(follow_env, "0") != 0;
+	int64_t     logged_period  = 0;
+
+	const auto get_period = [&] {
 		const auto refresh = std::max(Config::GetVblankFrequency(), 1u);
 		auto       period  = std::chrono::nanoseconds(std::chrono::seconds(1)) / refresh;
 		if (follow_display) {
@@ -795,16 +811,20 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			logged_period = period.count();
 			LOGF("Vblank period: %" PRId64 " ns\n", logged_period);
 		}
-
+		return period;
+	};
+	const auto tick = [&](bool show, bool late) {
 		VblankBegin();
-		bool presented = m_flip_queue.Flip();
-		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
+		// Presenting waits for the display. Behind a slower one, the flip still completes for the
+		// guest; its image appears at the next tick on time unless a newer one replaced it.
+		bool presented = m_flip_queue.Flip(show) || !show;
+		if (!presented && m_presenter.NeedsRefresh()) {
 			if (!m_presenter.PresentLastFrame()) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
 			}
 			presented = true;
 		}
-		if (!presented && total_wait.count() < 0) {
+		if (!presented && late) {
 			bool any_open = false;
 			{
 				Common::LockGuard lock(m_mutex);
@@ -817,12 +837,8 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			}
 		}
 		VblankEnd();
-
-		total_wait += period - (Clock::now() - frame_begin);
-		if (total_wait.count() < 0) {
-			Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
-		}
-	}
+	};
+	RunVblankLoop(token, get_period, tick);
 }
 
 bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRequestSource source,
@@ -1157,7 +1173,7 @@ bool FlipQueue::IsSafeForRendering(VideoOutConfig& cfg, int index) {
 	return safe;
 }
 
-bool FlipQueue::Flip() {
+bool FlipQueue::Flip(bool show) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
 	m_mutex.Lock();
@@ -1219,7 +1235,7 @@ bool FlipQueue::Flip() {
 			m_presenter.Discard(*hidden);
 		}
 		if (layer_count != 0) {
-			m_presenter.Present(std::span(layers.data(), layer_count), main_flip);
+			m_presenter.Present(std::span(layers.data(), layer_count), main_flip, show);
 		}
 		if (requests[0].cfg->bus == 0) {
 			Graphics::PerformanceOverlayRecordFlip(m_width, m_height);

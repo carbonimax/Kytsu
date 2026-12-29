@@ -7,7 +7,10 @@
 #include "common/abi.h"
 #include "kernel/eventQueue.h"
 
+#include <chrono>
+#include <functional>
 #include <memory>
+#include <stop_token>
 
 namespace Libs::Graphics {
 class CommandBuffer;
@@ -108,6 +111,12 @@ private:
 [[nodiscard]] VideoOutDriver& VideoOutInit(uint32_t width, uint32_t height,
                                            Graphics::Presenter& presenter);
 void                          VideoOutShutdown();
+
+// Calls tick at the rate of period() until token stops. show is false while the calls are a whole
+// period behind: that tick must not wait for the display. late: this call did not have to wait.
+void RunVblankLoop(const std::stop_token& token,
+                   const std::function<std::chrono::nanoseconds()>& period,
+                   const std::function<void(bool show, bool late)>& tick);
 // The labels the flip and wait packets name a port's buffers by, and the port's bus; nullptr for a
 // closed port.
 uint64_t* VideoOutGetBufferLabels(int handle, int* bus);

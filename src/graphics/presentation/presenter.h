@@ -33,10 +33,12 @@ public:
 	                                               CommandBuffer* producer = nullptr);
 	[[nodiscard]] bool           PresentLastFrame();
 	[[nodiscard]] bool           IsHdrSupported() const noexcept;
-	[[nodiscard]] bool           NeedsSystemOverlayRefresh() const noexcept;
+	[[nodiscard]] bool           NeedsRefresh() const noexcept;
 	[[nodiscard]] RenderContext& Renderer() const noexcept;
 	void                         Present(Frame& frame);
-	void                         Present(std::span<const Layer> layers, std::optional<int64_t> guest_flip = {});
+	// show = false keeps the layers for the next present and does not wait for the display.
+	void                         Present(std::span<const Layer> layers, std::optional<int64_t> guest_flip = {},
+	                                     bool show = true);
 	void                         ClearLayer(int bus);
 	void                         Discard(Frame& frame);
 

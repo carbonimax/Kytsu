@@ -757,10 +757,6 @@ static SignalUcontext CreateCurrentGuestCallSignalUcontext(uint64_t rip) {
 }
 #endif
 
-static bool IsGuestCodeAddress(uint64_t addr) {
-	return addr >= 0x0000000900000000ull && addr < 0x0000000980000000ull;
-}
-
 static bool IsAddressInRange(uint64_t addr, uint64_t base, uint64_t size) {
 	return size != 0 && addr >= base && addr < base + size;
 }
@@ -780,7 +776,7 @@ static uint64_t GetFallbackStackPointer(Pthread thread) {
 }
 
 static void SanitizeNonGuestSignalUcontext(SignalUcontext* ctx, Pthread thread) {
-	if (ctx == nullptr || IsGuestCodeAddress(ctx->uc_mcontext.mc_rip)) {
+	if (ctx == nullptr || Loader::RuntimeLinker::IsGuestCodeAddress(ctx->uc_mcontext.mc_rip)) {
 		return;
 	}
 
@@ -984,7 +980,7 @@ static void HostSignalDispatchHandler(int /*host_signal*/, siginfo_t* /*info*/,
 		if (handler != nullptr) {
 			SignalDispatchScope scope;
 			auto                ctx = CreateSignalUcontextFromHost(host_ctx);
-			if (IsGuestCodeAddress(ctx.uc_mcontext.mc_rip)) {
+			if (Loader::RuntimeLinker::IsGuestCodeAddress(ctx.uc_mcontext.mc_rip)) {
 				handler(signum, &ctx);
 				ApplySignalUcontextToHost(host_ctx, ctx);
 			} else {
@@ -1122,7 +1118,7 @@ static void SignalApcHandler(void* arg1, void* arg2, void* /*arg3*/, PCONTEXT co
 	if (handler != nullptr) {
 		SignalDispatchScope scope;
 		auto                ctx           = CreateSignalUcontext(context);
-		auto                guest_context = IsGuestCodeAddress(ctx.uc_mcontext.mc_rip);
+		auto                guest_context = Loader::RuntimeLinker::IsGuestCodeAddress(ctx.uc_mcontext.mc_rip);
 		if (!guest_context) {
 			SanitizeNonGuestSignalUcontext(&ctx, thread);
 			PostSignalRequest(thread, signum, handler, ctx, Loader::RuntimeLinker::GetThreadTcb());
@@ -2519,36 +2515,89 @@ int KYTY_SYSV_ABI KernelSyncOnAddressWake(volatile void* address, int32_t count)
 	return LibKernel::SyncOnAddress::Wake(address, count);
 }
 
+// FreeBSD struct _umtx_time.
+struct UmtxTime {
+	LibKernel::KernelTimespec timeout;
+	uint32_t                  flags;
+	uint32_t                  clock_id;
+};
+
+// Reads a timeout as umtx_copyin_umtx_time does and turns it into the time left to wait. A size
+// up to the one of a timespec means a plain duration.
+static int ReadUmtxTimeout(const void* address, uint64_t size, std::chrono::nanoseconds* out) {
+	constexpr uint32_t UMTX_ABSTIME = 1;
+
+	UmtxTime time {};
+	std::memcpy(&time, address,
+	            size <= sizeof(time.timeout) ? sizeof(time.timeout) : sizeof(time));
+	if (time.timeout.tv_sec < 0 || time.timeout.tv_nsec < 0 || time.timeout.tv_nsec >= 1000000000) {
+		return LibKernel::KERNEL_ERROR_EINVAL;
+	}
+	const auto to_ns = [](const LibKernel::KernelTimespec& t) {
+		constexpr auto max_ns = std::chrono::nanoseconds::max().count();
+		return std::chrono::nanoseconds(
+		    t.tv_sec > (max_ns - t.tv_nsec) / 1000000000 ? max_ns : t.tv_sec * 1000000000 + t.tv_nsec);
+	};
+	*out = to_ns(time.timeout);
+	if ((time.flags & UMTX_ABSTIME) != 0) {
+		LibKernel::KernelTimespec now {};
+		if (const int error = LibKernel::KernelClockGettime(static_cast<int>(time.clock_id), &now);
+		    error != OK) {
+			return error;
+		}
+		*out = std::max(*out - to_ns(now), std::chrono::nanoseconds(0));
+	}
+	return OK;
+}
+
 int KYTY_SYSV_ABI UmtxOp(volatile void* address, int operation, uint64_t value,
                            void* uaddr, const void* timeout) {
-	constexpr int UMTX_OP_WAIT = 2;
-	constexpr int UMTX_OP_WAKE = 3;
-
-	EXIT_NOT_IMPLEMENTED(uaddr != nullptr);
+	constexpr int UMTX_OP_RESERVED0         = 0;
+	constexpr int UMTX_OP_RESERVED1         = 1;
+	constexpr int UMTX_OP_WAIT              = 2;
+	constexpr int UMTX_OP_WAKE              = 3;
+	constexpr int UMTX_OP_WAIT_UINT         = 11;
+	constexpr int UMTX_OP_WAIT_UINT_PRIVATE = 15;
+	constexpr int UMTX_OP_WAKE_PRIVATE      = 16;
+	constexpr int UMTX_OP_ROBUST_LISTS      = 26; // The last one.
 
 	switch (operation) {
 		case UMTX_OP_WAIT:
-			if (timeout != nullptr) {
-				LibKernel::KernelTimespec duration {};
-				std::memcpy(&duration, timeout, sizeof(duration));
-				if (duration.tv_sec < 0 || duration.tv_nsec < 0 || duration.tv_nsec >= 1000000000) {
-					*GetErrorAddr() = POSIX_EINVAL;
-					return -1;
+		case UMTX_OP_WAIT_UINT:
+		case UMTX_OP_WAIT_UINT_PRIVATE: {
+			const auto wait = [&](auto time) {
+				constexpr auto poll = LibKernel::KernelDispatchPendingSignalForCurrentThread;
+				if (operation == UMTX_OP_WAIT) {
+					return LibKernel::SyncOnAddress::Wait64(static_cast<volatile uint64_t*>(address),
+					                                        value, time, poll);
 				}
-				const auto max_ns = std::chrono::nanoseconds::max().count();
-				const auto timeout_ns = duration.tv_sec > (max_ns - duration.tv_nsec) / 1000000000
-				                            ? max_ns
-				                            : duration.tv_sec * 1000000000 + duration.tv_nsec;
-				return POSIX_CALL(LibKernel::SyncOnAddress::Wait64(
-				    static_cast<volatile uint64_t*>(address), value, std::chrono::nanoseconds(timeout_ns),
-				    LibKernel::KernelDispatchPendingSignalForCurrentThread));
+				// FreeBSD compares the 32-bit word with the whole value.
+				return value > UINT32_MAX
+				           ? OK
+				           : LibKernel::SyncOnAddress::Wait32(static_cast<volatile uint32_t*>(address),
+				                                              static_cast<uint32_t>(value), time, poll);
+			};
+			if (timeout == nullptr) {
+				return POSIX_CALL(wait(static_cast<const uint32_t*>(nullptr)));
 			}
-			return POSIX_CALL(LibKernel::SyncOnAddress::Wait64(
-			    static_cast<volatile uint64_t*>(address), value, nullptr,
-			    LibKernel::KernelDispatchPendingSignalForCurrentThread));
+			// uaddr holds the size of the timeout structure.
+			std::chrono::nanoseconds left {};
+			const int error = ReadUmtxTimeout(timeout, reinterpret_cast<uint64_t>(uaddr), &left);
+			return POSIX_CALL(error != OK ? error : wait(left));
+		}
 		case UMTX_OP_WAKE:
+		case UMTX_OP_WAKE_PRIVATE:
 			return POSIX_CALL(LibKernel::SyncOnAddress::Wake(address, static_cast<int32_t>(value)));
-		default: EXIT("Unsupported _umtx_op operation: %d\n", operation);
+		case UMTX_OP_RESERVED0:
+		case UMTX_OP_RESERVED1: *GetErrorAddr() = POSIX_EOPNOTSUPP; return -1;
+		default:
+			// The missing ones are locks: a title told that one failed could run without it.
+			if (operation > 0 && operation <= UMTX_OP_ROBUST_LISTS) {
+				EXIT("Unsupported _umtx_op operation: %d\n", operation);
+			}
+			LOGF("Invalid _umtx_op operation: %d\n", operation);
+			*GetErrorAddr() = POSIX_EINVAL;
+			return -1;
 	}
 }
 

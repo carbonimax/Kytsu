@@ -3,6 +3,7 @@
 
 #include "common/emulatorConfig.h"
 #include "common/archive.h"
+#include "common/debugCounters.h"
 #include "common/file.h"
 #include "ArchiveTestFixture.h"
 #include "FileTimeTestUtil.h"
@@ -31,6 +32,7 @@ int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 
 #include <chrono>
 #include <csignal>
@@ -1787,6 +1789,157 @@ void CheckHostLinks(const std::filesystem::path &root) {
     std::filesystem::remove(link);
   }
   std::filesystem::remove_all(mount);
+}
+
+// A plain path costs no walk of its links, yet a link that appears later is still refused.
+void CheckLinksCreatedLater(const std::filesystem::path &root) {
+  using Common::DebugCounters::Counter;
+  const auto outside = root / "later-outside";
+  // Spelled without links or short names, as the mount compares it.
+  const auto mount = std::filesystem::canonical(root) / "later-mount";
+  const auto alias = root / "later-alias";
+  std::filesystem::create_directories(outside / "sub");
+  std::filesystem::create_directories(mount / "folder" / "sub");
+  Common::File fixture;
+  for (const auto &file : {outside / "sub" / "data", mount / "folder" / "sub" / "data"}) {
+    Check(fixture.Create(file), "create a file on each side of the mount");
+    fixture.Close();
+  }
+
+  for (const bool read_only : {true, false}) {
+    FileSystem::Mount(mount, "/later", read_only);
+    Common::DebugCounters::SetEnabled(true);
+    const auto walks = Common::DebugCounters::Get(Counter::HostLinkWalks);
+    const auto lookups = [&] {
+      for (const char *path : {"/later", "/later/folder", "/later/folder/sub/data",
+                               "/later/folder/none", "/later/none/none"}) {
+        Check(!FileSystem::GetRealFilename(path).empty(), "a plain path resolves");
+      }
+    };
+    lookups();
+    lookups();
+#ifdef _WIN32
+    Check(Common::DebugCounters::Get(Counter::HostLinkWalks) == walks,
+          "a path without links needs no link walk");
+#endif
+    Common::DebugCounters::SetEnabled(false);
+
+    // Swap a folder, and a missing name, for links after both were looked up.
+    std::filesystem::rename(mount / "folder", mount / "kept");
+    CreateFolderLink(mount / "folder", outside);
+    CreateFolderLink(mount / "none", outside);
+    for (const char *path : {"/later/folder", "/later/folder/sub", "/later/folder/sub/data",
+                             "/later/folder/new", "/later/none", "/later/none/sub/data"}) {
+      Check(FileSystem::GetRealFilename(path).empty(), "a link created later is refused");
+    }
+    Check(!FileSystem::GetRealFilename("/later/kept/sub/data").empty(),
+          "its plain neighbour still resolves");
+    std::filesystem::remove(mount / "folder");
+    std::filesystem::remove(mount / "none");
+    CreateFolderLink(mount / "folder", root / "later-nowhere");
+    Check(FileSystem::GetRealFilename("/later/folder").empty() &&
+              FileSystem::GetRealFilename("/later/folder/new").empty(),
+          "a dangling link created later is refused");
+    std::filesystem::remove(mount / "folder");
+    std::filesystem::rename(mount / "kept", mount / "folder");
+    lookups();
+
+    // The mounted folder itself becomes a link elsewhere: its paths leave the folder mounted.
+    std::filesystem::rename(mount, root / "later-moved");
+    CreateFolderLink(mount, outside);
+    Check(FileSystem::GetRealFilename("/later/sub/data").empty(),
+          "a mounted folder replaced by a link is refused");
+    FileSystem::Umount("/later");
+    FileSystem::Mount(mount, "/later", read_only);
+    Check(!FileSystem::GetRealFilename("/later/sub/data").empty(),
+          "a new mount through the link resolves");
+    FileSystem::Umount("/later");
+    std::filesystem::remove(mount);
+    std::filesystem::rename(root / "later-moved", mount);
+
+    // A link that was mounted becomes a plain folder: it is no longer the folder mounted.
+    CreateFolderLink(alias, mount);
+    FileSystem::Mount(alias, "/later", read_only);
+    Check(!FileSystem::GetRealFilename("/later/folder/sub/data").empty(),
+          "a folder mounted through a link resolves");
+    std::filesystem::remove(alias);
+    std::filesystem::create_directories(alias / "folder");
+    Check(FileSystem::GetRealFilename("/later/folder").empty(),
+          "a mounted link replaced by a plain folder is refused");
+    FileSystem::Umount("/later");
+    std::filesystem::remove_all(alias);
+  }
+  std::filesystem::remove_all(mount);
+  std::filesystem::remove_all(outside);
+}
+
+// FreeBSD keeps a file open until the call using it ends, whoever closes its descriptor meanwhile.
+void TestCloseDuringRead() {
+  namespace Kernel = Libs::LibKernel;
+  constexpr int Rounds = 3000;
+  constexpr const char *path = "/savedata0/close-race.dat";
+  std::vector<char> content(16 * 1024);
+  for (size_t i = 0; i < content.size(); ++i) {
+    content[i] = static_cast<char>(i * 7);
+  }
+  int fd = FileSystem::KernelOpen(path, 0x0601, 0777);
+  Check(fd >= 3 && FileSystem::KernelWrite(fd, content.data(), content.size()) ==
+                       static_cast<int64_t>(content.size()) &&
+            FileSystem::KernelClose(fd) == OK,
+        "create the close race fixture");
+
+  std::atomic<int> descriptor {3};
+  std::atomic<bool> stop {false};
+  std::atomic<int> reads {0};
+  std::atomic<int> wrong {0};
+  std::barrier round(2);
+  int second_result = OK;
+  std::thread reader([&] {
+    std::vector<char> data(content.size());
+    while (!stop) {
+      const auto size = FileSystem::KernelPread(descriptor, data.data(), data.size(), 0);
+      if (size == static_cast<int64_t>(content.size()) && data == content) {
+        ++reads;
+      } else if (size != Kernel::KERNEL_ERROR_EBADF) {
+        ++wrong;
+      }
+      FileSystem::FileStat stat {};
+      const int result = FileSystem::KernelFstat(descriptor, &stat);
+      wrong += result != OK && result != Kernel::KERNEL_ERROR_EBADF;
+    }
+  });
+  std::thread closer([&] {
+    for (int i = 0; i < Rounds; ++i) {
+      round.arrive_and_wait();
+      second_result = FileSystem::KernelClose(descriptor);
+      round.arrive_and_wait();
+    }
+  });
+  int single_closes = 0;
+  for (int i = 0; i < Rounds; ++i) {
+    fd = FileSystem::KernelOpen(path, 0, 0);
+    descriptor = fd;
+    const int seen = reads;
+    for (int spin = 0; spin < 2000 && reads == seen; ++spin) {
+      std::this_thread::yield();
+    }
+    round.arrive_and_wait();
+    const int result = FileSystem::KernelClose(fd);
+    round.arrive_and_wait();
+    single_closes += (result == OK && second_result == Kernel::KERNEL_ERROR_EBADF) ||
+                     (second_result == OK && result == Kernel::KERNEL_ERROR_EBADF);
+  }
+  closer.join();
+  stop = true;
+  reader.join();
+  Check(reads > 0 && wrong == 0, "a read racing a close completes or reports a bad descriptor");
+  Check(single_closes == Rounds, "only one of two simultaneous closes succeeds");
+  std::array<char, 1> byte {};
+  Check(FileSystem::KernelPread(fd, byte.data(), 1, 0) == Kernel::KERNEL_ERROR_EBADF &&
+            FileSystem::KernelRead(fd, byte.data(), 1) == Kernel::KERNEL_ERROR_EBADF &&
+            FileSystem::KernelClose(fd) == Kernel::KERNEL_ERROR_EBADF &&
+            FileSystem::KernelUnlink(path) == OK,
+        "a closed descriptor is refused and its file is released");
 }
 
 void CheckMountRoot(const std::filesystem::path &root) {
@@ -4192,6 +4345,7 @@ int main(int argc, char** argv) {
   TestSessionSignalingDescriptors();
   CheckMountRoot(temporary.Path());
   CheckHostLinks(temporary.Path());
+  CheckLinksCreatedLater(temporary.Path());
   CheckUnmappedPaths(temporary.Path());
   CheckArchiveMount(temporary.Path());
   CheckReadOnlyAppFolder(temporary.Path());
@@ -4208,6 +4362,7 @@ int main(int argc, char** argv) {
   TestUtimes();
   TestChmod(temporary.Path());
   TestFsync();
+  TestCloseDuringRead();
   TestSaveTruncate();
   TestSaveWritev();
   TestAioBatches();

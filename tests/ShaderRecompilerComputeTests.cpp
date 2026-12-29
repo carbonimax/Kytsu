@@ -73093,6 +73093,64 @@ void CheckPresentArrayLayer() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// A display slower than the video-out ticks must not slow them, nor leave a burst to catch up.
+void CheckVblankLoopOnSlowDisplay() {
+  using Clock = std::chrono::steady_clock;
+  using namespace std::chrono_literals;
+  constexpr const char *name = "VblankLoopOnSlowDisplay";
+  constexpr std::chrono::nanoseconds period{16683350}; // 59.94 Hz
+  struct Result {
+    int ticks = 0;
+    int shown = 0;
+    int after_first_second = 0; // Ticks in the 50 ms after it.
+  };
+  // display(elapsed) is how long presenting blocks.
+  const auto run = [&](std::chrono::nanoseconds length, auto display) {
+    Result result;
+    const auto start = Clock::now();
+    std::stop_source stop;
+    VideoOut::RunVblankLoop(
+        stop.get_token(), [&] { return period; },
+        [&](bool show, bool) {
+          const auto elapsed = Clock::now() - start;
+          if (elapsed >= length) {
+            stop.request_stop();
+            return;
+          }
+          ++result.ticks;
+          result.after_first_second += elapsed >= 1s && elapsed < 1050ms;
+          if (show) {
+            ++result.shown;
+            Common::Thread::SleepNano(
+                static_cast<uint64_t>(display(elapsed).count()));
+          }
+        });
+    return result;
+  };
+  const auto expect = [&](const char *stage, const Result &result, bool ok) {
+    char text[160];
+    std::snprintf(text, sizeof(text), "ticks=%d shown=%d after_first_second=%d",
+                  result.ticks, result.shown, result.after_first_second);
+    std::printf("%s %s: %s\n", name, stage, text);
+    Require(name, stage, ok, text);
+  };
+  using ns = std::chrono::nanoseconds;
+  const auto normal = run(1s, [](ns) { return ns(5ms); });
+  expect("normal display", normal,
+         normal.ticks >= 57 && normal.ticks <= 61 &&
+             normal.shown == normal.ticks);
+  // 50 Hz: about 60 ticks and 50 images a second.
+  const auto slow = run(2s, [](ns) { return ns(20ms); });
+  expect("20 ms display", slow,
+         slow.ticks >= 114 && slow.ticks <= 121 && slow.shown >= 80 &&
+             slow.shown <= 101);
+  // One present that blocks for the first second.
+  const auto stall = run(1200ms, [](ns elapsed) {
+    return elapsed < 900ms ? ns(1s) - elapsed : ns(1ms);
+  });
+  expect("one long stall", stall, stall.after_first_second <= 12);
+}
+
 // A flip rate is the shortest flip interval, counted from the last flip.
 void CheckFlipRate() {
   namespace EventQueue = LibKernel::EventQueue;
@@ -75535,6 +75593,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--flip-rate-only") == 0) {
+    CheckVblankLoopOnSlowDisplay();
     CheckFlipRate();
     return 0;
   }
