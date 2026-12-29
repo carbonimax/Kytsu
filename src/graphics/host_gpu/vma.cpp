@@ -18,6 +18,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/deviceFault.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <algorithm>
@@ -233,6 +234,7 @@ void GraphicContext::DestroyAllocator() {
 		storage_bounds_verify_counters = nullptr;
 		storage_bounds_verify_address  = 0;
 	}
+	GpuMarkers::Shutdown();
 	{
 		std::lock_guard lock(g_image_pool.mutex);
 		TrimImagePoolLocked(allocator, 0);
@@ -258,6 +260,7 @@ void GraphicContext::ReportDeviceLost(vk::Result result, const char* site) const
 		return;
 	}
 	reported = true;
+	Log::WriteToConsoleAndLog(GpuMarkers::Report()); // first: the driver query below can fail
 	if (!device_fault_enabled) {
 		LOGF("Device lost at %s: no fault record (VK_EXT_device_fault off or not offered)\n", site);
 		return;

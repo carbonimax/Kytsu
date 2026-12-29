@@ -1497,6 +1497,18 @@ if(BUILD_TESTING)
 		SKIP_REGULAR_EXPRESSION "WrittenSyncDeferral +skipped")
 	add_test(NAME wait_until_safe_for_rendering
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --wait-until-safe-for-rendering-only)
+	add_test(NAME gpu_markers
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-markers-only)
+	add_test(NAME gpu_markers_off
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-markers-only)
+	# A made-up device-lost result, never a real loss: the report must come out before the exit.
+	add_test(NAME gpu_markers_loss
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-markers-loss-only)
+	set_tests_properties(gpu_markers gpu_markers_loss PROPERTIES
+		ENVIRONMENT "KYTY_GPU_MARKERS=1"
+		SKIP_REGULAR_EXPRESSION "GpuMarkers +skipped")
+	set_tests_properties(gpu_markers_loss PROPERTIES
+		PASS_REGULAR_EXPRESSION "ok before the loss.*GPU markers, rendering.*long fill.*simulated loss failed")
 	add_test(NAME pm4_flip
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --flip-only)
 	add_test(NAME video_out_flip_rate

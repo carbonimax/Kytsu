@@ -4,6 +4,7 @@
 #include "gpu_blit_shaders/gpu_bvh_mirror_spv.h"
 #include "gpu_blit_shaders/gpu_bvh_walk_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -613,7 +614,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	const auto dispatch = [&](Mode mode, size_t groups) {
 		const Push push {table, mode};
 		command.pushConstants(m_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push), &push);
-		command.dispatch(static_cast<uint32_t>(groups), 1, 1);
+		GpuMarkers::Mark(command, "BVH mirror")->dispatch(static_cast<uint32_t>(groups), 1, 1);
 	};
 	if (!area.walks.empty()) {
 		command.bindPipeline(vk::PipelineBindPoint::eCompute, m_walk_pipeline);
@@ -635,8 +636,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		info.scratchData.deviceAddress += scratch;
 	}
 	if (!builds.empty()) {
-		command.buildAccelerationStructuresKHR(static_cast<uint32_t>(builds.size()), builds.data(),
-		                                       range_pointers.data());
+		GpuMarkers::Mark(command, "BLAS build")->buildAccelerationStructuresKHR(
+		    static_cast<uint32_t>(builds.size()), builds.data(), range_pointers.data());
 	}
 	Barrier(command);
 
@@ -650,7 +651,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	info.scratchData.deviceAddress = scratch;
 	const vk::AccelerationStructureBuildRangeInfoKHR  range {top.instance_slots, 0, 0, 0};
 	const vk::AccelerationStructureBuildRangeInfoKHR* range_pointer = &range;
-	command.buildAccelerationStructuresKHR(1, &info, &range_pointer);
+	GpuMarkers::Mark(command, "TLAS build")->buildAccelerationStructuresKHR(1, &info, &range_pointer);
 	Barrier(command);
 
 	if (readback) {

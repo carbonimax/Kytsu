@@ -8,6 +8,7 @@
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -866,6 +867,7 @@ uint32_t Swapchain::DownscaleSource(vk::CommandBuffer command, Presenter::Frame&
 void Swapchain::RecordPresentCommands(CommandBuffer& command, Presenter::Frame* source,
                                       const Presenter::Layer& overlay, bool draw_system_overlay) {
 	auto       vk_command      = command.Handle();
+	const GpuMarkers::Mark mark(vk_command, "present");
 	// Linear frames, and HDR10 frames on an SDR swapchain, are converted by the layer shader
 	// instead of blitted.
 	const bool convert_source =

@@ -17,6 +17,7 @@
 #include "gpu_tiler_shaders/gpu_tiler_color_transform_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_color_clear_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -314,7 +315,7 @@ void TileManager::Record(vk::Buffer source, uint64_t source_offset, uint64_t sou
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_pipeline_layout, 0,
 	                             static_cast<uint32_t>(writes.size()), writes.data());
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, GetPipeline(tiling.pipeline_slot));
-	command.dispatch(tiling.groups_x,tiling.groups_y,1);
+	GpuMarkers::Mark(command, "tile copy")->dispatch(tiling.groups_x,tiling.groups_y,1);
 
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eTransferRead | vk::AccessFlagBits::eMemoryRead;
@@ -526,7 +527,7 @@ void TileManager::ConvertD16(Result source, Result target, D16Direction directio
 			push.target_pitch = static_cast<uint32_t>(layout.target_row_stride);
 			command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 			                      sizeof(push), &push);
-			command.dispatch(static_cast<uint32_t>(groups_x),rows,1);
+			GpuMarkers::Mark(command, "D16 conversion")->dispatch(static_cast<uint32_t>(groups_x),rows,1);
 			row += rows;
 		}
 	}
@@ -597,7 +598,7 @@ void TileManager::TransformColor(Result input, Result output, ColorTransform tra
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
 	                      &push);
 	const auto groups=(pixels+63u)/64u;
-	command.dispatch(groups,1,1);
+	GpuMarkers::Mark(command, "color transform")->dispatch(groups,1,1);
 	barriers[1].srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barriers[1].dstAccessMask = vk::AccessFlagBits::eMemoryRead;
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
@@ -661,7 +662,7 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 	                  static_cast<uint32_t>(stride / 4), keys, expand};
 	command.pushConstants(m_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0, sizeof(push),
 	                      &push);
-	command.dispatch(slices, 1, 1);
+	GpuMarkers::Mark(command, "color clear check")->dispatch(slices, 1, 1);
 	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
 	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
 	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,

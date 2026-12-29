@@ -12,6 +12,7 @@
 #include "common/timer.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -969,6 +970,9 @@ void WindowRun() {
 	WindowSavePipelineCache();
 	LOGF("CP: %" PRIu64 " submissions changed before their execution\n",
 	     g_window->render_context->GetGpu().ChangedSubmissions());
+	if (GpuMarkers::g_enabled) {
+		Log::WriteToConsoleAndLog("GPU markers at a normal exit, the GPU is still working:\n" + GpuMarkers::Report());
+	}
 }
 
 void WindowSavePipelineCache() {

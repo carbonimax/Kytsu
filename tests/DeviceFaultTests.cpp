@@ -1,13 +1,14 @@
 // VK_EXT_device_fault reporting (graphics/host_gpu/deviceFault.cpp).
 //
-// Default run: the device-address registry lookup and the record formatting, no GPU (exit 0, 1 on
-// failure).
+// Default run: the device-address registry lookup, the record formatting and the list of marked
+// commands (graphics/host_gpu/gpuMarkerRing.h), no GPU (exit 0, 1 on failure).
 // --force-device-lost [TARGET_HEX]: a compute shader writes through a device address (default 64 GiB
 // past a small buffer); if that loses the device, the driver's fault record must name an address
 // range holding the write (exit 0 found, 1 not found, 2 inconclusive: no driver with deviceFault, or
 // the write did not fault). The AMD Windows driver drops such writes without a loss (exit 2).
 // A loss resets the GPU context, so it is opt-in (KYTY_DEVICE_FAULT_GPU_TEST) and never runs by default.
 #include "graphics/host_gpu/deviceFault.h"
+#include "graphics/host_gpu/gpuMarkerRing.h"
 
 #include <cinttypes>
 #include <cstdio>
@@ -350,6 +351,54 @@ int ForceDeviceLost(uint64_t forced_target) {
 	return found ? 0 : 1;
 }
 
+void TestMarkerRing() {
+	using Libs::Graphics::GpuMarkers::Ring;
+	{
+		Ring ring;
+		Check(Contains(ring.Describe(0, 0), "last recorded: none"), "markers: nothing recorded");
+		ring.Add("draw", {0xab, 0xcd}, 7);
+		ring.Add("dispatch", {0xef}, 7);
+		ring.Add("tile copy", {}, 8);
+		const auto text = ring.Describe(2, 0);
+		Check(Contains(text, "last recorded: #3 tile copy submission=8\n") &&
+		          Contains(text, "last started: #2 dispatch submission=7 0x00000000000000ef\n") &&
+		          Contains(text, "last finished: none\n"),
+		      "markers: the three numbers");
+		Check(Contains(text, "started and not finished: 2,") &&
+		          Contains(text, "\t\t#1 draw submission=7 0x00000000000000ab 0x00000000000000cd\n"
+		                         "\t\t#2 dispatch submission=7 0x00000000000000ef\n") &&
+		          !Contains(text, "\t\t#3"),
+		      "markers: every started and unfinished command, and only those");
+		Check(Contains(ring.Describe(3, 3), "every marked command finished"), "markers: all finished");
+		Check(Contains(ring.Describe(1, 1), "no marked command was running; the next one is #2 dispatch"),
+		      "markers: the loss is between two marked commands");
+	}
+	{
+		Ring ring(UINT32_MAX - 1);
+		ring.Add("last", {}, 1);
+		ring.Add("zero", {}, 1);
+		ring.Add("one", {}, 1);
+		const auto text = ring.Describe(1, UINT32_MAX);
+		Check(Contains(text, "last finished: #4294967295 last") &&
+		          Contains(text, "started and not finished: 2,") &&
+		          Contains(text, "\t\t#0 zero submission=1\n\t\t#1 one submission=1\n"),
+		      "markers: the counter wraps around");
+	}
+	{
+		Ring ring;
+		for (uint32_t i = 0; i < Ring::SIZE + 2; i++) {
+			ring.Add("draw", {}, i);
+		}
+		const auto text = ring.Describe(ring.Last(), 1);
+		Check(Contains(text, "last finished: #1 (overwritten)") &&
+		          Contains(text, "\t\t#2 (overwritten)\n\t\t#3 draw submission=2\n"),
+		      "markers: an overwritten command is not named after its successor");
+		Check(Contains(text, "\t\t#33 draw") && !Contains(text, "\t\t#34 ") &&
+		          Contains(text, ("... and " + std::to_string(Ring::SIZE + 1 - Ring::LISTED) + " more").c_str()),
+		      "markers: a long list is cut and says so");
+	}
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -358,6 +407,7 @@ int main(int argc, char** argv) {
 	}
 	TestRegistry();
 	TestFormat();
+	TestMarkerRing();
 	std::printf("%s (%d failures)\n", g_failures == 0 ? "OK" : "FAIL", g_failures);
 	return g_failures == 0 ? 0 : 1;
 }

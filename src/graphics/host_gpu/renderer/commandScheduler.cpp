@@ -6,6 +6,7 @@
 #include "common/onceValue.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/memTrackProf.h"
 #include "graphics/host_gpu/renderer/cache/recorderHostCopy.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -689,6 +690,8 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 		CmdRecord::SetTarget(capture ? m_command.m_buffer : vk::CommandBuffer {});
 	}
 	m_command.Begin();
+	GpuMarkers::SetCommandBuffer(m_record_main ? GpuMarkers::Stream::Render : GpuMarkers::Stream::Present,
+	                             m_command.m_buffer, CurrentTick());
 	m_dynamic_state.Invalidate();
 	m_work_at_begin = PerfStats::t_work_recorded.load(std::memory_order_relaxed);
 	return m_command;

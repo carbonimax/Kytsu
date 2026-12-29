@@ -25,6 +25,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
@@ -72483,6 +72484,129 @@ struct OwnLabelStream {
 // occlusion counters, then flips; a wait for a shown buffer names it by its
 // label and returns once its flip is presented, and a blank one waits for
 // nothing.
+std::atomic<uint32_t> g_marker_writes{0};
+PFN_vkCmdWriteBufferMarkerAMD g_marker_write = nullptr;
+
+VKAPI_ATTR void VKAPI_CALL CountMarkerWrite(VkCommandBuffer command,
+                                            VkPipelineStageFlagBits stage,
+                                            VkBuffer buffer,
+                                            VkDeviceSize offset, u32 value) {
+  g_marker_writes++;
+  g_marker_write(command, stage, buffer, offset, value);
+}
+
+// KYTY_GPU_MARKERS: the driver writes the numbers while the work runs. No loss
+// is forced: with `simulated_loss` only the result code is made up.
+void CheckGpuMarkers(bool simulated_loss) {
+  constexpr const char *name = "GpuMarkers";
+  Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO),
+          "SDL video init failed");
+  WindowContext window;
+  window.graphic_ctx.screen_width = 64;
+  window.graphic_ctx.screen_height = 64;
+  window.window =
+      SDL_CreateWindow(name, 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+  Require(name, "window", window.window != nullptr,
+          "hidden Vulkan window failed");
+  window.CreateVulkan();
+  auto &video_out = VideoOut::VideoOutInit(64, 64, *window.presenter);
+  auto &renderer = *window.render_context;
+  renderer.InitializeGpu(&video_out);
+  const bool on = GpuMarkers::g_enabled;
+  if (GpuMarkers::Requested() && !on) {
+    std::printf("[compute] %-32s skipped (no VK_AMD_buffer_marker)\n", name);
+    return;
+  }
+  g_marker_write = std::exchange(
+      VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdWriteBufferMarkerAMD, CountMarkerWrite);
+
+  std::chrono::nanoseconds running{};
+  uint32_t draws = 0;
+  std::string idle;
+  renderer.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(renderer, 0);
+    processor.BufferInit();
+    auto &scheduler = renderer.GetCommandScheduler();
+    // One fill long enough to be read back while it runs, whatever the card.
+    constexpr uint64_t size = 1ull << 30u;
+    Buffer target(window.graphic_ctx, scheduler, MemoryUsage::DeviceLocal, 0,
+                  vk::BufferUsageFlagBits::eTransferDst, size);
+    const auto fill = [&](const char *kind, uint64_t offset, uint64_t bytes) {
+      GpuMarkers::Mark(scheduler.Current().Handle(), kind, {0xabcu})
+          ->fillBuffer(target.Handle(), offset, bytes, 1);
+    };
+    scheduler.Finish();
+    const auto before = g_marker_writes.load();
+    fill("short fill", 0, 4096);
+    fill("long fill", 4096, size - 4096);
+    draws = g_marker_writes.load() - before;
+    scheduler.Flush();
+    // Seen for a while: an end written with the start would only flash by.
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    Clock::time_point first{};
+    while (on && Clock::now() < deadline) {
+      const auto text = GpuMarkers::Report();
+      const auto now = Clock::now();
+      if (text.find("started and not finished: 1,") != std::string::npos &&
+          text.find("long fill submission=", text.find("oldest first")) !=
+              std::string::npos) {
+        first = first == Clock::time_point{} ? now : first;
+        running = now - first;
+      } else if (first != Clock::time_point{}) {
+        break;
+      }
+    }
+    scheduler.Finish();
+    idle = GpuMarkers::Report();
+  });
+  const auto before_present = g_marker_writes.load();
+  window.presenter->Present(window.presenter->PrepareBlankFrame(64, 64, true));
+  const auto presents = g_marker_writes.load() - before_present;
+  // Not waitIdle: the vblank thread goes on presenting, so the queue may never
+  // be idle.
+  auto text = GpuMarkers::Report();
+  for (int i = 0; i < 2000 && text.find("started and not finished") !=
+                                  std::string::npos; i++) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    text = GpuMarkers::Report();
+  }
+  std::printf("%s", text.c_str());
+  if (on) {
+    Require(name, "markers", draws == 4 && presents >= 2,
+            "a marked command did not write two numbers");
+    std::printf("the long fill was named for %lld us\n",
+                static_cast<long long>(running.count() / 1000));
+    Require(name, "running", running > std::chrono::microseconds(300),
+            "the running command was not named while it ran");
+    Require(name, "finished",
+            idle.find("last finished: #") != std::string::npos &&
+                idle.find("long fill submission=") != std::string::npos &&
+                idle.find("started and not finished") == std::string::npos,
+            "a finished command is still reported as running");
+    Require(name, "presentation",
+            text.find("present submission=", text.find("presentation")) !=
+                    std::string::npos &&
+                text.find("started and not finished") == std::string::npos &&
+                text.find(" 0 read out of order", text.find("presentation")) !=
+                    std::string::npos,
+            "the presentation numbers are wrong");
+  } else {
+    Require(name, "off", g_marker_writes.load() == 0,
+            "commands were added with the option off");
+  }
+  if (simulated_loss) {
+    window.graphic_ctx.device_fault_enabled = false; // the device is healthy
+    std::printf("[compute] %s ok before the loss\n", name);
+    std::fflush(stdout);
+    RequireVulkanSuccess(vk::Result::eErrorDeviceLost, "simulated loss");
+  }
+  VULKAN_HPP_DEFAULT_DISPATCHER.vkCmdWriteBufferMarkerAMD = g_marker_write;
+  renderer.ShutdownGpu();
+  VideoOut::VideoOutShutdown();
+  std::printf("[compute] %-32s ok\n", name);
+}
+
 void CheckPm4Flip() {
   namespace EventQueue = LibKernel::EventQueue;
   constexpr const char *name = "Pm4Flip";
@@ -75713,6 +75837,14 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--wait-until-safe-for-rendering-only") == 0) {
     CheckWaitUntilSafeForRendering();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--gpu-markers-only") == 0) {
+    CheckGpuMarkers(false);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--gpu-markers-loss-only") == 0) {
+    CheckGpuMarkers(true);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--flip-only") == 0) {
