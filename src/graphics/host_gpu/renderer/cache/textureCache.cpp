@@ -401,14 +401,8 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 		    image->Overlaps(requested.address, requested.size)) {
 			continue;
 		}
-		if (image->IsGpuModified() && image->IsMaybeCpuDirty()) {
-			TrackImage(id);
-			if (image->IsMaybeCpuDirty()) {
-				image->ResolveMaybeCpuHash(image->HashGuestEdges());
-			}
-		}
 		// An edge write means the guest reused the memory: free the image without download.
-		MarkDirtyIfEdgesModified(*image);
+		ResolveEdgeWrites(id, *image);
 		if (image->SafeToDownload() && (image->info.HasStencil() || !DownloadEvictedImage(id))) {
 			continue;
 		}
@@ -693,6 +687,16 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	if (released.size != 0) {
 		m_page_manager.UpdatePageWatchers<false>(released.address, released.size);
 	}
+}
+
+void TextureCache::ResolveEdgeWrites(ImageId id, Image& image) {
+	if (image.IsGpuModified() && image.IsMaybeCpuDirty()) {
+		TrackImage(id);
+		if (image.IsMaybeCpuDirty()) {
+			image.ResolveMaybeCpuHash(image.HashGuestEdges());
+		}
+	}
+	MarkDirtyIfEdgesModified(image);
 }
 
 void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
@@ -4245,13 +4249,7 @@ bool TextureCache::UnmapMemory(uint64_t address, uint64_t size, bool retired, bo
 			continue;
 		}
 		if (save && m_scheduler.Active() && owner->registered && owner->IsGpuModified()) {
-			if (owner->IsMaybeCpuDirty()) {
-				TrackImage(id);
-				if (owner->IsMaybeCpuDirty()) {
-					owner->ResolveMaybeCpuHash(owner->HashGuestEdges());
-				}
-			}
-			MarkDirtyIfEdgesModified(*owner);
+			ResolveEdgeWrites(id, *owner);
 			write_back |= DownloadImageMemory(id, nullptr, false, {}, {}, true);
 		}
 		FreeImage(id, retired);
@@ -4300,7 +4298,17 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			// An edge write means the guest reused the memory: free the image without download.
-			MarkDirtyIfEdgesModified(*owner);
+			if (pressured) {
+				ResolveEdgeWrites(id, *owner);
+			} else {
+				MarkDirtyIfEdgesModified(*owner);
+			}
+			// A write beside a small image: tracking it to settle the doubt would cost a guest fault per
+			// frame, so it only stays, as any GPU-written image does without memory pressure.
+			if (!pressured && owner->IsGpuModified() && !owner->IsBufferModified() &&
+			    owner->OnlyWrittenBeside()) {
+				continue;
+			}
 			if (owner->SafeToDownload() &&
 			    (!pressured || owner->info.HasStencil() || !DownloadEvictedImage(id))) {
 				continue;

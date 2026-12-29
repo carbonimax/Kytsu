@@ -35024,6 +35024,7 @@ public:
 #include "PssrGpuTests.inc"
 #include "BvhMirrorGpuTests.inc"
 #include "RayQueryTraversalGpuTests.inc"
+#include "RenderCorrectionGpuTests.inc"
 
 private:
   Mode m_mode = Mode::Full;
@@ -75901,6 +75902,11 @@ int main(int argc, char **argv) {
     vulkan.CheckRasterization(false);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--image-written-beside-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckEvictedImageReload(false);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {
