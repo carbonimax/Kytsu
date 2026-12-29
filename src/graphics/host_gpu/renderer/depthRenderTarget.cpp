@@ -375,8 +375,15 @@ static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
 		DepthFatal("invalid PS5 depth texture-compatibility encoding");
 	}
 	const bool has_htile = z.z_info.htile_acceleration;
-	const bool unsupported_shading_rate_encoding =
-	    z.shading_rate_encoding > 1 || (z.shading_rate_encoding != 0 && !has_htile);
+	// The shading rates live in HTile, which no host pass reads: every draw is shaded at full rate.
+	if ((z.shading_rate_encoding > 1 || (z.shading_rate_encoding != 0 && !has_htile)) &&
+	    Common::GuestMemory::base == 0) {
+		static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+		if (!warned.test_and_set(std::memory_order_relaxed)) {
+			std::printf("Warning: depth shading rate encoding %u (htile=%d) is ignored: drawing at full rate\n",
+			            z.shading_rate_encoding, has_htile);
+		}
+	}
 	const auto samples   = render_sample_count(z.z_info.num_samples);
 	if (samples == 0) {
 		DepthFatal("unsupported depth fragment count: %u", z.z_info.num_samples);
@@ -387,7 +394,8 @@ static TextureCache::ImageDesc MakeDepthTargetDesc(const CommandBuffer& buffer,
 	}
 	const auto view = ResolveTargetViewInfo(z.depth_view.slice_start, z.depth_view.slice_max);
 	// EXPCLEAR permits an HTile acceleration state; the host attachment is already expanded.
-	if (z.z_info.max_mip_level != 0 || unsupported_shading_rate_encoding ||
+	if (z.z_info.max_mip_level != 0 || (Common::GuestMemory::base != 0 && z.shading_rate_encoding != 0 &&
+	                                      (z.shading_rate_encoding > 1 || !has_htile)) ||
 	    (has_depth && (depth_address == 0 || (depth_address & 0xffffu) != 0))) {
 		DepthFatal("unsupported depth register state");
 	}

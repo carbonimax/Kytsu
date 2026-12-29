@@ -75934,6 +75934,11 @@ int main(int argc, char **argv) {
     vulkan.CheckCustomRestartIndex();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--shading-rate-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckShadingRateEncoding();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckUnifiedTextureCacheFlow();

@@ -573,3 +573,20 @@
     });
   }
 
+  // Shading rates stored in HTile are not read by the host: their encoding must not stop a draw.
+  void CheckShadingRateEncoding() {
+    CorrectionDraws draws(*this, "ShadingRateEncoding");
+    draws.registers.SetDepthControl({.z_enable = true, .z_write_enable = true, .zfunc = 7});
+    auto target = draws.registers.GetDepthRenderTarget();
+    target.shading_rate_encoding = 1;
+    draws.registers.SetDepthRenderTarget(target);
+    draws.Draw<uint16_t>(Prospero::IndexType::kIndex16, {0, 1, 2, 3});
+    target.shading_rate_encoding = 2;
+    draws.registers.SetDepthRenderTarget(target);
+    draws.Draw<uint16_t>(Prospero::IndexType::kIndex16, {4, 5, 6, 7});
+    draws.Expect("color", draws.Color(), [](uint32_t x, uint32_t) {
+      return CorrectionDraws::FirstStrip(x) || CorrectionDraws::SecondStrip(x) ? 0xffffffffu : 0u;
+    });
+    std::printf("[gpu]     %-32s ok\n", draws.name);
+  }
+
