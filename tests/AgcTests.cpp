@@ -363,6 +363,14 @@ TEST(Agc, AcbUserDataHasNoR) {
 	EXPECT_EQ((std::array {semaphore.dw[0], semaphore.dw[8]}), (std::array {0xc0027900u, 0xc0017900u}));
 }
 
+TEST(Agc, PredicationKeepsTheDwordOfA32BitValue) {
+	for (const auto [op, expected]: {std::pair {uint8_t {3}, 0x20u}, std::pair {uint8_t {4}, 0x2cu}}) {
+		Packet<4> dcb;
+		Agc::AgcDcbSetPredication(dcb.Buf(), 1, op, 0, reinterpret_cast<const volatile void*>(0x12c), 0);
+		EXPECT_EQ(dcb.dw[2], 0x100u | expected);
+	}
+}
+
 TEST(Agc, DefaultOwnerCanBeRegistered) {
 	EXPECT_EQ(AgcDriver::AgcDriverRegisterDefaultOwner(), 0);
 }

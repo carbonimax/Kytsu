@@ -355,7 +355,7 @@ void SetComputeShaderRegister(HW::CsStageRegisters& cs_regs, uint32_t cmd_offset
 		case Pm4::COMPUTE_NUM_THREAD_Z: cs_regs.num_thread_z = value; break;
 		case Pm4::COMPUTE_START_X:
 		case Pm4::COMPUTE_START_Y:
-		case Pm4::COMPUTE_START_Z:
+		case Pm4::COMPUTE_START_Z: cs_regs.start[cmd_offset - Pm4::COMPUTE_START_X] = value; break;
 		case Pm4::COMPUTE_RESOURCE_LIMITS:
 		case Pm4::COMPUTE_TMPRING_SIZE:
 		case Pm4::COMPUTE_PACE_ID: break;
@@ -570,16 +570,17 @@ KYTY_CP_OP_PARSER(CpOpSetPredication) {
 	constexpr uint32_t predication_flags_mask = 0x00071100u;
 	if (payload_dw >= 3 && (buffer[0] & ~predication_flags_mask) == 0 && buffer[2] <= 0x0000ffffu) {
 		flags         = buffer[0];
-		address_value = (static_cast<uint64_t>(buffer[2]) << 32u) | (buffer[1] & 0xfffffff0u);
+		address_value = (static_cast<uint64_t>(buffer[2]) << 32u) | buffer[1];
 	} else {
 		flags = buffer[1];
-		address_value =
-		    (buffer[0] & 0xfffffff0u) | (static_cast<uint64_t>(buffer[1] & 0xffu) << 32u);
+		address_value = buffer[0] | (static_cast<uint64_t>(buffer[1] & 0xffu) << 32u);
 	}
 
 	auto  condition = (flags >> 8u) & 0x1u;
 	auto  wait_op   = (flags >> 12u) & 0x1u;
 	auto  op        = (flags >> 16u) & 0x7u;
+	// A 32-bit value (op 4) is only dword-aligned: radv passes the application's address unchanged.
+	address_value &= op == 4u ? ~uint64_t {0x3} : ~uint64_t {0xf};
 	auto* address   = reinterpret_cast<const volatile void*>(address_value);
 
 	cp.SetPredication(condition, op, wait_op, address);
@@ -1605,7 +1606,15 @@ static constexpr auto MakeContextIndirectTable() {
 			    KYTY_PM4_GET(value, CB_COLOR0_DCC_CONTROL, INDEPENDENT_64B_BLOCKS) != 0;
 			const bool independent_128b =
 			    KYTY_PM4_GET(value, CB_COLOR0_DCC_CONTROL, INDEPENDENT_128B_BLOCKS) != 0;
-			EXIT_NOT_IMPLEMENTED(independent_64b && independent_128b);
+			// Both together is a display layout of the Linux driver (amdgpu_dm_plane.c): 64-byte blocks
+			// within 128-byte ones, so the smaller size describes it.
+			if (independent_64b && independent_128b) {
+				static std::atomic<bool> logged {false};
+				if (!logged.exchange(true, std::memory_order_relaxed)) {
+					LOGF("CB_COLOR%u_DCC_CONTROL: independent 64 and 128 byte blocks together, value=0x%08" PRIx32 "\n",
+					     slot, value);
+				}
+			}
 			dcc.independent_block_size =
 			    independent_64b
 			        ? HW::ColorDccControl::IndependentBlockSize::Bytes64

@@ -19273,6 +19273,7 @@ public:
       for (u32 wave_size : {32u, 64u}) {
         for (const auto groups :
              {std::array{3u, 1u, 1u}, std::array{2u, 2u, 2u}}) {
+         for (u32 first : {0u, 1u}) { // the first X group of the dispatch
           const u32 count = groups[0] * groups[1] * groups[2];
           cache.FillBuffer(base, 64 * sizeof(u32), sentinel, false);
           cache.FillBuffer(0, sizeof(u32), 0, true);
@@ -19285,7 +19286,8 @@ public:
                .user_sgpr = 7,
                .tgid_x_en = true,
                .tgid_y_en = true,
-               .tgid_z_en = true});
+               .tgid_z_en = true,
+               .start = {first, 0, 0}});
           ShaderBufferResource output{};
           output.UpdateAddress48(base);
           output.fields[2] = 64 * sizeof(u32);
@@ -19305,6 +19307,8 @@ public:
           expected.fill(sentinel);
           u32 prefix = 0;
           for (u32 group = 0; group < count; ++group) {
+            if (group % groups[0] < first)
+              continue;
             expected[group] = prefix;
             if (group != 1)
               expected[16 + prefix++] =
@@ -19318,6 +19322,7 @@ public:
           Require(name, "stable packet append", actual == expected,
                   "ordered append changed packet order, workgroup IDs, "
                   "empty-wave prefix or GDS count");
+         }
         }
       }
       context.UnmapMemory(base, size);
@@ -31420,6 +31425,8 @@ public:
         registers.SetColorAttrib2(slot, {.height = side - 1, .width = side - 1});
         registers.SetColorAttrib3(slot,
             {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+        // A speed setting: the draws below must neither stop nor change.
+        registers.SetColorDccControl(slot, {.overwrite_combiner_disable = true});
       }
       registers.SetTargetOutputMode(0, 4);
       registers.SetTargetOutputMode(1, 4);
@@ -31807,6 +31814,36 @@ public:
           Require("DrawIndexIndirect", "first index and index buffer size",
                   complete && drawn == covered,
                   "a record's index range did not end at the index buffer size");
+        }
+
+        // The stride only separates records: with one record or none, any value will do.
+        user_config.SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+        processor.SetIndexBufferSize(6);
+        const vk::DrawIndirectCommand auto_record{3, 2, 0, 0};
+        for (const auto [indexed, stride, count] :
+             {std::tuple{true, 0u, 1u}, std::tuple{true, 0u, 0u}, std::tuple{true, 6u, 1u},
+              std::tuple{false, 0u, 1u}, std::tuple{false, 0u, 0u}, std::tuple{false, 4u, 1u}}) {
+          processor.SetDrawIndirectArgsBaseAddress(
+              indexed ? reinterpret_cast<uint64_t>(&record)
+                      : reinterpret_cast<uint64_t>(&auto_record));
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sparse_color.image_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+          // A patched user SGPR past the shader's own: the CPU walks the records.
+          constexpr uint32_t unused_sgpr = Pm4::SPI_SHADER_USER_DATA_GS_0 + 15u;
+          const std::array<uint32_t, 10> packet{
+              indexed ? 0xc0083800u : 0xc0082c00u, 0,
+              indexed ? Pm4::SH_NOP | (unused_sgpr << 16u) : unused_sgpr, Pm4::SH_NOP,
+              indexed ? 1u << 28u : 0u, count, 0, 0, stride, indexed ? 0u : 2u};
+          Pm4Execution execution;
+          const bool complete =
+              processor.Process(execution, packet) == Pm4ProcessResult::Complete;
+          const auto pixels = ReadCachedTexel(name, context, sparse_color.image_id,
+                                              {}, {extent, extent, 1});
+          const bool drawn = std::ranges::any_of(pixels, [](u32 word) { return word != 0; });
+          Require("DrawIndirectMultiStride", indexed ? "indexed" : "auto",
+                  complete && drawn == (count != 0),
+                  "stride " + std::to_string(stride) + " with " + std::to_string(count) +
+                      " draws was refused or drew the wrong records");
         }
       }
 
@@ -35021,6 +35058,7 @@ public:
   }
 
 
+#include "GraphicsStopGpuTests.inc"
 #include "PssrGpuTests.inc"
 #include "BvhMirrorGpuTests.inc"
 #include "RayQueryTraversalGpuTests.inc"
@@ -70246,6 +70284,7 @@ void CheckPm4Predication(RenderContext &renderer) {
   processor.BufferInit();
   alignas(16) std::array<uint64_t, 32> query{};
   alignas(16) uint64_t boolean = 0;
+  alignas(16) std::array<uint32_t, 4> words{};
   uint32_t predicated = 0;
   uint32_t unconditional = 0;
   const auto commands = [&](uint32_t op, uint32_t condition, uint32_t wait,
@@ -70294,6 +70333,12 @@ void CheckPm4Predication(RenderContext &renderer) {
     for (uint32_t wait : {0u, 1u}) {
       check("ready Z-pass", 1, test.condition, wait, query.data(), test.skip);
       check("bool preservation", 3, test.condition, wait, &boolean, test.skip);
+      // A 32-bit value at any dword: its neighbours hold the opposite answer.
+      for (size_t dword = 0; dword < words.size(); dword++) {
+        words.fill(test.delta != 0 ? 0u : 1u);
+        words[dword] = static_cast<uint32_t>(test.delta);
+        check("32-bit value", 4, test.condition, wait, &words[dword], test.skip);
+      }
     }
   }
   query.fill(ready | 0x344u);
@@ -70408,6 +70453,16 @@ void CheckPm4NativeTargetGeometryRegisters(RenderContext &renderer) {
               !color_matches(packet.GetCtx().GetRenderTarget(0)) &&
               !color_matches(indirect.GetCtx().GetRenderTarget(0)),
           "ATTRIB2/ATTRIB3 did not provide native color extent and layout");
+
+  // Independent 64 and 128 byte blocks together: the smaller size describes the layout.
+  constexpr uint32_t dcc_value = (1u << 9u) | (1u << 20u);
+  const bool dcc_packet_complete =
+      write_context(packet, Pm4::CB_COLOR0_DCC_CONTROL + color_slot * 15u, dcc_value);
+  Require("Pm4NativeTargetGeometry", "64 and 128 byte DCC blocks",
+          dcc_packet_complete &&
+              packet.GetCtx().GetRenderTarget(color_slot).dcc.independent_block_size ==
+                  HW::ColorDccControl::IndependentBlockSize::Bytes64,
+          "both DCC block sizes together were not decoded as 64 byte blocks");
 
   constexpr uint32_t depth_size_value =
       width_minus_one | (height_minus_one << 16u);
@@ -76183,6 +76238,17 @@ int main(int argc, char **argv) {
     vulkan.CheckFaultRecordsOverflow();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--bda-read-eviction-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckBdaReadEviction();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--dispatch-start-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckDispatchStart();
+    vulkan.CheckOrderedDispatch();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--bc-alias-order-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBcAliasWriteOrder();
@@ -76488,6 +76554,8 @@ int main(int argc, char **argv) {
   CheckTessellationWaveSizes(vulkan);
   CheckTessellationIndirectBases();
   vulkan.CheckOrderedDispatch();
+  vulkan.CheckDispatchStart();
+  vulkan.CheckBdaReadEviction();
   vulkan.CheckZeroStrideBufferBinding();
   vulkan.CheckRuntimeRecordsStore();
   vulkan.CheckRuntimeRecordsHostLoads();

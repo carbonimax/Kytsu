@@ -3782,6 +3782,16 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			value = ReadFrontValue<uint64_t>(reinterpret_cast<const volatile uint64_t*>(address), &from_pending);
 		}
 			break;
+		case 0x04: {
+			// PREDICATION_OP_BOOL32 (Mesa sid.h, radv_begin_conditional_rendering).
+			EXIT_NOT_IMPLEMENTED(address == nullptr);
+			static std::atomic<bool> logged {false};
+			if (!logged.exchange(true, std::memory_order_relaxed)) {
+				LOGF("SetPredication: 32-bit value\n");
+			}
+			bool from_pending = false;
+			value = ReadFrontValue<uint32_t>(reinterpret_cast<const volatile uint32_t*>(address), &from_pending);
+		} break;
 		default: EXIT("unknown predication op: 0x%08" PRIx32 "\n", op);
 	}
 	switch (condition) {
@@ -3984,10 +3994,6 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	EXIT_NOT_IMPLEMENTED(m_ucfg.HasUnsupportedStereoDrawState());
 	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != (indexed ? 0u : 2u));
 	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
-	// The guest records match Vulkan's indirect commands byte for byte.
-	EXIT_NOT_IMPLEMENTED((stride_in_bytes & 3u) != 0 ||
-	                     stride_in_bytes < (indexed ? sizeof(vk::DrawIndexedIndirectCommand)
-	                                                : sizeof(vk::DrawIndirectCommand)));
 
 	GpuCapture::Touch(reinterpret_cast<uint64_t>(count_addr), sizeof(uint32_t));
 	// KYTY_QUEUE_INDIRECT_DRAWS: the packet did not drain; a queued writer draw of these bytes runs first.
@@ -3997,6 +4003,18 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	const auto draw_count = count_addr == nullptr
 	                            ? max_count_or_count
 	                            : std::min(uint32_t {*count_addr}, max_count_or_count);
+	// The guest records match Vulkan's indirect commands byte for byte. The stride only separates
+	// them: with one record or none, any value will do.
+	const uint32_t record_size =
+	    indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand);
+	if ((stride_in_bytes & 3u) != 0 || stride_in_bytes < record_size) {
+		EXIT_NOT_IMPLEMENTED(draw_count > 1);
+		static std::atomic<bool> logged {false};
+		if (!logged.exchange(true, std::memory_order_relaxed)) {
+			LOGF("DrawIndirectMulti: unused stride %u with %u draws\n", stride_in_bytes, draw_count);
+		}
+		stride_in_bytes = record_size;
+	}
 	if (draw_count == 0) {
 		return;
 	}
@@ -4589,12 +4607,15 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
     }
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	GpuCapture::Touch(args_addr, sizeof(vk::DispatchIndirectCommand));
-	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+	// The direct path applies COMPUTE_START_X/Y/Z, with the arguments read on the CPU.
+	const bool started = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_FORCE_START_AT_000) == 0 &&
+	                     m_sh_ctx.GetCs().cs_regs.start != std::array<uint32_t, 3> {};
+	if (started || (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		// Unless KYTY_DISPATCH_THREADS_GPU=0, thread counts the GPU wrote become group counts on the
 		// GPU instead of the CPU waiting for them. The executor refuses programs that need the counts
 		// on the CPU.
 		m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
-		if (DispatchThreadsGpuEnabled() &&
+		if (!started && DispatchThreadsGpuEnabled() &&
 		    Libs::LibKernel::Memory::IsGpuDirtyBufferRange(args_addr,
 		                                                   sizeof(vk::DispatchIndirectCommand)) &&
 		    m_renderer.GetTextureCache().WriteBackTick(args_addr,

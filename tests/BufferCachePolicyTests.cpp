@@ -32,12 +32,11 @@ void TestPlanGc() {
 	Check(PlanGc(150, trigger, critical, 1000, 60) == GcPass {true, false, 160}, "over trigger keeps 160");
 	Check(PlanGc(250, trigger, critical, 1000, 60) == GcPass {true, true, 80}, "over critical keeps 80");
 	static_assert(PlanGc(50, trigger, critical, 61, 60).age == 60);
-	// Buffers read through the BDA page table: kept by idle passes, taken under pressure.
-	Check(!Collectable(PlanGc(50, trigger, critical, 61, 60), true), "idle pass keeps BDA-read buffer");
-	Check(Collectable(PlanGc(50, trigger, critical, 61, 60), false), "idle pass takes other buffers");
-	Check(Collectable(PlanGc(150, trigger, critical, 1000, 60), true), "pressure pass takes BDA-read buffer");
-	Check(Collectable(PlanGc(250, trigger, critical, 1000, 60), true), "critical pass takes BDA-read buffer");
-	Check(Collectable(PlanGc(150, trigger, critical, 1000, 0), true), "idle off: pressure unchanged");
+	// Buffers read through the BDA page table: taken last, over the critical level only.
+	Check(!CollectsBdaRead(PlanGc(50, trigger, critical, 61, 60), 0), "idle pass keeps BDA-read buffers");
+	Check(!CollectsBdaRead(PlanGc(150, trigger, critical, 1000, 60), 0), "pressure pass keeps BDA-read buffers");
+	Check(!CollectsBdaRead(PlanGc(250, trigger, critical, 1000, 60), 1), "critical pass takes other buffers first");
+	Check(CollectsBdaRead(PlanGc(250, trigger, critical, 1000, 60), 0), "critical pass takes BDA-read buffers last");
 }
 
 void TestPendingRanges() {

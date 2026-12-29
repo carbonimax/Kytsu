@@ -2989,7 +2989,7 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::FindBdaBuffer(uint64_t vaddr, uint64_t size) {
-	// shortcut: a buffer a bind created and only BDA reads afterwards can still be idle-collected
+	// shortcut: a buffer a bind created and only BDA reads afterwards can still be collected
 	// once (one zero-read frame, one fault) before this marks it; track BDA reads on the GPU if a
 	// title shows it.
 	if (const auto id = FindBuffer(vaddr, size)) {
@@ -4408,9 +4408,10 @@ void BufferCache::RunGarbageCollector() {
 
 	std::vector<BufferId> dirty_buffers;
 	size_t                retire_count = 0;
-	m_lru_cache.ForEachItemBelow(tick - age, [&](BufferId id) {
+	bool                  bda_read     = false;
+	const auto            collect      = [&](BufferId id) {
 		auto& buffer = m_slot_buffers[id];
-		if (!BufferCachePolicy::Collectable(pass, buffer.bda_read)) {
+		if (buffer.bda_read != bda_read) {
 			return false;
 		}
 		// The memory tracker cannot hold address 0.
@@ -4433,7 +4434,12 @@ void BufferCache::RunGarbageCollector() {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferEvictions);
 		}
 		return ++retire_count == limit;
-	});
+	};
+	m_lru_cache.ForEachItemBelow(tick - age, collect);
+	if (BufferCachePolicy::CollectsBdaRead(pass, retire_count)) {
+		bda_read = true;
+		m_lru_cache.ForEachItemBelow(tick - age, collect);
+	}
 	if (dirty_buffers.empty()) {
 		return;
 	}

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <utility>
@@ -32,10 +33,11 @@ constexpr GcPass PlanGc(uint64_t used, uint64_t trigger, uint64_t critical, uint
 	return {true, aggressive, age, !over_trigger};
 }
 
-// A buffer shaders reach through the BDA page table refreshes no LRU age: an idle pass would
-// clear its entry and the next shader lookup would read zero. Pressure passes still take it.
-constexpr bool Collectable(const GcPass& pass, bool bda_read) {
-	return !(pass.idle && bda_read);
+// A buffer shaders reach through the BDA page table refreshes no LRU age: collecting it clears its
+// entry and the next shader lookup reads zero. Only a pass over the critical level that retired no
+// other buffer takes them.
+constexpr bool CollectsBdaRead(const GcPass& pass, size_t retired) {
+	return pass.aggressive && retired == 0;
 }
 
 // Ranges any thread queues and one consumer takes whole. Pending() reads a flag set under the lock

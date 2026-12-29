@@ -3584,7 +3584,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbSetPredication(CommandBuffer* buf, uint8_t conditi
 	cmd[1] = ((static_cast<uint32_t>(condition) & 0x1u) << 8u) |
 	         ((static_cast<uint32_t>(wait_op) & 0x1u) << 12u) |
 	         ((static_cast<uint32_t>(op) & 0x7u) << 16u);
-	cmd[2] = static_cast<uint32_t>(addr) & ~0xfu;
+	cmd[2] = static_cast<uint32_t>(addr) & (op == 4u ? ~0x3u : ~0xfu); // 4: a 32-bit value
 	cmd[3] = static_cast<uint32_t>(addr >> 32u);
 
 	(void)count_in_dwords;
