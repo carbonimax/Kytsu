@@ -35024,6 +35024,7 @@ public:
 #include "PssrGpuTests.inc"
 #include "BvhMirrorGpuTests.inc"
 #include "RayQueryTraversalGpuTests.inc"
+#include "RenderCorrectionGpuTests.inc"
 
 private:
   Mode m_mode = Mode::Full;
@@ -75901,6 +75902,41 @@ int main(int argc, char **argv) {
     vulkan.CheckRasterization(false);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--image-written-beside-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckEvictedImageReload(false);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--image-evict-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckEvictedImageReload(true);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--evicted-htile-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckEvictedHtileState();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--scissored-depth-clear-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckScissoredDepthClear();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--color-mode-disable-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckColorModeDisable();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--custom-restart-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckCustomRestartIndex();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--shading-rate-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckShadingRateEncoding();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {

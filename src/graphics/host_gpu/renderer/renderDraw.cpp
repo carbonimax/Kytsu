@@ -677,6 +677,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 			meta_aspects &= ~vk::ImageAspectFlags {vk::ImageAspectFlagBits::eStencil};
 		}
 		depth.load_clear_aspects = DepthLoadClearAspects(depth, false);
+		vk::ImageAspectFlags htile_clears;
+		if (depth.guest_htile_clear) {
+			htile_clears = vk::ImageAspectFlagBits::eDepth;
+		}
 		const auto meta_layers = std::min(state.num_layers, depth.desc.view_info.layer_count);
 		// A load clear in a pass rendering fewer layers than the view also cleared the other
 		// layers (seen on AMD): use it only when the pass renders the whole view.
@@ -684,12 +688,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		                            meta_aspects, {depth.depth_clear_value, depth.stencil_clear_value},
 		                            meta_layers == depth.desc.view_info.layer_count)) {
 			depth.load_clear_aspects |= meta_aspects;
+			htile_clears |= meta_aspects;
 		}
 		auto& image = cache.GetImage(depth.image_id);
 		EXIT_IF(image_view == nullptr || image.backing.samples != depth.desc.info.samples);
-		if (depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth) {
-			image.depth_clear_seq = image.gpu_write_seq;
-		}
 		const auto draw_writes = depth.AttachmentWriteAspects();
 		vk::ImageAspectFlags sampled_aspects;
 		for (const auto* stage: stages) {
@@ -748,6 +750,23 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		state.num_layers          = std::min(state.num_layers,
 		                                     ClampLayersToBacking(image, view.base_layer, view.layer_count,
 		                                                          depth.desc.info.data.address, "depth"));
+		// An HTile clear covers whole layers; a register clear only reaches the draw's scissor.
+		// shortcut: viewport 0's scissor, take each viewport's when a clear draw selects others.
+		const auto& regs = buffer.GetRegisters();
+		const auto  rect = calc_final_scissor(regs.GetScreenViewport(), regs.GetScanModeControl(),
+		                                      {state.width, state.height}, 0);
+		depth.rect_clear_aspects = {};
+		if (rect.left > 0 || rect.top > 0 || rect.right < static_cast<int>(state.width) ||
+		    rect.bottom < static_cast<int>(state.height)) {
+			depth.rect_clear_aspects = depth.load_clear_aspects & ~htile_clears;
+			depth.clear_rect.offset  = vk::Offset2D {rect.left, rect.top};
+			depth.clear_rect.extent  = vk::Extent2D {static_cast<uint32_t>(std::max(rect.right - rect.left, 0)),
+			                                         static_cast<uint32_t>(std::max(rect.bottom - rect.top, 0))};
+		}
+		const auto load_clears = depth.load_clear_aspects & ~depth.rect_clear_aspects;
+		if (load_clears & vk::ImageAspectFlagBits::eDepth) {
+			image.depth_clear_seq = image.gpu_write_seq;
+		}
 		auto&      attachment     = state.depth_stencil_attachment;
 		attachment.image_view     = image_view;
 		attachment.image_layout   = layout;
@@ -756,10 +775,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		attachment.clear_value[1] = depth.stencil_clear_value;
 		attachment.has_depth      = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eDepth);
 		attachment.depth_clear =
-		    static_cast<bool>(depth.load_clear_aspects & vk::ImageAspectFlagBits::eDepth);
+		    static_cast<bool>(load_clears & vk::ImageAspectFlagBits::eDepth);
 		attachment.has_stencil    = static_cast<bool>(aspects & vk::ImageAspectFlagBits::eStencil);
 		attachment.stencil_clear =
-		    static_cast<bool>(depth.load_clear_aspects & vk::ImageAspectFlagBits::eStencil);
+		    static_cast<bool>(load_clears & vk::ImageAspectFlagBits::eStencil);
 	}
 	if (color_count == 0 && !depth.image_id) {
 		const auto& limits = buffer.GetGraphics().GetPhysicalDeviceProperties().limits;
@@ -835,6 +854,7 @@ struct DrawIndexBufferSource {
 	const void* host_data          = nullptr;
 	uint64_t    size               = 0;
 	uint32_t    guest_element_size = 0;
+	bool        host_indices32     = false; // host_data holds 32-bit indices, whatever the guest size
 };
 
 struct PreparedIndexBuffer {
@@ -1065,8 +1085,10 @@ static void NotePatchDraw(const HW::UserConfig& ucfg) {
 	}
 }
 
-static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
-                                    const DrawIndexBufferSource& source) {
+// A restart value of the game's own, which the host does not know, is replaced in `rewritten`: 32-bit
+// indices with the host's marker, so that a real 0xff or 0xffff index stays an index.
+static bool ResolvePrimitiveRestart(const CommandBuffer& buffer, const DrawIndexBufferSource& source,
+                                    std::vector<uint32_t>& rewritten) {
 	const auto control = buffer.GetUserConfig().GetPrimitiveResetControl();
 	EXIT_NOT_IMPLEMENTED((control & ~0x3u) != 0);
 	if ((control & 0x1u) == 0) {
@@ -1092,7 +1114,7 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	}
 
 	// A game can set a custom reset value without using it in the index buffer.
-	// Keep restart off in that case; fail if we actually find the value.
+	// Keep restart off in that case, and the guest's index buffer.
 	// Scan before preparing draw resources: readback can restart the command buffer.
 	EXIT_NOT_IMPLEMENTED(source.address == 0);
 	// Biased domain: the indices exist only as the draw's lease copy, taken after this point.
@@ -1100,12 +1122,26 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	const auto* indices = reinterpret_cast<const uint8_t*>(source.address);
 	EXIT_NOT_IMPLEMENTED(Libs::LibKernel::Memory::ClampRangeSize(source.address, source.size) !=
 	                     source.size);
-	for (uint64_t offset = 0; offset < source.size; offset += element_size) {
+	const auto read = [&](uint64_t offset) {
 		uint32_t index = 0;
 		std::memcpy(&index, indices + offset, element_size);
-		EXIT_NOT_IMPLEMENTED(index == restart_index);
+		return index;
+	};
+	uint64_t found = 0;
+	while (found < source.size && read(found) != restart_index) {
+		found += element_size;
 	}
-	return false;
+	if (found >= source.size) {
+		return false;
+	}
+	rewritten.reserve(source.size / element_size);
+	for (uint64_t offset = 0; offset < source.size; offset += element_size) {
+		const auto index = read(offset);
+		// A real index equal to the host's 32-bit marker has no host form.
+		EXIT_NOT_IMPLEMENTED(index == UINT32_MAX);
+		rewritten.push_back(index == restart_index ? UINT32_MAX : index);
+	}
+	return true;
 }
 
 bool DrawUsesSingleSample(std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
@@ -1856,7 +1892,7 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		return prepared;
 	}
 	prepared.type =
-	    source.guest_element_size == 4 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
+	    source.guest_element_size == 4 || source.host_indices32 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
 	if (source.host_data != nullptr) {
 		auto& stream = buffer.GetContext().GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 		prepared.offset = stream.Copy(source.host_data, source.size, 16);
@@ -2625,6 +2661,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 				                        &layers);
 			}
 			buffer.BeginRendering(targets[window]);
+			if (depth.rect_clear_aspects && depth.clear_rect.extent.width != 0 && depth.clear_rect.extent.height != 0) {
+				const auto& words = targets[window].depth_stencil_attachment.clear_value;
+				vk::ClearAttachment clear {depth.rect_clear_aspects};
+				clear.clearValue.depthStencil = vk::ClearDepthStencilValue {std::bit_cast<float>(words[0]), words[1]};
+				const vk::ClearRect area {depth.clear_rect, 0, targets[window].num_layers};
+				vk_buffer.clearAttachments(1, &clear, 1, &area);
+			}
 			if (window == 0) {
 				vk_buffer.bindPipeline(vk::PipelineBindPoint::eGraphics, pipeline.pipeline);
 			}
@@ -2896,7 +2939,8 @@ bool RenderExecutor::DrawIndexBodyImpl(uint64_t submit_id, CommandBuffer& buffer
 			return false; // nothing mapped at the index base: the records' own addresses decide
 		}
 	}
-	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source);
+	std::vector<uint32_t> restart_indices;
+	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source, restart_indices);
 
 	std::vector<uint16_t> expanded_indices;
 	const auto expand_indices = [&](const uint8_t* src) {
@@ -2908,7 +2952,11 @@ bool RenderExecutor::DrawIndexBodyImpl(uint64_t submit_id, CommandBuffer& buffer
 		index_source.host_data = expanded_indices.data();
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
 	};
-	if (index_source.guest_element_size == 1 && Common::GuestMemory::base == 0) {
+	if (!restart_indices.empty()) {
+		index_source.host_data      = restart_indices.data();
+		index_source.size           = restart_indices.size() * sizeof(uint32_t);
+		index_source.host_indices32 = true;
+	} else if (index_source.guest_element_size == 1 && Common::GuestMemory::base == 0) {
 		EXIT_NOT_IMPLEMENTED(args.index_addr == nullptr);
 		expand_indices(static_cast<const uint8_t*>(args.index_addr));
 	}

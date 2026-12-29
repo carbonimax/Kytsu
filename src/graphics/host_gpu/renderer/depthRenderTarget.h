@@ -36,6 +36,9 @@ struct RenderDepthInfo {
 	bool                        guest_htile_clear        = false;
 	bool                        guest_htile_enabled      = false;
 	vk::ImageAspectFlags        load_clear_aspects;
+	// Those of load_clear_aspects a register clears in clear_rect only, inside the pass (AcquireRenderTargets).
+	vk::ImageAspectFlags        rect_clear_aspects;
+	vk::Rect2D                  clear_rect;
 	float                       depth_clear_value        = 0.0f;
 	bool                        depth_test_enable        = false;
 	// Effective draw writes; discovery applies test, target-write and clear controls.

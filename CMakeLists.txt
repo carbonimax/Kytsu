@@ -1575,6 +1575,20 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-unmap-only)
 	add_test(NAME texture_cache_image_overlap
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
+	add_test(NAME texture_cache_written_beside
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-written-beside-only)
+	add_test(NAME texture_cache_evicted_image
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-evict-only)
+	add_test(NAME texture_cache_evicted_htile
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --evicted-htile-only)
+	add_test(NAME scissored_depth_clear
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --scissored-depth-clear-only)
+	add_test(NAME color_mode_disable
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --color-mode-disable-only)
+	add_test(NAME custom_restart_index
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --custom-restart-only)
+	add_test(NAME shading_rate_encoding
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shading-rate-only)
 	add_test(NAME texture_cache_htile_clear
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
 	# Raw/BC alias write order (default on, read once): runs the cache flow with the switch set explicitly.

@@ -1752,6 +1752,13 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	QueueBdaSync(vaddr, size);
 }
 
+void BufferCache::InvalidateWrittenBack(uint64_t vaddr, uint64_t size) {
+	// shortcut: a page also holding GPU-written buffer bytes keeps its old copy of the image, split
+	// the page by byte range if a game shows it.
+	m_memory_tracker.MarkRegionAsCpuModifiedExceptGpu(vaddr, size);
+	QueueBdaSync(vaddr, size);
+}
+
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	if (!GuestGpu::IsGpuThread() && CommandScheduler::InDeferredOperation()) {
 		EXIT("unsupported buffer readback from an asynchronous GPU completion, "
@@ -4251,6 +4258,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		            size);
 		LateRead::NoteBackingWrite(dst_vaddr, size, true);
 		m_memory_tracker.MarkRegionAsCpuModified(dst_vaddr, size);
+		m_texture_cache.DropEvictedClears(dst_vaddr, size);
 		return;
 	}
 

@@ -155,6 +155,10 @@ public:
 			HeapChanged();
 		}
 	}
+	// A CPU write beside a maybe-dirty image left its own bytes alone.
+	[[nodiscard]] bool OnlyWrittenBeside() const {
+		return m_maybe_cpu_dirty && HashGuestEdges() == m_maybe_cpu_hash;
+	}
 	void ResolveMaybeCpuHash(uint64_t hash) {
 		m_maybe_cpu_dirty = false;
 		m_cpu_dirty       = hash != m_maybe_cpu_hash;

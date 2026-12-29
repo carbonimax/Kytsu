@@ -82,8 +82,8 @@ bool RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	if (ignore_target_mask && rt.base.addr != 0 && mask == 0) {
 		mask = 0x0f;
 	}
-	// Biased CB_COLOR_CONTROL.MODE=Disable writes no color: no target is leased, bound or published.
-	if (Common::GuestMemory::base && hw.GetColorControl().mode == 0) {
+	// No target is leased, bound or published.
+	if (hw.ColorWritesDisabled()) {
 		mask = 0;
 	}
 
