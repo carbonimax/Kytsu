@@ -75909,6 +75909,16 @@ int main(int argc, char **argv) {
     vulkan.CheckEvictedImageReload(false);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--image-evict-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckEvictedImageReload(true);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--evicted-htile-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckEvictedHtileState();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckUnifiedTextureCacheFlow();

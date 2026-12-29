@@ -83,6 +83,9 @@ public:
  [[nodiscard]] bool GuestComputeClean(uint64_t address,uint64_t size,const LibKernel::Memory::DirectGpuResourceBatch& owner);
  [[nodiscard]] bool HasAsyncReadbacks() const noexcept { return m_readback_queue || m_eager; }
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
+	// Any thread: a freed image's contents just landed in guest memory; buffer pages the GPU wrote
+	// since stay as they are.
+	void                   InvalidateWrittenBack(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
 	// Guest read and write faults on tracked memory: like ReadMemory and InvalidateMemory for
 	// the faulting byte, but the GPU-written bytes of the whole readback window around it

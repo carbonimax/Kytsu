@@ -408,7 +408,7 @@ bool TextureCache::ReleaseIdleImages(GuestRange requested) {
 		}
 		released_size += image->AccountedSize();
 		released.push_back(id);
-		FreeImage(id);
+		EvictImage(id);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 	}
 	if (released.empty()) {
@@ -437,6 +437,14 @@ void TextureCache::RegisterImage(ImageId id) {
 	const BucketEntry entry {
 	    .address = data.address, .size = static_cast<uint32_t>(data.size), .id = id};
 	m_image_presence.Add(data.address, data.size);
+	// Another use of the memory of an evicted depth image or of its HTile.
+	EraseEvictedClears(data);
+	for (auto it = m_evicted_clears.begin(); it != m_evicted_clears.end();) {
+		const auto& depth = (it++)->second.depth;
+		if (depth != data && image.Overlaps(depth.address, depth.size)) {
+			EraseEvictedClears(GuestRange {std::prev(it)->second.htile});
+		}
+	}
 	ForEachPage(data.address, data.size, [this, &entry](uint64_t page) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
@@ -468,6 +476,57 @@ void TextureCache::UnregisterImage(ImageId id) {
 	m_total_used_memory -= image.AccountedSize();
 	CountAliasClass(image.info, -1);
 	image.registered = false;
+}
+
+void TextureCache::EvictImage(ImageId id) {
+	const auto&       image    = m_slot_images[id];
+	const auto        depth    = image.info.data;
+	const auto        htile    = image.info.metadata.range;
+	const auto        metadata = m_surface_metas.find(htile.address);
+	const bool        owned    = !image.depth_id && image.info.IsDepth() && htile.Valid() &&
+	                             image.info.metadata.kind == ImageMetadataKind::Htile &&
+	                             metadata != m_surface_metas.end() &&
+	                             metadata->second.depth_address == depth.address;
+	std::bitset<8192> clear_mask;
+	if (owned) {
+		clear_mask = metadata->second.clear_mask;
+	}
+	FreeImage(id);
+	// The state stays live while another depth image of the surface remains.
+	if (!owned || m_surface_metas.contains(htile.address)) {
+		return;
+	}
+	bool aliased = false;
+	ForEachImageInRegion(htile.address, htile.size, [&](ImageId, Image&) { aliased = true; });
+	if (aliased) {
+		return;
+	}
+	EraseEvictedClears(htile);
+	m_evicted_clears[htile.address] = {depth, htile, clear_mask};
+	m_image_presence.Add(htile.address, htile.size);
+}
+
+void TextureCache::EraseEvictedClears(const GuestRange& htile) {
+	if (m_evicted_clears.empty() || htile.size == 0) {
+		return;
+	}
+	const auto last  = m_evicted_clears.lower_bound(htile.End());
+	auto       first = m_evicted_clears.lower_bound(htile.address);
+	if (first != m_evicted_clears.begin() && std::prev(first)->second.htile.End() > htile.address) {
+		--first;
+	}
+	for (auto it = first; it != last; ++it) {
+		m_image_presence.Remove(it->second.htile.address, it->second.htile.size);
+	}
+	m_evicted_clears.erase(first, last);
+}
+
+void TextureCache::DropEvictedClears(uint64_t address, uint64_t size) {
+	if (!m_image_presence.MayHold(address, size)) {
+		return;
+	}
+	std::scoped_lock lock {m_lock};
+	EraseEvictedClears({address, size});
 }
 
 void TextureCache::DeleteImage(ImageId id, bool retired) {
@@ -1843,6 +1902,7 @@ TextureCache::ColorClearResult TextureCache::MaterializeColorClear(ImageId id, c
 		image.info.metadata = desc.info.metadata;
 		// Native color metadata must not retain a reused HTile clear flag.
 		result.erased = m_surface_metas.erase(range.address) != 0;
+		EraseEvictedClears(range);
 		if (range.size == 0 || view.level_count != 1) {
 			result.path = ColorClearResult::NoRange;
 			return result;
@@ -2586,6 +2646,14 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, FindImageMem
 	if (TcLockOrder()) [[unlikely]] {
 		WaitAliasPublishes(desc.info.data);
 	}
+	// An upload reads guest memory without faulting on it: a freed image still being saved there must
+	// land first. Without m_lock, which priority operations take.
+	if (m_trapped_write_backs.load(std::memory_order_acquire) != 0) [[unlikely]] {
+		if (const auto tick = WriteBackTick(desc.info.data.address, desc.info.data.size); tick != 0) {
+			m_scheduler.Wait(tick);
+			m_scheduler.WaitPriorityOperations(tick);
+		}
+	}
 	ImageId result {};
 	{
 		std::scoped_lock lock {m_lock};
@@ -3249,8 +3317,15 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, b
 			if (image.info.htile_initial_clear) {
 				metadata->second.clear_mask.set();
 			}
+			// Freed while idle and back with nothing written to its HTile since: not a new surface.
+			const auto evicted = m_evicted_clears.find(desc.info.metadata.range.address);
+			if (evicted != m_evicted_clears.end() && evicted->second.depth == image.info.data &&
+			    evicted->second.htile == desc.info.metadata.range) {
+				metadata->second.clear_mask = evicted->second.clear_mask;
+			}
 			metadata->second.depth_address = image.info.data.address;
 		}
+		EraseEvictedClears(desc.info.metadata.range);
 	}
 	RefreshImage(id);
 	if (written) CommitGpuWrite(image);
@@ -3863,10 +3938,13 @@ bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.push_back({range, m_scheduler.CurrentTick()});
 		}
+		if (trap) {
+			m_trapped_write_backs.fetch_add(1, std::memory_order_release);
+		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
 	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    trapped, writer = writer, write_failed]() mutable {
+	                                    trapped, trap, writer = writer, write_failed]() mutable {
 		download.buffer->Invalidate(download.offset, range.size);
 		if (writer) {
 			const std::span<const uint8_t> source(download.mapped,range.size);
@@ -3877,11 +3955,18 @@ bool TextureCache::DownloadImageMemory(ImageId id, Buffer* staging, bool capture
 			     range.address, range.size);
 			if (write_failed) write_failed->store(true, std::memory_order_relaxed);
 		}
+		// The freed image was newer than any buffer copy of its memory: those upload it again.
+		if (trap && range.Valid()) {
+			m_buffer_cache.InvalidateWrittenBack(range.address, range.size);
+		}
 		if (trapped) {
 			m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
 			// Priority operations run in queue order, so this write-back is the oldest.
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.erase(m_write_backs.begin());
+			if (trap) {
+				m_trapped_write_backs.fetch_sub(1, std::memory_order_release);
+			}
 		}
 		// Release the callback's pin before the scheduler wakes the publisher.
 		writer.reset();
@@ -3917,6 +4002,7 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 
 void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, uint8_t reason) {
 	std::scoped_lock lock {m_lock};
+	EraseEvictedClears({address, size});
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
 		if (image.info.data.address != address) {
 			return;
@@ -3933,6 +4019,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, uint
 // survive; any other image the write reaches re-uploads from the buffer cache at its next use.
 void TextureCache::PrepareBufferWrite(uint64_t address, uint64_t size, uint8_t reason, bool cleared) {
 	std::scoped_lock                lock {m_lock};
+	EraseEvictedClears({address, size});
 	Common::SmallVector<ImageId, 8> ids;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { ids.push_back(id); });
 	for (const auto id: ids) {
@@ -4061,6 +4148,7 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size, uint8_t rea
 }
 
 void TextureCache::InvalidateMemoryLocked(uint64_t address, uint64_t size, uint8_t reason) {
+	EraseEvictedClears({address, size});
 	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	Common::SmallVector<ImageId, 8> image_ids;
@@ -4237,6 +4325,13 @@ bool TextureCache::UnmapMemory(uint64_t address, uint64_t size, bool retired, bo
 	std::scoped_lock lock {m_lock};
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
+	EraseEvictedClears({address, size});
+	for (auto it = m_evicted_clears.begin(); it != m_evicted_clears.end();) {
+		const auto& kept = (it++)->second;
+		if (kept.depth.address < address + size && address < kept.depth.End()) {
+			EraseEvictedClears(GuestRange {kept.htile});
+		}
+	}
 	std::vector<ImageId> deleted_images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
 	// Overlapping images are written back oldest first, so the newest bytes land last.
@@ -4314,7 +4409,7 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			--deletions;
-			FreeImage(id);
+			EvictImage(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			if (m_total_used_memory < m_critical_gc_memory && aggressive) {
 				deletions >>= 2;

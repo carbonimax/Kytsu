@@ -236,6 +236,8 @@ public:
 	// so a real clear may be larger or smaller, and a write past the layers reaches reused memory.
 	[[nodiscard]] bool ClearMetaSurfaces(std::span<const MetaClearTarget> targets);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	// A write into the HTile of an evicted depth image: its kept clear state no longer holds.
+	void DropEvictedClears(uint64_t address, uint64_t size);
 	// Applies the pending HTile clears of layers [base_layer, base_layer + layer_count) of a depth
 	// target and forgets them. True when every layer was pending: the caller clears the whole view
 	// at load. Otherwise the pending layers are cleared here, with `aspects` (none: only forgotten).
@@ -456,12 +458,22 @@ private:
 		}
 	}
 
+	// HTile clear state of a depth image the garbage collector freed: the image comes back with it.
+	struct EvictedClear {
+		GuestRange        depth;
+		GuestRange        htile;
+		std::bitset<8192> clear_mask;
+	};
+
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
 	[[nodiscard]] bool        ReleaseIdleImages(GuestRange requested);
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id, bool retired = false);
 	void                      FreeImage(ImageId id, bool retired = false);
+	// Frees an idle image whose contents are in guest memory and keeps its HTile clear state.
+	void                      EvictImage(ImageId id);
+	void                      EraseEvictedClears(const GuestRange& htile);
 	void                      ReleaseFirstSample(Image& image);
 	void                      DeferImageRelease(ImageId id, uint64_t size);
 	// Inline: ~300 000 calls per frame in a level, nearly all within a tick that already touched the image.
@@ -631,7 +643,9 @@ private:
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
+	std::atomic<uint32_t>                             m_trapped_write_backs = 0; // of freed images
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
+	std::map<uint64_t, EvictedClear>                  m_evicted_clears; // by HTile address, disjoint; also in m_image_presence
 	uint64_t                                          m_total_used_memory  = 0;
 	std::atomic<uint64_t>                             m_retired_memory     = 0; // images whose release waits for the GPU
 	uint64_t                                          m_retired_floor      = 0; // GPU thread: what the last wait left
