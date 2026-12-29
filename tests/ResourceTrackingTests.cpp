@@ -9093,6 +9093,12 @@ void TestUnboundedKeyBufferStoreTable() {
   std::copy(records.begin(), records.end(), memory.words.begin() + row_word(70u));
   Check(materialize() && children().size() == 2u && plan.scan_cache.empty(),
         "a table within the probe limit took the bulk scan");
+  // An unproven key also reaches entries the shader never uses: one whose records span more than
+  // 32 bits of bytes is read as null.
+  const auto used = children();
+  const std::array<uint32_t, 4> unused{0x400000u, 0x3fffu << 16u, UINT32_MAX, 0x14204u};
+  std::copy(unused.begin(), unused.end(), memory.words.begin() + row_word(71u));
+  Check(materialize() && children() == used, "a table entry past 32 bits of bytes stopped the shader");
 }
 
 void TestGpuSelectedFormattedRecordStore() {

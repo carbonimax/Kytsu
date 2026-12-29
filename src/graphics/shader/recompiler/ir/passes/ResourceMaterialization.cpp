@@ -324,7 +324,7 @@ bool NormalizeIndirectBuffer(DescriptorValue& value, bool indexed, const BufferR
 		                           ? uint64_t {descriptor.Stride()} * descriptor.NumRecords()
 		                           : uint64_t {descriptor.NumRecords()};
 		if (bytes > UINT32_MAX) {
-			return SpecializationFail("indirect buffer byte range exceeds 32 bits");
+			return unusable("indirect buffer byte range exceeds 32 bits");
 		}
 		value.dwords[1] = (value.dwords[1] & ~(0x3fffu << 16u)) | (1u << 16u);
 		value.dwords[2] = static_cast<uint32_t>(bytes);
