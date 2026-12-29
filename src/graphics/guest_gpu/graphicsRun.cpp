@@ -3782,6 +3782,16 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			value = ReadFrontValue<uint64_t>(reinterpret_cast<const volatile uint64_t*>(address), &from_pending);
 		}
 			break;
+		case 0x04: {
+			// PREDICATION_OP_BOOL32 (Mesa sid.h, radv_begin_conditional_rendering).
+			EXIT_NOT_IMPLEMENTED(address == nullptr);
+			static std::atomic<bool> logged {false};
+			if (!logged.exchange(true, std::memory_order_relaxed)) {
+				LOGF("SetPredication: 32-bit value\n");
+			}
+			bool from_pending = false;
+			value = ReadFrontValue<uint32_t>(reinterpret_cast<const volatile uint32_t*>(address), &from_pending);
+		} break;
 		default: EXIT("unknown predication op: 0x%08" PRIx32 "\n", op);
 	}
 	switch (condition) {

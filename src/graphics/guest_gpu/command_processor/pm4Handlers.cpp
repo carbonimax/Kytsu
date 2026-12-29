@@ -570,16 +570,17 @@ KYTY_CP_OP_PARSER(CpOpSetPredication) {
 	constexpr uint32_t predication_flags_mask = 0x00071100u;
 	if (payload_dw >= 3 && (buffer[0] & ~predication_flags_mask) == 0 && buffer[2] <= 0x0000ffffu) {
 		flags         = buffer[0];
-		address_value = (static_cast<uint64_t>(buffer[2]) << 32u) | (buffer[1] & 0xfffffff0u);
+		address_value = (static_cast<uint64_t>(buffer[2]) << 32u) | buffer[1];
 	} else {
 		flags = buffer[1];
-		address_value =
-		    (buffer[0] & 0xfffffff0u) | (static_cast<uint64_t>(buffer[1] & 0xffu) << 32u);
+		address_value = buffer[0] | (static_cast<uint64_t>(buffer[1] & 0xffu) << 32u);
 	}
 
 	auto  condition = (flags >> 8u) & 0x1u;
 	auto  wait_op   = (flags >> 12u) & 0x1u;
 	auto  op        = (flags >> 16u) & 0x7u;
+	// A 32-bit value (op 4) is only dword-aligned: radv passes the application's address unchanged.
+	address_value &= op == 4u ? ~uint64_t {0x3} : ~uint64_t {0xf};
 	auto* address   = reinterpret_cast<const volatile void*>(address_value);
 
 	cp.SetPredication(condition, op, wait_op, address);

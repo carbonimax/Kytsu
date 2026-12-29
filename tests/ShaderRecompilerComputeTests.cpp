@@ -70208,6 +70208,7 @@ void CheckPm4Predication(RenderContext &renderer) {
   processor.BufferInit();
   alignas(16) std::array<uint64_t, 32> query{};
   alignas(16) uint64_t boolean = 0;
+  alignas(16) std::array<uint32_t, 4> words{};
   uint32_t predicated = 0;
   uint32_t unconditional = 0;
   const auto commands = [&](uint32_t op, uint32_t condition, uint32_t wait,
@@ -70256,6 +70257,12 @@ void CheckPm4Predication(RenderContext &renderer) {
     for (uint32_t wait : {0u, 1u}) {
       check("ready Z-pass", 1, test.condition, wait, query.data(), test.skip);
       check("bool preservation", 3, test.condition, wait, &boolean, test.skip);
+      // A 32-bit value at any dword: its neighbours hold the opposite answer.
+      for (size_t dword = 0; dword < words.size(); dword++) {
+        words.fill(test.delta != 0 ? 0u : 1u);
+        words[dword] = static_cast<uint32_t>(test.delta);
+        check("32-bit value", 4, test.condition, wait, &words[dword], test.skip);
+      }
     }
   }
   query.fill(ready | 0x344u);
