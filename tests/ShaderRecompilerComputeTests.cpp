@@ -75929,6 +75929,11 @@ int main(int argc, char **argv) {
     vulkan.CheckColorModeDisable();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--custom-restart-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckCustomRestartIndex();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckUnifiedTextureCacheFlow();

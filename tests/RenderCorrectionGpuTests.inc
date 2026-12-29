@@ -546,3 +546,30 @@
     std::printf("[gpu]     %-32s ok\n", draws.name);
   }
 
+  // A restart value of the game's own cuts strips; an index equal to the host's marker stays an index.
+  void CheckCustomRestartIndex() {
+    const auto check = [&](const char *name, uint32_t restart, auto &&draw) {
+      CorrectionDraws draws(*this, name);
+      draws.user_config.SetPrimitiveResetControl(1);
+      draws.registers.SetPrimitiveResetIndex(restart);
+      draw(draws);
+      draws.Expect("two strips", draws.Color(), [](uint32_t x, uint32_t) {
+        return CorrectionDraws::FirstStrip(x) || CorrectionDraws::SecondStrip(x) ? 0xffffffffu : 0u;
+      });
+      std::printf("[gpu]     %-32s ok\n", name);
+    };
+    using enum Prospero::IndexType;
+    check("CustomRestart8", 0x10, [](auto &draws) {
+      draws.template Draw<uint8_t>(kIndex8, {0, 1, 2, 3, 0x10, 4, 5, 6, 0xff});
+    });
+    check("CustomRestart16", 0x10, [](auto &draws) {
+      draws.template Draw<uint16_t>(kIndex16, {0, 1, 2, 3, 0x10, 4, 5, 6, 0xffff});
+    });
+    check("CustomRestart32", 0x10, [](auto &draws) {
+      draws.template Draw<uint32_t>(kIndex32, {0, 1, 2, 3, 0x10, 4, 5, 6, 0xffff});
+    });
+    check("NativeRestart16", 0xffff, [](auto &draws) {
+      draws.template Draw<uint16_t>(kIndex16, {0, 1, 2, 3, 0xffff, 4, 5, 6, 7});
+    });
+  }
+

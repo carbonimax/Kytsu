@@ -854,6 +854,7 @@ struct DrawIndexBufferSource {
 	const void* host_data          = nullptr;
 	uint64_t    size               = 0;
 	uint32_t    guest_element_size = 0;
+	bool        host_indices32     = false; // host_data holds 32-bit indices, whatever the guest size
 };
 
 struct PreparedIndexBuffer {
@@ -1084,8 +1085,10 @@ static void NotePatchDraw(const HW::UserConfig& ucfg) {
 	}
 }
 
-static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
-                                    const DrawIndexBufferSource& source) {
+// A restart value of the game's own, which the host does not know, is replaced in `rewritten`: 32-bit
+// indices with the host's marker, so that a real 0xff or 0xffff index stays an index.
+static bool ResolvePrimitiveRestart(const CommandBuffer& buffer, const DrawIndexBufferSource& source,
+                                    std::vector<uint32_t>& rewritten) {
 	const auto control = buffer.GetUserConfig().GetPrimitiveResetControl();
 	EXIT_NOT_IMPLEMENTED((control & ~0x3u) != 0);
 	if ((control & 0x1u) == 0) {
@@ -1111,7 +1114,7 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	}
 
 	// A game can set a custom reset value without using it in the index buffer.
-	// Keep restart off in that case; fail if we actually find the value.
+	// Keep restart off in that case, and the guest's index buffer.
 	// Scan before preparing draw resources: readback can restart the command buffer.
 	EXIT_NOT_IMPLEMENTED(source.address == 0);
 	// Biased domain: the indices exist only as the draw's lease copy, taken after this point.
@@ -1119,12 +1122,26 @@ static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
 	const auto* indices = reinterpret_cast<const uint8_t*>(source.address);
 	EXIT_NOT_IMPLEMENTED(Libs::LibKernel::Memory::ClampRangeSize(source.address, source.size) !=
 	                     source.size);
-	for (uint64_t offset = 0; offset < source.size; offset += element_size) {
+	const auto read = [&](uint64_t offset) {
 		uint32_t index = 0;
 		std::memcpy(&index, indices + offset, element_size);
-		EXIT_NOT_IMPLEMENTED(index == restart_index);
+		return index;
+	};
+	uint64_t found = 0;
+	while (found < source.size && read(found) != restart_index) {
+		found += element_size;
 	}
-	return false;
+	if (found >= source.size) {
+		return false;
+	}
+	rewritten.reserve(source.size / element_size);
+	for (uint64_t offset = 0; offset < source.size; offset += element_size) {
+		const auto index = read(offset);
+		// A real index equal to the host's 32-bit marker has no host form.
+		EXIT_NOT_IMPLEMENTED(index == UINT32_MAX);
+		rewritten.push_back(index == restart_index ? UINT32_MAX : index);
+	}
+	return true;
 }
 
 bool DrawUsesSingleSample(std::span<const RenderColorInfo> colors, const RenderDepthInfo& depth,
@@ -1875,7 +1892,7 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		return prepared;
 	}
 	prepared.type =
-	    source.guest_element_size == 4 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
+	    source.guest_element_size == 4 || source.host_indices32 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
 	if (source.host_data != nullptr) {
 		auto& stream = buffer.GetContext().GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
 		prepared.offset = stream.Copy(source.host_data, source.size, 16);
@@ -2922,7 +2939,8 @@ bool RenderExecutor::DrawIndexBodyImpl(uint64_t submit_id, CommandBuffer& buffer
 			return false; // nothing mapped at the index base: the records' own addresses decide
 		}
 	}
-	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source);
+	std::vector<uint32_t> restart_indices;
+	state.primitive_restart_enable = ResolvePrimitiveRestart(buffer, index_source, restart_indices);
 
 	std::vector<uint16_t> expanded_indices;
 	const auto expand_indices = [&](const uint8_t* src) {
@@ -2934,7 +2952,11 @@ bool RenderExecutor::DrawIndexBodyImpl(uint64_t submit_id, CommandBuffer& buffer
 		index_source.host_data = expanded_indices.data();
 		index_source.size      = expanded_indices.size() * sizeof(uint16_t);
 	};
-	if (index_source.guest_element_size == 1 && Common::GuestMemory::base == 0) {
+	if (!restart_indices.empty()) {
+		index_source.host_data      = restart_indices.data();
+		index_source.size           = restart_indices.size() * sizeof(uint32_t);
+		index_source.host_indices32 = true;
+	} else if (index_source.guest_element_size == 1 && Common::GuestMemory::base == 0) {
 		EXIT_NOT_IMPLEMENTED(args.index_addr == nullptr);
 		expand_indices(static_cast<const uint8_t*>(args.index_addr));
 	}
