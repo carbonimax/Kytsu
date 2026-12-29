@@ -498,3 +498,51 @@
     std::printf("[gpu]     %-32s ok\n", draws.name);
   }
 
+  // CB_COLOR_CONTROL.MODE=Disable: the draw writes its depth and no color, whatever the write mask.
+  void CheckColorModeDisable() {
+    CorrectionDraws draws(*this, "ColorModeDisable");
+    draws.registers.SetDepthControl({.z_enable = true, .z_write_enable = true, .zfunc = 7});
+    const auto first = [&] { draws.Draw<uint16_t>(Prospero::IndexType::kIndex16, {0, 1, 2, 3}); };
+    const auto second = [&] { draws.Draw<uint16_t>(Prospero::IndexType::kIndex16, {4, 5, 6, 7}); };
+    first();
+    draws.registers.SetColorControl({.mode = 0});
+    second();
+    draws.registers.SetColorControl({.mode = 1});
+    draws.Expect("color with writes off", draws.Color(), [](uint32_t x, uint32_t) {
+      return CorrectionDraws::FirstStrip(x) ? 0xffffffffu : 0u;
+    });
+    draws.Expect("depth with color writes off", draws.Depth(), [](uint32_t x, uint32_t) {
+      return CorrectionDraws::FirstStrip(x) || CorrectionDraws::SecondStrip(x)
+                 ? 0u
+                 : std::bit_cast<u32>(CorrectionDraws::stored_depth);
+    });
+    second();
+    draws.Expect("color with writes on again", draws.Color(), [](uint32_t x, uint32_t) {
+      return CorrectionDraws::FirstStrip(x) || CorrectionDraws::SecondStrip(x) ? 0xffffffffu : 0u;
+    });
+    // A depth-to-color copy in that mode still has its color target.
+    draws.registers.SetColorControl({.mode = 0});
+    draws.registers.SetDepthControl({});
+    auto target = draws.registers.GetDepthRenderTarget();
+    target.stencil_info = {};
+    target.stencil_read_base_addr = target.stencil_write_base_addr = 0;
+    draws.registers.SetDepthRenderTarget(target);
+    draws.registers.SetColorBase(0, {.addr = CorrectionDraws::base + 0xc0000});
+    draws.registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32,
+                                     .channel_type = Prospero::ChannelType::kFloat,
+                                     .channel_order = Prospero::ChannelOrder::kStandard});
+    draws.registers.SetRenderControl({.copy_depth_to_color = true});
+    draws.user_config.SetPrimitiveType(Prospero::PrimitiveType::kRectList);
+    RenderExecutorTestAccess::DrawAuto(draws.context->GetRenderExecutor(),
+                                       draws.context->GetCommandScheduler().Current(),
+                                       {.vertex_count = 3, .instance_count = 1});
+    draws.registers.SetRenderControl({});
+    draws.registers.SetColorControl({.mode = 1});
+    draws.Expect("depth copied to color", draws.Color(), [](uint32_t x, uint32_t) {
+      return CorrectionDraws::FirstStrip(x) || CorrectionDraws::SecondStrip(x)
+                 ? 0u
+                 : std::bit_cast<u32>(CorrectionDraws::stored_depth);
+    });
+    std::printf("[gpu]     %-32s ok\n", draws.name);
+  }
+

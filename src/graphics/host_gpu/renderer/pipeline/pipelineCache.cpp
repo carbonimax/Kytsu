@@ -2480,9 +2480,9 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	auto&       vertex_info       = state.vertex_info;
 	auto&       pixel_info        = state.ps_input_info;
 	const bool  object_primitive_id = context.HasObjectPrimitiveIdOutput();
-	// Biased CB_COLOR_CONTROL.MODE=Disable writes no color: no output is selected, merged or split into passes, so the
-	// pixel shader runs only for its depth, discard or coverage effects (ResolveRenderColorTarget binds no target).
-	const bool  color_disabled      = Common::GuestMemory::base != 0 && context.GetColorControl().mode == 0;
+	// No color output is selected, merged or split into passes, so the pixel shader runs only for its
+	// depth, discard or coverage effects (ResolveRenderColorTarget binds no target).
+	const bool  color_disabled      = context.ColorWritesDisabled();
 	const auto  write_mask          = color_disabled ? 0u : context.GetRenderTargetMask() & sh.m_cbShaderMask;
 	uint32_t    color_output_mask   = 0;
 	for (uint32_t index = 0; index < RENDER_COLOR_ATTACHMENTS_MAX; index++) {

@@ -75924,6 +75924,11 @@ int main(int argc, char **argv) {
     vulkan.CheckScissoredDepthClear();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--color-mode-disable-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckColorModeDisable();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--htile-clear-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckUnifiedTextureCacheFlow();

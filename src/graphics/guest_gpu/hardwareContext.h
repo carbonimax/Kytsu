@@ -824,6 +824,10 @@ public:
 	void SetStencilMask(const StencilMask& mask) { m_stencil_mask = mask; }
 	[[nodiscard]] const ColorControl& GetColorControl() const { return m_color_control; }
 	void SetColorControl(const ColorControl& control) { m_color_control = control; }
+	// CB_COLOR_CONTROL.MODE=Disable writes no color; a depth-to-color copy still names its target.
+	[[nodiscard]] bool ColorWritesDisabled() const {
+		return m_color_control.mode == 0 && !m_render_control.copy_depth_to_color;
+	}
 	[[nodiscard]] const ScanModeControl& GetScanModeControl() const { return m_scan_mode_control; }
 	void SetScanModeControl(const ScanModeControl& control) { m_scan_mode_control = control; }
 	[[nodiscard]] const AaSampleControl& GetAaSampleControl() const { return m_aa_sample_control; }
