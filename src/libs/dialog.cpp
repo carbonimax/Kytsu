@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <utility>
@@ -73,6 +74,13 @@ void SetDialogStatus(DialogState& dialog, int status, std::unique_lock<std::mute
 	if (callback != nullptr) {
 		callback();
 	}
+}
+
+// Unattended sessions (KYTY_DIALOG_AUTO_ANSWER=1): no window, and the answer the emulator gave
+// before it could draw these dialogs. Read at every Open, so a test can switch it.
+bool AutoAnswer() {
+	const char* value = std::getenv("KYTY_DIALOG_AUTO_ANSWER");
+	return value != nullptr && std::strcmp(value, "1") == 0;
 }
 
 // Button sets of a message; the save data dialog uses the same values up to OkCancel.
@@ -873,7 +881,8 @@ static std::shared_ptr<const Content> MakeContent(const MsgDialogParam& param) {
 int KYTY_SYSV_ABI MsgDialogOpen(const void* param) {
 	PRINT_NAME();
 
-	const auto*                    p = static_cast<const MsgDialogParam*>(param);
+	const auto*                    p         = static_cast<const MsgDialogParam*>(param);
+	const bool                     automatic = AutoAnswer();
 	std::shared_ptr<const Content> content;
 	if (p != nullptr) {
 		LOGF("\t size           = 0x%016" PRIx64 "\n"
@@ -887,11 +896,16 @@ int KYTY_SYSV_ABI MsgDialogOpen(const void* param) {
 		     reinterpret_cast<uint64_t>(p->sys_msg_param), p->user_id);
 		if (p->mode != MODE_PROGRESS_BAR) {
 			content = MakeContent(*p);
-			if (content == nullptr) {
+			if (content != nullptr && !content->text.empty()) {
+				Log::WriteToConsoleAndLog("Message dialog: " + content->text + "\n");
+			}
+			if (automatic) {
+				content = nullptr;
+				Log::WriteToConsoleAndLog("Message dialog: automatic answer \"OK\", first button "
+				                          "(KYTY_DIALOG_AUTO_ANSWER)\n");
+			} else if (content == nullptr) {
 				Log::WriteToConsoleAndLog("Message dialog: unknown request (mode " +
 				                          std::to_string(p->mode) + "), answered \"cancelled\"\n");
-			} else if (!content->text.empty()) {
-				Log::WriteToConsoleAndLog("Message dialog: " + content->text + "\n");
 			}
 		}
 	}
@@ -901,8 +915,8 @@ int KYTY_SYSV_ABI MsgDialogOpen(const void* param) {
 	const bool bar    = g_mode == MODE_PROGRESS_BAR;
 	g_message.content = std::move(content);
 	// Until the player answers. A progress bar has no window and keeps its fixed answer.
-	g_message.answer   = bar ? Choice {.button_id = DIALOG_BUTTON_1}
-	                         : Choice {.result = DIALOG_RESULT_USER_CANCELED};
+	g_message.answer   = bar || automatic ? Choice {.button_id = DIALOG_BUTTON_1}
+	                                      : Choice {.result = DIALOG_RESULT_USER_CANCELED};
 	const bool running = bar || g_message.content != nullptr;
 	SetDialogStatus(g_message, running ? DIALOG_STATUS_RUNNING : DIALOG_STATUS_FINISHED, lock, bar);
 

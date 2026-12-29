@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -305,6 +306,42 @@ bool TestMsgDialogAnswers() {
 	return passed;
 }
 
+void SetAutoAnswer(const char* value) {
+#if defined(_WIN32)
+	_putenv_s("KYTY_DIALOG_AUTO_ANSWER", value);
+#else
+	setenv("KYTY_DIALOG_AUTO_ANSWER", value, 1);
+#endif
+}
+
+// The mode unattended sessions use: finished at once, "OK, first button", without a window.
+bool TestMsgDialogAutoAnswer() {
+	MsgUserMessage user {};
+	user.msg         = "Automatic";
+	user.button_type = 1;
+	MsgParam param {};
+	param.size           = sizeof(MsgParam);
+	param.mode           = 1;
+	param.user_msg_param = &user;
+	SetAutoAnswer("1");
+	bool passed = CheckStatus(Msg::MsgDialogOpen(&param), 0, "automatic message");
+	passed      = CheckStatus(Msg::MsgDialogUpdateStatus(), 3, "automatic message") && passed;
+	passed      = CheckMsgResult(0, 0, 1, "automatic message") && passed;
+	passed      = CheckStatus(Host::GetVisualState().active, 0, "automatic window") && passed;
+	param.mode  = 2;
+	passed      = CheckStatus(Msg::MsgDialogOpen(&param), 0, "automatic progress bar") && passed;
+	passed      = CheckStatus(Msg::MsgDialogUpdateStatus(), 2, "automatic progress bar") && passed;
+	passed      = CheckStatus(Msg::MsgDialogClose(), 0, "automatic progress bar") && passed;
+	param.mode  = 1;
+	for (const char* off: {"0", "yes", ""}) {
+		SetAutoAnswer(off);
+		passed = CheckStatus(Msg::MsgDialogOpen(&param), 0, "manual message") && passed;
+		passed = CheckStatus(Msg::MsgDialogUpdateStatus(), 2, "manual message") && passed;
+		passed = CheckStatus(Msg::MsgDialogClose(), 0, "manual message") && passed;
+	}
+	return passed;
+}
+
 bool TestMsgDialogReopenAndProgress() {
 	MsgUserMessage user {};
 	user.msg = "First";
@@ -510,6 +547,7 @@ int main(int argc, char** argv) {
 	if (!consistency_only) {
 		passed = TestMsgDialogUserText() && passed;
 		passed = TestMsgDialogAnswers() && passed;
+		passed = TestMsgDialogAutoAnswer() && passed;
 		passed = TestMsgDialogReopenAndProgress() && passed;
 		passed = TestRunningThenFinished(param) && passed;
 		passed = TestCloseAndReset(param) && passed;
