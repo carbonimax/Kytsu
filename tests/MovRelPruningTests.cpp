@@ -57,11 +57,42 @@ TEST(MovRelPruning, DiamondChainBoundsFirstLaneIndex) {
 		for (auto& inst: *block) inst.DropArgs();
 }
 
+// Whether the V_MOVRELD comparison of the index `make` builds with `reg` is still there after pruning.
+template <typename Make>
+bool Reachable(Make&& make, uint32_t reg) {
+	Block       block;
+	const Value index   = make([&](ValueOpcode op, std::initializer_list<Value> args) {
+		return Value(&block.AppendNewInst(op, args));
+	});
+	auto&       compare = block.AppendNewInst(ValueOpcode::IEqual32, {index, Value(reg)});
+	compare.SetFlags(IntegerCompareFlags {.register_index = true});
+	const auto& use = block.AppendNewInst(ValueOpcode::SelectU32, {Value(&compare), Value(7u), Value(8u)});
+	PruneMovRelCandidates({&block});
+	return use.Arg(0) != Value(false);
+}
+
+// A sum reaches the sum of the largest terms and no further; one that can pass 32 bits comes back to
+// any register, and so does one with an unknown term.
+TEST(MovRelPruning, SumBoundsIndex) {
+	const auto sum = [](Value left, Value right, uint32_t mask) {
+		return [=](auto&& emit) {
+			const Value any = emit(ValueOpcode::LaneId, {});
+			const auto  low = emit(ValueOpcode::BitwiseAnd32, {any, Value(mask)});
+			return emit(ValueOpcode::IAdd32, {left.IsEmpty() ? low : left, right.IsEmpty() ? any : right});
+		};
+	};
+	EXPECT_TRUE(Reachable(sum({}, Value(4u), 3u), 7));
+	EXPECT_FALSE(Reachable(sum({}, Value(4u), 3u), 8));
+	EXPECT_TRUE(Reachable(sum({}, Value(UINT32_MAX - 2u), 3u), 0));
+	EXPECT_TRUE(Reachable(sum({}, Value(UINT32_MAX - 2u), 3u), 200));
+	EXPECT_TRUE(Reachable(sum({}, {}, 3u), 200));
+}
+
 // M0 = value << 2 reaches only every fourth register: the tests that pick between registers of one
 // vector fold, those between vectors and the one that can hold the v0 of an M0 past the window stay.
 TEST(MovRelPruning, StrideFoldsTestsInsideAVector) {
 	Block       block;
-	const Value index(&block.AppendNewInst(ValueOpcode::IAdd32, {Value(1u), Value(2u)}));
+	const Value index(&block.AppendNewInst(ValueOpcode::LaneId));
 	const auto  test = [&](Value m0, uint32_t first, uint32_t span) {
 		auto& compare = block.AppendNewInst(ValueOpcode::ULessThan32, {Value(first - 1u), m0});
 		compare.SetFlags(IntegerCompareFlags {.register_index = true, .register_span = span});
@@ -167,7 +198,7 @@ TEST(MovRelPruning, SelectTreeWalkWaitsForItsReads) {
 	Block              block;
 	std::vector<Value> level;
 	for (uint32_t i = 0; i < (1u << depth); ++i)
-		level.emplace_back(&block.AppendNewInst(ValueOpcode::IAdd32, {Value(i), Value(1u)}));
+		level.emplace_back(&block.AppendNewInst(ValueOpcode::ISub32, {Value(i), Value(1u)}));
 	for (; level.size() > 1; level.resize(level.size() / 2)) {
 		for (size_t i = 0; i < level.size() / 2; ++i) {
 			const Value condition(&block.AppendNewInst(ValueOpcode::LogicalNot, {Value(false)}));

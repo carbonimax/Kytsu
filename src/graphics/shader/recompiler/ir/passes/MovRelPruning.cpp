@@ -66,6 +66,7 @@ std::optional<Range> Combine(const Inst& inst, Bound&& bound) {
 			                  std::min<uint64_t>(uint64_t {a.maximum} * b.maximum, UINT32_MAX)),
 			              BitsFrom(std::countr_zero(a.bits) + std::countr_zero(b.bits))};
 		}
+		case ValueOpcode::IAdd32: return Add(bound(0), bound(1));
 		case ValueOpcode::ShiftLeftLogical32: {
 			const auto shift = inst.Arg(1).Resolve();
 			if (!shift.IsImmediate() || shift.U32() >= 32u) return AnyU32;
@@ -250,13 +251,6 @@ private:
 					result = Join(result, Active(inst->Arg(index), carried ? nullptr : exec, true));
 				}
 				m_phis.pop_back();
-				break;
-			case ValueOpcode::IAdd32:
-				if (MovRelCountedLoops()) {
-					result = Add(Active(inst->Arg(0), exec, false), Active(inst->Arg(1), exec, false));
-				} else {
-					result = Bound(value);
-				}
 				break;
 			default: {
 				const auto combined = Combine(
