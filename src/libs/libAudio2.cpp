@@ -199,6 +199,14 @@ struct AudioOut2PortStateEntry {
 		played = std::move(next);
 	}
 
+	// Gives a played buffer to a block that has none. It still holds the old sound.
+	void Reuse(std::vector<uint8_t>& pcm) {
+		if (pcm.capacity() == 0 && !spare_pcm.empty()) {
+			pcm = std::move(spare_pcm.back());
+			spare_pcm.pop_back();
+		}
+	}
+
 	[[nodiscard]] bool HasPcm() const {
 		return !pcm_data.empty() || std::ranges::any_of(reserved_grains, [](const auto& grain) {
 			return !grain.pcm.empty();
@@ -442,7 +450,8 @@ static AudioOut2PortGrain audioout2_take_grain(AudioOut2PortStateEntry& state, u
 		grain = {advance, std::exchange(state.pcm_data, {}), state.gains, state.spatial};
 	}
 	if (grain.pcm.empty() && existed && state.HasPcm()) {
-		grain.pcm.resize(audioout2_pcm_size(state));
+		state.Reuse(grain.pcm);
+		grain.pcm.assign(audioout2_pcm_size(state), 0);
 	}
 	return grain;
 }
@@ -1187,10 +1196,7 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 	if ((seen & (1u << AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM)) != 0) {
 		if (pcm_data != nullptr && state->audio_format != AudioInternal::Format::Unknown) {
 			const auto* bytes = static_cast<const uint8_t*>(pcm_data);
-			if (state->pcm_data.capacity() == 0 && !state->spare_pcm.empty()) {
-				state->pcm_data = std::move(state->spare_pcm.back());
-				state->spare_pcm.pop_back();
-			}
+			state->Reuse(state->pcm_data);
 			state->pcm_data.assign(bytes, bytes + audioout2_pcm_size(*state));
 		} else {
 			state->pcm_data.clear();

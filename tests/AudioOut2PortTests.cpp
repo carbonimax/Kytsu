@@ -1517,6 +1517,35 @@ void TestPushReusesPcmBuffers() {
 	Check(AudioOut2::AudioOut2ContextDestroy(context) == OK, "context destroy failed");
 }
 
+void TestSilentGrainReusesPcmBuffers() {
+	const auto         context = CreateContext();
+	const auto         port    = CreatePort(context, MakeParam(0x800));
+	std::vector<float> pcm(8 * 512, 0.5f);
+	const auto         push = [&]() {
+		g_process_time += 4 * 10667; // The queue has room for both grains.
+		// The first grain has no PCM: silence fills it.
+		Check(AudioOut2::AudioOut2ContextAdvance(context) == OK, "context advance failed");
+		SetPcm(port, pcm.data());
+		Check(AdvanceAndPush(context, 1) == OK, "push after a silent grain failed");
+	};
+	for (int i = 0; i < 16; i++) {
+		if (i == 8) {
+			g_large_allocations = 0;
+		}
+		push();
+	}
+	Check(g_large_allocations == 0, "a silent grain allocated a block of sound");
+
+	CaptureOutputPcm(pcm.size() * sizeof(float));
+	push();
+	const auto output = OutputPcm();
+	CaptureOutputPcm(0);
+	Check(output.size() == 2, "the silent grain was not played");
+	CheckSamples(output[0], {0.0f}, "the silent grain played old sound");
+	CheckSamples(output[1], {0.5f}, "the grain after silence is wrong");
+	Check(AudioOut2::AudioOut2ContextDestroy(context) == OK, "context destroy failed");
+}
+
 int main() {
 	Config::Initialize();
 	// The other cases read 8-channel port states, which a 7.1 receiver reports unclamped.
@@ -1550,6 +1579,7 @@ int main() {
 	TestAdvanceKeepsObjectPosition();
 	TestPushTakesOnlyItsGrains();
 	TestPushReusesPcmBuffers();
+	TestSilentGrainReusesPcmBuffers();
 	TestSpatialLayouts();
 	TestHeadphoneRendering();
 	TestSpeakerArrayCoefficients();
