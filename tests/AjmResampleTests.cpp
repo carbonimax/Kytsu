@@ -765,6 +765,63 @@ void DamagedAt9FramesStayInTheirInput() {
 	}
 }
 
+void At9LoopFlagsStartOver() {
+	// Two superframes of four quiet mono frames: 512 samples in 192 bytes each.
+	constexpr std::array<uint8_t, 36> block {0, 0, 0x04, 0x20, 0x04, 0xc0, 0, 0, 0x1f, 0xc0};
+	std::array<uint8_t, 384> stream {};
+	for (size_t i = 0; i < 8; ++i) {
+		auto* frame = stream.data() + i / 4 * 192 + i % 4 * block.size();
+		std::copy(block.begin(), block.end(), frame);
+		if (i % 4 != 0) frame[0] |= 0x80;
+	}
+	const auto create = [](uint64_t flags) {
+		uint32_t instance = 0;
+		flags |= 1 | (uint64_t(AjmSampleEncoding::Float) << 7);
+		Check(AjmInstanceCreate(1, static_cast<uint32_t>(AjmCodec::DecAt9), flags, &instance) == OK,
+		      "create looping ATRAC9 instance");
+		const AjmDecAt9InitializeParameters parameters {{0xfe, 0x40, 0x05, 0xf0}, 0};
+		Check(AjmInitializeInstance(instance, &parameters, sizeof(parameters)).result == OK,
+		      "initialize looping ATRAC9 instance");
+		std::scoped_lock lock(g_ajm_instances_mutex);
+		g_ajm_instances[instance].gapless.Set({400, 100, 0}, true);
+		return instance;
+	};
+	std::array<float, 2048> pcm {};
+	const auto decode = [&](uint32_t instance, bool multiple) {
+		pcm.fill(0);
+		return AjmDecodeInstance(instance, stream.data(), stream.size(), pcm.data(), sizeof(pcm),
+		                         multiple);
+	};
+	const auto once  = create(0);
+	auto       pass  = decode(once, true);
+	const auto first = pcm;
+	Check(pass.result == OK && pass.output_written == 1600 && pass.input_consumed == 192 &&
+	          std::ranges::any_of(first, [](float sample) { return sample != 0; }),
+	      "an ATRAC9 pass has the wrong length");
+	Check(decode(once, true).output_written == 0, "an ATRAC9 stream played on after its end");
+	AjmInstanceDestroy(1, once);
+
+	const auto looping = create(AJM_INSTANCE_FLAG_GAPLESS_LOOP);
+	for (int job = 0; job < 3; ++job) {
+		pass = decode(looping, true);
+		Check(pass.result == OK && pass.output_written == 1600 && pass.input_consumed == 192 &&
+		          (job != 0 || pcm == first),
+		      "a looping ATRAC9 stream did not start over in the next job");
+	}
+	AjmInstanceDestroy(1, looping);
+
+	const auto seamless =
+	    create(AJM_INSTANCE_FLAG_GAPLESS_LOOP | AJM_INSTANCE_FLAG_SEAMLESS_LOOP);
+	pass = decode(seamless, true);
+	Check(pass.result == OK && pass.output_written == 3200 && pass.input_consumed == 384 &&
+	          std::equal(first.begin(), first.begin() + 400, pcm.begin()),
+	      "a seamless ATRAC9 loop did not start over within its job");
+	pass = decode(seamless, false);
+	Check(pass.result == OK && pass.frames == 1 && pass.input_consumed == 36,
+	      "a single-frame job of a looping stream decoded more than its frame");
+	AjmInstanceDestroy(1, seamless);
+}
+
 void Mp3ParseFrame() {
 	// MPEG-1 Layer III, 128 kbps, 44.1 kHz, joint stereo, no CRC.
 	std::array<uint8_t, 4>  frame = {0xff, 0xfb, 0x90, 0x64};
@@ -811,6 +868,7 @@ int main(int argc, char** argv) {
 	At9LoudFrameKeepsTheSecondChannel();
 	BytesAfterAnAt9FrameAreIgnored();
 	DamagedAt9FramesStayInTheirInput();
+	At9LoopFlagsStartOver();
 	const auto packet = Encode(1, 1);
 	SmallOutputs(packet);
 	SmallOutputs(packet, 312);

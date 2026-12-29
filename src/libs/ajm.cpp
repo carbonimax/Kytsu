@@ -462,6 +462,42 @@ static bool AjmCodecIsValid(uint32_t codec) {
 	}
 }
 
+// A looping instance returns to its gapless skip and length at the end of a pass. A seamless one
+// goes on within the job, the others with the next job.
+static AjmDecodeResult AjmDecodeLooping(AjmInstanceState& state, const uint8_t* input,
+                                        size_t input_size, uint8_t* output, size_t output_size,
+                                        bool multiple_frames) {
+	auto result = state.decoder->MakeResult();
+	do {
+		// One frame at a time: a decoder may otherwise drop the input after the end of a pass.
+		const auto frame = state.decoder->Decode(
+		    input + result.input_consumed, input_size - result.input_consumed,
+		    output + result.output_written, output_size - result.output_written, false,
+		    &state.gapless);
+		if (frame.result == AJM_RESULT_PARTIAL_INPUT && result.frames != 0) {
+			break;
+		}
+		result.result                = frame.result;
+		result.internal_result       = frame.internal_result;
+		result.total_decoded_samples = frame.total_decoded_samples;
+		result.frames_per_packet     = frame.frames_per_packet;
+		result.format                = frame.format;
+		result.input_consumed += frame.input_consumed;
+		result.output_written += frame.output_written;
+		result.frames += frame.frames;
+		if (state.gapless.IsEnd()) {
+			state.gapless.Reset();
+			if ((state.flags & AJM_INSTANCE_FLAG_SEAMLESS_LOOP) == 0) {
+				break;
+			}
+		}
+		if (frame.input_consumed == 0) {
+			break;
+		}
+	} while (multiple_frames && result.result == OK && result.input_consumed < input_size);
+	return result;
+}
+
 static AjmDecodeResult AjmDecodeInstance(uint32_t instance, const void* input, size_t input_size,
                                          void* output, size_t output_size, bool multiple_frames) {
 	std::scoped_lock lock(g_ajm_instances_mutex);
@@ -477,6 +513,10 @@ static AjmDecodeResult AjmDecodeInstance(uint32_t instance, const void* input, s
 	    (state->flags & AJM_INSTANCE_FLAG_RESAMPLE) != 0) {
 		return state->resampler.Decode(*state->decoder, state->flags, input, input_size, output,
 		                               output_size, multiple_frames, &state->gapless);
+	}
+	if ((state->flags & AJM_INSTANCE_FLAG_GAPLESS_LOOP) != 0 && input != nullptr) {
+		return AjmDecodeLooping(*state, static_cast<const uint8_t*>(input), input_size,
+		                        static_cast<uint8_t*>(output), output_size, multiple_frames);
 	}
 	return state->decoder->Decode(input, input_size, output, output_size, multiple_frames,
 	                              &state->gapless);
