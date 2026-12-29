@@ -206,6 +206,9 @@ private:
 	    m_image_format_properties;
 };
 
+// The window's device, for RequireVulkanSuccess callers that have no context at hand.
+inline const GraphicContext* g_window_graphics = nullptr;
+
 struct VulkanImageState {
 	vk::PipelineStageFlags2 pl_stage    = vk::PipelineStageFlagBits2::eAllCommands;
 	vk::AccessFlags2        access_mask = vk::AccessFlagBits2::eNone;

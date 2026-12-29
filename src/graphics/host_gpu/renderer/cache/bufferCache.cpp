@@ -161,7 +161,8 @@ public:
 	[[nodiscard]] uint64_t      LastTick() const noexcept { return m_next - 1; }
 	[[nodiscard]] uint64_t      CompletedTick() {
 		uint64_t value = 0;
-		EXIT_IF(m_graphics.device.getSemaphoreCounterValue(m_semaphore, &value) != vk::Result::eSuccess);
+		RequireVulkanSuccess(m_graphics.device.getSemaphoreCounterValue(m_semaphore, &value),
+		                     "readback vkGetSemaphoreCounterValue");
 		return value;
 	}
 	[[nodiscard]] Buffer&       Ring() noexcept { return m_ring; }
@@ -212,8 +213,8 @@ public:
 
 	[[nodiscard]] vk::CommandBuffer Begin() {
 		uint64_t completed = 0;
-		EXIT_IF(m_graphics.device.getSemaphoreCounterValue(m_semaphore, &completed) !=
-		        vk::Result::eSuccess);
+		RequireVulkanSuccess(m_graphics.device.getSemaphoreCounterValue(m_semaphore, &completed),
+		                     "readback vkGetSemaphoreCounterValue");
 		size_t index = m_commands.size();
 		for (size_t i = 0; i < m_commands.size(); i++) {
 			if (m_commands[i].second <= completed) {

@@ -1582,6 +1582,7 @@ void WindowContext::CreateVulkan() {
 	if (graphic_ctx.device == nullptr) {
 		EXIT("Could not create device");
 	}
+	g_window_graphics = &graphic_ctx;
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
 	CmdRecord::Install(graphic_ctx.device);
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
@@ -1640,6 +1641,7 @@ WindowContext::~WindowContext() {
 
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
+		g_window_graphics = nullptr;
 		graphic_ctx.DestroyAllocator();
 		graphic_ctx.device.destroy(nullptr);
 		graphic_ctx.device = nullptr;

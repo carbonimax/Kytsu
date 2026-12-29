@@ -784,7 +784,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location origin
 			wait.semaphoreCount = 1;
 			wait.pSemaphores    = &m_external_wait;
 			wait.pValues        = &m_external_wait_value;
-			EXIT_IF(m_graphics.device.waitSemaphores(&wait, UINT64_MAX) != vk::Result::eSuccess);
+			RequireVulkanSuccess(m_graphics.device.waitSemaphores(&wait, UINT64_MAX), "external vkWaitSemaphores");
 		}
 		m_external_waited = m_external_wait_value;
 	}
