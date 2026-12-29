@@ -233,6 +233,7 @@ private:
 	void V_MAD_U64_U32(const Decoder::Instruction& inst);
 	void V_MAD_I64_I32(const Decoder::Instruction& inst);
 	void V_ADD_SUB_NC_I32(const Decoder::Instruction& inst, bool subtract);
+	void V_ADD_SUB_NC_U32(const Decoder::Instruction& inst, bool subtract, bool reverse);
 	void IntegerDot(const Decoder::Instruction& inst, const Decoder::Operand& addend,
 	                uint32_t field_bits, bool sign);
 	IR::U32 PackedSad(IR::U32 lhs, IR::U32 rhs, uint32_t field_bits, bool masked);

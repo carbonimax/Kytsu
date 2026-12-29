@@ -364,6 +364,18 @@ void Translator::V_ADD_SUB_NC_I32(const Decoder::Instruction& inst, bool subtrac
 	WriteOperand(DestinationOperand(inst), result);
 }
 
+void Translator::V_ADD_SUB_NC_U32(const Decoder::Instruction& inst, bool subtract, bool reverse) {
+	const auto lhs    = ReadU32(reverse ? inst.src1 : inst.src0);
+	const auto rhs    = ReadU32(reverse ? inst.src0 : inst.src1);
+	auto       result = subtract ? ir.ISub(lhs, rhs) : ir.IAdd(lhs, rhs);
+	if (inst.dst.clamp) {
+		const auto overflow = IR::U1(ir.Emit(IR::ValueOpcode::ULessThan32,
+		                                     {subtract ? lhs : result, subtract ? rhs : lhs}));
+		result = ir.Select(overflow, IR::U32(IR::Value(subtract ? 0u : 0xffffffffu)), result);
+	}
+	WriteOperand(DestinationOperand(inst), result);
+}
+
 // The addend plus the products of the field_bits-wide fields of src0 and src1. Clamp saturates the exact
 // sum: two 16-bit products alone can pass 32 bits, so it adds in 64 bits.
 void Translator::IntegerDot(const Decoder::Instruction& inst, const Decoder::Operand& addend,

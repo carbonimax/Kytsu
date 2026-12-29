@@ -1476,6 +1476,8 @@ bool SupportsNativeVop3Clamp(Opcode opcode) {
 	return SupportsNativeVop3ResultModifiers(opcode) || UsesInexactClampControl(opcode) ||
 	       IsSadOpcode(opcode) || IsNativeVop3F16BinaryOpcode(opcode) ||
 	       opcode == Opcode::V_ADD_NC_I32 || opcode == Opcode::V_SUB_NC_I32 ||
+	       opcode == Opcode::V_ADD_NC_U32 || opcode == Opcode::V_SUB_NC_U32 ||
+	       opcode == Opcode::V_SUBREV_NC_U32 ||
 	       opcode == Opcode::V_MAD_I16 || opcode == Opcode::V_MAD_U16 ||
 	       opcode == Opcode::V_MAD_U32_U16 || opcode == Opcode::V_MAD_I32_I16 ||
 	       opcode == Opcode::V_MIN3_I16 || opcode == Opcode::V_MAX3_I16 ||
@@ -1525,6 +1527,9 @@ bool HasUnsupportedNativeVop3Modifiers(Opcode opcode, bool permlane, bool mad_mi
 		case Opcode::V_LDEXP_F64:
 			return (abs & ~1u) != 0u || op_sel != 0u || clamp != 0u || omod != 0u ||
 			       (neg & ~1u) != 0u;
+		case Opcode::V_ADD_NC_U32:
+		case Opcode::V_SUB_NC_U32:
+		case Opcode::V_SUBREV_NC_U32:
 		case Opcode::V_ADD_NC_I32:
 		case Opcode::V_SUB_NC_I32: return abs != 0u || op_sel != 0u || omod != 0u || neg != 0u;
 		case Opcode::V_MAD_U32_U16:

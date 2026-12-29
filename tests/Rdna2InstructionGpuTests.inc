@@ -1730,6 +1730,31 @@ std::vector<TestCase> Rdna2Vop3Cases() {
   };
   tests.push_back(MakeLaneTable(sum));
 
+  LaneTable saturated;
+  saturated.name = "Rdna2AddSubNcU32Clamp";
+  saturated.opcodes = {O::V_ADD_NC_U32, O::V_SUB_NC_U32, O::V_SUBREV_NC_U32};
+  saturated.sources = 2;
+  for (u32 a : integers) {
+    for (u32 b : integers) {
+      saturated.rows.push_back({a, b, 1, 2, 3, 4, 5, 6});
+    }
+  }
+  saturated.emit = [](std::vector<u32> *code) {
+    for (u32 i = 0; i < 3; ++i) {
+      AppendVop3(code, 0x125 + i, 20 + i * 2, Vgpr(1), Vgpr(2));
+      AppendVop3(code, 0x125 + i, 21 + i * 2, Vgpr(1), Vgpr(2), 0, 0, 0, true);
+    }
+  };
+  saturated.reference = [](const u32 *source, u32 *dest, bool active, u32) {
+    const int64_t a = source[0], b = source[1];
+    const int64_t exact[] = {a + b, a - b, b - a};
+    for (u32 i = 0; active && i < 3; ++i) {
+      dest[i * 2] = static_cast<u32>(exact[i]);
+      dest[i * 2 + 1] = static_cast<u32>(std::clamp<int64_t>(exact[i], 0, UINT32_MAX));
+    }
+  };
+  tests.push_back(MakeLaneTable(saturated));
+
   // The long form of the f16 VOP2 operations, with the sign modifiers and clamp.
   for (const bool clamp : {false, true}) {
     LaneTable half;
