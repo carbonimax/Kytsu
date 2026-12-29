@@ -1730,6 +1730,36 @@ std::vector<TestCase> Rdna2Vop3Cases() {
   };
   tests.push_back(MakeLaneTable(sum));
 
+  // The long form of the f16 VOP2 operations, with the sign modifiers and clamp.
+  for (const bool clamp : {false, true}) {
+    LaneTable half;
+    half.name = clamp ? "Rdna2BinaryF16Clamp" : "Rdna2BinaryF16SourceModifiers";
+    half.opcodes = {O::V_ADD_F16, O::V_SUB_F16, O::V_SUBREV_F16, O::V_MUL_F16,
+                    O::V_FMAC_F16, O::V_MAX_F16, O::V_MIN_F16};
+    half.sources = 2;
+    constexpr u32 values[] = {0x3c00, 0x4000, 0xb800, 0x4200, 0xc100, 0x3555, 0x3bff, 0x0201, 0x8301, 0x7bff};
+    for (const u32 a : values) {
+      for (const u32 b : values) {
+        half.rows.push_back({0x12340000u | a, 0xabcd0000u | b, 0xaaaa5555u, 0xaaaa5555u, 0xaaaa5555u,
+                             0xaaaa5555u, 0xaaaa3800u, 0xaaaa5555u, 0xaaaa5555u});
+      }
+    }
+    constexpr std::array<u32, 7> opcodes = {0x132, 0x133, 0x134, 0x135, 0x136, 0x139, 0x13a};
+    half.emit = [=](std::vector<u32> *code) {
+      for (u32 i = 0; i < opcodes.size(); ++i) { // -src0, |src1|
+        AppendVop3(code, opcodes[i], 20 + i, Vgpr(1), Vgpr(2), 0, 2, 0, clamp, 0, 1);
+      }
+    };
+    half.reference = [=](const u32 *source, u32 *dest, bool active, u32) {
+      const double a = -HalfValue(source[0] & 0xffffu), b = std::fabs(HalfValue(source[1] & 0xffffu));
+      const double exact[] = {a + b, a - b, b - a, a * b, a * b + 0.5, std::max(a, b), std::min(a, b)};
+      for (u32 i = 0; active && i < std::size(exact); ++i) {
+        dest[i] = (dest[i] & 0xffff0000u) | HalfBits(clamp ? std::clamp(exact[i], 0.0, 1.0) : exact[i]);
+      }
+    };
+    tests.push_back(MakeLaneTable(half));
+  }
+
   // The 65-bit signed sum: 64 bits in the VGPR pair, the sign bit in the SGPR pair.
   LaneTable mad;
   mad.name = "Rdna2MadI64I32";
@@ -1937,6 +1967,9 @@ void CheckRdna2Limits() {
   }
   CheckRdna2Unsupported("V_DIV_FIXUP_F16 clamp", {EncodeVop3Word0(0x35f, 3, 0, 0, true),
                                                   EncodeVop3Word1(Vgpr(0), Vgpr(1), Vgpr(2))});
+  // The effect of omod on a half depends on the denormal mode.
+  CheckRdna2Unsupported("V_ADD_F16 omod",
+                        {EncodeVop3Word0(0x132, 3), EncodeVop3Word1(Vgpr(0), Vgpr(1), 0, 1)});
   // V_MULLIT_F32 and the f64 division helpers: the guide does not define their results.
   for (const u32 opcode : {0x150u, 0x160u, 0x16eu, 0x170u}) {
     CheckRdna2Unsupported("undefined VOP3",
