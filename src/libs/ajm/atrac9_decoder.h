@@ -117,6 +117,10 @@ static uint32_t AjmReadLe32(const uint8_t* data) {
 // this much room after the input.
 constexpr size_t ATRAC9_INPUT_SLACK = 16;
 
+// A damaged frame reads on past its input: at most 32 bits for each of a channel's 256 coefficients
+// and less than 64 bytes of parameters, for each of 8 channels.
+constexpr size_t ATRAC9_DAMAGED_FRAME_SLACK = 8 * (256 * 4 + 64);
+
 static bool AjmAt9CarryPartialInput() {
 	const char* value = std::getenv("KYTY_ATRAC9_PARTIAL_INPUT");
 	return value != nullptr && value[0] == '1';
@@ -165,6 +169,20 @@ public:
 			auto result = MakeResult();
 			(void)InitializeConfig(m_config_data, &result);
 		}
+	}
+
+	struct SkippedSuperframe {
+		uint32_t bytes;
+		uint32_t samples;
+	};
+	// Gives up the frames left in a damaged superframe. The next one decodes as after a reset.
+	SkippedSuperframe SkipSuperframe() {
+		const auto frames =
+		    static_cast<uint32_t>(m_codec_info.framesInSuperframe) - m_num_frames;
+		const SkippedSuperframe skipped {
+		    m_superframe_bytes_remain, frames * static_cast<uint32_t>(m_codec_info.frameSamples)};
+		Reset();
+		return skipped;
 	}
 
 	AjmDecodeResult Decode(const void* input, size_t input_size, void* output, size_t output_size,
@@ -415,6 +433,7 @@ private:
 		SetFormat(static_cast<uint32_t>(m_codec_info.channels),
 		          static_cast<uint32_t>(m_codec_info.samplingRate), m_sample_encoding);
 		m_pcm_buffer.assign(FrameOutputBytes(), 0);
+		m_input.assign(m_superframe_bytes_remain + ATRAC9_DAMAGED_FRAME_SLACK, 0);
 		m_stream_pcm.resize(m_streams.size() > 1
 		                        ? m_codec_info.frameSamples * AjmBytesPerSample(m_sample_encoding)
 		                        : 0);
@@ -427,7 +446,13 @@ private:
 		return true;
 	}
 
-	int DecodeStream(void* handle, const uint8_t* input, uint8_t* output, int* bytes_used) {
+	int DecodeStream(void* handle, const uint8_t* guest_input, uint32_t input_size, uint8_t* output,
+	                 int* bytes_used) {
+		// LibAtrac9 does not know where its input ends, so it gets a copy that continues with zeros.
+		std::copy_n(guest_input, input_size, m_input.begin());
+		std::fill(m_input.begin() + input_size,
+		          m_input.begin() + m_codec_info.superframeSize, uint8_t {0});
+		const auto* input = m_input.data();
 		switch (m_sample_encoding) {
 			case AjmSampleEncoding::S16:
 				return Atrac9Decode(handle, input, reinterpret_cast<int16_t*>(output), bytes_used, 0);
@@ -464,7 +489,8 @@ private:
 
 	int DecodeFrame(const uint8_t* input, int* bytes_used) {
 		if (m_streams.size() == 1) {
-			return DecodeStream(m_streams[0].handle.get(), input, m_pcm_buffer.data(), bytes_used);
+			return DecodeStream(m_streams[0].handle.get(), input, m_superframe_bytes_remain,
+			                    m_pcm_buffer.data(), bytes_used);
 		}
 		const auto channels = m_streams.size();
 		const auto sample_bytes = AjmBytesPerSample(m_sample_encoding);
@@ -479,7 +505,8 @@ private:
 			}
 			int used = 0;
 			const int result = DecodeStream(stream.handle.get(), input + *bytes_used,
-			                                m_stream_pcm.data(), &used);
+			                                stream_size - stream.bytes_used, m_stream_pcm.data(),
+			                                &used);
 			if (result != 0) {
 				return result;
 			}
@@ -699,6 +726,7 @@ private:
 	uint32_t             m_superframe_bytes_remain = 0;
 	uint32_t             m_num_frames              = 0;
 	Atrac9CodecInfo      m_codec_info {};
+	std::vector<uint8_t> m_input; // One superframe at most, then zeros.
 	std::vector<uint8_t> m_pcm_buffer;
 	std::vector<uint8_t> m_stream_pcm;
 };

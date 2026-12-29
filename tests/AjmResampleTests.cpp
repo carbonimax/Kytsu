@@ -8,6 +8,7 @@
 #include <new>
 #include <opus.h>
 #include <opus_multistream.h>
+#include <random>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -669,6 +670,101 @@ void SurroundFamily(uint32_t channels) {
 	}
 }
 
+void At9LoudFrameKeepsTheSecondChannel() {
+	// Two mono blocks of one frame. A gradient that rises to 31 gives the first unit 16 fine bits.
+	constexpr size_t   frame_size = 192, block_bits = 336;
+	constexpr uint32_t gradient_start = 20, gradient_end = 31, gradient_boundary = 4;
+	constexpr uint32_t five_bit_scale_factors = 0b0111, loud = 30, quiet = 7;
+	constexpr uint32_t coefficient = 0x4000;
+
+	std::vector<uint8_t> frame(frame_size);
+	size_t               position = 0;
+	const auto           put      = [&](uint32_t value, uint32_t bits) {
+		while (bits-- != 0) {
+			frame[position / 8] |= ((value >> bits) & 1u) << (7 - position % 8);
+			position++;
+		}
+	};
+	for (uint32_t channel = 0; channel < 2; channel++) {
+		position = channel * block_bits;
+		put(0, 9);
+		put(gradient_start, 6);
+		put(gradient_end - 1, 6);
+		put(0, 10);
+		put(gradient_boundary, 4);
+		put(0, 1);
+		put(five_bit_scale_factors, 4);
+		put(loud, 5);
+		for (uint32_t unit = 1; unit < 10; unit++) {
+			put(quiet, 5);
+		}
+		put(channel * coefficient, 16);
+	}
+
+	AjmAt9Decoder                       decoder(2, 48000, AjmSampleEncoding::S16, 0);
+	const AjmDecAt9InitializeParameters parameters {{0xfe, 0x72, 0x17, 0xe0}, 0};
+	Check(decoder.Initialize(&parameters, sizeof(parameters)).result == OK, "initialize ATRAC9");
+	std::array<int16_t, 2 * 256> output {};
+	const auto result = decoder.Decode(frame.data(), frame.size(), output.data(), sizeof(output),
+	                                   false, nullptr);
+	Check(result.result == OK && result.frames == 1 && result.input_consumed == frame_size,
+	      "a loud ATRAC9 frame did not decode");
+	int peak[2] {};
+	for (size_t i = 0; i < output.size(); i++) {
+		peak[i % 2] = std::max(peak[i % 2], std::abs(int {output[i]}));
+	}
+	Check(peak[0] == 0 && peak[1] != 0, "a loud first channel displaced the second");
+}
+
+void BytesAfterAnAt9FrameAreIgnored() {
+	const auto decode = [](uint8_t following) {
+		AjmAt9Decoder                       decoder(1, 48000, AjmSampleEncoding::S16, 0);
+		const AjmDecAt9InitializeParameters parameters {{0xfe, 0x70, 0x00, 0x20}, 0};
+		Check(decoder.Initialize(&parameters, sizeof(parameters)).result == OK,
+		      "initialize ATRAC9 with 2-byte frames");
+		std::array<uint8_t, 1024> input;
+		input.fill(following);
+		input[0] = input[1] = 0;
+		std::array<int16_t, 256> output {};
+		return decoder.Decode(input.data(), 2, output.data(), sizeof(output), false, nullptr);
+	};
+	const auto zeros = decode(0x00);
+	const auto ones  = decode(0xff);
+	Check(zeros.result == ones.result && zeros.internal_result == ones.internal_result,
+	      "bytes after the input changed an ATRAC9 frame");
+}
+
+// Damaged frames that end right before a page that cannot be read.
+void DamagedAt9FramesStayInTheirInput() {
+	std::mt19937 random(1);
+	struct Stream {
+		uint32_t channels, bytes;
+		uint8_t  config[4];
+	};
+	// Mono, stereo and 7.1 in 16-byte frames, stereo in 192-byte frames, then three mono streams.
+	for (const auto& stream: {Stream {1, 16, {0xfe, 0x70, 0x01, 0xe0}},
+	                          Stream {2, 16, {0xfe, 0x74, 0x01, 0xe0}},
+	                          Stream {8, 16, {0xfe, 0x78, 0x01, 0xe0}},
+	                          Stream {2, 192, {0xfe, 0x74, 0x17, 0xe0}},
+	                          Stream {3, 48, {0x30, 0x70, 0x80, 0x3c}}}) {
+		AjmAt9Decoder                 decoder(stream.channels, 48000, AjmSampleEncoding::S16, 0);
+		AjmDecAt9InitializeParameters parameters {};
+		std::copy_n(stream.config, 4, parameters.config_data);
+		Check(decoder.Initialize(&parameters, sizeof(parameters)).result == OK &&
+		          decoder.GetFormat().channel_num == stream.channels,
+		      "initialize a damaged ATRAC9 stream");
+		auto* const          input = static_cast<uint8_t*>(GuardedAllocate(stream.bytes));
+		std::vector<int16_t> output(size_t {256} * stream.channels);
+		for (int frame = 0; frame < 20000; frame++) {
+			std::generate_n(input, stream.bytes, [&] { return static_cast<uint8_t>(random()); });
+			input[0] &= 0x3f; // the first frame of its superframe, with its own band parameters
+			(void)decoder.Decode(input, stream.bytes, output.data(), output.size() * 2, false,
+			                     nullptr);
+		}
+		GuardedFree(input);
+	}
+}
+
 void Mp3ParseFrame() {
 	// MPEG-1 Layer III, 128 kbps, 44.1 kHz, joint stereo, no CRC.
 	std::array<uint8_t, 4>  frame = {0xff, 0xfb, 0x90, 0x64};
@@ -712,6 +808,9 @@ void operator delete(void* p, std::size_t /*size*/) noexcept {
 int main(int argc, char** argv) {
 	SplitInputHasRoomAfterIt();
 	Mp3ParseFrame();
+	At9LoudFrameKeepsTheSecondChannel();
+	BytesAfterAnAt9FrameAreIgnored();
+	DamagedAt9FramesStayInTheirInput();
 	const auto packet = Encode(1, 1);
 	SmallOutputs(packet);
 	SmallOutputs(packet, 312);
