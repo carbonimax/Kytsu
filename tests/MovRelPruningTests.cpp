@@ -88,6 +88,79 @@ TEST(MovRelPruning, SumBoundsIndex) {
 	EXPECT_TRUE(Reachable(sum({}, {}, 3u), 200));
 }
 
+// A product reaches the multiples of its factor only, a sum those of what its terms share. One that
+// can pass 32 bits comes back to any register.
+TEST(MovRelPruning, StepBoundsIndex) {
+	const auto field = [](auto&& emit) {
+		return emit(ValueOpcode::BitFieldUExtract, {emit(ValueOpcode::LaneId, {}), Value(12u), Value(3u)});
+	};
+	const auto by_5 = [&](auto&& emit) { return emit(ValueOpcode::IMul32, {field(emit), Value(5u)}); };
+	for (uint32_t reg = 0; reg < 48; ++reg)
+		EXPECT_EQ(Reachable(by_5, reg), reg <= 35 && reg % 5 == 0) << reg;
+	const auto sum = [&](auto&& emit) {
+		const Value by_10 = emit(ValueOpcode::ShiftLeftLogical32, {by_5(emit), Value(1u)});
+		return emit(ValueOpcode::IAdd32, {by_10, Value(15u)});
+	};
+	EXPECT_TRUE(Reachable(sum, 25));
+	EXPECT_FALSE(Reachable(sum, 24));
+	const auto wraps = [](auto&& emit) {
+		return emit(ValueOpcode::IMul32, {emit(ValueOpcode::LaneId, {}), Value(5u)});
+	};
+	EXPECT_TRUE(Reachable(wraps, 7));
+	const auto sum_wraps = [&](auto&& emit) {
+		return emit(ValueOpcode::IAdd32, {by_5(emit), Value(UINT32_MAX - 5u)}); // -6, not a multiple
+	};
+	EXPECT_TRUE(Reachable(sum_wraps, 9));
+}
+
+// for (i = 0;; i += step): the counter wraps, so it only keeps the powers of two of its step.
+TEST(MovRelPruning, EndlessCounterKeepsPowersOfTwo) {
+	const auto reachable = [](uint32_t step, uint32_t reg) {
+		Block entry, loop;
+		entry.AddBranch(&loop);
+		loop.AddBranch(&loop);
+		auto& phi = loop.AppendNewInst(ValueOpcode::Phi);
+		phi.SetFlags(Type::U32);
+		auto& compare = loop.AppendNewInst(ValueOpcode::IEqual32, {Value(&phi), Value(reg)});
+		compare.SetFlags(IntegerCompareFlags {.register_index = true});
+		const auto& use  = loop.AppendNewInst(ValueOpcode::SelectU32, {Value(&compare), Value(7u), Value(8u)});
+		const Value next(&loop.AppendNewInst(ValueOpcode::IAdd32, {Value(&phi), Value(step)}));
+		phi.AddPhiOperand(&entry, Value(0u));
+		phi.AddPhiOperand(&loop, next);
+		PruneMovRelCandidates({&entry, &loop});
+		const bool kept = use.Arg(0) != Value(false);
+		for (auto& inst: loop) inst.DropArgs();
+		return kept;
+	};
+	EXPECT_TRUE(reachable(5, 7));
+	EXPECT_TRUE(reachable(12, 8));
+	EXPECT_FALSE(reachable(12, 6));
+}
+
+// M0 = field * 5: a test between two halves goes when one of them has no multiple of 5.
+TEST(MovRelPruning, StepFoldsTestsTowardsEitherHalf) {
+	Block       block;
+	const Value lane(&block.AppendNewInst(ValueOpcode::LaneId));
+	const Value field(&block.AppendNewInst(ValueOpcode::BitwiseAnd32, {lane, Value(7u)}));
+	const Value m0(&block.AppendNewInst(ValueOpcode::IMul32, {field, Value(5u)}));
+	const auto  test = [&](Value index, uint32_t first, uint32_t span) {
+		auto& compare = block.AppendNewInst(ValueOpcode::ULessThan32, {Value(first - 1u), index});
+		compare.SetFlags(IntegerCompareFlags {.register_index = true, .register_span = span});
+		return &block.AppendNewInst(ValueOpcode::SelectU32, {Value(&compare), Value(7u), Value(8u)});
+	};
+	const auto* lower    = test(m0, 11, 1); // {10} or {11}
+	const auto* upper    = test(m0, 5, 1);  // {4} or {5}
+	const auto* both     = test(m0, 4, 4);  // {0..3} or {4..7}
+	const auto* past_end = test(m0, 5, 0);
+	const auto* unknown  = test(lane, 5, 1);
+
+	PruneMovRelCandidates({&block});
+
+	EXPECT_EQ(lower->Arg(0), Value(false));
+	EXPECT_EQ(upper->Arg(0), Value(true));
+	for (const auto* kept: {both, past_end, unknown}) EXPECT_FALSE(kept->Arg(0).IsImmediate());
+}
+
 // M0 = value << 2 reaches only every fourth register: the tests that pick between registers of one
 // vector fold, those between vectors and the one that can hold the v0 of an M0 past the window stay.
 TEST(MovRelPruning, StrideFoldsTestsInsideAVector) {

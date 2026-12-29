@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <tuple>
 #include <unordered_map>
@@ -27,19 +28,32 @@ size_t IndexOperand(const Inst& compare) {
 	return compare.GetOpcode() == ValueOpcode::IEqual32 ? 0u : 1u;
 }
 
-// What a value can be: at most `maximum`, with no bit outside `bits` set.
+constexpr uint32_t LowestBit(uint32_t bits) { return bits & (0u - bits); }
+
+// What a value can be: at most `maximum`, with no bit outside `bits` set, and a multiple of `step`
+// (0 when only zero is left). The step is at least the lowest bit that can be set.
 struct Range {
 	uint32_t maximum = 0;
 	uint32_t bits    = 0;
+	uint32_t step    = LowestBit(bits);
 
 	bool operator==(const Range&) const = default;
 };
 
+// Whether a value of `range` can lie in [first, first + count).
+bool Reaches(const Range& range, uint32_t first, uint32_t count) {
+	if (range.step == 0u) return first == 0u;
+	const auto next = (uint64_t {first} + range.step - 1u) / range.step * range.step;
+	return next < uint64_t {first} + count && next <= range.maximum;
+}
+
 constexpr Range AnyU32 {UINT32_MAX, UINT32_MAX};
 
-Range Exactly(uint32_t value) { return {value, value}; }
+Range Exactly(uint32_t value) { return {value, value, value}; }
 
-Range Join(Range a, Range b) { return {std::max(a.maximum, b.maximum), a.bits | b.bits}; }
+Range Join(Range a, Range b) {
+	return {std::max(a.maximum, b.maximum), a.bits | b.bits, std::gcd(a.step, b.step)};
+}
 
 // Every bit from bit `count` up.
 uint32_t BitsFrom(uint32_t count) { return count < 32u ? UINT32_MAX << count : 0u; }
@@ -48,7 +62,8 @@ Range Add(Range a, Range b) {
 	const auto low = BitsFrom(std::countr_zero(a.bits | b.bits));
 	const auto sum = uint64_t {a.maximum} + b.maximum;
 	if (sum > UINT32_MAX) return {UINT32_MAX, low};
-	return {static_cast<uint32_t>(sum), low & ~BitsFrom(std::bit_width(static_cast<uint32_t>(sum)))};
+	return {static_cast<uint32_t>(sum), low & ~BitsFrom(std::bit_width(static_cast<uint32_t>(sum))),
+	        std::gcd(a.step, b.step)};
 }
 
 // Bounds of the operations whose bound follows from their operands' bounds.
@@ -62,18 +77,21 @@ std::optional<Range> Combine(const Inst& inst, Bound&& bound) {
 		}
 		case ValueOpcode::IMul32: {
 			const Range a = bound(0), b = bound(1);
-			return Range {static_cast<uint32_t>(
-			                  std::min<uint64_t>(uint64_t {a.maximum} * b.maximum, UINT32_MAX)),
-			              BitsFrom(std::countr_zero(a.bits) + std::countr_zero(b.bits))};
+			const auto  product = uint64_t {a.maximum} * b.maximum;
+			const auto  bits    = BitsFrom(std::countr_zero(a.bits) + std::countr_zero(b.bits));
+			// A product that wraps keeps its low zero bits only.
+			if (product > UINT32_MAX) return Range {UINT32_MAX, bits};
+			return Range {static_cast<uint32_t>(product), bits, a.step * b.step};
 		}
 		case ValueOpcode::IAdd32: return Add(bound(0), bound(1));
 		case ValueOpcode::ShiftLeftLogical32: {
 			const auto shift = inst.Arg(1).Resolve();
 			if (!shift.IsImmediate() || shift.U32() >= 32u) return AnyU32;
 			const Range value = bound(0);
-			return Range {static_cast<uint32_t>(std::min<uint64_t>(
-			                  uint64_t {value.maximum} << shift.U32(), UINT32_MAX)),
-			              value.bits << shift.U32()};
+			const auto  maximum = uint64_t {value.maximum} << shift.U32();
+			const auto  bits    = value.bits << shift.U32();
+			if (maximum > UINT32_MAX) return Range {UINT32_MAX, bits};
+			return Range {static_cast<uint32_t>(maximum), bits, value.step << shift.U32()};
 		}
 		case ValueOpcode::BitFieldUExtract: {
 			const auto offset = inst.Arg(1).Resolve(), width = inst.Arg(2).Resolve();
@@ -115,18 +133,23 @@ public:
 			const auto next  = Join(location->range, Evaluate(*location));
 			if (next == location->range) continue;
 			// Widen a growing loop-carried bound; only stable finite bounds can prune registers.
-			// The possible bits need none: they can grow 32 times at most.
+			// The possible bits and the step need none: they can change 32 times at most.
 			const bool widen = location->inst->GetOpcode() == ValueOpcode::Phi &&
 			                   location->range.maximum != 0 && next.maximum != location->range.maximum;
-			location->range = {widen ? UINT32_MAX : next.maximum, next.bits};
+			location->range = {widen ? UINT32_MAX : next.maximum, next.bits, next.step};
 			for (auto* reader: location->readers) Queue(*reader);
 		}
 		uint32_t                                  most = 0;
 		std::unordered_map<const Inst*, uint32_t> left;
 		for (auto* compare: compares) {
+			const auto span = compare->Flags<IntegerCompareFlags>().register_span;
+			const auto m0   = Index(*compare);
 			compare->SetFlags(IntegerCompareFlags {});
 			if (m_locations.at({compare, false}).range.maximum == 0) {
 				compare->ReplaceUsesWith(Value(false));
+			} else if (span != 0u && !Reaches(m0, compare->Arg(0).Resolve().U32() + 1u - span, span)) {
+				// Nor can M0 be in the lower half: only the upper one is left.
+				compare->ReplaceUsesWith(Value(true));
 			} else {
 				const auto* m0 = compare->Arg(IndexOperand(*compare)).Resolve().TryInstruction();
 				most           = std::max(most, ++left[m0]);
@@ -169,6 +192,12 @@ private:
 		return Exactly(value.GetType() == Type::U1 ? value.U1() : value.U32());
 	}
 
+	// The bound of the M0 a register-index comparison tests.
+	Range Index(const Inst& compare) {
+		const auto m0 = compare.Arg(IndexOperand(compare));
+		return m_confined.contains(&compare) ? Read(m0.Resolve().TryInstruction(), true) : Bound(m0);
+	}
+
 	Range Evaluate(const Location& location) {
 		const auto& inst = *location.inst;
 		if (location.active) {
@@ -176,9 +205,7 @@ private:
 			return Active(inst.Arg(0), inst.Arg(1).Resolve().TryInstruction(), true);
 		}
 		const auto bound = [&](size_t arg) -> Range {
-			if (arg == IndexOperand(inst) && m_confined.contains(&inst))
-				return Read(inst.Arg(arg).Resolve().TryInstruction(), true);
-			return Bound(inst.Arg(arg));
+			return IsRegisterIndex(&inst) && arg == IndexOperand(inst) ? Index(inst) : Bound(inst.Arg(arg));
 		};
 		switch (inst.GetOpcode()) {
 			case ValueOpcode::Phi: {
@@ -195,18 +222,18 @@ private:
 					const auto value = inst.Arg(arg).Resolve();
 					if (!value.IsImmediate()) continue;
 					const auto other = bound(arg ^ 1u);
-					if (value.U32() > other.maximum || (value.U32() & ~other.bits) != 0u)
+					if (value.U32() > other.maximum || (value.U32() & ~other.bits) != 0u ||
+					    !Reaches(other, value.U32(), 1u))
 						return Exactly(0);
 				}
 				return Exactly(1);
 			case ValueOpcode::ULessThan32: {
 				const auto left  = inst.Arg(0).Resolve();
 				const auto right = bound(1);
-				// The halves of a V_MOVRELS test start at a multiple of its span: one smaller than
-				// the step of M0 has no multiple of the step above its lower half, so the lower
-				// half is right wherever the test decides, whatever it compares to elsewhere.
+				// A V_MOVRELS test decides only between the registers of its two halves: the lower one
+				// is right for every M0 that gets there when M0 cannot be in the upper one.
 				const auto span = IsRegisterIndex(&inst) ? inst.Flags<IntegerCompareFlags>().register_span : 0u;
-				if (span != 0u && (right.bits & (2u * span - 1u)) == 0u) return Exactly(0);
+				if (span != 0u && !Reaches(right, left.U32() + 1u, span)) return Exactly(0);
 				return Exactly(!left.IsImmediate() || left.U32() < right.maximum);
 			}
 			default:

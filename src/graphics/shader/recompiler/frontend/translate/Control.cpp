@@ -472,7 +472,7 @@ void Translator::V_MOVRELS_B32(const Decoder::Instruction& inst) {
 	// A binary search on M0 over the candidates, then v0 for an M0 past them: one select per
 	// candidate instead of a compare and a select per register. Each select tests M0 against its
 	// upper half's first index, so a bound on M0 rules out the halves above it, and an M0 that is a
-	// multiple of a larger power of two (an array of vectors) the halves between its multiples.
+	// multiple of some number (an array of structures) the halves between its multiples.
 	std::vector<IR::U32> level;
 	for (uint32_t index = base; index < std::max(current_vector_limit, base + 1u); index++) {
 		level.push_back(ir.GetVectorReg(static_cast<IR::VectorReg>(index)));
