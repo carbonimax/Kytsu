@@ -1605,7 +1605,15 @@ static constexpr auto MakeContextIndirectTable() {
 			    KYTY_PM4_GET(value, CB_COLOR0_DCC_CONTROL, INDEPENDENT_64B_BLOCKS) != 0;
 			const bool independent_128b =
 			    KYTY_PM4_GET(value, CB_COLOR0_DCC_CONTROL, INDEPENDENT_128B_BLOCKS) != 0;
-			EXIT_NOT_IMPLEMENTED(independent_64b && independent_128b);
+			// Both together is a display layout of the Linux driver (amdgpu_dm_plane.c): 64-byte blocks
+			// within 128-byte ones, so the smaller size describes it.
+			if (independent_64b && independent_128b) {
+				static std::atomic<bool> logged {false};
+				if (!logged.exchange(true, std::memory_order_relaxed)) {
+					LOGF("CB_COLOR%u_DCC_CONTROL: independent 64 and 128 byte blocks together, value=0x%08" PRIx32 "\n",
+					     slot, value);
+				}
+			}
 			dcc.independent_block_size =
 			    independent_64b
 			        ? HW::ColorDccControl::IndependentBlockSize::Bytes64

@@ -176,7 +176,13 @@ static void RtCheck(const HW::RenderTarget& rt) {
 		}
 		EXIT_NOT_IMPLEMENTED(rt.attrib3.write_vrs_rate_hint_to_cmask);
 
-		EXIT_NOT_IMPLEMENTED(rt.dcc.overwrite_combiner_disable != false);
+		if (rt.dcc.overwrite_combiner_disable) {
+			static bool logged = false;
+			if (!logged) {
+				LOGF("RenderTarget: overwrite combiner disabled, a speed setting without a host equivalent\n");
+				logged = true;
+			}
+		}
 		EXIT_NOT_IMPLEMENTED(rt.dcc.dcc_clear_key_enable != false);
 	}
 }
