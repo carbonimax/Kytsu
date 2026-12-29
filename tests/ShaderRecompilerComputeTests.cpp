@@ -19273,6 +19273,7 @@ public:
       for (u32 wave_size : {32u, 64u}) {
         for (const auto groups :
              {std::array{3u, 1u, 1u}, std::array{2u, 2u, 2u}}) {
+         for (u32 first : {0u, 1u}) { // the first X group of the dispatch
           const u32 count = groups[0] * groups[1] * groups[2];
           cache.FillBuffer(base, 64 * sizeof(u32), sentinel, false);
           cache.FillBuffer(0, sizeof(u32), 0, true);
@@ -19285,7 +19286,8 @@ public:
                .user_sgpr = 7,
                .tgid_x_en = true,
                .tgid_y_en = true,
-               .tgid_z_en = true});
+               .tgid_z_en = true,
+               .start = {first, 0, 0}});
           ShaderBufferResource output{};
           output.UpdateAddress48(base);
           output.fields[2] = 64 * sizeof(u32);
@@ -19305,6 +19307,8 @@ public:
           expected.fill(sentinel);
           u32 prefix = 0;
           for (u32 group = 0; group < count; ++group) {
+            if (group % groups[0] < first)
+              continue;
             expected[group] = prefix;
             if (group != 1)
               expected[16 + prefix++] =
@@ -19318,6 +19322,7 @@ public:
           Require(name, "stable packet append", actual == expected,
                   "ordered append changed packet order, workgroup IDs, "
                   "empty-wave prefix or GDS count");
+         }
         }
       }
       context.UnmapMemory(base, size);
@@ -76071,6 +76076,12 @@ int main(int argc, char **argv) {
     vulkan.CheckBdaReadEviction();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--dispatch-start-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckDispatchStart();
+    vulkan.CheckOrderedDispatch();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--bc-alias-order-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBcAliasWriteOrder();
@@ -76374,6 +76385,7 @@ int main(int argc, char **argv) {
   CheckTessellationWaveSizes(vulkan);
   CheckTessellationIndirectBases();
   vulkan.CheckOrderedDispatch();
+  vulkan.CheckDispatchStart();
   vulkan.CheckBdaReadEviction();
   vulkan.CheckZeroStrideBufferBinding();
   vulkan.CheckRuntimeRecordsStore();

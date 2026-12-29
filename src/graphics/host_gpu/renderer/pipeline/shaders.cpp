@@ -666,7 +666,8 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& compute, vk::PipelineCache driver_cache) {
+                            const ShaderModule& compute, vk::PipelineCache driver_cache,
+                            bool dispatch_base) {
 	const auto compute_module = compute.handle.module;
 	EXIT_IF(compute_module == nullptr);
 
@@ -695,7 +696,7 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	EXIT_NOT_IMPLEMENTED(pipeline.pipeline_layout == nullptr);
 
 	vk::ComputePipelineCreateInfo info {};
-	if (compute.program.info.uses_gds) {
+	if (compute.program.info.uses_gds || dispatch_base) {
 		info.flags = vk::PipelineCreateFlagBits::eDispatchBase;
 	}
 	info.stage             = comp_shader_stage_info;

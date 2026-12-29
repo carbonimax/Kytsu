@@ -387,6 +387,7 @@ private:
 	std::jthread                  m_cache_writer;
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
+	std::unordered_map<uint64_t, Pipeline> m_compute_base_pipelines; // for dispatches with a start
 	// KYTY_PIPELINE_PARALLEL: pipelines handed to the workers and not looked up yet (the thread that
 	// creates pipelines owns the map; the workers only fill the entries).
 	std::unordered_map<GraphicsPipelineKey, std::shared_ptr<PendingPipeline>, GraphicsPipelineKeyHash>
@@ -468,7 +469,8 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
                             const ShaderModule* pixel, vk::PipelineCache driver_cache,
                             bool cached_only = false);
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& compute, vk::PipelineCache driver_cache);
+                            const ShaderModule& compute, vk::PipelineCache driver_cache,
+                            bool dispatch_base = false);
 // Appends the native descriptor bindings of `program` for `stage`, as pipeline layouts list them.
 void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>&    descriptor_bindings,
                        const ShaderRecompiler::IR::CompiledShaderInfo& program,

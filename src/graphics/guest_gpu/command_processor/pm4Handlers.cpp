@@ -355,7 +355,7 @@ void SetComputeShaderRegister(HW::CsStageRegisters& cs_regs, uint32_t cmd_offset
 		case Pm4::COMPUTE_NUM_THREAD_Z: cs_regs.num_thread_z = value; break;
 		case Pm4::COMPUTE_START_X:
 		case Pm4::COMPUTE_START_Y:
-		case Pm4::COMPUTE_START_Z:
+		case Pm4::COMPUTE_START_Z: cs_regs.start[cmd_offset - Pm4::COMPUTE_START_X] = value; break;
 		case Pm4::COMPUTE_RESOURCE_LIMITS:
 		case Pm4::COMPUTE_TMPRING_SIZE:
 		case Pm4::COMPUTE_PACE_ID: break;

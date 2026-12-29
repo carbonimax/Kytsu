@@ -506,6 +506,7 @@ struct CsStageRegisters {
 	uint8_t  tidig_comp_cnt            = 0;
 	uint16_t lds_size                  = 0;
 	uint8_t  shared_vgprs              = 0;
+	std::array<uint32_t, 3> start      = {}; // first workgroup of a dispatch
 	bool operator==(const CsStageRegisters&) const = default;
 };
 

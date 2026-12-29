@@ -1917,6 +1917,7 @@ PipelineCache::~PipelineCache() {
 	};
 	destroy(m_graphics_pipelines);
 	destroy(m_compute_pipelines);
+	destroy(m_compute_base_pipelines);
 	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
 }
 
@@ -3747,7 +3748,8 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 
 	const auto& compute_program = input_info.stage.module->handle;
 
-	auto [iter, inserted] = m_compute_pipelines.try_emplace(compute_program.id);
+	auto& pipelines       = input_info.dispatch_base ? m_compute_base_pipelines : m_compute_pipelines;
+	auto [iter, inserted] = pipelines.try_emplace(compute_program.id);
 	auto& pipeline        = iter->second;
 	if (!inserted) {
 		return pipeline;
@@ -3766,7 +3768,8 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		PerfStats::ScopedTimer perf_timer(PerfStats::Counter::CsPipelineNs,
 		                                  PerfStats::Counter::CsPipelineCount);
 		const Sync::ScopedHostStall host_stall;
-		CreatePipelineInternal(m_graphics, pipeline, *input_info.stage.module, m_driver_cache);
+		CreatePipelineInternal(m_graphics, pipeline, *input_info.stage.module, m_driver_cache,
+		                       input_info.dispatch_base);
 	}
 	if (PerfStats::CompileLogEnabled()) {
 		const auto feedback = LastPipelineCacheFeedback();

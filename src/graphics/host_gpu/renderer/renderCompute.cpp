@@ -1069,7 +1069,8 @@ LibKernel::Memory::DirectCpuStatus RenderExecutor::DispatchDirectImpl(CommandBuf
 	const ImportShaderScope import_scope(m_context.GetBufferCache(), sh_ctx.GetCs().cs_regs.data_addr);
 	NoteEmptyProgram(sh_ctx.GetCs().cs_regs.data_addr);
 
-	constexpr uint32_t DISPATCH_INITIATOR_BASE_BITS     = 0x41u;
+	constexpr uint32_t DISPATCH_INITIATOR_BASE_BITS =
+	    0x41u | Pm4::COMPUTE_DISPATCH_INITIATOR_FORCE_START_AT_000;
 	constexpr uint32_t DISPATCH_INITIATOR_MODIFIER_BITS = 0xa038u;
 	constexpr uint32_t DISPATCH_INITIATOR_KNOWN_MASK =
 	    DISPATCH_INITIATOR_BASE_BITS | DISPATCH_INITIATOR_MODIFIER_BITS;
@@ -1105,6 +1106,29 @@ LibKernel::Memory::DirectCpuStatus RenderExecutor::DispatchDirectImpl(CommandBuf
 			input_info.workgroup_counts[axis] = threads / size + (threads % size != 0u);
 		}
 	}
+	// Unless the initiator forces the start to zero, the dispatch runs the groups from COMPUTE_START_X/Y/Z
+	// to the packet's dimensions, which are then ends and not counts (Mesa radv_emit_dispatch_packets;
+	// its thread-dimension variant also leaves the start in groups). Everything indexed by a group ID
+	// (workgroup_counts, dispatch_threads_num) keeps the ends.
+	std::array<uint32_t, 3> start {};
+	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_FORCE_START_AT_000) == 0) {
+		start = cs_regs.cs_regs.start;
+	}
+	input_info.dispatch_base = start != std::array<uint32_t, 3> {};
+	if (input_info.dispatch_base) {
+		static std::atomic<bool> logged {false};
+		if (!logged.exchange(true, std::memory_order_relaxed)) {
+			LOGF("GraphicsRenderDispatchDirect: start=%ux%ux%u end=%ux%ux%u mode=0x%08" PRIx32
+			     " shader=0x%016" PRIx64 "\n",
+			     start[0], start[1], start[2], thread_group_x, thread_group_y, thread_group_z, mode,
+			     cs_regs.cs_regs.data_addr);
+		}
+		for (uint32_t axis = 0; axis < 3u; ++axis) {
+			if (start[axis] >= input_info.workgroup_counts[axis]) {
+				return LibKernel::Memory::DirectCpuStatus::Ready;
+			}
+		}
+	}
 	m_context.GetImageHeap().BeginDraw();
 	bool found_program = false;
 	{
@@ -1120,7 +1144,7 @@ LibKernel::Memory::DirectCpuStatus RenderExecutor::DispatchDirectImpl(CommandBuf
 
 	const auto& program   = *input_info.stage.program;
 	const auto& resources = *input_info.stage.resources;
-	if (!owned_cpu && resources.specialization_reads.empty() &&
+	if (!owned_cpu && !input_info.dispatch_base && resources.specialization_reads.empty() &&
 	    (TryConsumeComputeMetaClear(input_info, buffer) ||
 	     TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 	                           thread_group_z, mode))) {
@@ -1403,16 +1427,19 @@ LibKernel::Memory::DirectCpuStatus RenderExecutor::DispatchDirectImpl(CommandBuf
 	    group_threads <= input_info.wave_size && !input_info.lds_storage) {
 		// A single guest wave per group can run in launch order without a device-wide
 		// spinlock. Keep the guest workgroup IDs when splitting the dispatch.
-		for (uint32_t z = 0; z < thread_group_z; ++z) {
-			for (uint32_t y = 0; y < thread_group_y; ++y) {
-				for (uint32_t x = 0; x < thread_group_x; ++x) {
-					if ((x | y | z) != 0u) {
+		for (uint32_t z = start[2]; z < thread_group_z; ++z) {
+			for (uint32_t y = start[1]; y < thread_group_y; ++y) {
+				for (uint32_t x = start[0]; x < thread_group_x; ++x) {
+					if (std::array {x, y, z} != start) {
 						ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 					}
 					vk_buffer.dispatchBase(x, y, z, 1, 1, 1);
 				}
 			}
 		}
+	} else if (input_info.dispatch_base) {
+		vk_buffer.dispatchBase(start[0], start[1], start[2], thread_group_x - start[0],
+		                       thread_group_y - start[1], thread_group_z - start[2]);
 	} else {
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}

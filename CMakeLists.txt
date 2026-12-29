@@ -1568,6 +1568,8 @@ if(BUILD_TESTING)
 		ENVIRONMENT "KYTY_READBACK_WINDOW_KIB=0;KYTY_BUFFER_IDLE_FRAMES=0;KYTY_UNMAP_RANGE_WAIT=2")
 	add_test(NAME buffer_cache_bda_read_eviction
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --bda-read-eviction-only)
+	add_test(NAME compute_dispatch_start
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --dispatch-start-only)
 	add_test(NAME vop1_swap
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --vop1-swap-only)
 	add_test(NAME color_render_target_1d

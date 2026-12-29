@@ -4607,12 +4607,15 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
     }
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	GpuCapture::Touch(args_addr, sizeof(vk::DispatchIndirectCommand));
-	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+	// The direct path applies COMPUTE_START_X/Y/Z, with the arguments read on the CPU.
+	const bool started = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_FORCE_START_AT_000) == 0 &&
+	                     m_sh_ctx.GetCs().cs_regs.start != std::array<uint32_t, 3> {};
+	if (started || (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		// Unless KYTY_DISPATCH_THREADS_GPU=0, thread counts the GPU wrote become group counts on the
 		// GPU instead of the CPU waiting for them. The executor refuses programs that need the counts
 		// on the CPU.
 		m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
-		if (DispatchThreadsGpuEnabled() &&
+		if (!started && DispatchThreadsGpuEnabled() &&
 		    Libs::LibKernel::Memory::IsGpuDirtyBufferRange(args_addr,
 		                                                   sizeof(vk::DispatchIndirectCommand)) &&
 		    m_renderer.GetTextureCache().WriteBackTick(args_addr,
