@@ -1188,9 +1188,22 @@ void NoteFlipArg(int64_t arg) noexcept;
 // arm changes every N presented frames in the order 0 1 1 0 (cancels a linear drift), and each
 // KYTY_FRAME_TIMES line gets the arm of its frame as a third column. KYTY_AB_FLAG=<name> picks the
 // option the arm drives (arm 0 = forced off, arm 1 = as configured); any other name only tags the
-// frames (A/A). A driven option must be safe to change between two frames (no pipeline, shader or
+// frames (A/A). "a,b,c" drives all three together. A driven option must be safe to change between two frames (no pipeline, shader or
 // cache-key effect). True when `flag` is driven and the current arm is 0.
 [[nodiscard]] bool AbOff(const char* flag) noexcept;
+// KYTY_AB_FLAG names `flag`, whatever the arm. `flag` must be a string literal: its address is remembered.
+[[nodiscard]] bool AbDrives(const char* flag) noexcept;
+// `flag` is one of the comma-separated names of `list`.
+[[nodiscard]] constexpr bool AbListNames(std::string_view list, std::string_view flag) noexcept {
+	while (!list.empty()) {
+		const auto end = list.find(',');
+		if (list.substr(0, end) == flag) {
+			return true;
+		}
+		list = end == std::string_view::npos ? std::string_view {} : list.substr(end + 1);
+	}
+	return false;
+}
 // AbOff without the flag name: the current arm is 0. For a hot caller that compared KYTY_AB_FLAG once.
 [[nodiscard]] bool AbArmOff() noexcept;
 

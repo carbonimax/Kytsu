@@ -253,13 +253,7 @@ static bool QueueFullAt(uint64_t queued) noexcept {
 		return static_cast<int64_t>(
 		    std::clamp<uint64_t>(value != nullptr ? std::strtoull(value, nullptr, 10) : DefaultSlots, Slots, StallSlots));
 	}));
-	// The flag name is compared once, so both A/B arms pay the same cost.
-	static std::atomic<int64_t> driven_once {Common::OnceUnset};
-	const auto driven = static_cast<bool>(Common::Once(driven_once, [] {
-		const char* flag = std::getenv("KYTY_AB_FLAG");
-		return flag != nullptr && std::strcmp(flag, "cp_slots") == 0;
-	}));
-	return QueueFull(queued, driven && PerfStats::AbArmOff() ? Slots : slots, StallSlots, Stalled);
+	return QueueFull(queued, PerfStats::AbOff("cp_slots") ? Slots : slots, StallSlots, Stalled);
 }
 
 void Init(void* context, ExecuteFn execute, RelookupFn relookup, FeedbackFn feedback) {

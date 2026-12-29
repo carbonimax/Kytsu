@@ -470,10 +470,30 @@ const uint32_t g_ab_period = [] {
 std::atomic<uint32_t> g_ab_arm {0};
 } // namespace
 
+bool AbDrives(const char* flag) noexcept {
+	// The answer per literal address, so that a long list costs hot callers no more than one name.
+	static std::array<std::atomic<uint64_t>, 256> answers {};
+	const auto key    = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(flag)) << 1u;
+	auto&      answer = answers[(key >> 1u ^ key >> 9u) % answers.size()];
+	const auto known  = answer.load(std::memory_order_relaxed);
+	if ((known & ~uint64_t {1}) == key) {
+		return (known & 1u) != 0;
+	}
+	static const std::string_view list = [] {
+		const char* value = std::getenv("KYTY_AB_FLAG");
+		if (value != nullptr) {
+			std::printf("KYTY_AB_FLAG=%s\n", value);
+		}
+		return std::string_view(value != nullptr ? value : "");
+	}();
+	const bool driven = AbListNames(list, flag);
+	answer.store(key | (driven ? 1u : 0u), std::memory_order_relaxed);
+	return driven;
+}
+
+// The name first: both arms pay the same.
 bool AbOff(const char* flag) noexcept {
-	static const char* driven = std::getenv("KYTY_AB_FLAG");
-	return g_ab_period != 0 && g_ab_arm.load(std::memory_order_relaxed) == 0 && driven != nullptr &&
-	       std::strcmp(driven, flag) == 0;
+	return g_ab_period != 0 && AbDrives(flag) && g_ab_arm.load(std::memory_order_relaxed) == 0;
 }
 
 bool AbArmOff() noexcept {

@@ -1159,14 +1159,8 @@ private:
 	}
 
 	static int MemoMode() {
-		// The flag name is compared once, so both A/B arms pay the same per-lookup cost.
-		static std::atomic<int64_t> driven_once {Common::OnceUnset};
-		const auto driven = static_cast<bool>(Common::Once(driven_once, [] {
-			const char* flag = std::getenv("KYTY_AB_FLAG");
-			return flag != nullptr && std::strcmp(flag, "vma_memo") == 0;
-		}));
 		const int mode = VmaMemoMode();
-		return mode != 0 && driven && Libs::Graphics::PerfStats::AbArmOff() ? 0 : mode;
+		return mode != 0 && Libs::Graphics::PerfStats::AbOff("vma_memo") ? 0 : mode;
 	}
 
 	static uint64_t Generation() { return g_vma_generation.load(std::memory_order_acquire); }
