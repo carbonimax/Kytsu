@@ -602,6 +602,59 @@ void TestControlledAudioOut2Grain() {
 	std::puts("AudioOutTimingTests: 256-frame controlled AudioOut2 passed");
 }
 
+void TestControlledAudioOut2ReservedGrains() {
+	using namespace Libs::Audio::AudioOut2;
+	Fixture fixture;
+	Libs::Audio::Initialize();
+	AudioOut2ContextParam context_params {};
+	AudioOut2ContextResetParam(&context_params);
+	context_params.queue_depth = 4;
+	context_params.max_object_ports = 1;
+	AudioOut2ContextHandle context = 0;
+	AudioOut2UserHandle user = 0;
+	Check(AudioOut2ContextCreate(&context_params, nullptr, 0, &context) == OK && AudioOut2UserCreate(1000, &user) == OK, "reserved grain context create failed");
+	AudioOut2PortParam port_params {.data_format = 0x800, .sampling_freq = 48000, .user_handle = user};
+	AudioOut2PortHandle bed = 0, object = 0;
+	Check(AudioOut2PortCreate(context, &port_params, &bed) == OK, "reserved grain bed create failed");
+	port_params.port_type = port_params.data_format = 0x100;
+	Check(AudioOut2PortCreate(context, &port_params, &object) == OK, "reserved grain object create failed");
+	const auto set = [](AudioOut2PortHandle port, std::vector<float> pcm) {
+		const AudioOut2Pcm data {pcm.data()};
+		const AudioOut2Attribute attribute {0, 0, &data, sizeof(data)};
+		Check(AudioOut2PortSetAttributes(port, &attribute, 1) == OK, "reserved grain PCM setup failed");
+	};
+	const auto first_sample = [](const auto& stream) {
+		float sample = 0;
+		std::memcpy(&sample, stream.pcm.data(), sizeof(sample));
+		return sample;
+	};
+	Libs::Audio::AudioInternal::OutputControl control;
+	control.now = +[] { return now; };
+	control.deadline = now + 1000000;
+	const auto push = [&] {
+		Libs::Audio::AudioInternal::OutputReport report;
+		Check(AudioOut2ContextPushControlled(context, 0, control, report) == OK && report.accepted, "controlled push of reserved grains failed");
+		Check(report.planned == report.submitted, "controlled push did not play what it planned");
+		return report;
+	};
+	// Bed and object in the first grain, bed alone in the second: the object bus ends in silence.
+	set(bed, std::vector<float>(256 * 8, 0.25f));
+	set(object, std::vector<float>(256, 0.5f));
+	Check(AudioOut2ContextAdvance(context) == OK, "first advance failed");
+	set(bed, std::vector<float>(256 * 8, 0.75f));
+	Check(AudioOut2ContextAdvance(context) == OK, "second advance failed");
+	set(bed, std::vector<float>(256 * 8, -0.5f));
+	auto report = push();
+	Check(report.committed_grains == 2 && report.submitted == 3 && streams[1]->frames / 1000000 == 2 * 256u && streams[0]->frames / 1000000 == 256u, "a controlled push did not play both reserved grains");
+	Check(first_sample(*streams[1]) == 0.75f, "a controlled push played its reserved grains out of order");
+	Check(AudioOut2ContextAdvance(context) == OK, "third advance failed");
+	report = push();
+	Check(report.committed_grains == 1 && report.submitted == 1 && first_sample(*streams[1]) == -0.5f, "PCM set after the last advance was lost");
+	AudioOut2ContextDestroy(context);
+	AudioOut2UserDestroy(user);
+	Libs::Audio::Shutdown();
+}
+
 void TestControlledPadPortsUseController() {
 	using Libs::Audio::AudioInternal::OutputControl;
 	using Libs::Audio::AudioInternal::OutputParam;
@@ -703,6 +756,7 @@ int main() {
 	TestPortState();
 #if defined(KYTY_FEX_GUEST)
 	TestControlledAudioOut2Grain();
+	TestControlledAudioOut2ReservedGrains();
 	TestControlledPadPortsUseController();
 #endif
 	TestAudio3dObjectPlayback();
