@@ -35021,6 +35021,7 @@ public:
   }
 
 
+#include "GraphicsStopGpuTests.inc"
 #include "PssrGpuTests.inc"
 #include "BvhMirrorGpuTests.inc"
 #include "RayQueryTraversalGpuTests.inc"
@@ -76016,6 +76017,11 @@ int main(int argc, char **argv) {
     vulkan.CheckFaultRecordsOverflow();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--bda-read-eviction-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckBdaReadEviction();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--bc-alias-order-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBcAliasWriteOrder();
@@ -76319,6 +76325,7 @@ int main(int argc, char **argv) {
   CheckTessellationWaveSizes(vulkan);
   CheckTessellationIndirectBases();
   vulkan.CheckOrderedDispatch();
+  vulkan.CheckBdaReadEviction();
   vulkan.CheckZeroStrideBufferBinding();
   vulkan.CheckRuntimeRecordsStore();
   vulkan.CheckRuntimeRecordsHostLoads();
