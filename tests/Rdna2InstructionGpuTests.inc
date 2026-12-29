@@ -1246,6 +1246,51 @@ std::vector<TestCase> Rdna2DotCases() {
 std::vector<TestCase> Rdna2Vop2Cases() {
   using O = ShaderOpcode;
   std::vector<TestCase> tests;
+  // The right shifts of a byte or word, written to every byte and word of the destination.
+  constexpr const char *shift_names[2][3] = {
+      {"Rdna2LshrrevSdwaPad", "Rdna2LshrrevSdwaSext", "Rdna2LshrrevSdwaPreserve"},
+      {"Rdna2AshrrevSdwaPad", "Rdna2AshrrevSdwaSext", "Rdna2AshrrevSdwaPreserve"}};
+  for (const u32 sign : {0u, 1u}) {
+    for (const u32 unused : {0u, 1u, 2u}) {
+      LaneTable shift;
+      shift.name = shift_names[sign][unused];
+      shift.opcodes = {sign != 0 ? O::V_ASHRREV_I32 : O::V_LSHRREV_B32};
+      shift.sources = 2;
+      for (const u32 value : {0x00000000u, 0x80000001u, 0x12345678u, 0xa1b2c3d4u, 0x7f80ff00u, 0xffffffffu}) {
+        for (const u32 count : {0u, 1u, 7u, 8u, 15u, 16u, 31u, 32u, 39u, 255u}) {
+          shift.rows.push_back({~count << 16u | count << 8u | 0x5au, value, 0xa1b2c3d4u, 0x5e6f7081u,
+                                0xa1b2c3d4u, 0x5e6f7081u, 0xa1b2c3d4u, 0x5e6f7081u, 0x5e6f7081u});
+        }
+      }
+      shift.emit = [=](std::vector<u32> *code) {
+        const u32 opcode = sign != 0 ? 0x18 : 0x16;
+        for (u32 selector = 0; selector < 6; ++selector) { // Count = byte 1, value = the full register.
+          code->push_back(EncodeVop2(opcode, 20 + selector, 249, 2));
+          code->push_back(EncodeVop2Sdwa(1, selector, unused, 1));
+        }
+        code->push_back(EncodeVop2(opcode, 26, 249, 2)); // The high word in and out.
+        code->push_back(EncodeVop2Sdwa(1, 5, unused, 1, 5, 0, sign));
+      };
+      shift.reference = [=](const u32 *source, u32 *dest, bool active, u32) {
+        const u32 count = (source[0] >> 8u) & 31u;
+        const auto shifted = [&](u32 value) {
+          return sign != 0 ? static_cast<u32>(static_cast<int32_t>(value) >> count) : value >> count;
+        };
+        const u32 high = sign != 0 ? static_cast<u32>(static_cast<int32_t>(source[1]) >> 16) : source[1] >> 16u;
+        for (u32 i = 0; active && i < 7; ++i) {
+          const u32 selector = std::min(i, 5u), result = shifted(i == 6 ? high : source[1]);
+          const u32 offset = selector < 4 ? selector * 8u : (selector - 4u) * 16u;
+          const u32 field = selector < 4 ? 0xffu : 0xffffu;
+          u32 filled = result & field;
+          if (unused == 1 && (filled & (field ^ (field >> 1u))) != 0) {
+            filled |= ~field;
+          }
+          dest[i] = (filled << offset) | (unused == 2 ? dest[i] & ~(field << offset) : 0u);
+        }
+      };
+      tests.push_back(MakeLaneTable(shift));
+    }
+  }
   LaneTable ldexp;
   ldexp.name = "Rdna2LdexpF16";
   ldexp.opcodes = {O::V_LDEXP_F16};

@@ -15,7 +15,6 @@ enum class Vop2SdwaProfile {
 	Float16,
 	PackedFloat16,
 	IntegerPartialDestination,
-	ReverseRightShift,
 	Count,
 };
 
@@ -44,9 +43,9 @@ constexpr Vop2OpcodeInfo VOP2_OPCODE_LIST[] = {
     {0x13u, Opcode::V_MIN_U32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x14u, Opcode::V_MAX_U32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x15u, Opcode::V_LSHR_B32},
-    {0x16u, Opcode::V_LSHRREV_B32, Vop2SdwaProfile::ReverseRightShift},
+    {0x16u, Opcode::V_LSHRREV_B32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x17u, Opcode::V_ASHR_I32},
-    {0x18u, Opcode::V_ASHRREV_I32, Vop2SdwaProfile::ReverseRightShift},
+    {0x18u, Opcode::V_ASHRREV_I32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x19u, Opcode::V_LSHL_B32},
     {0x1au, Opcode::V_LSHLREV_B32, Vop2SdwaProfile::IntegerPartialDestination},
     {0x1bu, Opcode::V_AND_B32, Vop2SdwaProfile::IntegerPartialDestination},
@@ -973,7 +972,6 @@ constexpr Vop2SdwaRule VOP2_SDWA_RULES[] = {
      true, true},
     {SdwaSelAll(), SdwaSelAll(), SdwaSelAll(), true, true},
     {SdwaSelAll(), SdwaSelAll(), SdwaSelAll(), true, false},
-    {SdwaSelFull(), SdwaSelAll(), SdwaSelAll(), false, false},
 };
 static_assert(sizeof(VOP2_SDWA_RULES) / sizeof(VOP2_SDWA_RULES[0]) ==
               static_cast<size_t>(Vop2SdwaProfile::Count));
