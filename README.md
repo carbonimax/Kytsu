@@ -447,6 +447,11 @@ before starting the launcher or emulator. Guest `printf`/`vprintf` calls are the
 standard error with a `GUEST_STDOUT:` prefix and flushed at once, even when
 `--printf-direction Silent` is selected. Guest `snprintf` calls only write to their buffer.
 
+System messages and save-data dialogs wait for the player. For unattended runs, set
+`KYTY_DIALOG_AUTO_ANSWER=1`: no window opens, messages are answered "OK, first button", and a
+save-data list takes the save the game focuses, or the first one. Each automatic answer is printed
+on the console. This can overwrite a save, so keep it off when playing.
+
 ### AI Use
 
 AI tools may be used for research, reverse engineering, and development assistance. Contributors
