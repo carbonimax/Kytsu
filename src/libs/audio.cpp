@@ -429,7 +429,8 @@ bool Audio::QueueSdlAudio(PortOut* port, const void* data, bool blocking, float 
 		return false;
 	}
 
-	std::vector<uint8_t> prepared_buffer;
+	// Kept between blocks: an allocation here can wait on the process heap for longer than the queue lasts.
+	thread_local std::vector<uint8_t> prepared_buffer;
 	const void*          prepared_data = PrepareOutputBuffer(*port, data, &prepared_buffer, gain, gains);
 	const auto           output_channels = OutputChannels(*port);
 	const auto           prepared_size =

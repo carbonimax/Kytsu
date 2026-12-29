@@ -187,6 +187,17 @@ struct AudioOut2PortStateEntry {
 	bool                   attributes_locked = false;
 	std::vector<uint8_t>   pcm_data;
 	std::deque<AudioOut2PortGrain> reserved_grains;
+	// PCM buffers already played, for the next blocks: allocating one per block can wait on the
+	// process heap for longer than the sound queue lasts.
+	std::vector<std::vector<uint8_t>> spare_pcm;
+
+	// Replaces a played buffer with the next one and keeps it.
+	void Swap(std::vector<uint8_t>& played, std::vector<uint8_t>&& next) {
+		if (played.capacity() != 0) {
+			spare_pcm.push_back(std::move(played));
+		}
+		played = std::move(next);
+	}
 
 	[[nodiscard]] bool HasPcm() const {
 		return !pcm_data.empty() || std::ranges::any_of(reserved_grains, [](const auto& grain) {
@@ -555,10 +566,10 @@ static int audioout2_queue_context_audio(AudioOut2ContextHandle ctx, AudioOut2Su
 			object.attributes = grain.spatial;
 			object.gain       = grain.gains[0];
 			object.is_float   = state.audio_format == AudioInternal::Format::FloatMono;
-			object.pcm        = std::move(grain.pcm);
+			state.Swap(object.pcm, std::move(grain.pcm));
 		} else if (state.audio_handle > 0 && !grain.pcm.empty()) {
 			const auto j = count++;
-			out.pcm[j]   = std::move(grain.pcm);
+			state.Swap(out.pcm[j], std::move(grain.pcm));
 			out.gains[j] = grain.gains;
 			params[j]    = {state.audio_handle, out.pcm[j].data(), out.gains[j].data()};
 		}
@@ -1176,6 +1187,10 @@ int KYTY_SYSV_ABI AudioOut2PortSetAttributes(AudioOut2PortHandle       port,
 	if ((seen & (1u << AUDIO_OUT2_PORT_ATTRIBUTE_ID_PCM)) != 0) {
 		if (pcm_data != nullptr && state->audio_format != AudioInternal::Format::Unknown) {
 			const auto* bytes = static_cast<const uint8_t*>(pcm_data);
+			if (state->pcm_data.capacity() == 0 && !state->spare_pcm.empty()) {
+				state->pcm_data = std::move(state->spare_pcm.back());
+				state->spare_pcm.pop_back();
+			}
 			state->pcm_data.assign(bytes, bytes + audioout2_pcm_size(*state));
 		} else {
 			state->pcm_data.clear();

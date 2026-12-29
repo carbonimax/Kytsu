@@ -18,6 +18,28 @@
 #include <thread>
 #include <vector>
 
+// Counts the allocations as large as a block of sound.
+static std::atomic_int g_large_allocations {0};
+
+void* operator new(size_t size) {
+	if (size >= 4096) {
+		g_large_allocations++;
+	}
+	void* memory = std::malloc(size != 0 ? size : 1);
+	if (memory == nullptr) {
+		std::abort();
+	}
+	return memory;
+}
+
+void operator delete(void* memory) noexcept {
+	std::free(memory);
+}
+
+void operator delete(void* memory, size_t) noexcept {
+	std::free(memory);
+}
+
 namespace {
 
 namespace AudioOut2 = Libs::Audio::AudioOut2;
@@ -1480,6 +1502,21 @@ int KYTY_SYSV_ABI KernelGetProsperoCompiledSdkVersion(uint32_t* version) {
 
 } // namespace Libs::LibKernel
 
+void TestPushReusesPcmBuffers() {
+	const auto                context = CreateContext();
+	const auto                port    = CreatePort(context, MakeParam(0x800));
+	std::array<float, 8 * 512> pcm {};
+	for (int i = 0; i < 16; i++) {
+		if (i == 8) {
+			g_large_allocations = 0;
+		}
+		SetPcm(port, pcm.data());
+		Check(AdvanceAndPush(context, 1) == OK, "steady push failed");
+	}
+	Check(g_large_allocations == 0, "a steady push allocated a block of sound");
+	Check(AudioOut2::AudioOut2ContextDestroy(context) == OK, "context destroy failed");
+}
+
 int main() {
 	Config::Initialize();
 	// The other cases read 8-channel port states, which a 7.1 receiver reports unclamped.
@@ -1512,6 +1549,7 @@ int main() {
 	TestBlockedPushOnlyHoldsItsContext();
 	TestAdvanceKeepsObjectPosition();
 	TestPushTakesOnlyItsGrains();
+	TestPushReusesPcmBuffers();
 	TestSpatialLayouts();
 	TestHeadphoneRendering();
 	TestSpeakerArrayCoefficients();

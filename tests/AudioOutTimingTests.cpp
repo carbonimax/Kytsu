@@ -5,12 +5,35 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <vector>
+
+// Counts the allocations as large as a block of sound.
+static std::atomic_int g_large_allocations {0};
+
+void* operator new(size_t size) {
+	if (size >= 4096) {
+		g_large_allocations++;
+	}
+	void* memory = std::malloc(size != 0 ? size : 1);
+	if (memory == nullptr) {
+		std::abort();
+	}
+	return memory;
+}
+
+void operator delete(void* memory) noexcept {
+	std::free(memory);
+}
+
+void operator delete(void* memory, size_t) noexcept {
+	std::free(memory);
+}
 
 namespace {
 void Check(bool condition, const char* message) {
@@ -739,6 +762,20 @@ void TestAudio3dObjectPlayback() {
 }
 } // namespace
 
+void TestOutputReusesItsBuffer() {
+	Fixture                    f;
+	const auto                 id = f.audio.AudioOutOpen(0, 512, 48000, Audio::Format::Float8Ch);
+	std::array<float, 8 * 512> pcm {};
+	Audio::OutputParam         output {id, pcm.data()};
+	for (int i = 0; i < 16; i++) {
+		if (i == 8) {
+			g_large_allocations = 0;
+		}
+		f.audio.AudioOutOutputs(&output, 1);
+	}
+	Check(g_large_allocations == 0, "a steady output allocated a block of sound");
+}
+
 int main() {
 	Config::Initialize();
 	TestPrimingAndSteadyCadence();
@@ -752,6 +789,7 @@ int main() {
 	TestInvalidBatchSize();
 	TestZeroOutputFrequency();
 	TestChannelGains();
+	TestOutputReusesItsBuffer();
 	TestSystemState();
 	TestPortState();
 #if defined(KYTY_FEX_GUEST)
