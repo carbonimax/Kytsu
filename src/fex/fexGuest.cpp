@@ -4753,12 +4753,21 @@ const char* PluginHleCall(const PluginHleBinding& binding,const Import& import,S
 #endif
   if(bytes>FileSystem::SAVE_WRITE_LIMIT) return "KERNEL_WRITE_SIZE";
   std::vector<std::byte> snapshot(std::max<uint64_t>(1,bytes));
-  // HlePointer opens the pages the GPU owns, which the snapshot refuses to do under the memory guard. The GPU can
-  // take one back in between: serve again, 16 times at most.
+  // The snapshot refuses pages the GPU owns. Open them with E released, as ServeIdentityGpuFault does: the service can
+  // wait for the GPU thread. The GPU can take one back before the copy: 16 rounds at most.
   bool copied=bytes==0;
   for(unsigned attempt=0;!copied && attempt<16;++attempt) {
-   uint64_t host=0;
-   if(!HlePointer(address,bytes,false,&host)) break;
+   if(attempt!=0) {
+    if(!Common::GuestMemory::guest_identity || !Common::GuestMemory::Valid(address,bytes)) break;
+    EpochBlockGuest epoch;
+    epoch.Release();
+    bool open=true; // also when another thread opened the pages meanwhile
+    for(uint64_t page=address&~uint64_t(0x3fff);open && page<address+bytes;page+=0x4000)
+     open=KeyWatchHostWritable(page,VM_PROT_READ) || IdentityGpuServe(std::max(page,address),false);
+    epoch.Reacquire();
+    if(AudioOut2Stopping()) return "KERNEL_WRITE_ABORTED";
+    if(!open) break;
+   }
    M::FiberMemoryGuard memory;
    copied=ReadHleSnapshot(address,snapshot.data(),bytes,1);
   }
