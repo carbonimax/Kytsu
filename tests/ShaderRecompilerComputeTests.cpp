@@ -46826,6 +46826,45 @@ std::vector<TestCase> ExecBranchCases() {
                     O::S_ENDPGM};
     cases.push_back(std::move(test));
   }
+  {
+    // Turn i of the loop enters the region with lane i alone and adds its compare to VCC: the lanes
+    // it skips keep their bit, also the one set before the loop.
+    TestCase test;
+    test.name = "ExecBranchVccAccumulates";
+    auto &code = test.code;
+    prologue(&code);
+    code.push_back(EncodeVopc(0xc2, InlineU32(5), 20));           // vcc = 5 == lane
+    code.push_back(EncodeSMovB32(12, InlineU32(0)));
+    const auto loop = code.size();
+    AppendVop3(&code, 0xc2, 10, 12, Vgpr(20));                    // s10 = s12 == lane
+    code.push_back(EncodeSop1(0x3c, 8, 10));                      // s_and_saveexec_b32 s8, s10
+    const auto skip = begin_skip(&code);
+    AppendVop3(&code, 0xc4, 14, InlineU32(2), Vgpr(20));          // s14 = 2 > lane
+    code.push_back(EncodeSop2(0x11, 106, 106, 14));               // s_or_b64 vcc, vcc, s[14:15]
+    code.push_back(EncodeVop2(0x1d, 2, Vgpr(1), 2));              // v2 = v1 ^ v2
+    end_skip(&code, skip);
+    code.push_back(EncodeSop1(0x03, 126, 193));                   // s_mov_b32 exec_lo, -1
+    code.push_back(EncodeSop2(0x00, 12, 12, InlineU32(1)));       // s12 += 1
+    code.push_back(EncodeSopc(0x0a, 12, InlineU32(3)));           // SCC = s12 < 3
+    code.push_back(EncodeSopp(0x05, static_cast<int16_t>(loop - code.size() - 1u))); // s_cbranch_scc1
+    AppendVMovU32(&code, 4, 1);
+    code.push_back(EncodeVop2(0x01, 3, InlineU32(0), 4));         // v3 = vcc ? 1 : 0
+    AppendStoreVgprAtLaneDwordOffset(&code, 3, 20, 0);
+    AppendStoreVgprAtLaneDwordOffset(&code, 2, 20, 32);
+    AppendEnd(&code);
+    finish(&test, 2);
+    test.expected = test.initial;
+    for (u32 lane = 0; lane < 32; ++lane) {
+      test.expected[lane] = lane < 2 || lane == 5 ? 1u : 0u;
+      test.expected[32 + lane] = lane < 3 ? (lane + 100) ^ 1000u : 1000u;
+    }
+    if (branches) test.ir_counts = {{" = SelectU32 ", 1}};
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMP_EQ_U32, O::S_MOV_B32,
+                    O::S_AND_SAVEEXEC_B32, O::S_CBRANCH_EXECZ, O::V_CMP_GT_U32, O::S_OR_B64,
+                    O::V_XOR_B32, O::S_ADD_U32, O::S_CMP_LT_U32, O::S_CBRANCH_SCC1,
+                    O::V_CNDMASK_B32, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
   // The regions below are not exact as branches and must keep their selects in both modes.
   {
     // V_READFIRSTLANE_B32 reads the first active lane: a lane the branch would not run.
@@ -46905,6 +46944,38 @@ std::vector<TestCase> ExecBranchCases() {
     test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::V_AND_B32, O::V_CMP_EQ_U32,
                     O::V_CMP_GT_U32, O::S_AND_SAVEEXEC_B32, O::S_CBRANCH_EXECZ, O::S_MOV_B32,
                     O::V_CNDMASK_B32, O::V_LSHLREV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+    cases.push_back(std::move(test));
+  }
+  {
+    // Turn i of the loop enters the region with lane i alone, whose compare clears the VCC bits of
+    // the lanes of the turns before: a branch per lane would leave them set.
+    TestCase test;
+    test.name = "ExecBranchVccOfLastTurn";
+    auto &code = test.code;
+    prologue(&code);
+    code.push_back(EncodeSop1(0x03, 106, InlineU32(0)));          // s_mov_b32 vcc_lo, 0
+    code.push_back(EncodeSMovB32(12, InlineU32(0)));
+    const auto loop = code.size();
+    AppendVop3(&code, 0xc2, 10, 12, Vgpr(20));                    // s10 = s12 == lane
+    code.push_back(EncodeSop1(0x3c, 8, 10));                      // s_and_saveexec_b32 s8, s10
+    const auto skip = begin_skip(&code);
+    code.push_back(EncodeVopc(0xc4, InlineU32(40), 20));          // vcc = 40 > lane: every lane of EXEC
+    end_skip(&code, skip);
+    code.push_back(EncodeSop1(0x03, 126, 8));
+    code.push_back(EncodeSop2(0x00, 12, 12, InlineU32(1)));       // s12 += 1
+    code.push_back(EncodeSopc(0x0a, 12, InlineU32(3)));           // SCC = s12 < 3
+    code.push_back(EncodeSopp(0x05, static_cast<int16_t>(loop - code.size() - 1u))); // s_cbranch_scc1
+    AppendVMovU32(&code, 4, 1);
+    code.push_back(EncodeVop2(0x01, 3, InlineU32(0), 4));         // v3 = vcc ? 1 : 0
+    AppendStoreVgprAtLaneDwordOffset(&code, 3, 20, 0);
+    AppendEnd(&code);
+    finish(&test, 1);
+    test.expected = test.initial;
+    for (u32 lane = 0; lane < 32; ++lane) test.expected[lane] = lane == 2 ? 1u : 0u;
+    test.opcodes = {O::V_MOV_B32, O::V_ADD_NC_U32, O::S_MOV_B32, O::V_CMP_EQ_U32,
+                    O::S_AND_SAVEEXEC_B32, O::S_CBRANCH_EXECZ, O::V_CMP_GT_U32, O::S_ADD_U32,
+                    O::S_CMP_LT_U32, O::S_CBRANCH_SCC1, O::V_CNDMASK_B32, O::V_LSHLREV_B32,
+                    O::BUFFER_STORE_DWORD, O::S_ENDPGM};
     cases.push_back(std::move(test));
   }
   {

@@ -770,6 +770,54 @@ void TestRangeInvalidation() {
   Release(memory);
 }
 
+// The buffer cache queues the opened pages there: once a page is writable, another thread's write to
+// it no longer faults, and a shader reading it by address must find it queued.
+void TestInvalidationReportsBeforeRelease() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(4);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+
+  tracker.ForEachUploadRange(
+      address, page_size * 4, false, [](uint64_t, uint64_t) noexcept {},
+      []() noexcept {});
+  uint32_t marks = 0;
+  uint32_t flushes = 0;
+  const auto invalidate = [&] {
+    tracker.InvalidateRegion(address + 16, 1, [&] { flushes++; }, [&] {
+      marks++;
+      Check(tracker.IsRegionCpuModified(address, page_size) && !IsWritable(memory),
+            "a page turned writable before its invalidation was reported");
+    });
+  };
+  invalidate();
+  Check(marks == 1 && flushes == 0 && IsWritable(memory) && !IsWritable(memory + page_size),
+        "invalidation did not report and release its page once");
+
+  // The pages ahead, up to the first one the GPU wrote.
+  MarkGpuModified(tracker, address + page_size * 3, page_size);
+  const auto next = address + page_size;
+  const auto marked = tracker.ExtendCpuModified(next, page_size * 3, [&](uint64_t bytes) {
+    marks++;
+    Check(bytes == page_size * 2 && tracker.IsRegionCpuModified(next, bytes) &&
+              !IsWritable(memory + page_size) && !IsWritable(memory + page_size * 2),
+          "pages opened ahead turned writable before they were reported");
+  });
+  Check(marks == 2 && marked == page_size * 2 && IsWritable(memory + page_size) &&
+            IsWritable(memory + page_size * 2) && !IsWritable(memory + page_size * 3),
+        "opening pages ahead did not stop at the GPU page");
+
+  // A page the GPU wrote is flushed, not reported.
+  MarkGpuModified(tracker, address, page_size);
+  invalidate();
+  Check(marks == 2 && flushes == 1, "a GPU-written page was reported as released");
+
+  tracker.UnmarkRegionAsGpuModified(address, page_size * 4);
+  tracker.MarkRegionAsCpuModified(address, page_size * 4);
+  Release(memory);
+}
+
 void TestGpuReacquisitionAfterInvalidation() {
   TrackerHarness harness;
   auto &tracker = harness.tracker;
@@ -1697,6 +1745,7 @@ int main(int argc, char **argv) {
   TestWrittenUploadDeferral();
   TestCleanUploadPreservesOwnership();
   TestRangeInvalidation();
+  TestInvalidationReportsBeforeRelease();
   TestGpuReacquisitionAfterInvalidation();
   TestHostReadIntoUnownedGpuPage();
   TestGpuDirtyBits();

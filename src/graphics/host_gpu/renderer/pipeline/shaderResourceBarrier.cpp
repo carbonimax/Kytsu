@@ -93,11 +93,12 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 }
 
 bool StageWritesAnything(const ShaderStageRuntime& runtime) {
-	// Conservative: a written buffer counts even when its descriptor is empty.
+	// Conservative: a written buffer counts even when its descriptor is empty. One the shader finds in
+	// memory (indirect_buffer_writes) is not in the lists.
 	const auto& info    = runtime.program->info;
 	const auto  written = [](const auto& resource) { return resource.written || resource.atomic; };
-	return runtime.program->has_address_writes || std::ranges::any_of(info.buffers, written) ||
-	       std::ranges::any_of(info.images, written);
+	return runtime.program->has_address_writes || info.indirect_buffer_writes ||
+	       std::ranges::any_of(info.buffers, written) || std::ranges::any_of(info.images, written);
 }
 
 void ShaderAccessBarrier(vk::CommandBuffer vk_buffer, vk::PipelineStageFlags source_stages) {

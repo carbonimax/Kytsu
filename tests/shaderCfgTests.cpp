@@ -1242,6 +1242,18 @@ void TestNativeShaderResourceDependencies() {
   Check(HasShaderBufferWrites(runtime),
         "graphics/compute write predicate lost a maximum-size strided buffer");
 
+  // The pipeline rules read the program alone: a write through a descriptor found in memory is in no
+  // resource list, and a draw skipped while its pipeline compiles would lose it.
+  auto indirect = compiled;
+  for (auto &resource : indirect.info.buffers) {
+    resource.written = false;
+  }
+  Check(!StageWritesAnything({.program = &indirect}),
+        "a program without writes was reported as writing");
+  indirect.info.indirect_buffer_writes = true;
+  Check(StageWritesAnything({.program = &indirect}),
+        "a write through an indirect descriptor was not reported");
+
   const vk::Buffer buffer{reinterpret_cast<vk::Buffer::CType>(uintptr_t{1})};
   const auto gds_barrier = MakeGdsDependency(buffer);
   Check((gds_barrier.srcAccessMask & vk::AccessFlagBits::eHostWrite) &&

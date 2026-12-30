@@ -62,8 +62,10 @@ struct PreparedBindings {
 		bool                                  find_kept = false;
 		uint64_t                              find_buffers = 0, find_ranges = 0;
 		BufferSource                          source;
-		// RebindBuffers (plain reads): the range, buffer-set epoch and CPU-dirty epoch then.
-		bool                                  bind_kept = false;
+		// RebindBuffers (plain reads): the range, buffer-set epoch and CPU-dirty epoch then. Another
+		// program may use the slot next: only byte or halfword reads bind the bytes past the last
+		// whole dword (StorageDeviceRange).
+		bool                                  bind_kept = false, bind_subword = false;
 		uint64_t                              address = 0, size = 0;
 		uint64_t                              bind_buffers = 0, cpu_epoch = 0;
 		const Buffer*                         buffer = nullptr;

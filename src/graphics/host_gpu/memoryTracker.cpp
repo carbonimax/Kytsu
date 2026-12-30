@@ -67,27 +67,6 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 	return ptr;
 }
 
-uint64_t MemoryTracker::ExtendCpuModified(uint64_t vaddr, uint64_t size) noexcept {
-	CheckNotInUploadCallback();
-	if (vaddr % TRACKER_PAGE_SIZE != 0 || size == 0 || !GuestRange {vaddr, size}.Valid()) {
-		return 0;
-	}
-	size = std::min(size, TRACKER_REGION_SIZE - vaddr % TRACKER_REGION_SIZE);
-	auto* manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
-	if (manager == nullptr) {
-		return 0;
-	}
-	uint64_t marked = 0;
-	{
-		std::scoped_lock lock(manager->lock);
-		marked = manager->UnmodifiedPrefix<DirtySource::Gpu>(vaddr % TRACKER_REGION_SIZE, size);
-		if (marked != 0) {
-			manager->ChangeState<DirtySource::Cpu, true>(vaddr % TRACKER_REGION_SIZE, marked);
-		}
-	}
-	return marked;
-}
-
 // Queries take no lock: dirty words are read atomically. Only the GPU thread (or the CP back thread,
 // handed over with acquire/release) sets GPU-dirty bits and clears CPU-dirty ones; other threads
 // only set CPU-dirty bits or clear GPU-dirty ones after publishing the bytes (fault readbacks,

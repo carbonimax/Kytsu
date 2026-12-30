@@ -106,12 +106,39 @@ public:
 	// GPU data was just downloaded for a guest write (BufferCache::ReadMemory).
 	void               ReleaseUnownedRegion(uint64_t vaddr, uint64_t size);
 	// Marks up to `size` bytes from page-aligned `vaddr` CPU-modified (unprotected), stopping at
-	// the first GPU-modified page and at the region end. Returns the bytes marked.
-	uint64_t ExtendCpuModified(uint64_t vaddr, uint64_t size) noexcept;
+	// the first GPU-modified page and at the region end. Returns the bytes marked, which `on_marked`
+	// gets first, as in InvalidateRegion.
+	template <typename Marked>
+	uint64_t ExtendCpuModified(uint64_t vaddr, uint64_t size, Marked&& on_marked) noexcept {
+		static_assert(std::is_invocable_v<Marked&, uint64_t>);
+		CheckNotInUploadCallback();
+		if (vaddr % TRACKER_PAGE_SIZE != 0 || size == 0 || !GuestRange {vaddr, size}.Valid()) {
+			return 0;
+		}
+		const auto offset  = vaddr % TRACKER_REGION_SIZE;
+		auto*      manager = m_regions[vaddr / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
+		if (manager == nullptr) {
+			return 0;
+		}
+		std::scoped_lock lock(manager->lock);
+		const auto       marked =
+		    manager->UnmodifiedPrefix<DirtySource::Gpu>(offset, std::min(size, TRACKER_REGION_SIZE - offset));
+		if (marked != 0) {
+			manager->ChangeState<DirtySource::Cpu, true>(offset, marked, [&] { on_marked(marked); });
+		}
+		return marked;
+	}
 	// Removes protection from a range and flushes GPU-owned data when required.
 	template <typename Flush>
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush) noexcept {
+		InvalidateRegion(vaddr, size, on_flush, [] {});
+	}
+	// `on_marked` is called for each region marked CPU-modified, under its lock and before its pages turn
+	// writable: from then on another thread writes them without a fault, and must find that work done.
+	template <typename Flush, typename Marked>
+	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush, Marked&& on_marked) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
+		static_assert(std::is_invocable_v<Marked&>);
 		CheckNotInUploadCallback();
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 			const bool should_flush = [&] {
@@ -122,7 +149,7 @@ public:
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
 					return true;
 				}
-				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
+				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_marked);
 				return false;
 			}();
 			if (should_flush) {

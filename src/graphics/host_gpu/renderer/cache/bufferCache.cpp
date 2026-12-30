@@ -1748,8 +1748,11 @@ void BufferCache::RetireGuestDrawBacking(uint64_t address,uint64_t size,bool ret
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	MemTrackProf::Add(MemTrackProf::Counter::InvalidateCount, 1);
 	MemTrackProf::Add(MemTrackProf::Counter::InvalidateBytes, size);
-	m_memory_tracker.InvalidateRegion(vaddr, size,
-	                                  [this, vaddr, size] { ReadMemory(vaddr, size, true); });
+	// Queued before the pages of each region turn writable, as in InvalidateFaultMemory; then again for the
+	// regions without a tracker.
+	m_memory_tracker.InvalidateRegion(
+	    vaddr, size, [this, vaddr, size] { ReadMemory(vaddr, size, true); },
+	    [this, vaddr, size] { QueueBdaSync(vaddr, size); });
 	QueueBdaSync(vaddr, size);
 }
 
@@ -2596,12 +2599,17 @@ void BufferCache::InvalidateFaultMemory(uint64_t vaddr) {
 		MemTrackProf::NoteBufferHit();
 	}
 	bool flushed = false;
-	m_memory_tracker.InvalidateRegion(vaddr, 1, [this, vaddr, &flushed] {
-		flushed = true;
-		PublishFaultWindow(vaddr, true);
-	});
-	QueueBdaSync(vaddr, 1);
+	// Queued before the page turns writable: another thread then writes it without a fault, and a shader
+	// it submits next, reading the bytes by address, must find the page queued.
+	m_memory_tracker.InvalidateRegion(
+	    vaddr, 1,
+	    [this, vaddr, &flushed] {
+		    flushed = true;
+		    PublishFaultWindow(vaddr, true);
+	    },
+	    [this, vaddr] { QueueBdaSync(vaddr, 1); });
 	if (flushed) {
+		QueueBdaSync(vaddr, 1);
 		MemTrackProf::Add(MemTrackProf::Counter::WriteFlushCount, 1);
 	}
 	// KYTY_WRITE_FAULT_READAHEAD=N (pages, default 15; 0 disables): a guest thread that write-
@@ -2624,10 +2632,10 @@ void BufferCache::InvalidateFaultMemory(uint64_t vaddr) {
 	if (!sequential) {
 		return;
 	}
-	const auto marked = m_memory_tracker.ExtendCpuModified((page + 1) * TRACKER_PAGE_SIZE,
-	                                                       readahead * TRACKER_PAGE_SIZE);
+	const auto marked = m_memory_tracker.ExtendCpuModified(
+	    (page + 1) * TRACKER_PAGE_SIZE, readahead * TRACKER_PAGE_SIZE,
+	    [&](uint64_t bytes) { QueueBdaSync((page + 1) * TRACKER_PAGE_SIZE, bytes); });
 	if (marked != 0) {
-		QueueBdaSync((page + 1) * TRACKER_PAGE_SIZE, marked);
 		MemTrackProf::Add(MemTrackProf::Counter::ReadAheadPages, marked / TRACKER_PAGE_SIZE);
 	}
 	next_page         = page + 1 + marked / TRACKER_PAGE_SIZE;
@@ -2648,8 +2656,11 @@ void BufferCache::PublishFaultWindow(uint64_t vaddr, bool is_write) {
 			EagerNoteRead(vaddr, 1);
 			if (is_write && !IsRegionRegistered(vaddr, 1)) {
 				// Cache buffers cover whole tracker pages, so this page has nothing to download.
-				m_gpu_modified_ranges.Subtract(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE),
-				                               TRACKER_PAGE_SIZE);
+				{
+					std::lock_guard ranges_lock(m_gpu_ranges_mutex);
+					m_gpu_modified_ranges.Subtract(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE),
+					                               TRACKER_PAGE_SIZE);
+				}
 				m_memory_tracker.ReleaseUnownedRegion(vaddr, 1);
 				QueueBdaSync(vaddr, 1);
 				return;
@@ -2850,7 +2861,8 @@ bool BufferCache::InvalidateCompletedWrite(uint64_t vaddr, uint64_t size) {
 		return false;
 	}
 	bool gpu_owned = false;
-	m_memory_tracker.InvalidateRegion(vaddr, size, [&gpu_owned] { gpu_owned = true; });
+	m_memory_tracker.InvalidateRegion(
+	    vaddr, size, [&gpu_owned] { gpu_owned = true; }, [this, vaddr, size] { QueueBdaSync(vaddr, size); });
 	if (gpu_owned) {
 		return false;
 	}
