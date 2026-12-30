@@ -4281,6 +4281,9 @@ const char* OpenHleInput(uint64_t address,uint64_t bytes,unsigned& round,const c
  EpochBlockGuest epoch;
  epoch.Release();
  if(!epoch.Released()) return refused;
+#if defined(KYTY_FEX_TEST_HOOKS)
+ if(audio_phase_hook) audio_phase_hook(21,0,address,bytes);
+#endif
  bool open=true;
  for(;open && page<address+bytes;page+=0x4000) open=KeyWatchHostWritable(page,VM_PROT_READ) || IdentityGpuServe(std::max(page,address),false);
  epoch.Reacquire();

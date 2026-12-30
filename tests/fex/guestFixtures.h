@@ -1269,6 +1269,76 @@ inline void WatchLoadRendererContracts() {
  Check(!renderer->TryCpuGpuFault(page,false),"a clean page supplies no further GPU read fault proof");
  std::printf("FEX_WATCH_LOAD_RENDERER_REPLAY_PASS services=1 replays=1 load=0x%llx scope=real_renderer_buffer_cache_fill_direct_cpu_gpu_rw bridge=RUN cache=BufferCache readback=TryCpuReadFault product=ARMED\n",(unsigned long long)loaded);
 }
+// KYTY_FEX_FIXTURE_HLE_INPUT=1, identity view: a guest write reads across two pages that a real vkCmdFillBuffer closed in the
+// BufferCache tracker. OpenHleInput calls the hook with the epoch released, before it serves the first page.
+struct HleInputProbe { unsigned waits=0; int rights=-1,close_fd=-1,reused_fd=-1; };
+inline HleInputProbe hle_input_probe;
+inline void HleInputHook(unsigned route,unsigned,uint64_t address,uint64_t) {
+ auto& p=hle_input_probe;
+ if(route!=21 || p.waits++!=0) return;
+ p.rights=WatchStoreHostRights(address&~(TRACKER_PAGE_SIZE-1));
+ if(p.close_fd<0) return;
+ std::thread([&p] { // another thread closes the descriptor and gets its number for a new file
+  if(Libs::LibKernel::FileSystem::CloseGuest(p.close_fd).value==0) p.reused_fd=Libs::LibKernel::FileSystem::OpenSaveData("/temp0/second",0x602).result;
+ }).join();
+}
+inline void HleInputContracts(RuntimeLinker* linker) {
+ namespace FS=Libs::LibKernel::FileSystem;
+ auto* renderer=VM::GpuResourcesForTest();
+ Check(renderer && AgcDriver::AgcDriverRendererPresent(),"real renderer installed for the guest input");
+ const auto& symbols=linker->Symbols()->Records();
+ const auto row=std::ranges::find_if(symbols,[&](const auto& symbol) { return symbol.versioned_name=="4wSze92BhLI[libkernel_v1][libkernel_v1.1][Func]" && linker->Symbols()->IsActive(symbol); });
+ Check(row!=symbols.end(),"live kernel write binding");
+ const auto write=AddImportThunk(row->vaddr,row->hle_adapter,row->versioned_name,row->dbg_name,row->hle_signature);
+ constexpr uint64_t bytes=2*TRACKER_PAGE_SIZE,offset=TRACKER_PAGE_SIZE-8;
+ auto& buffers=renderer->GetBufferCache();
+ const auto map=[&](int protection) {
+  int64_t physical=0; void* view=nullptr;
+  Check(VM::KernelAllocateDirectMemory(0,0x200000000,bytes,TRACKER_PAGE_SIZE,11,&physical)==0 &&
+        VM::KernelMapDirectMemory(&view,bytes,protection,0,physical,TRACKER_PAGE_SIZE)==0 && view,"Direct view of the write input");
+  return reinterpret_cast<uint64_t>(view);
+ };
+ const auto fill=[&](uint64_t page,uint32_t value) {
+  renderer->GetGpu().FillGpuBufferForTest(page,bytes,value);
+  uint64_t backing=0;
+  Check(VM::TryReadBacking(page+offset,&backing,8) && backing!=(uint64_t(value)<<32|value) && buffers.IsRegionGpuModified(page,bytes) &&
+        WatchStoreHostRights(page)==VM_PROT_NONE && WatchStoreHostRights(page+TRACKER_PAGE_SIZE)==VM_PROT_NONE,"the GPU write closed both pages and is not in the guest memory yet");
+ };
+ const auto content=[](const char* path) { std::ifstream file(path,std::ios::binary); return std::string(std::istreambuf_iterator<char>(file),{}); };
+ const auto report=[](const char* name,const RunResult& r) {
+  std::printf("HLE_INPUT %s returned=%d rax=0x%llx reason=%s waits=%u rights=%d\n",name,r.returned,(unsigned long long)r.rax,r.reason.c_str(),hle_input_probe.waits,hle_input_probe.rights);
+ };
+ const int fd=FS::OpenSaveData("/temp0/first",0x602).result;
+ Check(fd>=3,"open the private file");
+ AudioOut2PhaseHookForTest(HleInputHook);
+ const auto page=map(0x33);
+ std::memset(Common::GuestMemory::Pointer<void>(page,bytes),0x11,bytes);
+
+ fill(page,0x4c4f4144u);
+ const auto served=Invoke(write,{uint64_t(fd),page+offset,16});
+ report("closed_pages",served);
+ Check(served.returned && served.rax==16 && hle_input_probe.waits==1 && hle_input_probe.rights==VM_PROT_NONE,"one wait opens the closed pages, then the write succeeds");
+ Check(content("_TempData/first")=="DAOLDAOLDAOLDAOL" && !buffers.IsRegionGpuModified(page,bytes) && WatchStoreHostRights(page)==VM_PROT_READ,"the file holds the GPU-written bytes");
+
+ fill(page,0x57414954u);
+ hle_input_probe={.close_fd=fd};
+ const auto reused=Invoke(write,{uint64_t(fd),page+offset,16});
+ report("reused_descriptor",reused);
+ std::printf("HLE_INPUT reused_descriptor fd=%d reused=%d second=%zu\n",fd,hle_input_probe.reused_fd,content("_TempData/second").size());
+ Check(hle_input_probe.waits==1 && hle_input_probe.reused_fd==fd,"the descriptor number names another file during the wait");
+ Check(reused.returned && int32_t(reused.rax)==Libs::LibKernel::KERNEL_ERROR_EBADF && content("_TempData/second").empty() &&
+       content("_TempData/first").size()==16,"a reused descriptor is EBADF and writes nothing");
+
+ const auto gpu_only=map(0x30);
+ fill(gpu_only,0x4e4f4e45u);
+ hle_input_probe={};
+ const auto refused=Invoke(write,{uint64_t(fd),gpu_only+offset,16});
+ report("unreadable",refused);
+ Check(!refused.returned && refused.reason=="KERNEL_WRITE_INPUT" && hle_input_probe.waits==0 && buffers.IsRegionGpuModified(gpu_only,bytes) &&
+       WatchStoreHostRights(gpu_only)==VM_PROT_NONE && content("_TempData/second").empty(),"memory the game may not read is refused by name and not served");
+ AudioOut2PhaseHookForTest(nullptr);
+ std::puts("HLE_INPUT_PASS");
+}
 // KYTY_FEX_FIXTURE_ALIAS_READ=1: a real vkCmdFillBuffer leaves a Direct page GPU-dirty (its upload goes through the alias admission).
 // On the GPU thread the clean reader refuses and the producer reader publishes the Vulkan bytes; the alias predicate
 // refuses a Private range. No JIT access to the page and no lease: under the selection a JIT fault on a watched page is
@@ -6541,6 +6611,13 @@ inline void Run(RuntimeLinker* linker,const std::filesystem::path& app0,const st
    AliasReadFixtureContracts();
    ExchangeAgcSubmitPolicyForTest(previous_policy);
    RunResult result{}; result.returned=true; result.reason="alias read fixture complete"; Finish(result);
+  }
+  if(const char* hle_input=std::getenv("KYTY_FEX_FIXTURE_HLE_INPUT"); hle_input && std::strcmp(hle_input,"1")==0) {
+   Check(Common::GuestMemory::guest_identity && bool(install_condwait_renderer),"HLE input fixture needs --graphics and the identity view");
+   install_condwait_renderer(); install_condwait_renderer={};
+   HleInputContracts(linker);
+   ExchangeAgcSubmitPolicyForTest(previous_policy);
+   RunResult result{}; result.returned=true; result.reason="HLE input fixture complete"; Finish(result);
   }
   if (pause_probe_only && std::strcmp(pause_probe_only,"1")==0) {
    Code bootstrap; bootstrap.Mov(0,kPauseResumed); bootstrap.B({0xc3});
