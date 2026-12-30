@@ -73425,6 +73425,7 @@ void CheckVblankLoopOnSlowDisplay() {
     int ticks = 0;
     int shown = 0;
     int after_first_second = 0; // Ticks in the 50 ms after it.
+    std::chrono::nanoseconds blocked{}; // Time spent presenting.
   };
   // display(elapsed) is how long presenting blocks.
   const auto run = [&](std::chrono::nanoseconds length, auto display) {
@@ -73443,16 +73444,20 @@ void CheckVblankLoopOnSlowDisplay() {
           result.after_first_second += elapsed >= 1s && elapsed < 1050ms;
           if (show) {
             ++result.shown;
+            const auto present = Clock::now();
             Common::Thread::SleepNano(
                 static_cast<uint64_t>(display(elapsed).count()));
+            result.blocked += Clock::now() - present;
           }
         });
     return result;
   };
   const auto expect = [&](const char *stage, const Result &result, bool ok) {
     char text[160];
-    std::snprintf(text, sizeof(text), "ticks=%d shown=%d after_first_second=%d",
-                  result.ticks, result.shown, result.after_first_second);
+    std::snprintf(text, sizeof(text),
+                  "ticks=%d shown=%d after_first_second=%d blocked=%lldms",
+                  result.ticks, result.shown, result.after_first_second,
+                  static_cast<long long>(result.blocked / 1ms));
     std::printf("%s %s: %s\n", name, stage, text);
     Require(name, stage, ok, text);
   };
@@ -73461,10 +73466,11 @@ void CheckVblankLoopOnSlowDisplay() {
   expect("normal display", normal,
          normal.ticks >= 57 && normal.ticks <= 61 &&
              normal.shown == normal.ticks);
-  // 50 Hz: about 60 ticks and 50 images a second.
+  // 50 Hz: about 60 ticks and 50 images a second. The time spent presenting is
+  // checked, not the images: a host sleep can last well over the 20 ms asked.
   const auto slow = run(2s, [](ns) { return ns(20ms); });
   expect("20 ms display", slow,
-         slow.ticks >= 114 && slow.ticks <= 121 && slow.shown >= 80 &&
+         slow.ticks >= 114 && slow.ticks <= 121 && slow.blocked >= 1600ms &&
              slow.shown <= 101);
   // One present that blocks for the first second.
   const auto stall = run(1200ms, [](ns elapsed) {

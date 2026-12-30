@@ -1319,6 +1319,8 @@ if(BUILD_TESTING)
 	set_tests_properties(aliased_mrt_passes_side_effect PROPERTIES PASS_REGULAR_EXPRESSION "per-target passes: V3 ")
 	add_test(NAME event_queue_lifetime COMMAND $<TARGET_FILE:event_queue_lifetime_tests>)
 	add_test(NAME kernel_file_system COMMAND $<TARGET_FILE:kernel_file_system_tests>)
+	# Host calls on closed or unmapped game memory: no GPU needed, so GitHub runs them.
+	add_test(NAME kernel_guest_pointers COMMAND $<TARGET_FILE:kernel_file_system_tests> --guest-pointers-only)
 	# The excluded test expects dlsym to refuse an encoded name, which it has always accepted.
 	add_test(NAME kernel_module_info COMMAND $<TARGET_FILE:kernel_module_info_tests>
 		--gtest_filter=-RuntimeLinker.BindsImportsByNidLibraryAndModuleName)
