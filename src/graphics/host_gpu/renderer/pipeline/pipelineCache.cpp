@@ -166,6 +166,22 @@ bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) 
 	       Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
 }
 
+// KYTY_SPEC_SHAPE_MEMO (default 1, read once): 1 keeps the specialization and the permutation of a cached program
+// whose new descriptors have the fields that decide them (SpecializationShape); 2 rebuilds and compares them
+// (differences counted, the first logged); 0 is off. KYTY_AB_FLAG=spec_shape_memo switches it between frames.
+uint32_t SpecShapeMode() {
+	static const uint32_t mode = [] {
+		const char* value = std::getenv("KYTY_SPEC_SHAPE_MEMO");
+		const auto  m     = value != nullptr ? static_cast<uint32_t>(std::clamp(std::atoi(value), 0, 2)) : 1u;
+		if (value != nullptr) {
+			std::printf("KYTY_SPEC_SHAPE_MEMO=%u%s\n", m,
+			            Common::GuestMemory::base == 0 ? "" : " ignored: it needs unbiased guest memory");
+		}
+		return Common::GuestMemory::base == 0 ? m : 0u;
+	}();
+	return mode;
+}
+
 void DumpShaderSpirv(const char* stage_name, uint64_t shader_hash,
                      const std::vector<uint32_t>& spirv) {
 	if (!Config::GraphicsDebugDumpEnabled()) {
@@ -549,8 +565,21 @@ struct PipelineCache::ProgramCache {
 		Permutation* FindPermutation(const ShaderRecompiler::IR::SrtRuntime& runtime,
 		                             ShaderRecompiler::IR::PushData::Window push_data, bool emulate_image_min_lod, const Failed& failed) {
 			bool retry = false;
+			ShaderRecompiler::IR::SpecializationShape* shape = nullptr;
+			std::chrono::steady_clock::time_point      shape_begin {};
+			if constexpr (!HasCalls) {
+				if (SpecShapeMode() != 0) {
+					if (PerfStats::Enabled()) shape_begin = std::chrono::steady_clock::now();
+					if (!PerfStats::AbOff("spec_shape_memo")) {
+						shape        = &spec_shape;
+						shape->check = SpecShapeMode() == 2;
+					} else {
+						spec_shape.valid = false; // this lookup writes `specialization` without it
+					}
+				}
+			}
 			if (!ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
-			                                                specialization, emulate_image_min_lod, &retry)) {
+			                                                specialization, emulate_image_min_lod, &retry, shape)) {
 				if (!retry) failed(resource_plan);
 				// The write overlaps the function table this link was resolved from. Skip this
 				// dispatch; the next refresh re-reads the table and re-links.
@@ -558,19 +587,57 @@ struct PipelineCache::ProgramCache {
 				return nullptr;
 			}
 			CaptureSrtReads(resource_plan, runtime, resources);
-			for (auto& candidate: permutations) {
+			const auto fits = [&push_data](const Permutation& candidate) {
 				const auto& layout = candidate.program.bindings;
-				if (layout.push_data_start_dword !=
-				        push_data.StartFor(layout.ShaderDataDwords(), candidate.program.stage) ||
-				    candidate.specialization != specialization) {
-					continue;
-				}
+				return layout.push_data_start_dword ==
+				       push_data.StartFor(layout.ShaderDataDwords(), candidate.program.stage);
+			};
+			// Always goes with the specialization the shape vouches for.
+			Permutation* const shaped = shape != nullptr && shape->same && shape_permutation != nullptr &&
+			                                    fits(*shape_permutation)
+			                                ? shape_permutation : nullptr;
+			if (shaped != nullptr && !shape->check) {
+				NoteSpecShape(shape, shape_begin, false);
+				return shaped;
+			}
+			for (auto& candidate: permutations) {
+				if (!fits(candidate) || candidate.specialization != specialization) continue;
 				if constexpr (HasCalls) {
 					if (!std::ranges::equal(candidate.function_code, FunctionCode())) continue;
+				} else if (SpecShapeMode() != 0) {
+					NoteSpecShape(shape, shape_begin, shaped != nullptr && shaped != &candidate);
+					shape_permutation = &candidate;
 				}
 				return &candidate;
 			}
+			if constexpr (!HasCalls) {
+				if (SpecShapeMode() != 0) NoteSpecShape(shape, shape_begin, shaped != nullptr);
+				shape_permutation = nullptr; // none goes with this specialization yet
+			}
 			return nullptr;
+		}
+
+		// KYTY_SPEC_SHAPE_MEMO: accounts one lookup; no `shape` in the off arm of KYTY_AB_FLAG. `other`: the
+		// permutation kept for the same shape is not the one the search gives.
+		void NoteSpecShape(const ShaderRecompiler::IR::SpecializationShape* shape,
+		                   std::chrono::steady_clock::time_point begin, bool other) const {
+			using PerfStats::Counter;
+			if (shape != nullptr && (shape->differs || other)) {
+				PerfStats::Add(Counter::SpecShapeDiffs, 1);
+				static uint32_t logged = 0;
+				if (logged++ < 32) {
+					std::printf("Specialization shape mismatch: shader=%016" PRIx64 " stage=%u list=%d permutation=%d\n",
+					            resource_plan.shader_hash, static_cast<uint32_t>(resource_plan.stage),
+					            shape->differs ? 1 : 0, other ? 1 : 0);
+				}
+			}
+			if (!PerfStats::Enabled()) return;
+			const bool same = shape != nullptr && shape->same;
+			PerfStats::Add(shape == nullptr ? Counter::SpecShapeOff : same ? Counter::SpecShapeSame : Counter::SpecShapeOther, 1);
+			PerfStats::Add(shape == nullptr ? Counter::SpecShapeOffNs : same ? Counter::SpecShapeSameNs : Counter::SpecShapeOtherNs,
+			               static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                                         std::chrono::steady_clock::now() - begin).count()));
+			if (shape != nullptr && !shape->direct.value_or(true)) PerfStats::Add(Counter::SpecShapeTables, 1);
 		}
 
 		std::unique_ptr<ShaderRecompiler::ShaderSource> call_source;
@@ -579,6 +646,9 @@ struct PipelineCache::ProgramCache {
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		// A deque: KYTY_CP_PIPELINE records keep pointers to permutations while later lookups add some.
 		std::deque<Permutation>                     permutations;
+		// KYTY_SPEC_SHAPE_MEMO: what `specialization` came from, and the permutation it gave.
+		ShaderRecompiler::IR::SpecializationShape  spec_shape;
+		Permutation*                               shape_permutation = nullptr;
 		bool                                       skip_dispatch = false;
 		// The shader store holds the plan, written with the first stored module.
 		bool                                       plan_stored   = false;
