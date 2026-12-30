@@ -5,6 +5,7 @@
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/guest_gpu/pssrProf.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/renderer/cmdRecord.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -193,7 +194,7 @@ bool RenderExecutor::FixMotion(vk::CommandBuffer command, const Pssr::Request& r
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_motion_pipeline);
 	command.pushConstants(m_pssr_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 	                      sizeof(parameters), &parameters);
-	command.dispatch((request.width + 7) / 8, (request.height + 7) / 8, 1);
+	GpuMarkers::Mark(command, "PSSR motion")->dispatch((request.width + 7) / 8, (request.height + 7) / 8, 1);
 	MemoryBarrier(command);
 	motion = Dlss::Resource {
 	    .view   = static_cast<VkImageView>(m_pssr_motion_view),
@@ -495,8 +496,8 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_pssr_pipeline);
 	command.pushConstants(m_pssr_pipeline_layout, vk::ShaderStageFlagBits::eCompute,
 	                      0, sizeof(parameters), &parameters);
-	command.dispatch((parameters.output_size[0] + 7) / 8,
-	                 (parameters.output_size[1] + 7) / 8, 1);
+	GpuMarkers::Mark(command, "PSSR")->dispatch((parameters.output_size[0] + 7) / 8,
+	                                            (parameters.output_size[1] + 7) / 8, 1);
 	ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
 	finish(Pssr::Prof::Path::Linear);
 	ResetBindings();

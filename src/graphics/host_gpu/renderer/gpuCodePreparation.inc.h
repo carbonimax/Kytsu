@@ -119,7 +119,7 @@ LibKernel::Memory::DirectCpuStatus CommandScheduler::PrepareGpuCodeCapture(const
 		const auto front=m_submitted_fences.front();
 		const auto result=m_graphics.device.getFenceStatus(front.fence);
 		if (result==vk::Result::eNotReady) return pending_retirement("preparation.fence_pending",front.tick);
-		EXIT_NOT_IMPLEMENTED(result!=vk::Result::eSuccess);
+		RequireVulkanSuccess(result,"vkGetFenceStatus");
 		EXIT_NOT_IMPLEMENTED(m_graphics.device.resetFences(1,&front.fence)!=vk::Result::eSuccess);
 		m_retired_tick=front.tick; m_free_fences.push_back(front.fence); m_submitted_fences.pop_front();
 	}

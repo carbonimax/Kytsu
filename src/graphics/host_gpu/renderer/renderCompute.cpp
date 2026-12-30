@@ -18,6 +18,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/renderer/cpPipeline.h"
 #include "graphics/host_gpu/renderer/cpSplitProf.h"
 #include "graphics/host_gpu/renderer/dispatchChainPolicy.h"
@@ -1419,6 +1420,8 @@ LibKernel::Memory::DirectCpuStatus RenderExecutor::DispatchDirectImpl(CommandBuf
 	}
 
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
+	std::optional<GpuMarkers::Mark> mark(std::in_place, vk_buffer, "dispatch",
+	                                     GpuMarkers::Shaders {program.shader_hash});
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
 	                                   std::max(input_info.threads_num[1], 1u) *
@@ -1445,6 +1448,7 @@ LibKernel::Memory::DirectCpuStatus RenderExecutor::DispatchDirectImpl(CommandBuf
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	PerfStats::Add(PerfStats::Counter::DispatchEmits, 1);
+	mark.reset();
 
 	// The removed host fence also ordered read-only dispatches before later writers. A chain
 	// defers this barrier to the next command that is not a chained dispatch.
@@ -1624,7 +1628,7 @@ void RenderExecutor::RecordDispatchGroups(vk::CommandBuffer vk_buffer,
 	                               writes);
 	vk_buffer.pushConstants(m_threads_pipeline_layout, vk::ShaderStageFlagBits::eCompute, 0,
 	                        sizeof(parameters), parameters.data());
-	vk_buffer.dispatch(1, 1, 1);
+	GpuMarkers::Mark(vk_buffer, "thread count conversion")->dispatch(1, 1, 1);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);
 }
 
@@ -1734,7 +1738,8 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer,
 		DispatchChain::Add(DispatchChain::Counter::Indirect);
 	}
 	vk_buffer.bindPipeline(vk::PipelineBindPoint::eCompute, pipeline.pipeline);
-	vk_buffer.dispatchIndirect(indirect_buffer, indirect_offset);
+	GpuMarkers::Mark(vk_buffer, "indirect dispatch", {program.shader_hash})
+	    ->dispatchIndirect(indirect_buffer, indirect_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	PerfStats::Add(PerfStats::Counter::DispatchEmits, 1);
 	ShaderAccessBarrier(vk_buffer, vk::PipelineStageFlagBits::eComputeShader);

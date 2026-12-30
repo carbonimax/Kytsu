@@ -5,6 +5,7 @@
 #include "common/logging/log.h"
 #include "gpu_tiler_shaders/fault_buffer_process_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
@@ -129,7 +130,7 @@ uint8_t* FaultManager::RecordCollection() {
 	                             m_fault_process_pipeline_layout, 0, writes);
 	const auto num_threads    = BufferCache::CACHING_NUMPAGES / 128; // Four words per invocation.
 	const auto num_workgroups = (num_threads + 63) / 64;
-	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
+	GpuMarkers::Mark(command, "fault buffer scan")->dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
 	dependency.bufferMemoryBarrierCount = static_cast<uint32_t>(post_barriers.size());
 	dependency.pBufferMemoryBarriers    = post_barriers.data();
 	command.pipelineBarrier2(dependency);

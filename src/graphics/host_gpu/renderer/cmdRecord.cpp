@@ -1215,6 +1215,7 @@ void InstallCaptures(D& d) {
 	KYTY_BYVAL(vkCmdEndQuery)
 	KYTY_BYVAL(vkCmdWriteTimestamp)
 	KYTY_BYVAL(vkCmdWriteTimestamp2)
+	KYTY_BYVAL(vkCmdWriteBufferMarkerAMD)
 	KYTY_BYVAL(vkCmdCopyQueryPoolResults)
 	KYTY_BYVAL(vkCmdSetDepthBias)
 	KYTY_BYVAL(vkCmdSetDepthBiasEnable)

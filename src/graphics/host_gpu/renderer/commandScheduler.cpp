@@ -6,6 +6,7 @@
 #include "common/onceValue.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/memTrackProf.h"
 #include "graphics/host_gpu/renderer/cache/recorderHostCopy.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -689,6 +690,8 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 		CmdRecord::SetTarget(capture ? m_command.m_buffer : vk::CommandBuffer {});
 	}
 	m_command.Begin();
+	GpuMarkers::SetCommandBuffer(m_record_main ? GpuMarkers::Stream::Render : GpuMarkers::Stream::Present,
+	                             m_command.m_buffer, CurrentTick());
 	m_dynamic_state.Invalidate();
 	m_work_at_begin = PerfStats::t_work_recorded.load(std::memory_order_relaxed);
 	return m_command;
@@ -784,7 +787,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location origin
 			wait.semaphoreCount = 1;
 			wait.pSemaphores    = &m_external_wait;
 			wait.pValues        = &m_external_wait_value;
-			EXIT_IF(m_graphics.device.waitSemaphores(&wait, UINT64_MAX) != vk::Result::eSuccess);
+			RequireVulkanSuccess(m_graphics.device.waitSemaphores(&wait, UINT64_MAX), "external vkWaitSemaphores");
 		}
 		m_external_waited = m_external_wait_value;
 	}

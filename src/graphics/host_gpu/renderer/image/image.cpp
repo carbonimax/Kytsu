@@ -194,10 +194,10 @@ namespace {
 	submit.pCommandBuffers    = &command;
 	{
 		Common::LockGuard lock(graphics.queue_mutex);
-		EXIT_IF(graphics.queue.submit(1, &submit, fence) != vk::Result::eSuccess);
+		RequireVulkanSuccess(graphics.queue.submit(1, &submit, fence), "stencil copy test vkQueueSubmit");
 		++graphics.queue_work_serial;
 	}
-	EXIT_IF(device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX) != vk::Result::eSuccess);
+	RequireVulkanSuccess(device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX), "stencil copy test vkWaitForFences");
 	const bool lost = std::memcmp(bytes + 128, stencil.data(), stencil.size()) != 0 ||
 	                  std::memcmp(bytes + 192, stencil.data(), stencil.size()) != 0;
 	device.destroyFence(fence, nullptr);

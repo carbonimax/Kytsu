@@ -17,6 +17,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/cpEngagePolicy.h"
@@ -2583,6 +2584,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 		m_context.GetCommandScheduler().EndRendering();
 	}
 	PerfStats::ScopedTimer record_timer(PerfStats::Counter::BackRecordNs, back_prof);
+	GpuMarkers::Shaders mark_shaders {};
+	if (GpuMarkers::g_enabled) [[unlikely]] {
+		std::ranges::transform(vertex_stages, mark_shaders.begin(),
+		                       [](const auto& stage) { return stage.stage.program->shader_hash; });
+		if (state.ps_active) {
+			mark_shaders.back() = state.ps_input_info.stage.program->shader_hash;
+		}
+	}
 	for (uint32_t pass = 0; pass < pass_count; pass++) {
 		auto& pipeline = *pipelines[pass];
 		if (!mesh_active) {
@@ -2681,6 +2690,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer,
 				first_query = occlusion_query;
 			}
 			m_guest_draw_emitted = true;
+			const GpuMarkers::Mark mark(vk_buffer, mesh_active ? "mesh draw" : args_buffer.first != nullptr ? "indirect draw" : "draw",
+			                            mark_shaders);
 			if (mesh_task) {
 				vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 			} else if (mesh_active) {

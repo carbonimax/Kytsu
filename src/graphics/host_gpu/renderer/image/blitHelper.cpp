@@ -7,6 +7,7 @@
 #include "gpu_blit_shaders/gpu_blit_first_sample_uint_spv.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/gpuMarkers.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -207,7 +208,7 @@ void BlitHelper::ReinterpretColorAsMsDepth(Image& source, Image& destination) {
 	                            {destination_info.extent.width, destination_info.extent.height}};
 	command.setViewport(0, 1, &viewport);
 	command.setScissor(0, 1, &scissor);
-	command.draw(3, 1, 0, 0);
+	GpuMarkers::Mark(command, "color to MS depth blit")->draw(3, 1, 0, 0);
 	command.endRendering();
 	// The helper pipeline has static state that invalidates the guest draw's dynamic state.
 	m_scheduler.GetDynamicState().Invalidate();
@@ -330,7 +331,7 @@ void BlitHelper::CopyFirstSample(Image& source, Image& destination, uint32_t bas
 		                     GetPipeline({pass, 1, destination_info.pixel_format}));
 		command.setViewport(0, 1, &viewport);
 		command.setScissor(0, 1, &scissor);
-		command.draw(3, 1, 0, 0);
+		GpuMarkers::Mark(command, "image blit")->draw(3, 1, 0, 0);
 		command.endRendering();
 	}
 	destination.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead,
