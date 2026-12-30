@@ -1463,6 +1463,16 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --small-formatted-image-sync-only)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
+	# The same with the views found by walking all of them, then with both searches compared.
+	foreach(view_index 0 2)
+		add_test(NAME virtual_memory_allocation_view_index_${view_index}
+			COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
+		set_tests_properties(virtual_memory_allocation_view_index_${view_index} PROPERTIES
+			ENVIRONMENT KYTY_VIEW_INDEX=${view_index})
+	endforeach()
+	# Windows commits the whole guest memory (12.5 GiB) in each process: one of the three at a time.
+	set_tests_properties(virtual_memory_allocation virtual_memory_allocation_view_index_0
+		virtual_memory_allocation_view_index_2 PROPERTIES RESOURCE_LOCK virtual_memory_allocation)
 	add_test(NAME trinity_mode
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --trinity-only)
 	add_test(NAME psml COMMAND $<TARGET_FILE:psml_tests>)

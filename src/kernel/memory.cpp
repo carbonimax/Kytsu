@@ -492,6 +492,55 @@ static bool CopyGuestNoFault(uint8_t* destination, uint64_t address, uint64_t si
 	return true;
 }
 #endif
+
+// The searches of the direct memory views, by physical range (PhysicalMemory::FindMappings) and by address
+// (GuestBackingStore::UnmapRanges): totals since start, with KYTY_PERF_STATS=1 (PERF view_index).
+struct ViewSearchStats {
+	std::atomic<uint64_t> calls, visited, ns, checked;
+};
+static ViewSearchStats g_view_search;
+
+// KYTY_VIEW_INDEX: 1 (default) answers those searches from the views near the range instead of walking every view. 2 does both,
+// exits on a difference and returns the walk's answer. 0 walks. Read once: the index is kept from the first
+// map on. In-session A/B: KYTY_AB_FLAG=view_index (arm 0 walks).
+static int ViewIndexMode() {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_VIEW_INDEX");
+		return value != nullptr ? static_cast<int>(std::strtol(value, nullptr, 10)) : 1;
+	}();
+	return mode;
+}
+static bool ViewIndexAnswers() {
+	return ViewIndexMode() == 1 && !Graphics::PerfStats::AbOff("view_index");
+}
+
+class ViewSearch final {
+public:
+	ViewSearch() {
+		if (Graphics::PerfStats::Enabled()) {
+			m_start = std::chrono::steady_clock::now();
+		}
+	}
+	~ViewSearch() {
+		if (m_start == std::chrono::steady_clock::time_point {}) {
+			return;
+		}
+		const auto elapsed = std::chrono::steady_clock::now() - m_start;
+		g_view_search.calls.fetch_add(1, std::memory_order_relaxed);
+		g_view_search.visited.fetch_add(visited, std::memory_order_relaxed);
+		g_view_search.ns.fetch_add(
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
+		    std::memory_order_relaxed);
+	}
+	ViewSearch(const ViewSearch&)            = delete;
+	ViewSearch& operator=(const ViewSearch&) = delete;
+
+	uint64_t visited = 0; // views looked at
+
+private:
+	std::chrono::steady_clock::time_point m_start {};
+};
+
 #include "memoryAddressSpace.inc"
 
 enum class VirtualRangeType {
@@ -1584,6 +1633,20 @@ private:
 	void                                  ReclaimAutomatic(uint64_t start, uint64_t size);
 	std::map<uint64_t, Mapping>::iterator SplitMapping(uint64_t vaddr);
 	std::vector<VirtualRanges::Range> FindMappingsUnlocked(uint64_t phys_addr, size_t len, bool* consistent);
+	// KYTY_VIEW_INDEX, under m_mutex: every m_mappings entry added, removed or resized goes through here.
+	void IndexView(uint64_t vaddr, const Mapping& mapping, bool add) {
+		if (ViewIndexMode() == 0) {
+			return;
+		}
+		auto&           views = m_by_physical[static_cast<size_t>(std::bit_width(mapping.size)) - 1];
+		const std::pair view {mapping.start_addr, vaddr};
+		if (add) {
+			views.insert(view);
+		} else {
+			views.erase(view);
+		}
+	}
+	std::vector<uint64_t> IndexedViews(uint64_t phys_addr, uint64_t len, uint64_t* visited) const;
 
 	std::map<uint64_t, AllocatedBlock> m_physical;
 	std::map<uint64_t, uint64_t>       m_free;
@@ -1591,7 +1654,10 @@ private:
 	// Track backing ownership while a transaction changes views before publishing VirtualRanges.
 	// Names, protections and memory types live only in VirtualRanges. Physical offsets may alias.
 	std::map<uint64_t, Mapping> m_mappings;
-	Common::Mutex               m_mutex;
+	// KYTY_VIEW_INDEX: (physical start, address) of every mapping, by the power of two its size reaches. One window
+	// for all sizes would not do: a game can keep a view of several GiB beside thousands of 16 KiB ones.
+	std::array<std::set<std::pair<uint64_t, uint64_t>>, 64> m_by_physical;
+	Common::Mutex                                           m_mutex;
 };
 
 class FlexibleMemory {
@@ -3410,8 +3476,8 @@ void ReportViewIndex() {
 	            " fallback_unpublished=%" PRIu64 " fallback_alias=%" PRIu64 " lock_busy=%" PRIu64
 	            " not_direct=%" PRIu64 " no_cpu=%" PRIu64 " multi_alias=%" PRIu64 " retries=%" PRIu64
 	            " retry_same_generation=%" PRIu64 "\n",
-	            0, mappings, uint64_t {0}, uint64_t {0}, uint64_t {0}, uint64_t {0}, uint64_t {0},
-	            uint64_t {0}, uint64_t {0}, uint64_t {0}, n(s.views), n(s.view_pages), n(s.ranges),
+	            ViewIndexMode(), mappings, uint64_t {0}, n(g_view_search.calls), uint64_t {0}, n(g_view_search.visited),
+	            n(g_view_search.ns), n(g_view_search.checked), uint64_t {0}, uint64_t {0}, n(s.views), n(s.view_pages), n(s.ranges),
 	            n(s.range_pages), n(s.fallback_view), n(s.fallback_backing), n(s.fallback_unpublished),
 	            n(s.fallback_alias), n(s.lock_busy), n(s.not_direct), n(s.no_cpu), n(s.multi_alias), uint64_t {0},
 	            uint64_t {0});
@@ -3759,7 +3825,8 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len) {
 	}
 
 	g_physical_mapping_edits.fetch_add(1, std::memory_order_acq_rel);
-	m_mappings.emplace_hint(next, vaddr, Mapping {phys_addr, len});
+	const auto view = m_mappings.emplace_hint(next, vaddr, Mapping {phys_addr, len});
+	IndexView(vaddr, view->second, true);
 	RemoveFreeRange(m_automatic_free, phys_addr, len);
 	return true;
 }
@@ -3833,8 +3900,11 @@ std::map<uint64_t, PhysicalMemory::Mapping>::iterator PhysicalMemory::SplitMappi
 			const Mapping right {previous->second.start_addr + offset,
 			                     previous->second.size - offset};
 			g_physical_mapping_edits.fetch_add(1, std::memory_order_acq_rel);
+			IndexView(previous->first, previous->second, false);
 			next                  = m_mappings.emplace_hint(next, vaddr, right);
 			previous->second.size = offset;
+			IndexView(previous->first, previous->second, true);
+			IndexView(vaddr, right, true);
 #if defined(KYTY_FEX_GUEST)
 			previous->second.guard_restored = false; // a restore witness never survives a split
 #endif
@@ -3867,6 +3937,7 @@ bool PhysicalMemory::Unmap(uint64_t vaddr, uint64_t size) {
 	first           = SplitMapping(vaddr);
 	while (first != last) {
 		const auto removed = first->second;
+		IndexView(first->first, removed, false);
 		first = m_mappings.erase(first);
 		ReclaimAutomatic(removed.start_addr, removed.size);
 	}
@@ -3948,12 +4019,38 @@ std::vector<VirtualRanges::Range> PhysicalMemory::FindMappingsWalk(uint64_t phys
 	return FindMappingsUnlocked(phys_addr, len, consistent);
 }
 
-// Caller holds m_mutex. The views of [phys_addr, phys_addr + len) in vaddr order, from a walk of every mapping.
+// Caller holds m_mutex. The addresses of the mappings that overlap [phys_addr, phys_addr + len), in address order.
+std::vector<uint64_t> PhysicalMemory::IndexedViews(uint64_t phys_addr, uint64_t len, uint64_t* visited) const {
+	std::vector<uint64_t> found;
+	const auto            end = UINT64_MAX - phys_addr < len ? UINT64_MAX : phys_addr + len;
+	for (size_t i = 0; i < m_by_physical.size(); i++) {
+		const auto& views = m_by_physical[i];
+		if (views.empty()) {
+			continue;
+		}
+		// A view of this set that reaches phys_addr starts less than its size, at most `reach`, before it.
+		const uint64_t reach = UINT64_MAX >> (63u - i);
+		const uint64_t from  = phys_addr > reach ? phys_addr - reach : 0;
+		for (auto it = views.lower_bound({from, 0}); it != views.end() && it->first < end; ++it) {
+			++*visited;
+			const auto mapping = m_mappings.find(it->second);
+			if (VirtualRangesOverlap(phys_addr, len, mapping->second.start_addr, mapping->second.size)) {
+				found.push_back(it->second);
+			}
+		}
+	}
+	std::sort(found.begin(), found.end());
+	return found;
+}
+
+// Caller holds m_mutex. The views of [phys_addr, phys_addr + len) in vaddr order, from the index (KYTY_VIEW_INDEX) or from
+// a walk of every mapping.
 std::vector<VirtualRanges::Range> PhysicalMemory::FindMappingsUnlocked(uint64_t phys_addr, size_t len, bool* consistent) {
 	if (consistent != nullptr) {
 		*consistent = true;
 	}
 
+	ViewSearch                        search;
 	std::vector<VirtualRanges::Range> mappings;
 	std::vector<VirtualRanges::Range> parts;
 	const auto                        visit = [&](uint64_t vaddr, const Mapping& mapping) {
@@ -3975,7 +4072,30 @@ std::vector<VirtualRanges::Range> PhysicalMemory::FindMappingsUnlocked(uint64_t 
 		mappings.insert(mappings.end(), parts.begin(), parts.end());
 		return true;
 	};
+	if (ViewIndexAnswers()) {
+		for (const auto vaddr: IndexedViews(phys_addr, len, &search.visited)) {
+			if (!visit(vaddr, m_mappings.find(vaddr)->second)) {
+				return {};
+			}
+		}
+		return mappings;
+	}
+	if (ViewIndexMode() == 2) {
+		std::vector<uint64_t> walked;
+		for (const auto& [vaddr, mapping]: m_mappings) {
+			if (VirtualRangesOverlap(phys_addr, len, mapping.start_addr, mapping.size)) {
+				walked.push_back(vaddr);
+			}
+		}
+		const auto indexed = IndexedViews(phys_addr, len, &search.visited);
+		if (indexed != walked) {
+			EXIT("KYTY_VIEW_INDEX=2: physical 0x%016" PRIx64 " size 0x%016" PRIx64 ": %zu views indexed, %zu walked\n",
+			     phys_addr, static_cast<uint64_t>(len), indexed.size(), walked.size());
+		}
+		g_view_search.checked.fetch_add(1, std::memory_order_relaxed);
+	}
 	for (const auto& [vaddr, mapping]: m_mappings) {
+		search.visited++;
 		if (!visit(vaddr, mapping)) {
 			return {};
 		}
