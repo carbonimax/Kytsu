@@ -10634,6 +10634,8 @@ void TestLoopPhiBufferAtomicIAdd32() {
   fixture.PlanAndTrack();
   Check(fixture.program.memory_info[0].kind == ResourceKind::IndirectBuffer,
         "loop-Phi BufferAtomicIAdd32 was not planned as an indirect buffer");
+  Check(fixture.program.info.indirect_buffer_writes,
+        "a translated program did not report its atomic through a GPU-selected descriptor");
   ShaderComputeInputInfo compute{};
   CollectShaderInfo(fixture.program, {.compute = &compute});
   Check(fixture.program.info.indirect_buffer_writes,

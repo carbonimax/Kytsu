@@ -580,8 +580,8 @@ void Unpack(ShaderRecompiler::TranslateResult& out, ShaderRecompiler::IR::Packed
 
 bool ProgramWritesAnything(const ShaderRecompiler::IR::Program& program) {
 	const auto written = [](const auto& resource) { return resource.written || resource.atomic; };
-	return program.has_address_writes || std::ranges::any_of(program.info.buffers, written) ||
-	       std::ranges::any_of(program.info.images, written);
+	return program.has_address_writes || program.info.indirect_buffer_writes ||
+	       std::ranges::any_of(program.info.buffers, written) || std::ranges::any_of(program.info.images, written);
 }
 
 void NotePlanVerify(bool equal) noexcept {

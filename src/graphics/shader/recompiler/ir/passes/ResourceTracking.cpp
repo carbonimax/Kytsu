@@ -5739,6 +5739,8 @@ private:
 				if (source == UINT32_MAX && gpu_load &&
 				    (buffer == BufferAccess::Read || IsLoopSteppedDescriptor(*handle))) {
 					m_program.memory_info[flags.index].kind = ResourceKind::IndirectBuffer;
+					// ProgramWritesAnything reads the flag before CollectShaderInfo, which sets it again.
+					m_info.indirect_buffer_writes |= buffer != BufferAccess::Read;
 					return;
 				}
 				if (source == UINT32_MAX && (m_user_bases.contains(handle) || CountFromWrittenTable(*handle)))
