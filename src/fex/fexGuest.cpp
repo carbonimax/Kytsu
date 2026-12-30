@@ -4751,12 +4751,18 @@ const char* PluginHleCall(const PluginHleBinding& binding,const Import& import,S
 #if !defined(KYTY_FEX_GUEST)
   if(fd!=1 && fd!=2) return "KERNEL_WRITE_DESCRIPTOR";
 #endif
-  if(bytes>65536) return "KERNEL_WRITE_SIZE";
+  if(bytes>FileSystem::SAVE_WRITE_LIMIT) return "KERNEL_WRITE_SIZE";
   std::vector<std::byte> snapshot(std::max<uint64_t>(1,bytes));
-  if(bytes) {
+  // HlePointer opens the pages the GPU owns, which the snapshot refuses to do under the memory guard. The GPU can
+  // take one back in between: serve again, 16 times at most.
+  bool copied=bytes==0;
+  for(unsigned attempt=0;!copied && attempt<16;++attempt) {
+   uint64_t host=0;
+   if(!HlePointer(address,bytes,false,&host)) break;
    M::FiberMemoryGuard memory;
-   if(!ReadHleSnapshot(address,snapshot.data(),bytes,1)) return "KERNEL_WRITE_INPUT";
+   copied=ReadHleSnapshot(address,snapshot.data(),bytes,1);
   }
+  if(!copied) return "KERNEL_WRITE_INPUT";
   EpochBlockGuest epoch;
   epoch.ReleaseNativeWait();
   if(!epoch.Released()) return "KERNEL_WRITE_EPOCH";

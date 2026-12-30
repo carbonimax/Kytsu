@@ -1488,7 +1488,7 @@ KernelResult WriteSaveData(int descriptor, const void* bytes, size_t count, cons
 	if (descriptor < DESCRIPTOR_MIN) return {position ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EBADF};
 	if (!bytes) return {KERNEL_ERROR_EFAULT};
 	if (position && *position < 0) return {KERNEL_ERROR_EINVAL};
-	if (count > 0x10000) return {0, "KERNEL_WRITE_SIZE"};
+	if (count > SAVE_WRITE_LIMIT) return {0, "KERNEL_WRITE_SIZE"};
 #if defined(KYTY_FEX_HOST_FS)
 	std::lock_guard lifecycle(g_guest_fs_lifecycle);
 	std::lock_guard mounts(g_guest_fs_mount_lifecycle);

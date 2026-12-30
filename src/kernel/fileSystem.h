@@ -84,6 +84,8 @@ bool MountPrivateSave(const std::filesystem::path& folder, const std::string& po
 bool WithPrivateSaveRoot(const std::string& point, const std::function<bool(int)>& operation);
 bool IsSaveDataPath(std::string_view path);
 KernelResult OpenSaveData(const std::string& path, int flags);
+// shortcut: one ARM64 write call is copied whole and stops the game past this size, write in pieces if a game needs more.
+constexpr size_t SAVE_WRITE_LIMIT = 16u * 1024u * 1024u;
 KernelResult WriteSaveData(int descriptor, const void* bytes, size_t count, const int64_t* position = nullptr);
 KernelResult RenameSaveData(const std::string& from, const std::string& to);
 OpenResult OpenReadOnly(const std::string& path,int flags,bool fiber_active=false,bool legacy_regular=false);
