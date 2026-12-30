@@ -2512,6 +2512,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			auto&      memo      = prepared.buffer_memo[index];
 			const auto cpu_epoch = cache.CpuDirtyEpoch(source.address, source.size); // before the dirty check
 			const bool kept = memo.bind_kept && memo.address == source.address && memo.size == source.size &&
+			                  memo.bind_subword == resource.subword &&
 			                  memo.bind_buffers == cache.BufferSetEpoch() && memo.cpu_epoch == cpu_epoch;
 			if (kept && memo_mode == 1) {
 				// The range is as clean as when it was bound: the lookup would find the same buffer
@@ -2549,6 +2550,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				}
 				// A stream copy is valid for this draw only; image copies are redone at each bind.
 				memo.bind_kept    = !stream && !other && buffer != nullptr;
+				memo.bind_subword = resource.subword;
 				memo.address      = source.address;
 				memo.size         = source.size;
 				memo.bind_buffers = cache.BufferSetEpoch();
