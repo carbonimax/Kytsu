@@ -2361,10 +2361,10 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	}
 
 	LOGF("\tRead %u bytes from: %s\n", bytes_read, Common::PathToString(file->real_name).c_str());
-	if (bytes_read >= 1024u * 1024u) {
-		Graphics::MipStats::NoteRepeatedFileRead(
+	if (Graphics::MipStats::Reporting()) {
+		Graphics::MipStats::NoteFileRead(
 		    std::hash<std::string> {}(Common::PathToString(file->real_name)),
-		    static_cast<uint64_t>(pos), bytes_read);
+		    static_cast<uint64_t>(pos), reinterpret_cast<uint64_t>(buf), bytes_read);
 	}
 	if (SyncTrace::Enabled()) {
 		const auto name = Common::PathToString(file->real_name);

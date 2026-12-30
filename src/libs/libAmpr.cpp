@@ -1253,7 +1253,7 @@ static int ExecuteCommand(const CommandBufferState::Command& entry, bool (*write
 		if (write) {
 			uint64_t bytes_read=0;
 			const int result=ReadRetainedFileToGuest(command,write,map,&bytes_read);
-			if (result==OK) Graphics::MipStats::NoteRepeatedFileRead(command.file_id,command.file_offset,bytes_read);
+			if (result==OK) Graphics::MipStats::NoteFileRead(command.file_id,command.file_offset,command.destination,bytes_read);
 			return result;
 		}
 		std::filesystem::path host_path;
@@ -1277,7 +1277,7 @@ static int ExecuteCommand(const CommandBufferState::Command& entry, bool (*write
 			     command.file_id, static_cast<uint32_t>(result), Common::PathToString(host_path).c_str());
 			return result;
 		}
-		Graphics::MipStats::NoteRepeatedFileRead(command.file_id, command.file_offset, bytes_read);
+		Graphics::MipStats::NoteFileRead(command.file_id, command.file_offset, command.destination, bytes_read);
 	} else if (const auto* payload =
 	               std::get_if<CommandBufferState::KernelEventCommand>(&entry.data)) {
 		const auto& command = *payload;

@@ -962,6 +962,9 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	if (descriptor.IsNull() || ShaderRecompiler::IR::DropsAtomicUpdates(resource, descriptor.Format())) {
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
+	if (resource.heap && !storage && descriptor.MipStatsCntEn()) {
+		MipStats::MarkHeap(descriptor.MipStatsCntId());
+	}
 	// Image heap resolves do not follow the draws that sample them and storage access is not
 	// sampling: neither reports samples.
 	if (!resource.heap && !storage) {
@@ -2171,11 +2174,11 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		}
 		// A sampled texture whose descriptor enables mip statistics counts in its counter, which
 		// texture streamers read back (MipStats::Report).
-		if (MipStats::ReliefEnabled() && !program.info.images[i].written &&
+		if (MipStats::Enabled() && !program.info.images[i].written &&
 		    snapshot.images[i].dword_count >= 8) {
 			const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[i]);
 			if (descriptor.MipStatsCntEn()) {
-				MipStats::Mark(descriptor.MipStatsCntId());
+				MipStats::Mark(descriptor.MipStatsCntId(), descriptor.Base40(), descriptor.BaseLevel(), descriptor.MinLod());
 			}
 		}
 		if (inplace != 0) {
