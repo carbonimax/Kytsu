@@ -1642,8 +1642,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		buffer.Fill(0, buffer.Size(), 0);
 	}
 	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
-	if (const char* ab = std::getenv("KYTY_AB_FLAG");
-	    m_stream_host_cached && ab != nullptr && std::strcmp(ab, "stream_host_cached") == 0) {
+	if (m_stream_host_cached && PerfStats::AbDrives("stream_host_cached")) {
 		m_stream_default =
 		    std::make_unique<StreamBuffer>(graphics, scheduler, MemoryUsage::Stream, 64 * MiB);
 		// Vulkan memory property bits: 1 device-local, 2 host-visible, 4 coherent, 8 cached.

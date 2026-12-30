@@ -836,6 +836,13 @@ struct RenderExecutorTestAccess {
 
 namespace {
 
+// KYTY_AB_FLAG=a,b,c: whole names only.
+static_assert(PerfStats::AbListNames("draw_run", "draw_run"));
+static_assert(PerfStats::AbListNames("a,reads_skip,b", "reads_skip"));
+static_assert(PerfStats::AbListNames("a,b", "a") && PerfStats::AbListNames("a,b", "b"));
+static_assert(!PerfStats::AbListNames("draw_run_x,x_draw_run", "draw_run"));
+static_assert(!PerfStats::AbListNames("", "draw_run"));
+
 // The driver policy mirrors the emulator, including device-address buffer retirement.
 template <typename Context, typename Driver>
 void SetReleasePolicy(Context &context, Driver driver) {
