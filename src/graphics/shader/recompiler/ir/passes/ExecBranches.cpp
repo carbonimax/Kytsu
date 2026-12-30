@@ -15,8 +15,8 @@
 // - no instruction of the region has an effect: every write or atomic is guarded by a predicate
 //   that implies c;
 // - each value leaving the region (a phi of the merge block) equals the value it had before the
-//   region: Select(k, x, y) with k => c keeps y, a phi keeps its operands, and a predicate that
-//   implies c stays false;
+//   region: Select(k, x, y) and y || k with k => c keep y, a phi keeps its operands, and a
+//   predicate that implies c stays false;
 // and when no instruction reads another lane, except votes and ballots whose result the inactive
 // lanes cannot change (a predicate that implies c, or a uniform one).
 // The region must have one entry and leave only through the merge block (no return, no else arm),
@@ -96,6 +96,9 @@ public:
 	explicit Converter(Program& program): program(program) {}
 
 	uint32_t Run() {
+		for (size_t index = 0; index < program.blocks.size(); index++) {
+			order.emplace(program.blocks[index], index);
+		}
 		uint32_t converted = 0;
 		for (auto* block: program.blocks) {
 			if (TryConvert(*block)) {
@@ -113,7 +116,7 @@ public:
 
 private:
 	// k is false on every lane where c is false. Phis on the current path are assumed to hold:
-	// every iteration starts from operands that do.
+	// every iteration of a loop inside the region starts from operands that do.
 	bool Implies(Value k, const Inst* c, uint32_t depth = 0) {
 		for (;;) {
 			if (++steps > StepBudget || depth > 64) return false;
@@ -132,6 +135,8 @@ private:
 				case Op::SelectU1:
 					return Implies(inst->Arg(1), c, depth + 1) && Implies(inst->Arg(2), c, depth + 1);
 				case Op::Phi: {
+					// A phi before c only reaches c around a loop: the lanes of an earlier iteration.
+					if (order.at(inst->Parent()) <= order.at(c->Parent())) return false;
 					if (std::ranges::find(path, inst) != path.end()) return true;
 					path.push_back(inst);
 					bool result = true;
@@ -316,6 +321,10 @@ private:
 					work.push_back(inst->Arg(2));
 				} else if (inst->GetOpcode() == Op::Phi) {
 					for (size_t arg = 0; arg < inst->NumArgs(); arg++) work.push_back(inst->Arg(arg));
+				} else if (inst->GetOpcode() == Op::LogicalOr && ImpliesFresh(inst->Arg(1), c)) {
+					work.push_back(inst->Arg(0));
+				} else if (inst->GetOpcode() == Op::LogicalOr && ImpliesFresh(inst->Arg(0), c)) {
+					work.push_back(inst->Arg(1));
 				} else {
 					return false;
 				}
@@ -364,6 +373,7 @@ private:
 	static constexpr uint32_t StepBudget = 1u << 14u;
 
 	Program&                                 program;
+	std::unordered_map<const Block*, size_t> order; // Position in program.blocks, dominators first.
 	std::unordered_map<const Inst*, bool>    uniform;
 	std::unordered_set<const Block*>         merges;
 	std::vector<const Inst*>                 path;
