@@ -4786,6 +4786,7 @@ const char* PluginHleCall(const PluginHleBinding& binding,const Import& import,S
   if(fd!=1 && fd!=2) return "KERNEL_WRITE_DESCRIPTOR";
 #endif
   if(bytes>FileSystem::SAVE_WRITE_LIMIT) return "KERNEL_WRITE_SIZE";
+  const auto owner=FileSystem::DescriptorOwner(fd); // the waits below let another guest thread close and reuse fd
   std::vector<std::byte> snapshot(std::max<uint64_t>(1,bytes));
   const auto copy=[&] { M::FiberMemoryGuard memory; return ReadHleSnapshot(address,snapshot.data(),bytes,1); };
   unsigned round=0;
@@ -4796,7 +4797,7 @@ const char* PluginHleCall(const PluginHleBinding& binding,const Import& import,S
   if(AudioOut2Stopping()) return "KERNEL_WRITE_ABORTED";
 #if defined(KYTY_FEX_GUEST)
   if(fd>=3) {
-   const auto result=FileSystem::WriteSaveData(fd,snapshot.data(),bytes,positional ? &offset : nullptr);
+   const auto result=FileSystem::WriteSaveData(fd,snapshot.data(),bytes,positional ? &offset : nullptr,&owner);
    epoch.Reacquire();
    if(result.refusal) return result.refusal;
    if(!result.SaveRootCurrent()) return "KERNEL_SAVE_ROOT_RETIRED";
