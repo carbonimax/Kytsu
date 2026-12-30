@@ -234,7 +234,7 @@ public:
 	[[nodiscard]] bool HasOnlyGpuDirtyBytes(uint64_t vaddr, uint64_t size);
     const char* WithLoaderCpuWrite(std::span<const LibKernel::Memory::AgcSetFlipView> views,const std::function<const char*()>& effect) {
         for (const auto& view:views) if (HasGpuDirtyBytes(view.address,view.size)) return "LOADER_WRITE_GPU_DIRTY";
-        return m_memory_tracker.WithLoaderCpuWrite(views,effect);
+        return m_memory_tracker.WithLoaderCpuWrite(views,effect,[this](uint64_t page) { QueueBdaSync(page,TRACKER_PAGE_SIZE); });
     }
     const char* WithSetFlipCpuWrite(std::span<const LibKernel::Memory::AgcSetFlipView> views,const std::function<const char*()>& effect) {
         for (size_t index=0;index<views.size();++index) {

@@ -225,7 +225,9 @@ public:
 		s_upload_owner = previous_upload_owner;
 	}
 
-    const char* WithLoaderCpuWrite(std::span<const LibKernel::Memory::AgcSetFlipView> views,const std::function<const char*()>& effect) {
+    // `on_marked(address)` is called for each page once marked, before it turns writable, as in InvalidateRegion.
+    template <typename Marked>
+    const char* WithLoaderCpuWrite(std::span<const LibKernel::Memory::AgcSetFlipView> views,const std::function<const char*()>& effect,Marked&& on_marked) {
         CheckNotInUploadCallback();
         if (!effect || views.empty() || views.size()>4096) return "LOADER_WRITE_TRACKER_RANGE";
         std::vector<RegionManager*> managers;
@@ -247,7 +249,7 @@ public:
         }
         for (const auto& view:views) {
             auto* manager=m_regions[view.address/TRACKER_REGION_SIZE].load(std::memory_order_acquire);
-            manager->ChangeState<DirtySource::Cpu,true>(view.address,view.size);
+            manager->ChangeState<DirtySource::Cpu,true>(view.address%TRACKER_REGION_SIZE,view.size,[&] { on_marked(view.address); });
         }
         return effect();
     }
