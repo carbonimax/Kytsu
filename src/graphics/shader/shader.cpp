@@ -74,6 +74,8 @@ struct ShaderMapEntry {
 
 static std::unique_ptr<std::unordered_map<uint64_t, ShaderMapEntry>> g_shader_map;
 static std::mutex                                                      g_shader_map_mutex;
+// Grows with every change of the map, under its mutex: a kept entry (ShaderMapMemoSlot) holds until then.
+static std::atomic<uint64_t>                                           g_shader_map_edits {1};
 static std::unordered_map<uint64_t, ShaderTessellationInputInfo>       g_tess_layouts;
 static std::mutex                                                      g_tess_layouts_mutex;
 
@@ -172,15 +174,84 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 	    ShaderReadVertexMetadata(data, HW::UserSgprInfo::SGPRS_MAX, mapped.vertex);
 	std::scoped_lock lock(g_shader_map_mutex);
 	(*g_shader_map)[addr] = {mapped, hash};
+	g_shader_map_edits.fetch_add(1, std::memory_order_release);
+}
+
+uint32_t DrawLookupMemoMode() noexcept {
+	static const uint32_t mode = [] {
+		const char* value = std::getenv("KYTY_DRAW_LOOKUP_MEMO");
+		const auto  m     = value == nullptr ? 1u : static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+		if (value != nullptr) {
+			std::printf("KYTY_DRAW_LOOKUP_MEMO=%u\n", m);
+		}
+		return m;
+	}();
+	return mode == 1 && PerfStats::AbOff("draw_lookup_memo") ? 0u : mode;
+}
+
+// KYTY_DRAW_LOOKUP_MEMO: an entry of the shader map as read when the map had `edits` changes.
+struct ShaderMapMemoSlot {
+	uint64_t       address = 0;
+	uint64_t       edits   = 0;
+	ShaderMapEntry entry {};
+};
+
+// KYTY_DRAW_LOOKUP_MEMO=2: a kept entry against the map's.
+static void ShaderCheckKeptEntry(uint64_t addr, const ShaderMapEntry& kept, const ShaderMapEntry& entry) {
+	const auto& a = kept.data;
+	const auto& b = entry.data;
+	if (kept.hash == entry.hash && a.type == b.type && a.user_data == b.user_data &&
+	    a.input_semantics == b.input_semantics && a.num_input_semantics == b.num_input_semantics &&
+	    a.code_size_bytes == b.code_size_bytes && a.scratch_size_dwords == b.scratch_size_dwords &&
+	    a.vertex_error == b.vertex_error && a.vertex.vertex_buffer_reg == b.vertex.vertex_buffer_reg &&
+	    a.vertex.vertex_attrib_reg == b.vertex.vertex_attrib_reg &&
+	    a.vertex.input_semantics.data() == b.vertex.input_semantics.data() &&
+	    a.vertex.input_semantics.size() == b.vertex.input_semantics.size() &&
+	    std::memcmp(a.input_semantics_snapshot.data(), b.input_semantics_snapshot.data(),
+	                sizeof(a.input_semantics_snapshot)) == 0) {
+		return;
+	}
+	PerfStats::Add(PerfStats::Counter::DlDiffs, 1);
+	static std::atomic<uint32_t> logged {0};
+	if (logged.fetch_add(1, std::memory_order_relaxed) < 32u) {
+		std::printf("KYTY_DRAW_LOOKUP_MEMO=2: shader 0x%016" PRIx64 " kept hash=%016" PRIx64 " map hash=%016" PRIx64 "\n",
+		            addr, kept.hash, entry.hash);
+	}
 }
 
 static ShaderMapEntry ShaderGetMappedData(uint64_t addr, const char* label) {
 	EXIT_IF(g_shader_map == nullptr);
 
+	// A recorded capture notes every lookup, and biased entries own their metadata: both use the map.
+	const uint32_t memo = Common::GuestMemory::base == 0 && !GpuCapture::Recording() ? DrawLookupMemoMode() : 0u;
+	ShaderMapMemoSlot* slot = nullptr;
+	if (memo != 0) {
+		static thread_local std::unique_ptr<std::array<ShaderMapMemoSlot, 256>> slots;
+		if (slots == nullptr) {
+			slots = std::make_unique<std::array<ShaderMapMemoSlot, 256>>();
+		}
+		// Shader code is aligned to 256 bytes.
+		slot = &(*slots)[((addr >> 8u) ^ (addr >> 16u)) % slots->size()];
+		if (slot->address == addr && slot->edits == g_shader_map_edits.load(std::memory_order_acquire)) {
+			if (memo == 1) {
+				return slot->entry;
+			}
+		} else {
+			PerfStats::Add(PerfStats::Counter::DlShaderMisses, 1);
+		}
+	}
+
 	std::scoped_lock lock(g_shader_map_mutex);
 
 	if (auto iter = g_shader_map->find(addr); iter != g_shader_map->end()) {
 		if (Common::GuestMemory::base == 0 && GpuCapture::Recording()) GpuCapture::UseShader(addr);
+		if (slot != nullptr) {
+			const auto edits = g_shader_map_edits.load(std::memory_order_relaxed);
+			if (slot->address == addr && slot->edits == edits) {
+				ShaderCheckKeptEntry(addr, slot->entry, iter->second);
+			}
+			*slot = {addr, edits, iter->second};
+		}
 		return iter->second;
 	}
 

@@ -232,6 +232,11 @@ struct ShaderParams {
 	}
 };
 
+// KYTY_DRAW_LOOKUP_MEMO (0 = off): 1 (default) = the draw thread keeps the answers of three small lookups repeated
+// for every draw: the registered shader at an address, "this target was drawn in this frame" and the export
+// mapping of a color format. 2 = verify: looks everything up anyway and compares ("PERF drawlookup"). Kept
+// answers stay exact while it is off, so it may change between frames: KYTY_AB_FLAG=draw_lookup_memo.
+[[nodiscard]] uint32_t DrawLookupMemoMode() noexcept;
 void BuildStageStaticKey(const ShaderVertexInputInfo& input_info, std::vector<uint32_t>& key);
 void BuildStageStaticKey(const ShaderPixelInputInfo& input_info, std::vector<uint32_t>& key);
 void BuildStageStaticKey(const ShaderComputeInputInfo& input_info, std::vector<uint32_t>& key);

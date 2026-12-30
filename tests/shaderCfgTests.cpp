@@ -20393,6 +20393,12 @@ int main(int argc, char **argv) {
     TestLegacyMadRoundingPolicy(*expected);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--draw-lookup-memo-only") == 0) {
+    // Run with KYTY_DRAW_LOOKUP_MEMO=1: repeated draws, then the same address mapped again.
+    Check(DrawLookupMemoMode() == 1, "KYTY_DRAW_LOOKUP_MEMO=1 was not read");
+    TestVertexBufferGrouping();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--fatal-retire-only") == 0) {
     TestFatalCheckRetiresSpeculativeThread();
     return 0;

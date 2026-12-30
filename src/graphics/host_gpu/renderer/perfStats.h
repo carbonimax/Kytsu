@@ -249,6 +249,12 @@ enum class Counter : uint32_t {
 	RiDiffs,
 	RiResourceDiffs, // the address said same resource, the full comparison did not
 	RiRaced,         // only the image differed, and the texture cache epoch moved between the lookups
+	// KYTY_DRAW_LOOKUP_MEMO (shader.cpp, pipelineCache.cpp, "PERF drawlookup"): lookups the kept answers did
+	// not serve, and with =2 kept answers that differed.
+	DlShaderMisses,
+	DlTargetMisses,
+	DlFormatMisses,
+	DlDiffs,
 	// KYTY_TEXTURE_ADDR_INDEX (textureCache.cpp, "PERF texindex"), all threads. =2: searches the address
 	// lookup answered, compared with the full search. KYTY_TEX_INDEX_STATS=1 (measurement): the rest.
 	TiChecked,

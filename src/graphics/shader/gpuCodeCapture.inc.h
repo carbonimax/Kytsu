@@ -54,8 +54,8 @@ bool GraphicsCodeMetadataAllowed(const ComputeCodeSnapshot& snapshot,bool pixel)
 #if defined(KYTY_FEX_TEST_HOOKS)
 static void (*g_compute_code_snapshot_hook)(uint64_t)=nullptr;
 void ComputeCodeSnapshotHookForTest(void (*hook)(uint64_t)) { g_compute_code_snapshot_hook=hook; }
-void ShaderResetForTest() { std::scoped_lock lock(g_shader_map_mutex); g_shader_map.reset(); }
-void ShaderUnmapForTest(uint64_t address) { std::scoped_lock lock(g_shader_map_mutex); g_shader_map->erase(address); }
+void ShaderResetForTest() { std::scoped_lock lock(g_shader_map_mutex); g_shader_map.reset(); g_shader_map_edits.fetch_add(1,std::memory_order_release); }
+void ShaderUnmapForTest(uint64_t address) { std::scoped_lock lock(g_shader_map_mutex); g_shader_map->erase(address); g_shader_map_edits.fetch_add(1,std::memory_order_release); }
 bool GraphicsMetadataResourceFreeForTest(const ShaderMappedData& data) { return GraphicsMetadataResourceFree(data); }
 #endif
 static constexpr size_t GpuCodeSetStageLimit=3; // ES, PS and GS back half of a merged draw.

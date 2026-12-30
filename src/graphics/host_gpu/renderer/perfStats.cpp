@@ -718,6 +718,13 @@ void MaybeReport(void (*before_report)(void*), void* context) noexcept {
 		            seconds, n(Counter::Frames), n(Counter::RiKept), n(Counter::RiChecked), n(Counter::RiDiffs),
 		            n(Counter::RiResourceDiffs), n(Counter::RiRaced));
 	}
+	if (n(Counter::DlShaderMisses) + n(Counter::DlTargetMisses) + n(Counter::DlFormatMisses) + n(Counter::DlDiffs) != 0) {
+		// programs: shader stages looked up, about one shader lookup each.
+		std::printf("PERF drawlookup %.1fs: frames=%" PRIu64 " programs=%" PRIu64 " shader_miss=%" PRIu64
+		            " target_miss=%" PRIu64 " format_miss=%" PRIu64 " diffs=%" PRIu64 "\n",
+		            seconds, n(Counter::Frames), n(Counter::ProgramCount), n(Counter::DlShaderMisses),
+		            n(Counter::DlTargetMisses), n(Counter::DlFormatMisses), n(Counter::DlDiffs));
+	}
 	if (n(Counter::TiFind) + n(Counter::TiChecked) != 0) {
 		std::printf("PERF texindex %.1fs: frames=%" PRIu64 " checked=%" PRIu64 " diffs=%" PRIu64 " find=%" PRIu64
 		            "(%.2fms,clock=%.2fms) full=%" PRIu64 "(%.2fms) answered=%" PRIu64 " no_memo=%" PRIu64

@@ -66,6 +66,25 @@ constexpr void AsyncTargetNoteDrawn(AsyncTargetHistory& history, uint64_t frame)
 	history.last_drawn = frame;
 }
 
+// KYTY_DRAW_LOOKUP_MEMO: targets noted as drawn (AsyncTargetNoteDrawn), by key, with the frame of the note.
+struct AsyncTargetNotes {
+	struct Slot {
+		uint64_t key   = 0;
+		uint64_t frame = ASYNC_PIPELINE_NOT_SKIPPED;
+	};
+	Slot slots[64];
+
+	// True when `key` was noted at `frame` already: another note would change nothing. False: the caller notes it.
+	[[nodiscard]] constexpr bool Repeats(uint64_t key, uint64_t frame) {
+		auto& slot = slots[(key * 0x9e3779b97f4a7c15ull) >> 58u];
+		if (slot.key == key && slot.frame == frame) {
+			return true;
+		}
+		slot = {key, frame};
+		return false;
+	}
+};
+
 // KYTY_ASYNC_CLEAR_STALE: a draw into the target was skipped in this guest frame or the one before.
 [[nodiscard]] constexpr bool AsyncTargetSkippedLately(const AsyncTargetHistory& history, uint64_t frame) {
 	return history.last_skipped != ASYNC_PIPELINE_NOT_SKIPPED && frame - history.last_skipped <= 1;
