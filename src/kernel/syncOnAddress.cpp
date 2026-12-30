@@ -133,7 +133,8 @@ int WaitLinux(volatile T* address, T expected, const WaitDeadline& deadline,
 		if (result == 0 || wait_error == EAGAIN) {
 			return OK;
 		}
-		if (wait_error != ETIMEDOUT && wait_error != EINTR) {
+		// EFAULT: the GPU took the page since the load above, and the next load opens it again.
+		if (wait_error != ETIMEDOUT && wait_error != EINTR && wait_error != EFAULT) {
 			return KERNEL_ERROR_EINVAL;
 		}
 
