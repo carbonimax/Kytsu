@@ -32,9 +32,9 @@ constexpr DWORD FILE_SHARE_POSIX  = static_cast<DWORD>(FILE_SHARE_READ) |
 constexpr DWORD READ_WRITE_DELETE = static_cast<DWORD>(GENERIC_READ) |
                                     static_cast<DWORD>(GENERIC_WRITE) | static_cast<DWORD>(DELETE);
 
-// ReadFile does not report a fault in the destination buffer with a single code: the cached fast
-// path returns ERROR_NOACCESS, while a read that the file system serves through an IRP (cold cache,
-// page locking) can return ERROR_INVALID_USER_BUFFER or a quota error instead.
+// ReadFile and WriteFile do not report a fault in the caller's buffer with a single code: the cached
+// fast path returns ERROR_NOACCESS, while a transfer that the file system serves through an IRP (cold
+// cache, page locking) can return ERROR_INVALID_USER_BUFFER or a quota error instead.
 static bool IsBufferFaultError(DWORD native_error) {
 	switch (native_error) {
 		case ERROR_NOACCESS:
@@ -46,10 +46,15 @@ static bool IsBufferFaultError(DWORD native_error) {
 	}
 }
 
-// True when [data, data + size) contains a page that a store cannot reach without faulting.
-static bool HasNonWritablePage(const void* data, uint32_t size) {
-	constexpr DWORD writable = PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE |
-	                           PAGE_EXECUTE_WRITECOPY;
+constexpr DWORD PAGE_ANY_WRITABLE = static_cast<DWORD>(PAGE_READWRITE) | static_cast<DWORD>(PAGE_WRITECOPY) |
+                                    static_cast<DWORD>(PAGE_EXECUTE_READWRITE) |
+                                    static_cast<DWORD>(PAGE_EXECUTE_WRITECOPY);
+constexpr DWORD PAGE_ANY_READABLE = PAGE_ANY_WRITABLE | static_cast<DWORD>(PAGE_READONLY) |
+                                    static_cast<DWORD>(PAGE_EXECUTE_READ);
+
+// True when [data, data + size) contains a page without any of the `allowed` protections: a store
+// (PAGE_ANY_WRITABLE) or a load (PAGE_ANY_READABLE) there would fault.
+static bool HasFaultingPage(const void* data, uint32_t size, DWORD allowed) {
 	auto       address = reinterpret_cast<uintptr_t>(data);
 	const auto end     = address + size;
 	while (address < end) {
@@ -57,7 +62,7 @@ static bool HasNonWritablePage(const void* data, uint32_t size) {
 		if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &info, sizeof(info)) == 0) {
 			return true;
 		}
-		if (info.State != MEM_COMMIT || (info.Protect & writable) == 0 ||
+		if (info.State != MEM_COMMIT || (info.Protect & allowed) == 0 ||
 		    (info.Protect & PAGE_GUARD) != 0) {
 			return true;
 		}
@@ -77,7 +82,7 @@ void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read,
 		const bool buffer_fault =
 		    native_error != ERROR_HANDLE_EOF &&
 		    (IsBufferFaultError(native_error) ||
-		     HasNonWritablePage(static_cast<const uint8_t*>(data) + r, size - r));
+		     HasFaultingPage(static_cast<const uint8_t*>(data) + r, size - r, PAGE_ANY_WRITABLE));
 		*error = buffer_fault ? EFAULT : EIO;
 		LOGF("FILE read error: native=%u size=%u got=%u -> %s\n", static_cast<uint32_t>(native_error),
 		     size, static_cast<uint32_t>(r), buffer_fault ? "EFAULT" : "EIO");
@@ -87,9 +92,25 @@ void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read,
 	}
 }
 
-void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written) {
-	DWORD w = 0;
-	WriteFile(f.handle, data, size, &w, nullptr);
+void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written, int* error) {
+	if (error != nullptr) {
+		*error = 0;
+	}
+	DWORD      w  = 0;
+	const bool ok = WriteFile(f.handle, data, size, &w, nullptr) != 0;
+	if (!ok && error != nullptr) {
+		const auto native_error = GetLastError();
+		if (native_error == ERROR_DISK_FULL || native_error == ERROR_HANDLE_DISK_FULL) {
+			*error = ENOSPC;
+		} else if (IsBufferFaultError(native_error) ||
+		           HasFaultingPage(static_cast<const uint8_t*>(data) + w, size - w, PAGE_ANY_READABLE)) {
+			*error = EFAULT;
+		} else {
+			*error = EIO;
+		}
+		LOGF("FILE write error: native=%u size=%u put=%u errno=%d\n", static_cast<uint32_t>(native_error),
+		     size, static_cast<uint32_t>(w), *error);
+	}
 	if (bytes_written != nullptr) {
 		*bytes_written = w;
 	}

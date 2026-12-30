@@ -1575,15 +1575,24 @@ MemoryTracker *g_fault_tracker = nullptr;
 uint64_t g_fault_begin = 0;
 uint64_t g_fault_end = 0;
 std::atomic<uint32_t> g_tracked_write_faults{0};
+std::atomic<uint32_t> g_tracked_read_faults{0};
 
-// Mirrors RenderContext::HandleFault for a write: invalidate the faulting byte and retry.
-bool HandleTrackedWriteFault(const Common::HostException::ExceptionInfo &info) {
+// Mirrors RenderContext::HandleFault: a write invalidates the faulting byte, a read takes the page
+// back from the GPU; then the access is retried.
+bool HandleTrackedFault(const Common::HostException::ExceptionInfo &info) {
   using namespace Common::HostException;
   const auto vaddr = info.access_violation_vaddr;
   if (info.type != ExceptionType::AccessViolation ||
-      info.access_violation_type != AccessViolationType::Write ||
+      (info.access_violation_type != AccessViolationType::Write &&
+       info.access_violation_type != AccessViolationType::Read) ||
       vaddr < g_fault_begin || vaddr >= g_fault_end) {
     return false;
+  }
+  if (info.access_violation_type == AccessViolationType::Read) {
+    constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+    g_tracked_read_faults.fetch_add(1, std::memory_order_relaxed);
+    g_fault_tracker->UnmarkRegionAsGpuModified(vaddr - vaddr % page_size, page_size);
+    return true;
   }
   g_tracked_write_faults.fetch_add(1, std::memory_order_relaxed);
   g_fault_tracker->InvalidateRegion(vaddr, 1, [] {});
@@ -1612,7 +1621,7 @@ void TestHostReadIntoCleanTrackedPage() {
   g_fault_tracker = &tracker;
   g_fault_begin = address;
   g_fault_end = address + size;
-  Check(Common::HostException::InstallHandler(HandleTrackedWriteFault),
+  Check(Common::HostException::InstallHandler(HandleTrackedFault),
         "install tracked write fault handler failed");
 
   std::vector<uint8_t> data(size + offset);
@@ -1646,6 +1655,90 @@ void TestHostReadIntoCleanTrackedPage() {
   file.Close();
   std::filesystem::remove(path);
   g_fault_end = 0;
+  tracker.MarkRegionAsCpuModified(address, size);
+  Release(memory);
+}
+
+// A host write whose source the GPU owns must put every byte in the file, once and in order.
+void TestHostWriteFromGpuOwnedPage() {
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  constexpr auto page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint64_t pages = 800;
+  const auto size = page_size * pages;
+  constexpr uint64_t offset = 17;
+  auto *memory = Allocate(pages);
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  std::vector<uint8_t> data(size + offset);
+  for (uint64_t i = 0; i < data.size(); i++) {
+    data[i] = static_cast<uint8_t>(i * 13 + i / 251 + 5);
+  }
+  std::memcpy(memory, data.data() + offset, size);
+
+  // The first pages stay open, so the direct write can stop in the middle of the source.
+  MarkGpuModified(tracker, address + page_size * 2, size - page_size * 2);
+  Check(IsWritable(memory) && Protection(memory + page_size * 2) == PAGE_NOACCESS &&
+            Protection(memory + size - 1) == PAGE_NOACCESS,
+        "GPU-owned source setup did not close the pages");
+  g_fault_tracker = &tracker;
+  g_fault_begin = address;
+  g_fault_end = address + size;
+  g_tracked_read_faults.store(0);
+  Check(Common::HostException::InstallHandler(HandleTrackedFault),
+        "install tracked fault handler failed");
+
+  const auto path = (std::filesystem::temp_directory_path() /
+                     ("kyty-protected-write-" +
+                      std::to_string(std::chrono::steady_clock::now().time_since_epoch().count())))
+                        .string();
+  Common::File file;
+  uint32_t put = 0;
+  Check(file.Create(path), "temporary output creation failed");
+  file.Write(data.data(), offset, &put);
+  Check(put == offset, "temporary output prefix failed");
+
+  int error = 0;
+  file.Write(memory, static_cast<uint32_t>(size), &put, &error);
+  std::printf("MemoryTrackerTests: direct protected write: want=%llu put=%u error=%d\n",
+              static_cast<unsigned long long>(size), put, error);
+  Check(put < size && error == EFAULT && g_tracked_read_faults.load() == 0,
+        "direct protected host write did not fail without a signal");
+
+  Check(file.Seek(offset), "reset write offset failed");
+  error = file.WriteFromGuest(memory, static_cast<uint32_t>(size), &put,
+                              [](uint64_t, uint64_t) { return false; });
+  Check(error == EFAULT && put < size && file.Tell() == offset + put &&
+            g_tracked_read_faults.load() == 0,
+        "a source the guest cannot load was read, or its failure was hidden");
+
+  Check(file.Seek(offset), "reset write offset failed");
+  error = file.WriteFromGuest(memory, static_cast<uint32_t>(size), &put);
+  std::printf("MemoryTrackerTests: recovered protected write: put=%u error=%d faults=%u\n", put,
+              error, g_tracked_read_faults.load());
+  Check(error == 0 && put == size && file.Tell() == offset + size &&
+            g_tracked_read_faults.load() > 0,
+        "protected host write was truncated or left the wrong position");
+  g_fault_end = 0;
+  file.Close();
+
+  Check(file.Open(path, Common::File::Mode::Read) && file.Size() == data.size(),
+        "protected host write left the wrong file size");
+  std::vector<uint8_t> written(data.size());
+  uint32_t got = 0;
+  file.Read(written.data(), static_cast<uint32_t>(written.size()), &got);
+  Check(got == written.size() && written == data, "protected host write changed the bytes");
+  file.Close();
+  std::filesystem::remove(path);
+
+  // A host call that fails after a whole piece reports the bytes already taken.
+  int calls = 0;
+  const auto taken = Common::WriteGuestCopies(
+      memory, Common::GUEST_COPY_CHUNK + 5, [&](const char *, uint32_t want) -> int64_t {
+        return calls++ == 0 ? static_cast<int64_t>(want) : -1;
+      });
+  Check(calls == 2 && taken == static_cast<int64_t>(Common::GUEST_COPY_CHUNK),
+        "partial host copies lost the bytes already taken");
+
   tracker.MarkRegionAsCpuModified(address, size);
   Release(memory);
 }
@@ -1714,8 +1807,9 @@ int main(int argc, char **argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
   TestFaultOnProtectedStack();
 #endif
-  // Installs the process-wide write-fault handler, so run last.
+  // These install the process-wide fault handler, so run last.
   TestHostReadIntoCleanTrackedPage();
+  TestHostWriteFromGpuOwnedPage();
   std::puts("MemoryTrackerTests: all cases passed");
   return 0;
 }

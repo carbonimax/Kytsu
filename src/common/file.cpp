@@ -232,9 +232,8 @@ bool File::ReadIntoGuest(void* data, uint32_t size, uint32_t* bytes_read) {
 	int error = 0;
 	Read(data, size, &total, &error);
 	if (error == EFAULT && total < size && Seek(start + total)) {
-		// Host I/O cannot invoke the guest write-fault handler; ordinary stores can.
 		const uint32_t     direct    = total;
-		constexpr uint32_t ChunkSize = 1024u * 1024u;
+		constexpr uint32_t ChunkSize = GUEST_COPY_CHUNK;
 		std::vector<uint8_t> chunk(std::min(size - total, ChunkSize));
 		while (total < size) {
 			const auto want = std::min(size - total, ChunkSize);
@@ -254,17 +253,51 @@ bool File::ReadIntoGuest(void* data, uint32_t size, uint32_t* bytes_read) {
 	return error == 0;
 }
 
-void File::Write(const void* data, uint32_t size, uint32_t* bytes_written) {
+void File::Write(const void* data, uint32_t size, uint32_t* bytes_written, int* error) {
 	EXIT_IF(IsInvalid());
 
 	if (m_p->archive != nullptr) {
 		if (bytes_written != nullptr) {
 			*bytes_written = 0;
 		}
+		if (error != nullptr) {
+			*error = EIO;
+		}
 		return;
 	}
 
-	SysFileWrite(data, size, *m_p->f, bytes_written);
+	SysFileWrite(data, size, *m_p->f, bytes_written, error);
+}
+
+int File::WriteFromGuest(const void* data, uint32_t size, uint32_t* bytes_written,
+                         bool (*loadable)(uint64_t address, uint64_t size)) {
+	*bytes_written = 0;
+	if (size == 0) {
+		return 0;
+	}
+	const auto start = Tell();
+	uint32_t   total = 0;
+	int        error = 0;
+	Write(data, size, &total, &error);
+	const auto* rest = static_cast<const char*>(data) + total;
+	// The position after a failed host write differs between hosts, so it is always set again.
+	if (error == EFAULT && total < size &&
+	    (loadable == nullptr || loadable(reinterpret_cast<uint64_t>(rest), size - total)) &&
+	    Seek(start + total)) {
+		const uint32_t direct = total;
+		total += static_cast<uint32_t>(
+		    WriteGuestCopies(rest, size - direct, [&](const char* piece, uint32_t want) -> int64_t {
+			    uint32_t put = 0;
+			    Write(piece, want, &put, &error);
+			    return put;
+		    }));
+		LOGF("FILE write bounce: size=%u direct=%u total=%u error=%d\n", size, direct, total, error);
+	}
+	if (error != 0) {
+		(void)Seek(start + total);
+	}
+	*bytes_written = total;
+	return error;
 }
 
 static std::string FileVformat(const char* format, va_list args) {

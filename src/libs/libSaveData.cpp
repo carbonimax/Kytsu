@@ -321,6 +321,7 @@ static bool valid_memory_range(const SaveDataMemoryData& data, size_t size) {
 
 // Replacing a flushed temporary file protects the
 // previous save if writing fails or the emulator exits partway through an update.
+// `data` is host memory: a host write from a guest page the GPU owns would fail.
 static int write_save_file(const std::filesystem::path& path, const void* data, uint32_t size) {
 	const auto   temporary = std::filesystem::path(path.string() + ".tmp");
 	Common::File file;
@@ -375,8 +376,9 @@ static int read_save_param(const std::filesystem::path& path, SaveDataParam* par
 		return SAVE_DATA_ERROR_BROKEN;
 	}
 	uint32_t read = 0;
-	file.Read(param, sizeof(*param), &read);
-	return read == sizeof(*param) ? OK : SAVE_DATA_ERROR_BROKEN;
+	return file.ReadIntoGuest(param, sizeof(*param), &read) && read == sizeof(*param)
+	           ? OK
+	           : SAVE_DATA_ERROR_BROKEN;
 }
 
 static std::filesystem::path save_param_path(const std::filesystem::path& directory) {
@@ -871,8 +873,9 @@ static int save_data_mount3(const SaveDataMount3* mount, SaveDataMountResult* mo
 		if (error) {
 			return SAVE_DATA_ERROR_INTERNAL;
 		}
-		const int status = write_save_file(metadata / "blocks.bin", &mount->blocks,
-		                                   sizeof(mount->blocks));
+		const auto wanted_blocks = mount->blocks;
+		const int  status = write_save_file(metadata / "blocks.bin", &wanted_blocks,
+		                                    sizeof(wanted_blocks));
 		if (status != OK) {
 			std::filesystem::remove_all(mount_dir, error);
 			return status;
@@ -1447,8 +1450,8 @@ int KYTY_SYSV_ABI SaveDataConvert(const SaveDataConvert* convert) {
 		}
 	}
 	if (error == OK && known_blocks) {
-		error = write_save_file(target / "sce_sys" / "blocks.bin", &convert->dst_blocks,
-		                        sizeof(convert->dst_blocks));
+		const auto dst_blocks = convert->dst_blocks;
+		error = write_save_file(target / "sce_sys" / "blocks.bin", &dst_blocks, sizeof(dst_blocks));
 	}
 	if (error != OK && convert->dst_dir_name != nullptr) {
 		// A partial copy would make the next attempt fail with SAVE_DATA_ERROR_EXISTS.
@@ -1601,7 +1604,8 @@ static int save_data_set_param(const SaveDataMountPoint* mount_point, uint32_t p
 		     "\t detail     = %.1024s\n"
 		     "\t user_param = %u\n",
 		     p->title, p->sub_title, p->detail, p->user_param);
-		return write_save_file(path, p, sizeof(*p));
+		const SaveDataParam copy = *p;
+		return write_save_file(path, &copy, sizeof(copy));
 	}
 	SaveDataParam param {};
 	const int status = read_save_param(path, &param);

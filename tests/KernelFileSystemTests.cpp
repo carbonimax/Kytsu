@@ -1476,6 +1476,18 @@ void TestSaveWritev() {
             FileSystem::KernelPread(fd, bytes.data(), bytes.size(), 0) == bytes.size() &&
             std::memcmp(bytes.data(), "_12cDE", bytes.size()) == 0,
         "invalid vectors fail before writing any segment or moving the descriptor");
+  // Never mapped: the host write fails, and the game must see the error instead of zero bytes.
+  auto* const unmapped = reinterpret_cast<char*>(uintptr_t {0x10});
+  const std::array<FileSystem::KernelIovec, 1> unmapped_vector {{{unmapped, 4}}};
+  Check(FileSystem::KernelWrite(fd, unmapped, 4) == Kernel::KERNEL_ERROR_EFAULT &&
+            FileSystem::KernelPwrite(fd, unmapped, 4, 0) == Kernel::KERNEL_ERROR_EFAULT &&
+            writev(fd, unmapped_vector.data(), 1) == Kernel::KERNEL_ERROR_EFAULT &&
+            FileSystem::KernelWrite(fd, unmapped, 0) == 0 &&
+            FileSystem::KernelLseek(fd, 0, 1) == 6 &&
+            FileSystem::KernelLseek(fd, 0, 2) == 6 &&
+            FileSystem::KernelPread(fd, bytes.data(), bytes.size(), 0) == bytes.size() &&
+            std::memcmp(bytes.data(), "_12cDE", bytes.size()) == 0,
+        "a write from unmapped memory reports EFAULT and leaves the file and position alone");
   const int reader = FileSystem::KernelOpen(Path, 0, 0);
   Check(reader >= 3 && writev(reader, buffers.data(), buffers.size()) ==
                            Kernel::KERNEL_ERROR_EBADF &&
