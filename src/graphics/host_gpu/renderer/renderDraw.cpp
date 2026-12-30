@@ -4088,6 +4088,9 @@ bool RenderExecutor::PipelineDraw(CommandBuffer& buffer,
 	if (heap || !record.state.vertex_info[0].stage || (writes && !queue_write)) {
 		// Later lookups may read what this draw writes, and the image heap is per draw: run it here.
 		CpPipeline::Note(heap ? CpPipeline::Stat::InlineHeap : CpPipeline::Stat::InlineWrites);
+		// The drain may serve a re-lookup of a queued draw, which rewrites the program cache's snapshots that
+		// this draw's state points at when both share a program: keep this draw's own first.
+		if (!CpPipeline::BackIdle()) CopySnapshots(record);
 		CpPipeline::Drain();
 		const bool verify = predicted && writer_mode == 2;
 		if (verify) {
