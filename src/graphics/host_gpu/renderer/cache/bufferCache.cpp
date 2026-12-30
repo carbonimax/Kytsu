@@ -2655,8 +2655,11 @@ void BufferCache::PublishFaultWindow(uint64_t vaddr, bool is_write) {
 			EagerNoteRead(vaddr, 1);
 			if (is_write && !IsRegionRegistered(vaddr, 1)) {
 				// Cache buffers cover whole tracker pages, so this page has nothing to download.
-				m_gpu_modified_ranges.Subtract(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE),
-				                               TRACKER_PAGE_SIZE);
+				{
+					std::lock_guard ranges_lock(m_gpu_ranges_mutex);
+					m_gpu_modified_ranges.Subtract(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE),
+					                               TRACKER_PAGE_SIZE);
+				}
 				m_memory_tracker.ReleaseUnownedRegion(vaddr, 1);
 				QueueBdaSync(vaddr, 1);
 				return;
