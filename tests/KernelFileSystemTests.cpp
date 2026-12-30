@@ -5,6 +5,7 @@
 #include "common/archive.h"
 #include "common/debugCounters.h"
 #include "common/file.h"
+#include "common/hostException.h"
 #include "ArchiveTestFixture.h"
 #include "FileTimeTestUtil.h"
 #include "common/logging/log.h"
@@ -48,6 +49,7 @@ int KYTY_SYSV_ABI SaveDataUmount2(uint32_t mode, const SaveDataMountPoint* mount
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -4184,6 +4186,106 @@ void CheckSocketWakeup() {
         "closed descriptor fails without clearing input fd_set");
 }
 
+#if !defined(KYTY_FEX_GUEST)
+constexpr uint64_t ClosedPageSize = 0x4000;
+uint64_t g_closed_page = 0;
+std::atomic<uint32_t> g_closed_page_faults {0};
+
+// Stands for the GPU fault handler: an ordinary access opens the page, a host call cannot.
+bool OpenClosedPage(const Common::HostException::ExceptionInfo &info) {
+  if (info.type != Common::HostException::ExceptionType::AccessViolation || g_closed_page == 0 ||
+      info.access_violation_vaddr < g_closed_page ||
+      info.access_violation_vaddr >= g_closed_page + ClosedPageSize) {
+    return false;
+  }
+  g_closed_page_faults.fetch_add(1, std::memory_order_relaxed);
+  return Libs::LibKernel::Memory::ProtectGuestHostMemory(
+      g_closed_page, ClosedPageSize, Common::VirtualMemory::Mode::ReadWrite);
+}
+
+// Game memory whose host page is closed, as when the GPU owns it, must work in every host call.
+void CheckHostCallsOnClosedPage() {
+  namespace Memory = Libs::LibKernel::Memory;
+  namespace Net = Libs::Network::Net;
+  constexpr std::string_view Text = "KernelFileSystemTests: text from a closed page\n";
+  constexpr auto TextSize = static_cast<int64_t>(Text.size());
+  g_closed_page = Memory::AllocateRuntimeMemory(
+      0, ClosedPageSize, Common::VirtualMemory::Mode::ReadWrite, "closed_page");
+  Check(g_closed_page != 0 && Memory::IsCpuReadable(g_closed_page, ClosedPageSize) &&
+            Memory::IsCpuWritable(g_closed_page, ClosedPageSize) &&
+            !Memory::IsCpuReadable(0x10, 4) && !Memory::IsCpuWritable(0x10, 4),
+        "only mapped game memory is reported as accessible");
+  Check(Common::HostException::InstallHandler(OpenClosedPage), "install the closed page handler");
+  auto *const page = reinterpret_cast<char *>(g_closed_page);
+  // Runs `call` on the closed page; true when it succeeded through an access that opened the page.
+  const auto closed = [](const auto &call) {
+    g_closed_page_faults.store(0);
+    return Memory::ProtectGuestHostMemory(g_closed_page, ClosedPageSize,
+                                          Common::VirtualMemory::Mode::NoAccess) &&
+           call() && g_closed_page_faults.load() != 0;
+  };
+
+  std::memcpy(page, Text.data(), Text.size());
+  const int fd = FileSystem::KernelOpen("/savedata0/closed-page.dat", 0x602, 0777);
+  std::array<char, Text.size()> stored {};
+  Check(fd >= 3 && closed([&] { return FileSystem::KernelWrite(fd, page, Text.size()) == TextSize; }) &&
+            FileSystem::KernelPread(fd, stored.data(), stored.size(), 0) == TextSize &&
+            std::memcmp(stored.data(), Text.data(), Text.size()) == 0 &&
+            FileSystem::KernelClose(fd) == OK,
+        "a file write from a closed page stores every byte");
+  Check(closed([&] { return FileSystem::KernelWrite(1, page, Text.size()) == TextSize; }),
+        "text output reads a closed page");
+
+  const auto [reader, writer] = CreateTcpPair();
+  Check(closed([&] { return Net::Send(writer, page, Text.size(), 0) == TextSize; }),
+        "a stream send reads a closed page");
+  std::memset(page, 0, Text.size());
+  Check(closed([&] { return Net::Recv(reader, page, Text.size(), 0x40) == TextSize; }) &&
+            std::memcmp(page, Text.data(), Text.size()) == 0,
+        "a stream receive fills a closed page");
+
+  const int enabled = 1;
+  int value = 0;
+  uint32_t value_size = sizeof(value);
+  std::memcpy(page, &enabled, sizeof(enabled));
+  Check(closed([&] { return Net::Setsockopt(writer, 0xffff, 0x0004, page, sizeof(enabled)) == 0; }),
+        "a socket option is read from a closed page");
+  std::memset(page, 0, sizeof(value));
+  Check(closed([&] { return Net::Getsockopt(writer, 0xffff, 0x0004, page, &value_size) == 0; }),
+        "a socket option is stored in a closed page");
+  std::memcpy(&value, page, sizeof(value));
+  // Winsock may report one byte for a boolean option.
+  Check(value != 0 && value_size != 0 && value_size <= sizeof(value),
+        "the stored socket option has its value");
+  Check(Net::SocketClose(reader) == 0 && Net::SocketClose(writer) == 0,
+        "close the closed page stream");
+
+  // A failed receive would lose the datagram.
+  const int receiver = Net::Socket(2, 2, 0);
+  const int sender = Net::Socket(2, 2, 0);
+  const int timeout = 2'000'000;
+  std::array<uint8_t, 16> address {16, 2, 0, 0, 127, 0, 0, 1};
+  uint32_t address_size = address.size();
+  Check(receiver >= 0 && sender >= 0 &&
+            Net::Bind(receiver, address.data(), address.size()) == 0 &&
+            Net::Getsockname(receiver, address.data(), &address_size) == 0 &&
+            Net::Setsockopt(receiver, 0xffff, 0x1106, &timeout, sizeof(timeout)) == 0 &&
+            Net::Sendto(sender, Text.data(), Text.size(), 0, address.data(), address_size) == TextSize,
+        "queue a datagram for the closed page");
+  std::memset(page, 0, Text.size());
+  Check(closed([&] { return Net::Recv(receiver, page, ClosedPageSize, 0) == TextSize; }) &&
+            std::memcmp(page, Text.data(), Text.size()) == 0,
+        "a datagram received into a closed page is not lost");
+  Check(Net::SocketClose(receiver) == 0 && Net::SocketClose(sender) == 0,
+        "close the closed page datagrams");
+
+  const auto released = std::exchange(g_closed_page, 0);
+  Check(Memory::FreeGuestMemory(released, ClosedPageSize) &&
+            !Memory::IsCpuReadable(released, 4) && !Memory::IsCpuWritable(released, 4),
+        "released game memory is no longer reported as accessible");
+}
+#endif
+
 } // namespace
 
 static void TestUnrealScreenPercentage() {
@@ -4393,6 +4495,9 @@ int main(int argc, char** argv) {
   CheckSocketWakeup();
   CheckGuestUdpLobbySocket();
   CheckSocketPeerName();
+#if !defined(KYTY_FEX_GUEST)
+  CheckHostCallsOnClosedPage();
+#endif
   FileSystem::Shutdown();
   CheckEtherAddressFormatting();
 #if defined(__linux__)
