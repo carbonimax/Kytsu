@@ -25,10 +25,12 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#include "common/file.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "kernel/descriptors.h"
 #include "kernel/fileSystem.h"
+#include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -2313,12 +2315,17 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 #endif
 	SocketLength len = static_cast<SocketLength>(*optlen);
 	void*        value = optval;
+	// The host cannot store into a guest page that is closed for the GPU.
+	alignas(8) std::array<char, 256> host_value {};
 	if (socket_timeout) {
 		if (*optlen < sizeof(int)) {
 			return SetGuestSocketError(Posix::POSIX_EINVAL);
 		}
 		value = &timeout;
 		len   = sizeof(timeout);
+	} else if (*optlen <= host_value.size() &&
+	           LibKernel::Memory::IsCpuWritable(reinterpret_cast<uint64_t>(optval), *optlen)) {
+		value = host_value.data();
 	}
 	if (::getsockopt(socket, ConvertSocketOptionLevel(level), optname, static_cast<char*>(value),
 	                 &len) != 0) {
@@ -2334,6 +2341,8 @@ int KYTY_SYSV_ABI Getsockopt(int s, int level, int optname, void* optval, uint32
 		    static_cast<int>(std::min<int64_t>(usec, std::numeric_limits<int>::max()));
 		std::memcpy(optval, &guest_timeout, sizeof(guest_timeout));
 		len = sizeof(guest_timeout);
+	} else if (value == host_value.data()) {
+		std::memcpy(optval, value, std::min<size_t>(static_cast<size_t>(len), *optlen));
 	}
 	if (socket_error && len >= static_cast<SocketLength>(sizeof(int))) {
 		auto* error = static_cast<int*>(optval);
@@ -2439,6 +2448,13 @@ int KYTY_SYSV_ABI Setsockopt(int s, int level, int optname, const void* optval, 
 		optval = &timeout;
 		optlen = sizeof(timeout);
 	}
+	// The host cannot load from a guest page that the GPU owns.
+	alignas(8) std::array<char, 256> host_value {};
+	if (!socket_timeout && optlen <= host_value.size() &&
+	    LibKernel::Memory::IsCpuReadable(reinterpret_cast<uint64_t>(optval), optlen)) {
+		std::memcpy(host_value.data(), optval, optlen);
+		optval = host_value.data();
+	}
 
 	if (::setsockopt(socket, ConvertSocketOptionLevel(level), optname,
 	                 static_cast<const char*>(optval), static_cast<SocketLength>(optlen)) != 0) {
@@ -2481,16 +2497,25 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 
 	const auto host_len = static_cast<SocketIoLength>(
 	    std::min<uint64_t>(len, std::numeric_limits<SocketIoLength>::max()));
+	// Copied before the call, not after a failure: the host can fail on a page the GPU owns after it
+	// sent the bytes before that page. Whole, so that the sends of two threads do not mix.
+	const auto*             data = static_cast<const char*>(buf);
+	std::unique_ptr<char[]> host_data;
+	if (LibKernel::Memory::IsCpuReadable(reinterpret_cast<uint64_t>(buf), host_len)) {
+		host_data.reset(new char[static_cast<size_t>(host_len)]);
+		std::memcpy(host_data.get(), buf, static_cast<size_t>(host_len));
+		data = host_data.get();
+	}
 	int64_t result = 0;
 	if (addr == nullptr) {
-		result = ::send(socket, static_cast<const char*>(buf), host_len, host_flags);
+		result = ::send(socket, data, host_len, host_flags);
 	} else {
 		sockaddr_storage host_addr {};
 		SocketLength     host_addrlen = 0;
 		if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 			return -1;
 		}
-		result = ::sendto(socket, static_cast<const char*>(buf), host_len, host_flags,
+		result = ::sendto(socket, data, host_len, host_flags,
 		                  reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen);
 	}
 	if (result < 0) {
@@ -2619,8 +2644,21 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 		return SetGuestSocketError(Posix::POSIX_EOPNOTSUPP);
 	}
 
-	const auto host_len = static_cast<SocketIoLength>(
+	auto host_len = static_cast<SocketIoLength>(
 	    std::min<uint64_t>(len, std::numeric_limits<SocketIoLength>::max()));
+	// Received into host memory first: the host cannot store into a guest page that is closed for the
+	// GPU, and a datagram is lost with the failed call.
+	auto*                   output = static_cast<char*>(buf);
+	std::unique_ptr<char[]> host_output;
+	if (LibKernel::Memory::IsCpuWritable(reinterpret_cast<uint64_t>(buf), host_len)) {
+		// A shorter count is only allowed to a call that neither peeks nor waits for all of it.
+		if ((host_flags & (MSG_PEEK | MSG_WAITALL)) == 0) {
+			host_len = static_cast<SocketIoLength>(
+			    std::min<uint64_t>(host_len, Common::GUEST_COPY_CHUNK));
+		}
+		host_output.reset(new char[static_cast<size_t>(host_len)]);
+		output = host_output.get();
+	}
 	sockaddr_storage host_addr {};
 	SocketLength     host_addrlen = sizeof(host_addr);
 	int64_t          result       = 0;
@@ -2630,7 +2668,7 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 		    ::getpeername(socket, reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen) != 0) {
 			return SetHostSocketError();
 		}
-		result = ReceiveStream(*state.transport, static_cast<char*>(buf), host_len, host_flags,
+		result = ReceiveStream(*state.transport, output, host_len, host_flags,
 		                       (flags & 0x80) != 0);
 		if (result < 0) {
 			return result;
@@ -2640,9 +2678,9 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 	{
 		state.transport.reset();
 		if (addr == nullptr) {
-			result = ::recv(socket, static_cast<char*>(buf), host_len, host_flags);
+			result = ::recv(socket, output, host_len, host_flags);
 		} else {
-			result = ::recvfrom(socket, static_cast<char*>(buf), host_len, host_flags,
+			result = ::recvfrom(socket, output, host_len, host_flags,
 			                    reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen);
 		}
 	}
@@ -2654,6 +2692,14 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 #endif
 	if (result < 0) {
 		return SetHostSocketError();
+	}
+	if (host_output != nullptr && result > 0) {
+		// The call may have blocked for long: the game may have unmapped the buffer meanwhile.
+		if (!LibKernel::Memory::IsCpuWritable(reinterpret_cast<uint64_t>(buf),
+		                                      static_cast<uint64_t>(result))) {
+			return SetGuestSocketError(Posix::POSIX_EFAULT);
+		}
+		std::memcpy(buf, host_output.get(), static_cast<size_t>(result));
 	}
 	if (addr != nullptr && ConvertHostSockaddr(&host_addr, host_addrlen, addr, addrlen) != 0) {
 		return -1;

@@ -3846,6 +3846,15 @@ void CheckSocketWakeup() {
             Net::Getsockopt(writer, 0xffff, 0x0200, &reuse_port, &reuse_port_size) == 0 &&
             reuse_port != 0,
         "Net SO_REUSEPORT reaches the host socket");
+  // Never mapped: the host call reports the address, our own copy would end the process.
+  auto *const unmapped = reinterpret_cast<void *>(uintptr_t {0x10});
+  Check(Net::Setsockopt(writer, 0xffff, 0x0004, unmapped, sizeof(int)) == -1 &&
+            *Libs::Posix::GetErrorAddr() == Libs::Posix::POSIX_EFAULT &&
+            Net::Getsockopt(writer, 0xffff, 0x0004, unmapped, &reuse_port_size) == -1 &&
+            *Libs::Posix::GetErrorAddr() == Libs::Posix::POSIX_EFAULT &&
+            Net::Send(writer, unmapped, 4, 0) == -1 &&
+            *Libs::Posix::GetErrorAddr() == Libs::Posix::POSIX_EFAULT,
+        "socket options and sends report an unmapped guest address");
 #endif
   int socket_error = -1;
   uint32_t error_size = sizeof(socket_error);
