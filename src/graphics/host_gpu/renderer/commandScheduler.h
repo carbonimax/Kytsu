@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/render.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -202,6 +203,8 @@ private:
 	// Requires the shared Vulkan queue lock.
 	[[nodiscard]] bool CheckRetiredSharedQueueLocked(const LibKernel::Memory::GpuCodePreparation* capture, std::queue<PendingOperation>* releases = nullptr, bool draw_uploads = false);
 	void BeginNext(std::source_location origin = std::source_location::current());
+	// KYTY_UPLOAD_HEAD: the command buffer that runs before the current one in its submission.
+	[[nodiscard]] vk::CommandBuffer RecordUploadHead();
 	void PriorityOperationsThread(std::stop_token stop);
 	void QueueOperation(std::queue<PendingOperation>& queue, Common::UniqueFunction<void>&& operation, uint64_t begin = 0, uint64_t end = UINT64_MAX, bool after_submission_fence = false);
 	void PopReady(std::queue<PendingOperation>& queue, uint64_t retired_tick);
@@ -219,6 +222,8 @@ private:
 	RenderContext&               m_context;
 	GraphicContext&              m_graphics;
 	CommandPool                  m_command_pool;
+	// Its own pool: the recorder thread may be recording into a buffer of the other one.
+	std::unique_ptr<CommandPool> m_head_pool;
 	CommandBuffer                m_command;
 	DynamicState                 m_dynamic_state;
 	std::queue<PendingOperation> m_pending_operations;

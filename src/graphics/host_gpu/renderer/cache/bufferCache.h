@@ -144,7 +144,8 @@ public:
 		EXIT("BufferCache: invalid utility-buffer usage\n");
 	}
 	[[nodiscard]] const Buffer* GetGdsBuffer() const noexcept { return &m_gds_buffer; }
-	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
+	// For binding only: a shader that gets the page table may reach any cached buffer.
+	[[nodiscard]] Buffer* GetBdaPageTableBuffer();
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
 	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
@@ -273,7 +274,13 @@ public:
 		return m_memory_tracker.CpuDirtyEpoch(vaddr, size);
 	}
 	// KYTY_BIND_MEMO: a kept binding still counts as a use of its buffer (GC age).
-	void TouchBinding(const Buffer& buffer) { TouchBuffer(buffer); }
+	void TouchBinding(const Buffer& buffer, uint64_t vaddr, uint64_t size) {
+		TouchBuffer(buffer);
+		NoteTouch(vaddr, size);
+	}
+	// KYTY_UPLOAD_HEAD (uploadHeadPolicy.h): the command buffer being recorded uses the bytes of a
+	// cached buffer over the range.
+	void NoteTouch(uint64_t vaddr, uint64_t size);
 	// KYTY_BIND_MEMO_STATS: synchronizations that uploaded CPU data, or that copied an image or
 	// went through imported memory (GPU thread).
 	[[nodiscard]] uint64_t SyncUploads() const noexcept { return m_sync_uploads; }
@@ -460,6 +467,10 @@ private:
 	                                     Common::SlotId image = {});
 	void BeginUploadBatch() noexcept;
 	void EndUploadBatch();
+	// KYTY_UPLOAD_HEAD: moves the copies to the head of the submission when nothing recorded in this
+	// command buffer uses their destination; false: the caller records them in place.
+	[[nodiscard]] bool HoistUpload(const Buffer& buffer, vk::Buffer source,
+	                               std::span<const vk::BufferCopy> copies);
 	// `may_defer`: a read-only synchronization, whose bytes may be copied later (see
 	// BeginDeferredUploads).
 	[[nodiscard]] vk::Buffer UploadCopies(Buffer& buffer, std::span<vk::BufferCopy> copies,

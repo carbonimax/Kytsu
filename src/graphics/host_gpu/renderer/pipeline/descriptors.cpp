@@ -2668,7 +2668,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				// The range is as clean as when it was bound: the lookup would find the same buffer
 				// and have nothing to upload.
 				GpuCapture::Touch(source.address, source.size);
-				cache.TouchBinding(*memo.buffer);
+				cache.TouchBinding(*memo.buffer, source.address, source.size);
 				prepared.buffers[index] = memo.info;
 				buffer_offset           = memo.offset;
 			} else {

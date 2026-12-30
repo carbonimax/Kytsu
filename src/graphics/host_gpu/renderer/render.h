@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#include "graphics/host_gpu/renderer/uploadHeadPolicy.h"
 #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -207,6 +208,11 @@ namespace DispatchChain {
 void Report(double seconds, uint64_t frames); // "PERF dchain" line in mode 2
 } // namespace DispatchChain
 
+// KYTY_UPLOAD_HEAD (uploadHeadPolicy.h): 0 = off, 1 (default) = on, 2 = on, with every upload checked
+// against the recorded Vulkan calls before it moves (uploadHeadCheck.h).
+[[nodiscard]] int         UploadHeadMode();
+[[nodiscard]] inline bool UploadHeadEnabled() { return UploadHeadMode() != 0; }
+
 class CommandBuffer {
 public:
 	~CommandBuffer() = default;
@@ -285,6 +291,11 @@ public:
 	// writes flushes the pending ones first (write-after-write order).
 	void DeferUploadCopies(vk::Buffer source, vk::Buffer destination,
 	                       std::span<const vk::BufferCopy> regions) const;
+	// KYTY_UPLOAD_HEAD: the cached-buffer ranges used so far, and the copies that run before the
+	// whole command buffer (the scheduler records them at submission).
+	[[nodiscard]] UploadHead::TouchLog& Touches() const noexcept { return m_touches; }
+	void HoistUploadCopies(vk::Buffer source, vk::Buffer destination,
+	                       std::span<const vk::BufferCopy> regions) const;
 	[[nodiscard]] GraphicContext&   GetGraphics() const noexcept { return m_graphics; }
 	[[nodiscard]] RenderContext&    GetContext() const noexcept { return m_context; }
 	[[nodiscard]] HW::Context& GetRegisters() const noexcept {
@@ -322,6 +333,13 @@ private:
 	};
 	mutable std::vector<PendingUploadCopy> m_upload_copies;
 	mutable std::vector<vk::BufferCopy>    m_upload_regions; // flush scratch
+	mutable std::vector<PendingUploadCopy> m_head_copies;    // HoistUploadCopies
+	mutable UploadHead::TouchLog           m_touches;
+	// The barrier before a batch of copies and the copies, then the barrier after them.
+	static void RecordUploadCopies(vk::CommandBuffer buffer, std::vector<PendingUploadCopy>& copies,
+	                               std::vector<vk::BufferCopy>& regions);
+	static void RecordUploadPost(vk::CommandBuffer buffer);
+	void        RecordHeadUploads(vk::CommandBuffer head);
 	mutable vk::PipelineStageFlags m_draw_write_stages {};
 	mutable uint64_t               m_draw_write_epoch = 0;
 	mutable DispatchChain::State   m_dispatch_chain;

@@ -729,6 +729,14 @@ void MaybeReport(void (*before_report)(void*), void* context) noexcept {
 	            static_cast<double>(n(Counter::GuestMappedReadUploadBytes)) / 1048576.0,
 	            static_cast<double>(n(Counter::GuestImportedReadBytes)) / 1048576.0,
 	            static_cast<double>(n(Counter::GuestImportedImageReadBytes)) / 1048576.0);
+	std::printf("PERF uploadhead %.1fs: frames=%" PRIu64 " in_place_groups=%" PRIu64 " heads=%" PRIu64 " moved=%" PRIu64
+	            " copies=%" PRIu64 " bytes=%.1fMiB touched=%" PRIu64 " unknown=%" PRIu64 " decide=%.2fms notes=%" PRIu64
+	            " seen=%" PRIu64 " missed=%" PRIu64 "\n",
+	            seconds, n(Counter::Frames), n(Counter::UploadInPlaceGroups), n(Counter::UploadHeadSubmits),
+	            n(Counter::UploadHeadMoved), n(Counter::UploadHeadCopies),
+	            static_cast<double>(n(Counter::UploadHeadBytes)) / 1048576.0, n(Counter::UploadHeadTouched),
+	            n(Counter::UploadHeadUnknown), ms(Counter::UploadHeadNs), n(Counter::UploadHeadNotes),
+	            n(Counter::UploadHeadSeen), n(Counter::UploadHeadMissed));
 	if (n(Counter::PatchDraws) + n(Counter::TessPipelines) != 0) {
 		std::printf("PERF tess %.1fs: patch_draws=%" PRIu64 " per_frame=%.1f %s pipelines=%" PRIu64
 		            " miss=%" PRIu64 "/%.0fms\n",

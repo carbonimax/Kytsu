@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/guestMemory.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -15,6 +16,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 namespace Libs::Graphics {
 
@@ -71,46 +74,92 @@ void CommandBuffer::DeferUploadCopies(vk::Buffer source, vk::Buffer destination,
 	m_upload_post_pending = true;
 }
 
+int UploadHeadMode() {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_UPLOAD_HEAD");
+		// The FEX frontend proves its command buffers empty and reads through leases: never there.
+		const int m = Common::GuestMemory::FexDomain() ? 0 : value == nullptr ? 1 : std::atoi(value);
+		if (value != nullptr && m != 0) {
+			std::printf("BufferCache: KYTY_UPLOAD_HEAD=%d (uploads moved to the head of the submission%s)\n", m,
+			            m == 2 ? ", checked" : "");
+		}
+		return m;
+	}();
+	return mode;
+}
+
+void CommandBuffer::HoistUploadCopies(vk::Buffer source, vk::Buffer destination,
+                                      std::span<const vk::BufferCopy> regions) const {
+	m_handle_used.store(true, std::memory_order_relaxed);
+	for (const auto& region: regions) {
+		// Contiguous in both buffers with the last copy (pages uploaded in order): extend it.
+		if (!m_head_copies.empty()) {
+			auto& last = m_head_copies.back();
+			if (last.source == source && last.destination == destination &&
+			    last.region.srcOffset + last.region.size == region.srcOffset &&
+			    last.region.dstOffset + last.region.size == region.dstOffset) {
+				last.region.size += region.size;
+				continue;
+			}
+		}
+		m_head_copies.push_back({source, destination, region});
+	}
+}
+
+void CommandBuffer::RecordHeadUploads(vk::CommandBuffer head) {
+	RecordUploadCopies(head, m_head_copies, m_upload_regions);
+	RecordUploadPost(head);
+}
+
 void CommandBuffer::FlushUploadPost() const {
 	m_handle_used.store(true, std::memory_order_relaxed);
 	m_upload_post_pending = false;
+	PerfStats::Add(PerfStats::Counter::UploadInPlaceGroups, 1);
 	if (!m_upload_copies.empty()) {
-		// Everything recorded before orders and becomes visible before the batch's copies (global
-		// scope: the copies may target several buffers). A dispatch chain may still be pending
-		// here (uploads record outside Handle()); this barrier then also orders the chained
-		// dispatches' reads and writes before the copies, as the chain's trailing barrier would,
-		// and the trailing barrier below makes the copies visible to the next dispatch.
-		vk::MemoryBarrier2 before {};
-		before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
-		before.srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
-		before.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
-		before.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
-		vk::DependencyInfo leading {};
-		leading.dependencyFlags    = vk::DependencyFlagBits::eByRegion;
-		leading.memoryBarrierCount = 1;
-		leading.pMemoryBarriers    = &before;
-		m_buffer.pipelineBarrier2(leading);
-		// One copy per source and destination pair, pairs in first-use order. Destination ranges
-		// do not overlap (DeferUploadCopies), so the order of the regions does not matter.
-		for (size_t i = 0; i < m_upload_copies.size(); i++) {
-			const auto source      = m_upload_copies[i].source;
-			const auto destination = m_upload_copies[i].destination;
-			if (!source) {
-				continue; // already recorded with an earlier entry of its pair
-			}
-			m_upload_regions.clear();
-			for (size_t j = i; j < m_upload_copies.size(); j++) {
-				auto& pending = m_upload_copies[j];
-				if (pending.source == source && pending.destination == destination) {
-					m_upload_regions.push_back(pending.region);
-					pending.source = nullptr;
-				}
-			}
-			m_buffer.copyBuffer(source, destination, static_cast<uint32_t>(m_upload_regions.size()),
-			                    m_upload_regions.data());
-		}
-		m_upload_copies.clear();
+		RecordUploadCopies(m_buffer, m_upload_copies, m_upload_regions);
 	}
+	RecordUploadPost(m_buffer);
+}
+
+void CommandBuffer::RecordUploadCopies(vk::CommandBuffer buffer, std::vector<PendingUploadCopy>& copies,
+                                       std::vector<vk::BufferCopy>& regions) {
+	// Everything recorded before orders and becomes visible before the batch's copies (global
+	// scope: the copies may target several buffers). A dispatch chain may still be pending
+	// here (uploads record outside Handle()); this barrier then also orders the chained
+	// dispatches' reads and writes before the copies, as the chain's trailing barrier would,
+	// and the trailing barrier (RecordUploadPost) makes the copies visible to the next dispatch.
+	vk::MemoryBarrier2 before {};
+	before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	before.srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
+	before.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	before.dstAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	vk::DependencyInfo leading {};
+	leading.dependencyFlags    = vk::DependencyFlagBits::eByRegion;
+	leading.memoryBarrierCount = 1;
+	leading.pMemoryBarriers    = &before;
+	buffer.pipelineBarrier2(leading);
+	// One copy per source and destination pair, pairs in first-use order. Destination ranges
+	// do not overlap (DeferUploadCopies, TouchLog), so the order of the regions does not matter.
+	for (size_t i = 0; i < copies.size(); i++) {
+		const auto source      = copies[i].source;
+		const auto destination = copies[i].destination;
+		if (!source) {
+			continue; // already recorded with an earlier entry of its pair
+		}
+		regions.clear();
+		for (size_t j = i; j < copies.size(); j++) {
+			auto& pending = copies[j];
+			if (pending.source == source && pending.destination == destination) {
+				regions.push_back(pending.region);
+				pending.source = nullptr;
+			}
+		}
+		buffer.copyBuffer(source, destination, static_cast<uint32_t>(regions.size()), regions.data());
+	}
+	copies.clear();
+}
+
+void CommandBuffer::RecordUploadPost(vk::CommandBuffer buffer) {
 	// All copies of the batch complete and become visible before any later command.
 	vk::MemoryBarrier2 after {};
 	after.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
@@ -121,7 +170,7 @@ void CommandBuffer::FlushUploadPost() const {
 	dependency.dependencyFlags    = vk::DependencyFlagBits::eByRegion;
 	dependency.memoryBarrierCount = 1;
 	dependency.pMemoryBarriers    = &after;
-	m_buffer.pipelineBarrier2(dependency);
+	buffer.pipelineBarrier2(dependency);
 }
 
 void CommandBuffer::Begin() {
@@ -130,6 +179,10 @@ void CommandBuffer::Begin() {
 	m_dispatch_recording = false;
 	m_handle_used.store(false, std::memory_order_relaxed);
 	if (m_upload_post_pending) FlushUploadPost();
+	if (UploadHeadEnabled()) {
+		PerfStats::Add(PerfStats::Counter::UploadHeadNotes, m_touches.Size());
+		m_touches.Restart();
+	}
 	auto buffer = m_buffer;
 
 	vk::CommandBufferBeginInfo begin_info {};

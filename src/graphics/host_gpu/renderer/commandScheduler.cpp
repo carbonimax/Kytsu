@@ -21,6 +21,7 @@
 #include "fex/fexGuest.h"
 #endif
 #include "graphics/host_gpu/renderer/unmapWaitPolicy.h"
+#include "graphics/host_gpu/renderer/uploadHeadCheck.h"
 
 #include <algorithm>
 #include <array>
@@ -51,7 +52,8 @@ namespace {
 // thread after the command buffer's recorded calls (CmdRecord::Call copies this record).
 struct DeferredSubmit {
 	GraphicContext*   graphics;
-	vk::CommandBuffer buffer;
+	std::array<vk::CommandBuffer, 2> buffers;
+	uint32_t          buffer_count;
 	SubmitInfo        submit;
 	uint64_t          tick;
 
@@ -68,8 +70,8 @@ struct DeferredSubmit {
 		submit_info.waitSemaphoreCount   = d.submit.num_wait_semaphores;
 		submit_info.pWaitSemaphores      = d.submit.wait_semaphores.data();
 		submit_info.pWaitDstStageMask    = d.submit.wait_stages.data();
-		submit_info.commandBufferCount   = 1;
-		submit_info.pCommandBuffers      = &d.buffer;
+		submit_info.commandBufferCount   = d.buffer_count;
+		submit_info.pCommandBuffers      = d.buffers.data();
 		submit_info.signalSemaphoreCount = d.submit.num_signal_semaphores;
 		submit_info.pSignalSemaphores    = d.submit.signal_semaphores.data();
 		vk::Result result;
@@ -425,6 +427,9 @@ void CommandScheduler::StartOperation() {
 		std::lock_guard lock(m_operation_mutex);
 		SealReleasesLocked();
 	}
+	if (UploadHeadEnabled()) {
+		m_command.m_touches.StartOperation();
+	}
 	PopPendingOperations();
 }
 
@@ -688,6 +693,10 @@ CommandBuffer& CommandScheduler::BeginCommand() {
 		m_capturing = capture;
 		// Before Begin: with KYTY_CP_RECORD_SUBMIT the recorder thread also begins the buffer.
 		CmdRecord::SetTarget(capture ? m_command.m_buffer : vk::CommandBuffer {});
+		// Not for the presenter's scheduler, which begins its command buffers on another thread.
+		if (UploadHeadMode() == 2) {
+			UploadHead::Check::Begin(m_command.m_buffer);
+		}
 	}
 	m_command.Begin();
 	GpuMarkers::SetCommandBuffer(m_record_main ? GpuMarkers::Stream::Render : GpuMarkers::Stream::Present,
@@ -765,6 +774,22 @@ bool CommandScheduler::IdleSubmitDue() {
 	return m_master.KnownGpuTick() >= submitted;
 }
 
+vk::CommandBuffer CommandScheduler::RecordUploadHead() {
+	if (m_head_pool == nullptr) {
+		m_head_pool = std::make_unique<CommandPool>(m_graphics, m_master);
+	}
+	const auto                 buffer = m_head_pool->Commit(); // of the tick being submitted
+	vk::CommandBufferBeginInfo begin {};
+	begin.flags      = vk::CommandBufferUsageFlagBits::eOneTimeSubmit;
+	const auto begun = buffer.begin(&begin);
+	EXIT_NOT_IMPLEMENTED(begun != vk::Result::eSuccess);
+	m_command.RecordHeadUploads(buffer);
+	const auto ended = buffer.end();
+	EXIT_NOT_IMPLEMENTED(ended != vk::Result::eSuccess);
+	PerfStats::Add(PerfStats::Counter::UploadHeadSubmits, 1);
+	return buffer;
+}
+
 uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location origin) {
 	EXIT_IF(GpuCodePreparing() && !m_gpu_code_flush);
 	CpSplitProf::NoteSubmitOrWait();
@@ -809,8 +834,13 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location origin
 	if (m_record_main) {
 		CmdRecord::SetTarget(nullptr);
 	}
-	const auto buffer   = m_command.m_buffer;
-	auto&      graphics = m_graphics;
+	std::array<vk::CommandBuffer, 2> buffers {m_command.m_buffer};
+	uint32_t                         buffer_count = 1;
+	if (!m_command.m_head_copies.empty()) {
+		buffers      = {RecordUploadHead(), m_command.m_buffer};
+		buffer_count = 2;
+	}
+	auto& graphics = m_graphics;
 	EXIT_IF(graphics.queue == nullptr);
 
 	vk::Result result;
@@ -823,7 +853,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location origin
 		submit.AddSignal(m_master.Handle(), tick);
 		DeferredSubmit deferred {};
 		deferred.graphics = &graphics;
-		deferred.buffer   = buffer;
+		deferred.buffers  = buffers;
+		deferred.buffer_count = buffer_count;
 		deferred.submit   = submit;
 		deferred.tick     = tick;
 		CmdRecord::Call(&DeferredSubmit::Run, &deferred, sizeof(deferred));
@@ -847,8 +878,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit, std::source_location origin
 		submit_info.waitSemaphoreCount   = submit.num_wait_semaphores;
 		submit_info.pWaitSemaphores      = submit.wait_semaphores.data();
 		submit_info.pWaitDstStageMask    = submit.wait_stages.data();
-		submit_info.commandBufferCount   = 1;
-		submit_info.pCommandBuffers      = &buffer;
+		submit_info.commandBufferCount   = buffer_count;
+		submit_info.pCommandBuffers      = buffers.data();
 		submit_info.signalSemaphoreCount = submit.num_signal_semaphores;
 		submit_info.pSignalSemaphores    = submit.signal_semaphores.data();
 
