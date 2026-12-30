@@ -215,19 +215,16 @@ public:
 	// RenderContext::TryCpuWriteFault: like a guest write fault on `page` that needs no flush, without read-ahead.
 	// Refuses on GPU-written bytes or a queued or eager readback over the page, and on a busy lock.
 	[[nodiscard]] bool TryCpuWriteFault(uint64_t page) {
-		{
-			std::unique_lock ranges(m_gpu_ranges_mutex,std::try_to_lock);
-			if (!ranges.owns_lock() || m_gpu_modified_ranges.Intersects(page,TRACKER_PAGE_SIZE)) return false;
-			std::unique_lock pending(m_pending_mutex,std::try_to_lock);
-			if (!pending.owns_lock()) return false;
-			for (const auto& publish:m_pending_publishes) if (publish.begin<page+TRACKER_PAGE_SIZE && page<publish.end) return false;
-			std::unique_lock eager(m_eager_mutex,std::try_to_lock);
-			if (!eager.owns_lock()) return false;
-			for (const auto& entry:m_eager_publishes) if (entry->ranges.Intersects(page,TRACKER_PAGE_SIZE)) return false;
-			if (!m_memory_tracker.TryCpuWriteFault(page)) return false;
-		}
-		QueueBdaSync(page,TRACKER_PAGE_SIZE);
-		return true;
+		std::unique_lock ranges(m_gpu_ranges_mutex,std::try_to_lock);
+		if (!ranges.owns_lock() || m_gpu_modified_ranges.Intersects(page,TRACKER_PAGE_SIZE)) return false;
+		std::unique_lock pending(m_pending_mutex,std::try_to_lock);
+		if (!pending.owns_lock()) return false;
+		for (const auto& publish:m_pending_publishes) if (publish.begin<page+TRACKER_PAGE_SIZE && page<publish.end) return false;
+		std::unique_lock eager(m_eager_mutex,std::try_to_lock);
+		if (!eager.owns_lock()) return false;
+		for (const auto& entry:m_eager_publishes) if (entry->ranges.Intersects(page,TRACKER_PAGE_SIZE)) return false;
+		// Queued before the page turns writable, as in InvalidateFaultMemory.
+		return m_memory_tracker.TryCpuWriteFault(page,[this,page] { QueueBdaSync(page,TRACKER_PAGE_SIZE); });
 	}
 	// GPU thread: the tracker page of vaddr may hold GPU-written bytes (page bits only).
 	[[nodiscard]] bool MaybeGpuModifiedPage(uint64_t vaddr) {
