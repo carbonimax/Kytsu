@@ -72515,6 +72515,8 @@ void CheckGpuMarkers(bool simulated_loss) {
   const bool on = GpuMarkers::g_enabled;
   if (GpuMarkers::Requested() && !on) {
     std::printf("[compute] %-32s skipped (no VK_AMD_buffer_marker)\n", name);
+    renderer.ShutdownGpu();
+    VideoOut::VideoOutShutdown();
     return;
   }
   g_marker_write = std::exchange(
