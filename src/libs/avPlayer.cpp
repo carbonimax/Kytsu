@@ -1215,13 +1215,14 @@ private:
 	// so it never overtakes such a thread. Start, Jump and stream changes drop it and re-arm it.
 	// Without an event thread it returns true once, and the caller reports STATE_STOP.
 	bool ReportNaturalEndNoLock() {
-		if (state != State::Playing || loop || pipeline_failed || !DrainedNoLock()) {
+		// Playback that failed ends here as well, even when it loops.
+		if (state != State::Playing || (!pipeline_failed && (loop || !DrainedNoLock()))) {
 			return false;
 		}
 		const bool caller_reports = events == nullptr && !end_reported;
 		if (!end_reported) {
 			end_reported = true;
-			if (video_id) {
+			if (video_id && !pipeline_failed) {
 				::printf("AvPlayer video reached the end\n");
 			}
 			if (events != nullptr) {
@@ -1604,7 +1605,8 @@ private:
 		}
 		if (result < 0) {
 			LOGF("\t avcodec_send_packet %s failed: %s\n", kind, fferr(result).c_str());
-			return false;
+			// A damaged packet costs its own frame only.
+			return result == AVERROR_INVALIDDATA;
 		}
 		return ReceiveFrames(codec, timestamp_offset, buffers, frames, prepare, kind);
 	}
@@ -1624,6 +1626,9 @@ private:
 			if (result < 0) {
 				LOGF("\t avcodec_receive_frame %s failed: %s\n", kind, fferr(result).c_str());
 				av_frame_free(&frame);
+				if (result == AVERROR_INVALIDDATA) {
+					continue; // The decoder has dropped the damaged packet.
+				}
 				return false;
 			}
 			auto buffer = buffers.WaitPop(worker_stop);

@@ -5844,6 +5844,80 @@ void TestAtrac9WaveformJoining() {
 	}
 }
 
+void TestAtrac9DamagedFrame() {
+	// Three superframes of four frames of 128 samples; the second frame of the second one is
+	// damaged. It may not be the first of a superframe, nor may a first frame reuse earlier band
+	// parameters.
+	std::array<uint8_t, 576> encoded {};
+	for (size_t superframe = 0; superframe < 3; ++superframe) {
+		for (size_t i = 0; i < 4; ++i) {
+			auto* frame = encoded.data() + superframe * 192 + i * ATRAC9_MONO_BLOCK.size();
+			std::copy(ATRAC9_MONO_BLOCK.begin(), ATRAC9_MONO_BLOCK.end(), frame);
+			if (i != 0) frame[0] |= 0x80;
+		}
+	}
+	auto damaged = encoded;
+	damaged[192 + 36] = 0x40;
+	const auto play = [](const std::array<uint8_t, 576>& data, const Ngs2WaveformBlock& block,
+	                     size_t split, LoopCallbacks& log, uint32_t samples) {
+		auto f = std::make_unique<Fixture>(24000);
+		f->voice.SetupSampler({NGS2_WAVEFORM_TYPE_ATRAC9, 1, 24000, 0xfe4005f0});
+		f->voice.state          = Ngs2VoicePlayState::Playing;
+		f->voice.callback       = reinterpret_cast<uintptr_t>(&RecordLoopCallback);
+		f->voice.callback_data  = reinterpret_cast<uintptr_t>(&log);
+		f->voice.callback_flags = 3;
+		f->Pitch(2.0f);
+		auto       first = block;
+		const auto rest  = Ngs2WaveformBlock {split, block.data_size - split, 0, 0, 0, 0, 123};
+		if (split != 0) first.data_size = split;
+		Check(f->QueueBlocks(data.data(), &first, 1, split != 0) == OK &&
+		          (split == 0 || f->QueueBlocks(data.data(), &rest, 1, 0x12) == OK),
+		      "damaged stream could not be queued");
+		f->Render(samples);
+		return f;
+	};
+	const Ngs2WaveformBlock whole {0, encoded.size(), 0, 0, 1536, 0, 123};
+	LoopCallbacks reference_log;
+	const auto    reference = play(encoded, whole, 0, reference_log, 1700);
+	const auto*   expected  = reference->voice.samples.data() + 3;
+	// The damage may lie in one block or across two.
+	for (size_t split: {size_t {0}, size_t {240}}) {
+		LoopCallbacks log;
+		const auto    f   = play(damaged, whole, split, log, 1700);
+		const auto*   got = f->voice.samples.data() + 3;
+		Check(std::equal(got, got + 640, expected),
+		      "a damaged frame changed the sound before it");
+		Check(std::all_of(got + 640, got + 1024, [](float sample) { return sample == 0; }),
+		      "the rest of a damaged superframe is not silent");
+		Check(std::equal(got + 1024, got + 1536, expected),
+		      "the superframe after a damaged one did not start afresh");
+		Check(f->voice.state == Ngs2VoicePlayState::Empty && f->voice.decoded_samples == 1536 &&
+		          f->voice.decoded_bytes == encoded.size() &&
+		          log.events.size() == (split == 0 ? 1u : 2u),
+		      "a damaged frame changed the progress of its blocks");
+	}
+	// The damaged superframe loops: skip ends inside it, then the sample count.
+	const Ngs2WaveformBlock loop {192, 192, 3, 150, 250, 0, 123};
+	LoopCallbacks           loop_log;
+	const auto              looped = play(damaged, loop, 0, loop_log, 800);
+	Check(looped->voice.state == Ngs2VoicePlayState::Empty &&
+	          looped->voice.decoded_samples == 750 &&
+	          loop_log.events ==
+	              std::vector<std::pair<uint32_t, uint32_t>> {{2, 1}, {2, 2}, {1, 0}} &&
+	          std::all_of(looped->voice.samples.begin(), looped->voice.samples.end(),
+	                      [](float sample) { return sample == 0; }),
+	      "a looping damaged block lost its length or its callbacks");
+	// The samples end in the frame before the damage, which only the drain of the superframe reads.
+	const Ngs2WaveformBlock ends_before {192, 192, 2, 0, 128, 0, 123};
+	LoopCallbacks           end_log;
+	const auto              ended = play(damaged, ends_before, 0, end_log, 300);
+	Check(ended->voice.state == Ngs2VoicePlayState::Empty &&
+	          ended->voice.decoded_samples == 256 && end_log.events.size() == 2 &&
+	          std::equal(expected, expected + 128, ended->voice.samples.data() + 3) &&
+	          std::equal(expected, expected + 128, ended->voice.samples.data() + 3 + 128),
+	      "damage after the last sample of a block changed its sound");
+}
+
 void TestWaveformReadAddress() {
 	Fixture       f(48000, 2);
 	f.system.option.num_grain_samples = 1;
@@ -6372,6 +6446,7 @@ int main() {
 	TestLoopCallbacksAndExit(Ngs2RackType::Sampler);
 	TestLoopCallbacksAndExit(Ngs2RackType::CustomSampler);
 	TestAtrac9Looping();
+	TestAtrac9DamagedFrame();
 	TestAtrac9WaveformJoining();
 	TestAtrac9CalculatedBlockPlayback();
 	TestWaveformReadAddress();

@@ -146,6 +146,7 @@ struct Callbacks {
 	// read through AMPR, which accepts only guest memory.
 	const GuestHeap* heap = nullptr;
 	bool foreign_buffer = false;
+	uint64_t missing_bytes = 0; // reported by Size, absent from data
 };
 int KYTY_SYSV_ABI Open(void* object, const char*) {
 	++static_cast<Callbacks*>(object)->opens;
@@ -167,7 +168,10 @@ int KYTY_SYSV_ABI Read(void* object, uint8_t* buffer, uint64_t offset, uint32_t 
 	std::memcpy(buffer, state.data.data() + offset, bytes);
 	return static_cast<int>(bytes);
 }
-uint64_t KYTY_SYSV_ABI Size(void* object) { return static_cast<Callbacks*>(object)->data.size(); }
+uint64_t KYTY_SYSV_ABI Size(void* object) {
+	const auto& state = *static_cast<Callbacks*>(object);
+	return state.data.size() + state.missing_bytes;
+}
 
 struct VideoMemory {
 	unsigned allocations        = 0;
@@ -785,6 +789,49 @@ void TakeWholeStream(Source& source, bool (Source::*take)(Info*), const char* me
 	} while (info.time_stamp < last_ms);
 }
 
+void* KYTY_SYSV_ABI AllocateReadBuffer(void* object, uint32_t, uint32_t size) {
+	return Allocate(object, 0x100, size);
+}
+
+// A damaged packet costs its frame, and playback that cannot go on still ends for the game.
+void CheckDamagedStreams(const std::filesystem::path& root) {
+	std::vector<uint8_t> movie;
+	for (unsigned i = 0; i < 24; ++i) {
+		auto frame = VideoFrame(i);
+		if (i == 12) {
+			frame[43] &= 0x1f; // quantizer 0, which no MPEG-4 frame has
+		}
+		movie.insert(movie.end(), frame.begin(), frame.end());
+	}
+	{
+		Common::File output;
+		Check(output.Create(root / "damaged.m4v"), "create damaged fixture");
+		output.Write(movie.data(), static_cast<uint32_t>(movie.size()));
+	}
+	const auto play = [](const AvPlayerFileReplacement& files, const char* path, bool looping) {
+		VideoMemory memory;
+		Events      events;
+		const AvPlayerMemAllocator allocator {&memory, AllocateReadBuffer, Deallocate, Allocate, Deallocate};
+		auto* player = create_player(allocator, files, {&events, RecordStopEvent}, false, 6);
+		Check(add_source(player, path, AvPlayerSourceFileMp4) == 0, "add damaged source");
+		Check(AvPlayerSetAvSyncMode(player, 1) == 0, "free-running damaged video");
+		Check(AvPlayerSetLooping(player, looping) == 0, "set looping");
+		Check(AvPlayerStart(player) == 0, "start damaged playback");
+		const auto frames = PlayToEnd(player);
+		Check(events.Is(AVPLAYER_EVENT_STATE_STOP, 1), "a damaged stream did not report its end");
+		Check(AvPlayerClose(player) == 0, "close damaged player");
+		return frames;
+	};
+	Check(play({}, "/app0/damaged.m4v", false) == 23, "a damaged packet cost more than its frame");
+	// The file is shorter than its size says, so reading it fails even when it loops.
+	Callbacks callbacks {movie};
+	callbacks.missing_bytes = 1;
+	const AvPlayerFileReplacement files {&callbacks, Open, Close, Read, Size};
+	for (const bool looping: {false, true}) {
+		play(files, "callback", looping);
+	}
+}
+
 void CheckStreamsAreIndependent(const std::filesystem::path& root) {
 	WriteFilm(root / "film.avi");
 	VideoMemory memory;
@@ -927,6 +974,7 @@ int main() {
 	CheckAudioStopEvent(root);
 	CheckStreamsAreIndependent(root);
 	CheckPacketLimits();
+	CheckDamagedStreams(root);
 	std::error_code error;
 	std::filesystem::remove_all(root, error);
 	Check(!error, "release all archive handles");

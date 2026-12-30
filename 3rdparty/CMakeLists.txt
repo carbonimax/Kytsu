@@ -228,8 +228,34 @@ if (NOT TARGET FFmpeg::ffmpeg)
 	add_library(FFmpeg::ffmpeg ALIAS ffmpeg)
 endif()
 
+# LibAtrac9 lacks two limits: ATRAC9 stores a fine coefficient on at most 16 bits, not 18, and only
+# 13 to 20 quantization units can be extended, but a damaged frame may ask for others.
 file(GLOB LIBATRAC9_SOURCES LibAtrac9/C/src/*.c)
-add_library(LibAtrac9 STATIC ${LIBATRAC9_SOURCES})
+list(FILTER LIBATRAC9_SOURCES EXCLUDE REGEX "/(bit_allocation|unpack)\\.c$")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+	LibAtrac9/C/src/bit_allocation.c LibAtrac9/C/src/unpack.c)
+file(READ LibAtrac9/C/src/bit_allocation.c LIBATRAC9_BIT_ALLOCATION)
+string(REPLACE "channel->Precisions[i] - 15;" "Min(channel->Precisions[i] - 15, 15);"
+	LIBATRAC9_BIT_ALLOCATION_FIXED "${LIBATRAC9_BIT_ALLOCATION}")
+if (LIBATRAC9_BIT_ALLOCATION_FIXED STREQUAL LIBATRAC9_BIT_ALLOCATION)
+	message(FATAL_ERROR "LibAtrac9 no longer has the line that limits a fine coefficient to 16 bits")
+endif()
+file(CONFIGURE OUTPUT libatrac9_bit_allocation.c CONTENT "${LIBATRAC9_BIT_ALLOCATION_FIXED}" @ONLY)
+file(READ LibAtrac9/C/src/unpack.c LIBATRAC9_UNPACK)
+string(REPLACE "bexBand = BexGroupInfo[block->QuantizationUnitCount - 13].BandCount;"
+	"if (block->QuantizationUnitCount >= 13 && block->QuantizationUnitCount <= 20) bexBand = BexGroupInfo[block->QuantizationUnitCount - 13].BandCount;"
+	LIBATRAC9_UNPACK_INDEXED "${LIBATRAC9_UNPACK}")
+string(REPLACE "BexReadHeader(&block->Channels[0], br, bexBand);"
+	"if (block->QuantizationUnitCount < 13 || block->QuantizationUnitCount > 20) return ERR_UNPACK_EXTENSION_DATA_INVALID; BexReadHeader(&block->Channels[0], br, bexBand);"
+	LIBATRAC9_UNPACK_FIXED "${LIBATRAC9_UNPACK_INDEXED}")
+if (LIBATRAC9_UNPACK_INDEXED STREQUAL LIBATRAC9_UNPACK OR
+		LIBATRAC9_UNPACK_FIXED STREQUAL LIBATRAC9_UNPACK_INDEXED)
+	message(FATAL_ERROR "LibAtrac9 no longer has the lines that read the extension parameters")
+endif()
+file(CONFIGURE OUTPUT libatrac9_unpack.c CONTENT "${LIBATRAC9_UNPACK_FIXED}" @ONLY)
+add_library(LibAtrac9 STATIC ${LIBATRAC9_SOURCES}
+	"${CMAKE_CURRENT_BINARY_DIR}/libatrac9_bit_allocation.c"
+	"${CMAKE_CURRENT_BINARY_DIR}/libatrac9_unpack.c")
 target_include_directories(LibAtrac9 PUBLIC LibAtrac9/C/src)
 if(MSVC)
 	target_compile_options(LibAtrac9 PRIVATE /W0)

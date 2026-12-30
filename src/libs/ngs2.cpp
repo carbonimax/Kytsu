@@ -2788,7 +2788,7 @@ static bool Ngs2DecodeFrame(Ngs2VoiceInternal& voice) {
 			}
 		}
 		const bool pending = !voice.compressed_input.empty();
-		const auto result  = voice.decoder->Decode(
+		auto       result  = voice.decoder->Decode(
 		    pending ? voice.compressed_input.data() : block.data + block.data_cursor,
 		    pending ? voice.compressed_input.size() : block.info.data_size - block.data_cursor,
 		    frame.data(), frame.size() * sizeof(float), false,
@@ -2804,6 +2804,22 @@ static bool Ngs2DecodeFrame(Ngs2VoiceInternal& voice) {
 				return false;
 			}
 			continue;
+		}
+		if ((result.result & Ajm::AJM_RESULT_CODEC_ERROR) != 0) {
+			// The frames after a damaged one cannot be found, so the rest of its superframe is
+			// silent. When a good frame came first, only the samples after the block's end are lost.
+			LOGF("NGS2: damaged ATRAC9 frame, error %d\n", result.internal_result);
+			const auto skipped = voice.decoder->SkipSuperframe();
+			if (result.frames == 0) {
+				const auto dropped = std::min(voice.skip_remaining, skipped.samples);
+				voice.skip_remaining -= dropped;
+				const auto silent =
+				    std::min(skipped.samples - dropped, voice.duration_remaining);
+				frame.assign(std::max(frame.size(), size_t(silent) * voice.channels), 0.0f);
+				result.output_written = size_t(silent) * voice.channels * sizeof(float);
+			}
+			result.input_consumed += skipped.bytes;
+			result.result = OK;
 		}
 		EXIT_NOT_IMPLEMENTED(result.result != OK || result.input_consumed == 0);
 		if (pending) {
