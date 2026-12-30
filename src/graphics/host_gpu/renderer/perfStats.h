@@ -249,6 +249,8 @@ enum class Counter : uint32_t {
 	RiDiffs,
 	RiResourceDiffs, // the address said same resource, the full comparison did not
 	RiRaced,         // only the image differed, and the texture cache epoch moved between the lookups
+	RiSlots,         // KYTY_TEXTURE_SLOT_MEMO: of RiKept, the slots that kept the previous draw's binding
+	RiBatched,       // KYTY_TEXTURE_PREPASS: of RiKept, those whose image was replayed under the stage's one lock
 	// KYTY_DRAW_LOOKUP_MEMO (shader.cpp, pipelineCache.cpp, "PERF drawlookup"): lookups the kept answers did
 	// not serve, and with =2 kept answers that differed.
 	DlShaderMisses,
@@ -1145,6 +1147,8 @@ void GuestComputeFlow(char event, uint64_t physical, uint64_t size, unsigned det
 // KYTY_TEX_INDEX_STATS=1 (measurement, default off; needs KYTY_PERF_STATS=1): texture search counters.
 [[nodiscard]] bool TexIndexStatsEnabled() noexcept;
 void               Add(Counter counter, uint64_t value) noexcept;
+// GPU thread only: the counter since the start, the windows already reported included.
+[[nodiscard]] uint64_t Total(Counter counter) noexcept;
 // Keeps the largest value seen in the window.
 void               Max(Counter counter, uint64_t value) noexcept;
 void               NoteSubmitOrigin(std::source_location origin, bool locally_retired_empty) noexcept;

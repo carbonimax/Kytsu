@@ -2614,6 +2614,22 @@ bool TextureCache::CanBorrowRetainedGuestImage(const ImageDesc& desc) {
  return MatchesBorrowedGuestImage(id,desc);
 }
 
+void TextureCache::OffsetView(ImageDesc& desc, const Image& image) {
+	// The descriptor's base level and layer are relative to its own data. When it resolves
+	// into a larger image that starts before that data, offset them by where the data starts
+	// in the final image (a position taken from an earlier candidate may no longer apply).
+	// A smaller mip can also start at the image's own address (mips stored smallest first);
+	// only a one-mip descriptor of a mip chain can be one (SubresourceOf needs both).
+	if (desc.info.data.address != image.info.data.address ||
+	    (desc.info.resources.levels == 1 && image.info.resources.levels > 1 &&
+	     desc.info.extent != image.info.extent)) {
+		if (const auto view = desc.info.SubresourceOf(image.info); view.mip >= 0) {
+			desc.view_info.base_level += static_cast<uint32_t>(view.mip);
+			desc.view_info.base_layer += static_cast<uint32_t>(view.layer);
+		}
+	}
+}
+
 ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, FindImageMemo* memo, bool allow_guest_compute_reuse) {
  ImageId borrowed{};
  const auto& context=m_scheduler.Context();
@@ -2682,19 +2698,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format, FindImageMem
 			}
 		}
 		auto& image = m_slot_images[result];
-		// The descriptor's base level and layer are relative to its own data. When it resolves
-		// into a larger image that starts before that data, offset them by where the data starts
-		// in the final image (a position taken from an earlier candidate may no longer apply).
-		// A smaller mip can also start at the image's own address (mips stored smallest first);
-		// only a one-mip descriptor of a mip chain can be one (SubresourceOf needs both).
-		if (desc.info.data.address != image.info.data.address ||
-		    (desc.info.resources.levels == 1 && image.info.resources.levels > 1 &&
-		     desc.info.extent != image.info.extent)) {
-			if (const auto view = desc.info.SubresourceOf(image.info); view.mip >= 0) {
-				desc.view_info.base_level += static_cast<uint32_t>(view.mip);
-				desc.view_info.base_layer += static_cast<uint32_t>(view.layer);
-			}
-		}
+		OffsetView(desc, image);
 		if (desc.type == BindingType::DepthTarget && image.depth_id) {
 			// The combined attachment already owns this stencil plane.
 			desc.view_info.base_layer += image.stencil_subresources.base_layer;
@@ -2750,6 +2754,32 @@ bool TextureCache::ReplayKeptFinds(std::span<const KeptFind> finds, uint64_t epo
 		}
 	}
 	return true;
+}
+
+bool TextureCache::ReplayKeptTexture(ImageId id, uint64_t epoch) {
+	const KeptTexture kept {id, epoch};
+	return ReplayKeptTextures({&kept, 1}) != 0;
+}
+
+uint64_t TextureCache::ReplayKeptTextures(std::span<const KeptTexture> kept) {
+	if (TcLockOrder() || m_trapped_write_backs.load(std::memory_order_acquire) != 0) [[unlikely]] {
+		return 0;
+	}
+	uint64_t         done = 0;
+	std::scoped_lock lock {m_lock};
+	for (size_t i = 0; i < kept.size(); i++) {
+		if (kept[i].epoch != m_image_index_epoch) {
+			continue;
+		}
+		auto* image = m_slot_images.try_get(kept[i].id);
+		if (image == nullptr || !image->registered || image->depth_id) {
+			continue;
+		}
+		image->tick_accessed_last = m_gc_tick;
+		TouchImage(*image);
+		done |= uint64_t {1} << i;
+	}
+	return done;
 }
 
 bool TextureCache::KeepColorClear(const KeptFind& find) {
@@ -3183,7 +3213,7 @@ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool e
 	return selected;
 }
 
-vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
+vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc, vk::ImageView kept) {
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	if (GpuCapture::Recording()) {
@@ -3229,7 +3259,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 			break;
 		default: EXIT("TextureCache: invalid texture binding\n");
 	}
-	return image.FindView(desc.view_info);
+	return kept ? kept : image.FindView(desc.view_info);
 }
 
 vk::ImageView TextureCache::FindFirstSampleTexture(ImageId id, const ImageDesc& desc) {

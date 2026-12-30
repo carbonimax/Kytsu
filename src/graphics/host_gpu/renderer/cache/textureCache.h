@@ -127,6 +127,16 @@ public:
 	// MaterializeColorClear for a kept find into `result`, unless `keep` and its kept check still
 	// holds; `result` may be *find.clear (updated in place).
 	void ReplayColorClear(const KeptFind& find, bool keep, ColorClearResult& result);
+	// KYTY_TEXTURE_SLOT_MEMO: what FindImage does besides its search, for a texture without color
+	// metadata whose search was kept at `epoch`: access tick and LRU touch. False, with nothing done,
+	// when the epoch moved, the image is gone or is a stencil plane, or FindImage might have to wait.
+	[[nodiscard]] bool ReplayKeptTexture(ImageId id, uint64_t epoch);
+	// KYTY_TEXTURE_PREPASS: the same for up to 64 textures under one lock; bit i: texture i was replayed.
+	struct KeptTexture {
+		ImageId  id {};
+		uint64_t epoch = 0;
+	};
+	[[nodiscard]] uint64_t ReplayKeptTextures(std::span<const KeptTexture> kept);
 	// KYTY_TARGET_REUSE=2: the finds whose clear ReplayColorClear would keep (nothing done).
 	[[nodiscard]] uint32_t KeptColorClears(std::span<const KeptFind> finds);
 
@@ -136,7 +146,8 @@ public:
 	void                        UpdateImage(ImageId id);
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
-	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
+	// kept: the view an earlier call gave for this image and view_info (null: look it up).
+	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc, vk::ImageView kept = nullptr);
 	void ParkGuestSampledImages();
 	[[nodiscard]] vk::ImageView FindFirstSampleTexture(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
@@ -589,6 +600,8 @@ private:
 	[[nodiscard]] ImageId AssociateStencil(ImageId depth, GuestRange stencil);
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
+	// Moves desc's view to where its data starts inside `image`, a larger image found for it.
+	static void OffsetView(ImageDesc& desc, const Image& image);
 	ImageId FindImageLocked(CommandBuffer& command, ImageDesc& desc, bool exact_format,
 	                        FindImageMemo* memo, bool allow_guest_compute_reuse = false);
 	void    WaitAliasPublishes(GuestRange range);
