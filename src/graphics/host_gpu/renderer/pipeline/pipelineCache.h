@@ -407,6 +407,10 @@ private:
 	bool                          m_wait_scan = false;
 	// KYTY_PS_EMIT_ASYNC: the frames each target was drawn in, by registers (program lookup thread).
 	std::unordered_map<uint64_t, AsyncTargetHistory> m_ps_targets;
+	// KYTY_DRAW_LOOKUP_MEMO (program lookup thread): the notes of m_ps_targets already made, and the export
+	// mapping of each color format (layout, type, order), 0x100 | packed once known.
+	AsyncTargetNotes              m_ps_target_notes;
+	std::array<uint16_t, 64 * 8 * 4> m_export_mappings {};
 	// `depth_only`: a draw without color targets passes on its depth target alone (KYTY_TESS_PRETRANSLATE, as
 	// KYTY_ASYNC_TESS skips depth-only tessellation draws).
 	[[nodiscard]] bool PsTargetsDrawnBefore(const HW::Context& context, uint32_t colors, bool depth_only = false) const;

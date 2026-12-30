@@ -118,6 +118,16 @@ int main() {
 	Check(!AsyncGeometryPassRuns(2, 1, true, 255, true), "a pass into a small target may be skipped");
 	Check(!AsyncGeometryPassRuns(2, 1, true, 1024, false), "a full-screen pass (no depth test or write) may be skipped");
 
+	// KYTY_DRAW_LOOKUP_MEMO: a target is noted once per frame, frame 0 and key 0 included; targets that share a
+	// slot are noted again, never lost.
+	Libs::Graphics::AsyncTargetNotes notes;
+	Check(!notes.Repeats(0, 0) && notes.Repeats(0, 0), "the first note of a target was skipped");
+	Check(!notes.Repeats(0, 1), "a target was not noted in the next frame");
+	for (uint64_t key = 1; key <= 1000; key++) {
+		Check(!notes.Repeats(key << 16u, 7), "a target never noted passed as noted");
+		Check(notes.Repeats(key << 16u, 7), "a second note in the frame was made");
+	}
+
 	uint64_t from_zero = ASYNC_PIPELINE_NOT_SKIPPED;
 	Check(AsyncPipelineMaySkip(from_zero, 0) && from_zero == 0, "frame 0 was not a valid start");
 	Check(!AsyncPipelineMaySkip(from_zero, ASYNC_PIPELINE_SKIP_FRAMES), "the cap from frame 0 was not applied");

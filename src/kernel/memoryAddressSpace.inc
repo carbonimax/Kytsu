@@ -210,9 +210,29 @@ public:
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	std::vector<std::pair<uint64_t,uint64_t>> UnmapRanges(uint64_t address, uint64_t size) {
 		std::shared_lock lock(m_mutex);
-		std::vector<std::pair<uint64_t,uint64_t>> result;
-		for (const auto& [_,entry]:m_maps) if (VirtualRangesOverlap(address,size,entry.vaddr,entry.size)) result.emplace_back(entry.vaddr,entry.size);
-		return result;
+		ViewSearch search;
+		const auto find = [&](bool near_only) {
+			std::vector<std::pair<uint64_t,uint64_t>> result;
+			auto it = m_maps.begin();
+			// The views never overlap: only the last one that starts at or before address can reach it from below.
+			if (near_only) {
+				it = m_maps.upper_bound(address);
+				if (it != m_maps.begin()) --it;
+			}
+			for (; it != m_maps.end(); ++it) {
+				const auto& entry = it->second;
+				search.visited++;
+				if (VirtualRangesOverlap(address,size,entry.vaddr,entry.size)) result.emplace_back(entry.vaddr,entry.size);
+				else if (near_only && entry.vaddr > address) break;
+			}
+			return result;
+		};
+		auto found = find(ViewIndexAnswers());
+		if (ViewIndexMode() == 2) {
+			if (found != find(true)) EXIT("KYTY_VIEW_INDEX=2: views of 0x%016" PRIx64 " size 0x%016" PRIx64 " differ\n",address,size);
+			g_view_search.checked.fetch_add(1,std::memory_order_relaxed);
+		}
+		return found;
 	}
 	bool UnmapAffects(uint64_t address,uint64_t size,uint64_t retained,uint64_t retained_size) {
 		for (const auto& [start,bytes]:UnmapRanges(address,size)) if (VirtualRangesOverlap(start,bytes,retained,retained_size)) return true;

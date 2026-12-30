@@ -16541,6 +16541,194 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // KYTY_TEXTURE_SLOT_MEMO=1: a slot keeps its binding while its T# and the set of images are unchanged. The
+  // marker is a description field no binding step reads: it survives only a kept slot.
+  void CheckTextureSlotMemo() {
+    constexpr const char *name = "TextureSlotMemo";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    constexpr uint32_t marker = 0x5107u;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, 0x10000, 0, &direct_offset) == 0,
+            "texture allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture mapping failed");
+    std::memset(mapped, 0, allocation_size);
+    ShaderRecompiler::IR::CompiledShaderInfo program{};
+    program.stage = ShaderType::Pixel;
+    program.info.images.resize(1);
+    auto &resource = program.info.images[0];
+    resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+    resource.numeric_class = Prospero::TextureNumericClass::Float;
+    resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+    resource.read = true;
+    ShaderRecompiler::IR::ResourceSnapshot snapshot;
+    snapshot.images.resize(1);
+    const ShaderStageRuntime runtime{&program, &snapshot};
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &executor = context.GetRenderExecutor();
+      PreparedBindings prepared;
+      // Binds texture `index` of the mapping; true when the slot kept its last binding.
+      const auto bind = [&](u32 index) {
+        const ShaderTextureResource descriptor{{static_cast<u32>((base + index * 0x1000u) >> 8u),
+            (static_cast<u32>(Prospero::BufferFormat::k8_8_8_8Srgb) << 20u) | (1u << 30u), 1u << 14u,
+            DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::TileMode::kLinear) << 20u) |
+                (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+            0, 0x00700000u, 0, 0}};
+        snapshot.images[0].dword_count = 8;
+        std::copy_n(descriptor.fields, 8, snapshot.images[0].dwords.begin());
+        if (!prepared.images.empty()) {
+          prepared.images[0].desc.info.metadata.clear_word = marker;
+        }
+        executor.PrepareBindings(runtime, prepared);
+        const bool kept = prepared.images[0].desc.info.metadata.clear_word == marker;
+        Require(name, "prepared binding",
+                prepared.images[0].image_id && !prepared.images[0].image_view &&
+                    prepared.images[0].layout == vk::ImageLayout::eUndefined &&
+                    prepared.images[0].desc.info.data.address == base + index * 0x1000u,
+                "a slot bound another texture or kept its last view");
+        executor.RebindImages(prepared);
+        RenderExecutorTestAccess::ResetBindings(executor);
+        return kept;
+      };
+      // Two binds fill the description memo, then the slot; the third keeps it.
+      const bool first = bind(0);
+      const bool second = bind(0);
+      const auto id = prepared.images[0].image_id;
+      const auto view = prepared.images[0].image_view;
+      Require(name, "repeated texture", !first && !second && bind(0) && bind(0),
+              "a repeated texture was not kept, or too early");
+      Require(name, "kept view", prepared.images[0].image_id == id && prepared.images[0].image_view == view,
+              "a kept slot changed its image or view");
+      // Another T# takes the slot, and registering its image ends what the first one kept.
+      Require(name, "other texture", !bind(1) && prepared.images[0].image_id != id && !bind(0) && bind(0),
+              "a slot kept the binding of another T#");
+      Require(name, "first texture again",
+              prepared.images[0].image_id == id && prepared.images[0].image_view == view,
+              "the first texture came back with another image or view");
+      ShaderRecompiler::IR::DescriptorValue other = snapshot.images[0];
+      other.dwords[0] = static_cast<u32>((base + 0x2000u) >> 8u);
+      (void)RenderExecutorTestAccess::ResolveTexture(executor, resource, other);
+      Require(name, "new image", !bind(0) && bind(0), "a slot outlived a change of the set of images");
+      // The CPU copy written meanwhile is still uploaded: only the lookups are skipped.
+      auto &image = context.GetTextureCache().GetImage(id);
+      context.GetTextureCache().InvalidateMemory(base, 256);
+      Require(name, "guest write", image.IsCpuDirty() && bind(0) && !image.IsCpuDirty(),
+              "a kept slot skipped the refresh of its image");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "texture mapping release failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "texture allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_TEXTURE_PREPASS=1 with KYTY_RESOLVE_INPLACE=2: a stage of two textures replayed under one lock gives
+  // what resolving each texture gives, also after the set of images changed.
+  void CheckTexturePrepass() {
+    constexpr const char *name = "TexturePrepass";
+    constexpr uintptr_t base = 0x0000000205000000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, 0x10000, 0, &direct_offset) == 0,
+            "texture allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "texture mapping failed");
+    std::memset(mapped, 0, allocation_size);
+    ShaderRecompiler::IR::CompiledShaderInfo program{};
+    program.stage = ShaderType::Pixel;
+    program.info.images.resize(2);
+    for (auto &resource : program.info.images) {
+      resource.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      resource.numeric_class = Prospero::TextureNumericClass::Float;
+      resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      resource.read = true;
+    }
+    ShaderRecompiler::IR::ResourceSnapshot snapshot;
+    snapshot.images.resize(2);
+    const ShaderStageRuntime runtime{&program, &snapshot};
+    const auto set = [&](u32 slot, u32 index) {
+      const ShaderTextureResource descriptor{{static_cast<u32>((base + index * 0x1000u) >> 8u),
+          (static_cast<u32>(Prospero::BufferFormat::k8_8_8_8Srgb) << 20u) | (1u << 30u), 1u << 14u,
+          DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::TileMode::kLinear) << 20u) |
+              (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+          0, 0x00700000u, 0, 0}};
+      snapshot.images[slot].dword_count = 8;
+      std::copy_n(descriptor.fields, 8, snapshot.images[slot].dwords.begin());
+    };
+    {
+      RenderContext context(m_runtime_context);
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      auto &scheduler = context.GetCommandScheduler();
+      scheduler.Begin(registers, user_config, shaders);
+      context.MapMemory(base, allocation_size);
+      auto &executor = context.GetRenderExecutor();
+      PreparedBindings prepared;
+      const auto bind = [&](u32 first, u32 second) {
+        set(0, first);
+        set(1, second);
+        executor.PrepareBindings(runtime, prepared);
+        const auto address = [&](u32 slot) { return prepared.images[slot].desc.info.data.address; };
+        Require(name, "prepared bindings",
+                prepared.images[0].image_id && prepared.images[1].image_id &&
+                    address(0) == base + first * 0x1000u && address(1) == base + second * 0x1000u,
+                "a slot bound another texture");
+        executor.RebindImages(prepared);
+        RenderExecutorTestAccess::ResetBindings(executor);
+      };
+      // Both textures kept, then the counters of 4096 bindings flushed.
+      for (u32 draw = 0; draw < 2100; draw++) {
+        bind(draw % 2u, 1u - draw % 2u);
+      }
+      const auto batched = PerfStats::Total(PerfStats::Counter::RiBatched);
+      Require(name, "batched", batched > 0, "no texture was replayed by the pass over the stage");
+      // A new image ends what was kept: searched again, then kept again.
+      bind(0, 2);
+      bind(2, 1);
+      bind(0, 1);
+      Require(name, "same bindings",
+              PerfStats::Total(PerfStats::Counter::RiChecked) > 0 &&
+                  PerfStats::Total(PerfStats::Counter::RiDiffs) == 0,
+              "a replayed texture differs from the resolved one");
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    }
+    Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "texture mapping release failed");
+    Require(name, "release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "texture allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   void CheckRenderExecutorColorDiscovery() {
     constexpr const char *name = "RenderExecutorColorDiscovery";
     constexpr uintptr_t base = 0x0000000203c00000ull;
@@ -75285,6 +75473,16 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--resolve-inplace-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckResolveInplaceNewContext();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--texture-slot-memo-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckTextureSlotMemo();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--texture-prepass-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckTexturePrepass();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--gpu-capture-replay-only") == 0) {

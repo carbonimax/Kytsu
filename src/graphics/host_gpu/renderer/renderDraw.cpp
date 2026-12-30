@@ -3752,19 +3752,32 @@ static bool DepthStencilCopyRequested(const HW::Context& hw) {
 }
 
 // The program cache rewrites a stage's resource snapshot at its next lookup: the record keeps its own.
-static void CopySnapshots(CpPipeline::DrawRecord& record) {
-	for (size_t i = 0; i < record.state.vertex_info.size(); i++) {
-		auto& stage = record.state.vertex_info[i].stage;
-		if (stage.resources != nullptr) {
-			record.snapshots[i] = *stage.resources;
-			stage.resources     = &record.snapshots[i];
+// `queued`: the lookup of a draw about to be published (KYTY_QUEUED_READS_SKIP, KYTY_QUEUED_STATE_SWAP);
+// otherwise everything is copied.
+static void CopySnapshots(CpPipeline::DrawRecord& record, bool queued) {
+	const bool skip_reads = queued && CpPipeline::SkipQueuedReads();
+	const bool swap       = queued && CpPipeline::SwapQueuedState();
+	const auto keep       = [&](ShaderStageRuntime& stage, ShaderRecompiler::IR::ResourceSnapshot& own) {
+		if (stage.resources == nullptr || stage.resources == &own) return;
+		const auto& from   = *stage.resources;
+		uint32_t    traded = 0;
+		if (swap) {
+			// The program cache's own snapshot (not const there), which only a lookup reads or writes. The stages
+			// of a draw never share one: the stage is part of the program key.
+			traded = ShaderRecompiler::IR::TradeSnapshot(
+			    own, const_cast<ShaderRecompiler::IR::ResourceSnapshot&>(from), !skip_reads);
+		} else if (skip_reads) {
+			ShaderRecompiler::IR::CopySnapshotWithoutReads(own, from);
+		} else {
+			own = from;
 		}
+		if (PerfStats::Enabled()) CpPipeline::NoteSnapshot(from.specialization_reads.size(), !skip_reads, traded);
+		stage.resources = &own;
+	};
+	for (size_t i = 0; i < record.state.vertex_info.size(); i++) {
+		keep(record.state.vertex_info[i].stage, record.snapshots[i]);
 	}
-	auto& ps = record.state.ps_input_info.stage;
-	if (ps.resources != nullptr) {
-		record.snapshots[3] = *ps.resources;
-		ps.resources        = &record.snapshots[3];
-	}
+	keep(record.state.ps_input_info.stage, record.snapshots[3]);
 }
 
 static bool DrawWritesMemory(const DrawRenderState& state) {
@@ -3795,7 +3808,8 @@ static bool PredictDrawWrites(const DrawRenderState& state, std::vector<std::pai
 			if (!metadata.written || metadata.descriptor_index == UINT32_MAX) continue;
 			ShaderBufferResource descriptor;
 			std::memcpy(descriptor.fields, resources.buffers[i].dwords.data(), sizeof(descriptor.fields));
-			if (descriptor.NumRecords() == UINT32_MAX) return false; // sized against other stages' reads
+			// Sized against the stages' reads, which a queued record may lack (KYTY_QUEUED_READS_SKIP).
+			if (descriptor.NumRecords() == UINT32_MAX) return false;
 			const auto address = descriptor.Base48();
 			const auto size    = ShaderRecompiler::IR::BufferBindingSize(metadata, descriptor);
 			if (address < BufferCache::CACHING_PAGESIZE || size == 0) continue; // binds nothing
@@ -4101,7 +4115,7 @@ bool RenderExecutor::PipelineDraw(CommandBuffer& buffer,
 		CpPipeline::Note(heap ? CpPipeline::Stat::InlineHeap : CpPipeline::Stat::InlineWrites);
 		// The drain may serve a re-lookup of a queued draw, which rewrites the program cache's snapshots that
 		// this draw's state points at when both share a program: keep this draw's own first.
-		if (!CpPipeline::BackIdle()) CopySnapshots(record);
+		if (!CpPipeline::BackIdle()) CopySnapshots(record, false);
 		CpPipeline::Drain();
 		const bool verify = predicted && writer_mode == 2;
 		if (verify) {
@@ -4144,7 +4158,7 @@ bool RenderExecutor::PipelineDraw(CommandBuffer& buffer,
 	if (CpPipeline::VerifyIndirectDraws()) {
 		record.walk_patch = walk ? std::exchange(CpPipeline::FrontWalkPatch(), {}) : CpPipeline::WalkPatch {};
 	}
-	CopySnapshots(record);
+	CopySnapshots(record, true);
 	CpPipeline::Note(CpPipeline::Stat::Queued);
 	CpPipeline::Publish();
 	return true;
@@ -4198,7 +4212,7 @@ void RenderExecutor::PipelineRelookup(void* context, CpPipeline::DrawRecord& rec
 	CpPipeline::SetInLookup(false);
 	(void)CpPipeline::TakeHeapInline();
 	g_pipeline_relookup = false;
-	CopySnapshots(record);
+	CopySnapshots(record, false);
 }
 
 void RenderExecutor::PipelineFeedback(void* /*context*/, const CpPipeline::DrawRecord& record) {

@@ -2613,16 +2613,34 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	}
 	bool         mesh_layer_window = mesh_active && vertex_info[0].mesh.layer_window != 0;
 	ShaderParams pixel_params;
+	const uint32_t lookup_memo = DrawLookupMemoMode();
+	const auto export_mapping = [&](const HW::ColorInfo& info) {
+		const auto look_up = [&] {
+			return TextureGetRenderTargetFormat(m_graphics, info.format, info.channel_type, info.channel_order)
+			    .export_mapping;
+		};
+		const auto layout = static_cast<uint32_t>(info.format);
+		const auto type   = static_cast<uint32_t>(info.channel_type);
+		const auto order  = static_cast<uint32_t>(info.channel_order);
+		if (lookup_memo == 0 || layout >= 64u || type >= 8u || order >= 4u) return look_up();
+		auto& kept = m_export_mappings[(layout * 8u + type) * 4u + order];
+		if (kept != 0 && lookup_memo == 1) return Prospero::ColorComponentMapping {static_cast<uint8_t>(kept)};
+		const auto mapping = look_up();
+		if (kept == 0) {
+			PerfStats::Add(PerfStats::Counter::DlFormatMisses, 1);
+		} else if (static_cast<uint8_t>(kept) != mapping.packed) {
+			PerfStats::Add(PerfStats::Counter::DlDiffs, 1);
+		}
+		kept = static_cast<uint16_t>(0x100u | mapping.packed);
+		return mapping;
+	};
 	if (pixel_active) {
 		std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
 		    target_export_mapping {};
 		for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 			const auto& rt = context.GetRenderTarget(slot);
 			if ((color_output_mask & (1u << slot)) != 0 && rt.Bound()) {
-				target_export_mapping[slot] =
-				    TextureGetRenderTargetFormat(m_graphics, rt.info.format, rt.info.channel_type,
-				                                 rt.info.channel_order)
-				        .export_mapping;
+				target_export_mapping[slot] = export_mapping(rt.info);
 			}
 		}
 		if (guest_pixel_active) {
@@ -2941,8 +2959,17 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 		// shortcut: a looked-up draw counts as drawn; draws dropped later (empty scissor, no target) are
 		// rare. Async-skipped ones only skip into targets drawn in an earlier frame.
 		const auto frame = Frame();
-		ForEachPsTarget(context, pixel_active ? color_output_mask : 0u,
-		                [&](uint64_t key) { AsyncTargetNoteDrawn(m_ps_targets[key], frame); });
+		ForEachPsTarget(context, pixel_active ? color_output_mask : 0u, [&](uint64_t key) {
+			const bool repeats = lookup_memo != 0 && m_ps_target_notes.Repeats(key, frame);
+			if (repeats && lookup_memo == 1) return;
+			auto& history = m_ps_targets[key];
+			if (repeats && (history.last_drawn != frame || history.first_drawn > frame)) {
+				PerfStats::Add(PerfStats::Counter::DlDiffs, 1);
+			} else if (lookup_memo != 0 && !repeats) {
+				PerfStats::Add(PerfStats::Counter::DlTargetMisses, 1);
+			}
+			AsyncTargetNoteDrawn(history, frame);
+		});
 	}
 }
 

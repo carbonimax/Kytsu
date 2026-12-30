@@ -384,7 +384,8 @@ public:
 	// KYTY_RESOLVE_INPLACE (descriptors.cpp): a program resource's binding from the description memo.
 	[[nodiscard]] bool ResolveKeptTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                      const ShaderRecompiler::IR::DescriptorValue& value,
-	                                      TextureBinding& out, bool verify);
+	                                      TextureBinding& out, bool verify,
+	                                      PreparedBindings::ImageSlotMemo* slot, uint32_t memo_slot, bool replayed);
 	// Every thread drops its texture description memo before its next lookup (descriptors.cpp).
 	static void DropTextureDescMemos() noexcept;
 
@@ -566,6 +567,8 @@ private:
 		bool    clamped      = false;
 		bool    unclamped    = false;
 	};
+
+	void NoteLodStats(const ShaderTextureResource& descriptor);
 
 	RenderContext&                        m_context;
 	// KYTY_ASYNC_PIPELINE: per guest target subresource (address, level, layer, format), its real draws;

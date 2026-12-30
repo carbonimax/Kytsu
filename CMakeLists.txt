@@ -1252,6 +1252,7 @@ if(BUILD_TESTING)
 	add_test(NAME shader_mad_rounding_separate COMMAND ${CMAKE_COMMAND} -E env KYTY_MAD_SEPARATE_ROUNDING=1 $<TARGET_FILE:shader_cfg_tests> --mad-rounding-only separate)
 	add_test(NAME shader_mad_rounding_product COMMAND ${CMAKE_COMMAND} -E env KYTY_MAD_SEPARATE_ROUNDING=2 $<TARGET_FILE:shader_cfg_tests> --mad-rounding-only product)
 	add_test(NAME shader_mad_rounding_invalid COMMAND ${CMAKE_COMMAND} -E env KYTY_MAD_SEPARATE_ROUNDING=invalid $<TARGET_FILE:shader_cfg_tests> --mad-rounding-only ${mad_default_rounding})
+	add_test(NAME shader_draw_lookup_memo COMMAND ${CMAKE_COMMAND} -E env KYTY_DRAW_LOOKUP_MEMO=1 $<TARGET_FILE:shader_cfg_tests> --draw-lookup-memo-only)
 	add_test(NAME push_descriptor_policy COMMAND $<TARGET_FILE:push_descriptor_policy_tests>)
 	add_test(NAME device_fault COMMAND $<TARGET_FILE:device_fault_tests>)
 	if(KYTY_DEVICE_FAULT_GPU_TEST)
@@ -1462,6 +1463,16 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --small-formatted-image-sync-only)
 	add_test(NAME virtual_memory_allocation
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
+	# The same with the views found by walking all of them, then with both searches compared.
+	foreach(view_index 0 2)
+		add_test(NAME virtual_memory_allocation_view_index_${view_index}
+			COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
+		set_tests_properties(virtual_memory_allocation_view_index_${view_index} PROPERTIES
+			ENVIRONMENT KYTY_VIEW_INDEX=${view_index})
+	endforeach()
+	# Windows commits the whole guest memory (12.5 GiB) in each process: one of the three at a time.
+	set_tests_properties(virtual_memory_allocation virtual_memory_allocation_view_index_0
+		virtual_memory_allocation_view_index_2 PROPERTIES RESOURCE_LOCK virtual_memory_allocation)
 	add_test(NAME trinity_mode
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --trinity-only)
 	add_test(NAME psml COMMAND $<TARGET_FILE:psml_tests>)
@@ -1538,6 +1549,13 @@ if(BUILD_TESTING)
 	add_test(NAME resolve_inplace_new_context
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --resolve-inplace-only)
 	set_tests_properties(resolve_inplace_new_context PROPERTIES ENVIRONMENT KYTY_RESOLVE_INPLACE=1)
+	add_test(NAME texture_slot_memo
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --texture-slot-memo-only)
+	set_tests_properties(texture_slot_memo PROPERTIES ENVIRONMENT KYTY_TEXTURE_SLOT_MEMO=1)
+	add_test(NAME texture_prepass
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --texture-prepass-only)
+	set_tests_properties(texture_prepass PROPERTIES
+		ENVIRONMENT "KYTY_TEXTURE_PREPASS=1;KYTY_RESOLVE_INPLACE=2;KYTY_PERF_STATS=1")
 	add_test(NAME msaa_storage
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --msaa-storage-only)
 	add_test(NAME gpu_capture_replay

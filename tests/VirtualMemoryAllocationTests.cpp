@@ -2565,6 +2565,62 @@ void TestDirectPartialProtectUnmapPreservesNeighbors() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// A search by physical range must find a large view that starts far below the range and the small ones beside it. Run
+// with KYTY_VIEW_INDEX=0, 1 and 2 (CMakeLists.txt).
+void TestDirectReleaseFindsViewsOfAllSizes() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test     = "DirectReleaseFindsViewsOfAllSizes";
+	constexpr uint64_t page     = SceKernelPageSize;
+	constexpr uint64_t pages    = 64;
+	int64_t            physical = -1;
+	CheckOk(test,
+	        KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), pages * page, page,
+	                                   SceKernelMtypeC, &physical),
+	        "allocate backing");
+	const auto map = [&](uint64_t first, uint64_t count) {
+		void* address = nullptr;
+		CheckOk(test,
+		        KernelMapNamedDirectMemory(&address, count * page, SceKernelProtCpuRw, 0,
+		                                   physical + static_cast<int64_t>(first * page), page, "view_sizes"),
+		        "map view");
+		return reinterpret_cast<uint64_t>(address);
+	};
+	const auto large = map(0, pages);
+	const auto pair  = map(40, 2);
+	const auto last  = map(63, 1);
+	const auto low   = map(0, 1);
+
+	CheckOk(test, KernelCheckedReleaseDirectMemory(physical + 63 * static_cast<int64_t>(page), page),
+	        "release the last page");
+	ExpectUnmapped(test, large + 63 * page);
+	ExpectUnmapped(test, last);
+	(void)Query(test, large + 62 * page);
+	(void)Query(test, pair);
+	(void)Query(test, low);
+
+	// The large view was cut: its two parts must still be found, at their new sizes.
+	CheckOk(test, KernelMunmap(large + 8 * page, page), "cut the large view");
+	CheckOk(test, KernelCheckedReleaseDirectMemory(physical + 41 * static_cast<int64_t>(page), page),
+	        "release a page of the upper part");
+	ExpectUnmapped(test, large + 41 * page);
+	ExpectUnmapped(test, pair + page);
+	(void)Query(test, large + 40 * page);
+	(void)Query(test, large + 42 * page);
+	(void)Query(test, pair);
+
+	CheckOk(test, KernelCheckedReleaseDirectMemory(physical, page), "release the first page");
+	ExpectUnmapped(test, large);
+	ExpectUnmapped(test, low);
+	(void)Query(test, large + page);
+	(void)Query(test, large + 7 * page);
+
+	CheckOk(test, KernelReleaseDirectMemory(physical, pages * page), "release the rest");
+	ExpectUnmapped(test, large + page);
+	ExpectUnmapped(test, large + 62 * page);
+	ExpectUnmapped(test, pair);
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestDirectTrimmedAliasRelease() {
 	using namespace Libs::LibKernel::Memory;
 	const char*        test     = "DirectTrimmedAliasRelease";
@@ -8168,6 +8224,7 @@ int main(int argc, char** argv) {
 	RunTest(TestFixedReserveValidatesBeforeUnmapping);
 	RunTest(TestDirectMapQueryOffsetAndPartialMunmap);
 	RunTest(TestDirectPartialProtectUnmapPreservesNeighbors);
+	RunTest(TestDirectReleaseFindsViewsOfAllSizes);
 	RunTest(TestDirectTrimmedAliasRelease);
 	RunTest(TestFixedArenaChurnKeepsRangesExact);
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

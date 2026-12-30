@@ -66,6 +66,7 @@ constexpr auto ReportInterval = std::chrono::seconds(5);
 constexpr auto CounterCount   = static_cast<size_t>(Counter::Count);
 
 std::array<std::atomic<uint64_t>, CounterCount> g_counters {};
+std::array<uint64_t, CounterCount>              g_reported {}; // GPU thread: sum of the reported windows.
 thread_local bool                               g_gpu_thread = false;
 const auto                                      g_epoch      = std::chrono::steady_clock::now();
 std::atomic<int64_t>                            g_last_flip_arg {0};
@@ -345,6 +346,11 @@ void NoteDirectRefusal(DirectReadKind kind, DirectRefuse reason, const char* sit
 		std::fprintf(stderr, "DIRECT_DRAW_REFUSAL kind=%s reason=%s site=%s address=%llx\n", kinds[static_cast<size_t>(kind)], reasons[static_cast<size_t>(reason)], site ? site : "none", static_cast<unsigned long long>(address));
 }
 
+uint64_t Total(Counter counter) noexcept {
+	const auto index = static_cast<size_t>(counter);
+	return g_reported[index] + g_counters[index].load(std::memory_order_relaxed);
+}
+
 void Max(Counter counter, uint64_t value) noexcept {
 	if (!Enabled()) return;
 	auto& slot = g_counters[static_cast<size_t>(counter)];
@@ -549,7 +555,10 @@ void MaybeReport(void (*before_report)(void*), void* context) noexcept {
 	if (before_report != nullptr) before_report(context);
 	std::array<uint64_t, CounterCount> v {};
 	const auto active_count = static_cast<size_t>(Common::GuestMemory::cp_wake_release ? Counter::FlipMembersActivePhases : Counter::CpWakeReleasePrefixArms);
-	for (size_t i = 0; i < active_count; i++) v[i] = g_counters[i].exchange(0, std::memory_order_relaxed);
+	for (size_t i = 0; i < active_count; i++) {
+		v[i] = g_counters[i].exchange(0, std::memory_order_relaxed);
+		g_reported[i] += v[i];
+	}
 	const auto   ms      = [&](Counter c) { return static_cast<double>(v[static_cast<size_t>(c)]) / 1e6; };
 	const auto   n       = [&](Counter c) { return v[static_cast<size_t>(c)]; };
 	const double wall_ms = seconds * 1000.0;
@@ -714,9 +723,16 @@ void MaybeReport(void (*before_report)(void*), void* context) noexcept {
 	            n(Counter::FramesLong));
 	if (n(Counter::RiKept) + n(Counter::RiChecked) != 0) {
 		std::printf("PERF resolveinplace %.1fs: frames=%" PRIu64 " kept=%" PRIu64 " checked=%" PRIu64 " diffs=%" PRIu64
-		            " resource_diffs=%" PRIu64 " raced=%" PRIu64 "\n",
+		            " resource_diffs=%" PRIu64 " raced=%" PRIu64 " slots=%" PRIu64 " batched=%" PRIu64 "\n",
 		            seconds, n(Counter::Frames), n(Counter::RiKept), n(Counter::RiChecked), n(Counter::RiDiffs),
-		            n(Counter::RiResourceDiffs), n(Counter::RiRaced));
+		            n(Counter::RiResourceDiffs), n(Counter::RiRaced), n(Counter::RiSlots), n(Counter::RiBatched));
+	}
+	if (n(Counter::DlShaderMisses) + n(Counter::DlTargetMisses) + n(Counter::DlFormatMisses) + n(Counter::DlDiffs) != 0) {
+		// programs: shader stages looked up, about one shader lookup each.
+		std::printf("PERF drawlookup %.1fs: frames=%" PRIu64 " programs=%" PRIu64 " shader_miss=%" PRIu64
+		            " target_miss=%" PRIu64 " format_miss=%" PRIu64 " diffs=%" PRIu64 "\n",
+		            seconds, n(Counter::Frames), n(Counter::ProgramCount), n(Counter::DlShaderMisses),
+		            n(Counter::DlTargetMisses), n(Counter::DlFormatMisses), n(Counter::DlDiffs));
 	}
 	if (n(Counter::TiFind) + n(Counter::TiChecked) != 0) {
 		std::printf("PERF texindex %.1fs: frames=%" PRIu64 " checked=%" PRIu64 " diffs=%" PRIu64 " find=%" PRIu64

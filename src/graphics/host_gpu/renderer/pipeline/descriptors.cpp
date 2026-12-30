@@ -964,15 +964,8 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	}
 	// Image heap resolves do not follow the draws that sample them and storage access is not
 	// sampling: neither reports samples.
-	if (m_lod_stats && descriptor.MipStatsCntEn() && !resource.heap && !storage) {
-		auto&         counter = m_mip_stats[descriptor.MipStatsCntId()];
-		const uint8_t base    = descriptor.BaseLevel();
-		counter.finest_level  = std::min(counter.finest_level, base);
-		if (descriptor.MinLod() > base << 8u) {
-			counter.clamped = true;
-		} else {
-			counter.unclamped = true;
-		}
+	if (!resource.heap && !storage) {
+		NoteLodStats(descriptor);
 	}
 
 	const auto          memo_mode = resource.heap ? 0u : TextureDescMemoMode();
@@ -1134,6 +1127,86 @@ uint32_t ResolveInplaceMode() noexcept {
 	return mode;
 }
 
+// KYTY_TEXTURE_SLOT_MEMO (default 0 = off; 1 = on; 2 = verify), with KYTY_RESOLVE_INPLACE and
+// KYTY_FIND_IMAGE_MEMO=1: a texture slot whose program texture and T# are those of the previous draw in
+// that slot keeps the description it already holds and its view, while no image was (un)registered.
+// It skips the hash and table read of the description memo, the copy of the description, the
+// checks of its format and the view search. Everything a bind does to the image is still done:
+// access tick, LRU touch, bind flags, refresh, transitions. Not kept: written, multisampled read as 2D,
+// stencil and color-metadata textures, parts of a depth image. The slots live in the executor, so in one
+// render context. 2 = also resolve each kept slot through ResolveTexture and compare ("PERF resolveinplace"). Switchable between
+// frames: KYTY_AB_FLAG=texture_slot_memo.
+uint32_t TextureSlotMemoMode() noexcept {
+	static const uint32_t mode = [] {
+		const char* value = std::getenv("KYTY_TEXTURE_SLOT_MEMO");
+		const auto  m     = value == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+		if (value != nullptr) {
+			std::printf("KYTY_TEXTURE_SLOT_MEMO=%u\n", m);
+		}
+		return m;
+	}();
+	return mode;
+}
+
+// KYTY_TEXTURE_PREPASS (default 1, 0 = off), with KYTY_RESOLVE_INPLACE and KYTY_FIND_IMAGE_MEMO=1: before it resolves a
+// stage's textures one by one, PrepareBindings asks the processor for all their memo entries at once (they are
+// spread over ~32 MB, one cache miss after the other otherwise), then replays the kept images under one
+// texture cache lock instead of one per texture. Check: KYTY_RESOLVE_INPLACE=2 resolves each texture again and
+// compares. "PERF resolveinplace" batched= counts the textures served. KYTY_AB_FLAG=texture_prepass.
+bool TexturePrepassEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_TEXTURE_PREPASS");
+		return value == nullptr || std::strtoul(value, nullptr, 10) != 0;
+	}();
+	return enabled;
+}
+
+constexpr size_t   PrepassTextures = 64;
+constexpr uint32_t NoMemoSlot      = UINT32_MAX;
+
+// Fills the memo slot of each texture (NoMemoSlot: not computed) and returns the textures whose kept image was
+// replayed: from its KYTY_TEXTURE_SLOT_MEMO slot when that still matches, else from its memo entry, only
+// one without color metadata (FindImage does nothing else for it). Holds until an image or an entry changes.
+uint64_t ReplayStageTextures(TextureCache& cache, std::span<const ShaderRecompiler::IR::ImageResource> resources,
+                             std::span<const ShaderRecompiler::IR::DescriptorValue> values,
+                             std::span<const PreparedBindings::ImageSlotMemo>       slots,
+                             std::array<uint32_t, PrepassTextures>&                 memo_slots) {
+	const size_t count = resources.size();
+	std::fill_n(memo_slots.begin(), count, NoMemoSlot);
+	auto* const table = TextureDescMemo(false);
+	if (table == nullptr) {
+		return 0;
+	}
+	thread_local std::array<TextureCache::KeptTexture, PrepassTextures> kept;
+	std::fill_n(kept.begin(), count, TextureCache::KeptTexture {});
+	for (size_t i = 0; i < count; i++) {
+		if (resources[i].heap) {
+			continue;
+		}
+		if (i < slots.size() && slots[i].resource == &resources[i] && slots[i].value == values[i]) {
+			kept[i] = {slots[i].id, slots[i].epoch};
+			continue;
+		}
+		memo_slots[i]     = static_cast<uint32_t>(TextureDescMemoSlot(resources[i], values[i]));
+		const auto& entry = (*table)[memo_slots[i]];
+		__builtin_prefetch(&entry.value);
+		__builtin_prefetch(&entry.resolved);
+		__builtin_prefetch(&entry.find);
+		__builtin_prefetch(&entry.stable);
+	}
+	for (size_t i = 0; i < count; i++) {
+		if (memo_slots[i] == NoMemoSlot) {
+			continue;
+		}
+		const auto& entry = (*table)[memo_slots[i]];
+		if (entry.stable == &resources[i] && entry.valid && entry.value == values[i] &&
+		    entry.find.clear.path == TextureCache::ColorClearResult::NoMeta) {
+			kept[i] = {entry.find.id, entry.find.epoch};
+		}
+	}
+	return cache.ReplayKeptTextures({kept.data(), count});
+}
+
 // After ResolveTexture: marks the memo entry it kept or stored for `resource` (owned by a program).
 void MarkStableTexture(const ShaderRecompiler::IR::ImageResource& resource,
                        const ShaderRecompiler::IR::DescriptorValue& value) {
@@ -1171,11 +1244,27 @@ void RenderExecutor::DropTextureDescMemos() noexcept {
 	g_texture_desc_memo_generation.fetch_add(1, std::memory_order_relaxed);
 }
 
+// --lod-stats: a sampled texture of the draw (see MipStatsCounter).
+void RenderExecutor::NoteLodStats(const ShaderTextureResource& descriptor) {
+	if (m_lod_stats && descriptor.MipStatsCntEn()) {
+		auto&         counter = m_mip_stats[descriptor.MipStatsCntId()];
+		const uint8_t base    = descriptor.BaseLevel();
+		counter.finest_level  = std::min(counter.finest_level, base);
+		if (descriptor.MinLod() > base << 8u) {
+			counter.clamped = true;
+		} else {
+			counter.unclamped = true;
+		}
+	}
+}
+
 // ResolveTexture's path for a description kept in the memo, written into `out`; false, with nothing
-// done, when the memo does not hold this program resource and T#.
+// done, when the memo does not hold this program resource and T#. `slot` (KYTY_TEXTURE_SLOT_MEMO): filled
+// when the next draw may take `out` as it is. `memo_slot`, `replayed`: what ReplayStageTextures found for it.
 bool RenderExecutor::ResolveKeptTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                         const ShaderRecompiler::IR::DescriptorValue& value,
-                                        TextureBinding& out, bool verify) {
+                                        TextureBinding& out, bool verify,
+                                        PreparedBindings::ImageSlotMemo* slot, uint32_t memo_slot, bool replayed) {
 	// ResolveTexture applies the current guest lease and decodes its DCC keys.
 	if (Common::GuestMemory::base != 0) {
 		return false;
@@ -1184,7 +1273,8 @@ bool RenderExecutor::ResolveKeptTexture(const ShaderRecompiler::IR::ImageResourc
 	if (table == nullptr) {
 		return false;
 	}
-	auto& memo = (*table)[TextureDescMemoSlot(resource, value)];
+	auto& memo = (*table)[memo_slot != NoMemoSlot ? memo_slot : TextureDescMemoSlot(resource, value)];
+	// Also when replayed: in the check modes, ResolveTexture of an earlier texture may have taken the entry.
 	if (memo.stable != &resource || !memo.valid || !(memo.value == value)) {
 		return false;
 	}
@@ -1200,15 +1290,8 @@ bool RenderExecutor::ResolveKeptTexture(const ShaderRecompiler::IR::ImageResourc
 	if (storage) {
 		ValidateStorageImageResource(resource);
 	}
-	if (m_lod_stats && descriptor.MipStatsCntEn() && !storage) {
-		auto&         counter = m_mip_stats[descriptor.MipStatsCntId()];
-		const uint8_t base    = descriptor.BaseLevel();
-		counter.finest_level  = std::min(counter.finest_level, base);
-		if (descriptor.MinLod() > base << 8u) {
-			counter.clamped = true;
-		} else {
-			counter.unclamped = true;
-		}
+	if (!storage) {
+		NoteLodStats(descriptor);
 	}
 	auto&      texture_cache     = m_context.GetTextureCache();
 	const auto pixel_format      = memo.resolved.pixel_format;
@@ -1218,6 +1301,10 @@ bool RenderExecutor::ResolveKeptTexture(const ShaderRecompiler::IR::ImageResourc
 	out.layout     = vk::ImageLayout::eUndefined;
 	out.mip_views.clear();
 	auto id = [&] {
+		if (replayed) {
+			TextureCache::OffsetView(out.desc, texture_cache.m_slot_images[memo.find.id]);
+			return memo.find.id;
+		}
 		PerfStats::ScopedTimer find_timer(PerfStats::Counter::BindFindImageNs, PerfStats::SrtProfEnabled());
 		return texture_cache.FindImage(out.desc, false, &memo.find);
 	}();
@@ -1253,6 +1340,14 @@ bool RenderExecutor::ResolveKeptTexture(const ShaderRecompiler::IR::ImageResourc
 		NoteDepthFirstSample();
 	}
 	out.image_id = id;
+	// A color metadata clear is checked at every bind, and a stencil plane binds its depth owner. The view
+	// offset FindImage gives a part of a depth image depends on the stencil range of its last depth
+	// target, which changes without the epoch (FindDepthTarget): only the whole image is kept.
+	if (slot != nullptr && !storage && !out.first_sample && memo.find.id == id &&
+	    (!image->info.IsDepth() || image->info.data == out.desc.info.data) &&
+	    memo.find.clear.path == TextureCache::ColorClearResult::NoMeta) {
+		*slot = {.resource = &resource, .value = value, .id = id, .epoch = memo.find.epoch};
+	}
 	return true;
 }
 
@@ -2050,10 +2145,28 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	                                 (ResolveInplaceMode() == 1 && PerfStats::AbOff("resolve_inplace"))
 	                             ? 0u
 	                             : ResolveInplaceMode();
-	uint32_t kept = 0;
+	const uint32_t slot_mode = TextureSlotMemoMode() == 0 || inplace == 0 || TextureCache::FindImageMemoMode() != 1 ||
+	                                   (TextureSlotMemoMode() == 1 && PerfStats::AbOff("texture_slot_memo"))
+	                               ? 0u
+	                               : TextureSlotMemoMode();
+	// Off: forget the slots, images[] no longer follows them. New ones keep nothing.
+	prepared.image_memo.resize(slot_mode != 0 ? prepared.images.size() : 0u);
+	uint32_t kept         = 0;
+	uint32_t kept_slots   = 0;
+	uint32_t kept_batched = 0;
+	std::array<uint32_t, PrepassTextures> memo_slots;
+	const bool prepass = TexturePrepassEnabled() && inplace != 0 && program.info.images.size() > 1 &&
+	                     program.info.images.size() <= PrepassTextures && Common::GuestMemory::base == 0 &&
+	                     TextureCache::FindImageMemoMode() == 1 && !PerfStats::AbOff("texture_prepass");
+	uint64_t replayed = prepass ? ReplayStageTextures(m_context.GetTextureCache(), program.info.images, snapshot.images,
+	                                                  prepared.image_memo, memo_slots)
+	                            : 0;
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (program.info.images[i].heap) {
 			prepared.images[i] = {};
+			if (slot_mode != 0) {
+				prepared.image_memo[i] = {};
+			}
 			continue;
 		}
 		// A sampled texture whose descriptor enables mip statistics counts in its counter, which
@@ -2067,10 +2180,32 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		}
 		if (inplace != 0) {
 			auto&          out   = prepared.images[i];
-			const uint64_t epoch = inplace == 2 ? m_context.GetTextureCache().ImageIndexEpoch() : 0;
-			if (ResolveKeptTexture(program.info.images[i], snapshot.images[i], out, inplace == 2)) {
+			const uint64_t epoch =
+			    inplace == 2 || slot_mode == 2 ? m_context.GetTextureCache().ImageIndexEpoch() : 0;
+			const bool batched = ((replayed >> (i % PrepassTextures)) & 1u) != 0;
+			if (!batched && replayed != 0 &&
+			    !DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[i]).IsNull()) {
+				replayed = 0; // this texture's own search may replace the images of the next ones (a null T# has none)
+			}
+			auto* const slot      = slot_mode != 0 ? &prepared.image_memo[i] : nullptr;
+			const bool  same_slot = slot != nullptr && slot->resource == &program.info.images[i] &&
+			                       slot->value == snapshot.images[i] &&
+			                       (batched || m_context.GetTextureCache().ReplayKeptTexture(slot->id, slot->epoch));
+			if (same_slot) {
+				// `out` is as ResolveKeptTexture left it, plus the view and layout of that draw.
+				NoteLodStats(DecodeNativeDescriptor<ShaderTextureResource>(snapshot.images[i]));
+				out.image_view = nullptr;
+				out.layout     = vk::ImageLayout::eUndefined;
+				out.mip_views.clear();
+				kept_slots++;
+			} else if (slot != nullptr) {
+				*slot = {};
+			}
+			if (same_slot || ResolveKeptTexture(program.info.images[i], snapshot.images[i], out, inplace == 2, slot,
+			                                    prepass ? memo_slots[i] : NoMemoSlot, batched)) {
 				kept++;
-				if (inplace == 2) {
+				kept_batched += batched ? 1u : 0u;
+				if (inplace == 2 || (slot_mode == 2 && same_slot)) {
 					const auto check = ResolveTexture(program.info.images[i], snapshot.images[i]);
 					const bool same_rest = check.image_view == out.image_view && check.layout == out.layout &&
 					                       check.mip_views.empty() && check.first_sample == out.first_sample &&
@@ -2082,7 +2217,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 						PerfStats::Add(raced ? PerfStats::Counter::RiRaced : PerfStats::Counter::RiDiffs, 1);
 						static std::atomic<uint32_t> logged {0};
 						if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
-							std::printf("KYTY_RESOLVE_INPLACE=2: %s addr=0x%016" PRIx64 " image %u/%u desc %s\n",
+							std::printf("%s=2: %s addr=0x%016" PRIx64 " image %u/%u desc %s\n",
+							            same_slot ? "KYTY_TEXTURE_SLOT_MEMO" : "KYTY_RESOLVE_INPLACE",
 							            raced ? "raced" : "diff", out.desc.info.data.address,
 							            out.image_id.index, check.image_id.index, same_rest ? "same" : "differs");
 						}
@@ -2090,6 +2226,9 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				}
 				BindImage(out.image_id, out.desc.type == TextureCache::BindingType::Storage);
 				continue;
+			}
+			if (batched) {
+				replayed = 0; // its memo entry was taken since: it is searched after all
 			}
 		}
 		t_binding_shader_hash = program.shader_hash;
@@ -2105,10 +2244,18 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 	if (kept != 0) {
 		// Batched: no atomic per binding in the arm being timed.
-		thread_local uint64_t pending = 0;
+		thread_local uint64_t pending       = 0;
+		thread_local uint64_t pending_slots = 0;
+		thread_local uint64_t pending_batch = 0;
+		pending_slots += kept_slots;
+		pending_batch += kept_batched;
 		if ((pending += kept) >= 4096) {
 			PerfStats::Add(PerfStats::Counter::RiKept, pending);
-			pending = 0;
+			PerfStats::Add(PerfStats::Counter::RiSlots, pending_slots);
+			PerfStats::Add(PerfStats::Counter::RiBatched, pending_batch);
+			pending       = 0;
+			pending_slots = 0;
+			pending_batch = 0;
 		}
 	}
 	prepared.samplers.reserve(program.info.samplers.size());
@@ -2599,8 +2746,15 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;
 		auto& old_image = texture_cache.m_slot_images[images[i].image_id];
+		auto* slot      = i < prepared.image_memo.size() && prepared.image_memo[i].resource != nullptr
+		                      ? &prepared.image_memo[i]
+		                      : nullptr;
 		if (!old_image.registered || old_image.binding.needs_rebind) {
 			old_image.binding = {};
+			if (slot != nullptr) {
+				*slot = {};
+				slot  = nullptr;
+			}
 			images[i] = ResolveTexture(program.info.images[i], snapshot.images[i]);
 			BindImage(images[i].image_id,
 			          images[i].desc.type == TextureCache::BindingType::Storage);
@@ -2626,9 +2780,20 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			binding.image_view = binding.mip_views.front();
 		} else {
 			PerfStats::ScopedTimer view_timer(PerfStats::Counter::BindViewNs, PerfStats::SrtProfEnabled());
+			// An image keeps its views as long as it is registered.
+			const auto kept = slot != nullptr && slot->view_serial == old_image.serial ? slot->view : vk::ImageView {};
+			const bool check = kept && TextureSlotMemoMode() == 2;
 			binding.image_view = binding.first_sample
 			                         ? texture_cache.FindFirstSampleTexture(binding.image_id, binding.desc)
-			                         : texture_cache.FindTexture(binding.image_id, binding.desc);
+			                         : texture_cache.FindTexture(binding.image_id, binding.desc,
+			                                                     check ? vk::ImageView {} : kept);
+			if (check && binding.image_view != kept) {
+				PerfStats::Add(PerfStats::Counter::RiDiffs, 1);
+			}
+			if (slot != nullptr) {
+				slot->view_serial = old_image.serial;
+				slot->view        = binding.image_view;
+			}
 		}
 	}
 }

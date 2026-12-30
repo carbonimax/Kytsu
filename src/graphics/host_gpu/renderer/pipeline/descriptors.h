@@ -73,6 +73,18 @@ struct PreparedBindings {
 		uint32_t                              offset = 0;
 	};
 	std::vector<BufferSlotMemo>           buffer_memo;
+	// KYTY_TEXTURE_SLOT_MEMO (descriptors.cpp): the T# of the program texture whose resolution images[i]
+	// still holds, its image and the epoch of the search that found it (resource null: nothing kept).
+	struct ImageSlotMemo {
+		const ShaderRecompiler::IR::ImageResource* resource = nullptr;
+		ShaderRecompiler::IR::DescriptorValue      value;
+		ImageId                                    id;
+		uint64_t                                   epoch = 0;
+		// The view RebindImages got for it, and the Image::serial it belongs to (0: none).
+		uint64_t                                   view_serial = 0;
+		vk::ImageView                              view        = nullptr;
+	};
+	std::vector<ImageSlotMemo>            image_memo;
 	std::vector<vk::DescriptorBufferInfo> buffers;
 	std::vector<TextureBinding>           images;
 	std::vector<vk::Sampler>              samplers;
