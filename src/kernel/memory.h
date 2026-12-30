@@ -737,6 +737,10 @@ bool                   TryWriteBacking(uint64_t vaddr, const void* data, uint64_
 bool                   TryReadBacking(uint64_t vaddr, void* data, uint64_t size);
 // Every byte of [vaddr, vaddr + size) is mapped from the backing (TryReadBacking would succeed).
 [[nodiscard]] bool     IsBacked(uint64_t vaddr, uint64_t size);
+// The guest itself could load (store) every byte of [vaddr, vaddr + size): committed with a CPU protection
+// that allows it. The host pages may still be closed for the GPU; an ordinary load or store opens those.
+[[nodiscard]] bool     IsCpuReadable(uint64_t vaddr, uint64_t size);
+[[nodiscard]] bool     IsCpuWritable(uint64_t vaddr, uint64_t size);
 // Copy a fully backed range under the backing store's shared lock in try. The caller qualifies GPU and VM access.
 bool                   TryReadBackingNoWait(uint64_t vaddr, void* data, uint64_t size);
 // KYTY_SPARSE_COPY_CACHE totals since start. checked (lock-free copies) and locked (misses, of

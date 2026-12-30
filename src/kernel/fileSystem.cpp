@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <chrono>
 #include <climits>
@@ -2375,6 +2376,20 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	return bytes_read;
 }
 
+// A write that put nothing in the file reports why; after a partial one the count is the result.
+static int64_t WriteResult(int64_t bytes_written, int error) {
+	if (error == 0 || bytes_written != 0) {
+		return bytes_written;
+	}
+	LOGF("\tfile write failed: errno=%d\n", error);
+	switch (error) {
+		case EFAULT: return KERNEL_ERROR_EFAULT;
+		case ENOSPC: return KERNEL_ERROR_ENOSPC;
+		case EFBIG: return KERNEL_ERROR_EFBIG;
+		default: return KERNEL_ERROR_EIO;
+	}
+}
+
 int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
 	PRINT_NAME();
 
@@ -2384,7 +2399,15 @@ int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
 
 	if (d == 1 || d == 2) {
 		auto*      out      = (d == 1 ? stdout : stderr);
-		const auto written  = std::fwrite(buf, 1, nbytes, out);
+		// The C library may hand the guest pointer to the host as is, which fails on a page the GPU owns.
+		const auto written =
+		    Memory::IsCpuReadable(reinterpret_cast<uint64_t>(buf), nbytes)
+		        ? static_cast<size_t>(Common::WriteGuestCopies(
+		              buf, nbytes,
+		              [out](const char* piece, uint32_t size) {
+			              return static_cast<int64_t>(std::fwrite(piece, 1, size, out));
+		              }))
+		        : std::fwrite(buf, 1, nbytes, out);
 		const auto flush_ok = std::fflush(out) == 0;
 
 		if (written != nbytes || !flush_ok) {
@@ -2421,7 +2444,8 @@ int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
 	if (file->append) {
 		file->f.Seek(file->f.Size());
 	}
-	file->f.Write(buf, static_cast<uint32_t>(nbytes), &bytes_written);
+	const int error = file->f.WriteFromGuest(buf, static_cast<uint32_t>(nbytes), &bytes_written,
+	                                         Memory::IsCpuReadable);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileWriteBytes, bytes_written);
 	if (file->sync_writes) {
 		file->f.Flush();
@@ -2436,7 +2460,7 @@ int64_t KYTY_SYSV_ABI KernelWrite(int d, const void* buf, size_t nbytes) {
 
 	LOGF("\tWrite %u bytes to: %s\n", bytes_written, Common::PathToString(file->real_name).c_str());
 
-	return bytes_written;
+	return WriteResult(bytes_written, error);
 }
 
 int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offset) {
@@ -2640,7 +2664,8 @@ int64_t KYTY_SYSV_ABI KernelPwrite(int d, const void* buf, size_t nbytes, int64_
 	auto     pos           = file->f.Tell();
 	uint32_t bytes_written = 0;
 	file->f.Seek(file->append ? file->f.Size() : static_cast<uint64_t>(offset));
-	file->f.Write(buf, static_cast<uint32_t>(nbytes), &bytes_written);
+	const int error = file->f.WriteFromGuest(buf, static_cast<uint32_t>(nbytes), &bytes_written,
+	                                         Memory::IsCpuReadable);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileWriteBytes, bytes_written);
 	if (file->sync_writes) {
 		file->f.Flush();
@@ -2657,7 +2682,7 @@ int64_t KYTY_SYSV_ABI KernelPwrite(int d, const void* buf, size_t nbytes, int64_
 	LOGF("\tWrite %u bytes (pos = %" PRId64 ") to: %s\n", bytes_written, offset,
 	     Common::PathToString(file->real_name).c_str());
 
-	return bytes_written;
+	return WriteResult(bytes_written, error);
 }
 
 static int64_t Writev(int d, const KernelIovec* iov, int iovcnt, std::optional<int64_t> offset) {
@@ -2707,12 +2732,14 @@ static int64_t Writev(int d, const KernelIovec* iov, int iovcnt, std::optional<i
 	}
 
 	int64_t bytes_written = 0;
+	int     write_error   = 0;
 	for (const auto& buffer: buffers) {
 		if (buffer.iov_len == 0) {
 			continue;
 		}
 		uint32_t bytes = 0;
-		file->f.Write(buffer.iov_base, static_cast<uint32_t>(buffer.iov_len), &bytes);
+		write_error = file->f.WriteFromGuest(buffer.iov_base, static_cast<uint32_t>(buffer.iov_len), &bytes,
+		                                     Memory::IsCpuReadable);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileWriteBytes, bytes);
 		bytes_written += bytes;
 		if (bytes < buffer.iov_len) {
@@ -2727,7 +2754,7 @@ static int64_t Writev(int d, const KernelIovec* iov, int iovcnt, std::optional<i
 
 	LOGF("\tWritev %" PRId64 " bytes (pos = %" PRIu64 ", iovcnt = %d) to: %s\n", bytes_written,
 	     target, iovcnt, Common::PathToString(file->real_name).c_str());
-	return bytes_written;
+	return WriteResult(bytes_written, write_error);
 }
 
 int64_t KYTY_SYSV_ABI KernelWritev(int d, const KernelIovec* iov, int iovcnt) {

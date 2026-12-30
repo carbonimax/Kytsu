@@ -46,8 +46,16 @@ void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read,
 	}
 }
 
-void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written) {
+void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written, int* error) {
+	if (error != nullptr) {
+		*error = 0;
+		errno  = 0;
+	}
 	size_t w = fwrite(data, 1, size, f.f);
+	if (error != nullptr && w < size) {
+		*error = errno != 0 ? errno : EIO;
+		std::clearerr(f.f);
+	}
 	if (bytes_written != nullptr) {
 		*bytes_written = w;
 	}
