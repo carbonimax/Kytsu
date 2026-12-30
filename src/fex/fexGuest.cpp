@@ -4284,7 +4284,9 @@ const char* OpenHleInput(uint64_t address,uint64_t bytes,unsigned& round,const c
  bool open=true;
  for(;open && page<address+bytes;page+=0x4000) open=KeyWatchHostWritable(page,VM_PROT_READ) || IdentityGpuServe(std::max(page,address),false);
  epoch.Reacquire();
- return AudioOut2Stopping() ? aborted : open ? nullptr : refused;
+ // Another thread publishes the stop before this one is told.
+ if(AudioOut2Stopping() || first_stop_state.load(std::memory_order_acquire)!=0) return aborted;
+ return open ? nullptr : refused;
 }
 const char* CheckHleOutputResources(uint64_t out,uint64_t bytes,uint64_t rsp,const char* fiber_error) {
  namespace M=Libs::LibKernel::Memory;
@@ -13054,15 +13056,13 @@ const char* VideoOutRegisterBuffers2Guest(const SysvCall& call,uint64_t host_fun
  native.stack_args=reinterpret_cast<uint64_t>(slots.data());
  native.has_stack0=false;
  native.pointer=nullptr;
- std::pair<uint64_t,uint64_t> closed{};
- const auto copy=[&]() -> const char* {
+ {
 #if defined(KYTY_FEX_GUEST)
   Libs::LibKernel::Memory::FiberMemoryGuard memory;
 #endif
-  closed={};
-  if(!ReadHleSnapshot(call.stack_args,slots.data(),sizeof(slots),alignof(uint64_t))) { closed={call.stack_args,sizeof(slots)}; return "VIDEO_REGISTER_BUFFERS_STACK"; }
+  if(!ReadHleSnapshot(call.stack_args,slots.data(),sizeof(slots),alignof(uint64_t))) return "VIDEO_REGISTER_BUFFERS_STACK";
   if(call.gp[5]) {
-   if(!ReadHleSnapshot(call.gp[5],&attribute,sizeof(attribute),alignof(VideoOutBufferAttribute2))) { closed={call.gp[5],sizeof(attribute)}; return "VIDEO_REGISTER_BUFFERS_ATTRIBUTE"; }
+   if(!ReadHleSnapshot(call.gp[5],&attribute,sizeof(attribute),alignof(VideoOutBufferAttribute2))) return "VIDEO_REGISTER_BUFFERS_ATTRIBUTE";
    native.gp[5]=reinterpret_cast<uint64_t>(&attribute);
   }
   if(call.gp[3]) {
@@ -13070,17 +13070,14 @@ const char* VideoOutRegisterBuffers2Guest(const SysvCall& call,uint64_t host_fun
    if(!slots[1] && call.gp[5] && count>=1 && count<=int(buffers.size())) {
     // The HMD category can dereference a reprojection descriptor and its nested source pointer.
     if(int32_t(slots[0])==0x10) return "VIDEO_REGISTER_BUFFERS_HMD_REPROJECTION_UNQUALIFIED";
-    if(!ReadHleSnapshot(call.gp[3],buffers.data(),sizeof(VideoOutBuffers)*count,alignof(VideoOutBuffers))) { closed={call.gp[3],sizeof(VideoOutBuffers)*count}; return "VIDEO_REGISTER_BUFFERS_ARRAY"; }
+    if(!ReadHleSnapshot(call.gp[3],buffers.data(),sizeof(VideoOutBuffers)*count,alignof(VideoOutBuffers))) return "VIDEO_REGISTER_BUFFERS_ARRAY";
     for(int i=0;i<count;++i) for(const auto* pointer:{buffers[i].data,buffers[i].metadata}) {
      if(pointer && !Common::GuestMemory::Valid(reinterpret_cast<uint64_t>(pointer),1)) return "VIDEO_REGISTER_BUFFERS_ADDRESS_DOMAIN";
     }
    }
    native.gp[3]=reinterpret_cast<uint64_t>(buffers.data());
   }
-  return nullptr;
- };
- unsigned round=0;
- while(const char* refused=copy()) if(const char* error=OpenHleInput(closed.first,closed.second,round,refused,"VIDEO_OUT_ABORTED")) return error;
+ }
  adapter(host_function,&native);
  if(native.unsupported) return "VIDEO_OUT_ADAPTER";
  result->rax=native.rax;
