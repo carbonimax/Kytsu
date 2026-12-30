@@ -1001,6 +1001,50 @@ void TestFiniteImageRefreshReusesScalarReads() {
   check_mapping({0, 0, 1, 0});
   Check(capacities() == warm_capacities,
         "finite image refresh grew reusable resource storage after warmup");
+
+  // KYTY_QUEUED_STATE_SWAP: a record takes the snapshot and leaves another program's behind; the next
+  // refresh rewrites all of it.
+  const auto expected = snapshot;
+  ResourceSnapshot record;
+  record.buffers.resize(2, {.dwords = {0xdeadu}, .dword_count = 3u});
+  record.images.resize(5, {.dwords = {0xdeadu}, .dword_count = 3u});
+  record.samplers.resize(1, {.dwords = {0xdeadu}, .dword_count = 3u});
+  record.flattened_srt.resize(64, 0xdeadu);
+  record.user_data.resize(3, 0xdeadu);
+  record.uniform_fill.words = 9;
+  record.workgroup_counts = true;
+  Check(TradeSnapshot(record, snapshot, true) == 5u && record == expected,
+        "a traded snapshot lost its content");
+  Check(MaterializeResources(plan, runtime, snapshot, specialization) && snapshot == expected,
+        "a refresh kept another program's resources");
+  record.flattened_srt.resize(4096);
+  Check(TradeSnapshot(record, snapshot, false) == 4u &&
+            record.flattened_srt == expected.flattened_srt && record.specialization_reads.empty() &&
+            record.flattened_srt.capacity() < 4096u && snapshot.flattened_srt.capacity() < 4096u,
+        "an oversized vector was traded into the program's snapshot");
+}
+
+// KYTY_QUEUED_READS_SKIP: a queued draw's snapshot is the lookup's, without its read list.
+void TestSnapshotCopyWithoutReads() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  ResourceSnapshot from;
+  from.buffers.push_back({.dwords = {1u, 2u, 3u, 4u}, .dword_count = 4u});
+  from.images.push_back({.dwords = {5u}, .dword_count = 8u});
+  from.images.push_back({.dwords = {6u}, .dword_count = 8u});
+  from.samplers.push_back({.dwords = {7u}, .dword_count = 4u});
+  from.flattened_srt = {8u, 9u};
+  from.user_data = {10u};
+  from.specialization_reads.emplace_back(0x1000u, 4u);
+  from.uniform_fill.kind = UniformFillKind::Buffer;
+  from.workgroup_counts = true;
+  ResourceSnapshot to;
+  to.images.resize(9);
+  to.specialization_reads.resize(2);
+  CopySnapshotWithoutReads(to, from);
+  auto expected = from;
+  expected.specialization_reads.clear();
+  Check(to == expected && from.specialization_reads.size() == 1,
+        "snapshot copy without reads lost a field or kept a read");
 }
 
 void TestEmptyTraversalSkipsUnmappedDescriptor(bool independent_mask, bool counted_loop = false) {
@@ -2554,6 +2598,7 @@ int main(int argc, char **) {
   TestSharedControlPredicates();
   TestNestedExecPredicatesReuseReads();
   TestFiniteImageRefreshReusesScalarReads();
+  TestSnapshotCopyWithoutReads();
   for (const bool independent_mask : {false, true})
     TestEmptyTraversalSkipsUnmappedDescriptor(independent_mask);
   TestEmptyTraversalSkipsUnmappedDescriptor(false, true);

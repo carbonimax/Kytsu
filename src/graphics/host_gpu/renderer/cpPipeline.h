@@ -7,6 +7,7 @@
 #include "graphics/shader/recompiler/ir/ResourceSnapshot.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -178,6 +179,20 @@ void Report(double seconds) noexcept;
 WalkPatch& FrontWalkPatch() noexcept;
 // Back: compares a record's register copy with its patches.
 void CheckWalkPatch(const WalkPatch& patch, const HW::Shader& shaders) noexcept;
+
+// KYTY_QUEUED_READS_SKIP (default 1, 0 = off): a queued draw's record does not get the guest ranges its lookup read
+// (ResourceSnapshot::specialization_reads). On the back they only end a written buffer of unknown size
+// (FindBuffers), and a draw with one is never queued (PredictDrawWrites). Hot-switchable
+// (KYTY_AB_FLAG=queued_reads_skip).
+[[nodiscard]] bool SkipQueuedReads() noexcept;
+// KYTY_QUEUED_STATE_SWAP (default 1, 0 = off): a queued draw's record trades the memory of its stage snapshots with the
+// program cache's (TradeSnapshot) instead of copying them: the next lookup of a program rewrites its snapshot
+// whole. Re-lookups and draws the GPU thread runs still copy. Hot-switchable (KYTY_AB_FLAG=queued_state_swap).
+// So a lookup must never keep a program's last lists: they may be another program's.
+[[nodiscard]] bool SwapQueuedState() noexcept;
+// KYTY_PERF_STATS ("PERF cpsnapshot" line), front: one stage snapshot handed to a record, the ranges in its
+// read list, whether they were copied, and how many of its five other vectors were traded.
+void NoteSnapshot(size_t reads, bool copied, uint32_t traded) noexcept;
 
 // Verify: an indirect packet's count and records read without a drain, compared after one.
 void NoteIndirectReadCheck(bool same) noexcept;

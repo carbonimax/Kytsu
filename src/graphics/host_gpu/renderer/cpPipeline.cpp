@@ -79,6 +79,9 @@ struct State {
 	std::array<std::array<uint64_t, 4>, static_cast<size_t>(ArgsClass::Count)> args {}; // count, drain, lookup, rest
 	std::array<uint64_t, 5> packet_hist {}; // records 1, 2-3, 4-15, 16-63, 64+
 	uint64_t                packet_records = 0, packet_ns = 0, packet_drains = 0, packet_drain_ns = 0;
+	// "PERF cpsnapshot" (GPU thread only): snapshots handed to records, ranges in their read lists, ranges copied,
+	// vectors traded.
+	uint64_t snapshots = 0, snapshot_reads = 0, snapshot_reads_copied = 0, snapshot_traded = 0;
 	// KYTY_QUEUE_INDIRECT_DRAWS=2 (back thread).
 	std::atomic<uint64_t> walk_checked {0};
 	std::atomic<uint64_t> walk_unchecked {0};
@@ -462,6 +465,32 @@ void CheckWalkPatch(const WalkPatch& patch, const HW::Shader& shaders) noexcept 
 	}
 }
 
+bool SkipQueuedReads() noexcept {
+	static std::atomic<int64_t> once {Common::OnceUnset};
+	const auto enabled = static_cast<bool>(Common::Once(once, [] {
+		const char* value = std::getenv("KYTY_QUEUED_READS_SKIP");
+		return value == nullptr || std::atoi(value) != 0;
+	}));
+	return enabled && !PerfStats::AbOff("queued_reads_skip");
+}
+
+bool SwapQueuedState() noexcept {
+	static std::atomic<int64_t> once {Common::OnceUnset};
+	const auto enabled = static_cast<bool>(Common::Once(once, [] {
+		const char* value = std::getenv("KYTY_QUEUED_STATE_SWAP");
+		return value == nullptr || std::atoi(value) != 0;
+	}));
+	return enabled && !PerfStats::AbOff("queued_state_swap");
+}
+
+void NoteSnapshot(size_t reads, bool copied, uint32_t traded) noexcept {
+	auto& s = S();
+	s.snapshots++;
+	s.snapshot_reads += reads;
+	s.snapshot_reads_copied += copied ? reads : 0;
+	s.snapshot_traded += traded;
+}
+
 void NoteIndirectReadCheck(bool same) noexcept {
 	auto& s = S();
 	s.read_checks.fetch_add(1, std::memory_order_relaxed);
@@ -638,6 +667,10 @@ void Report(double seconds) noexcept {
 		s.packet_hist    = {};
 		s.packet_records = s.packet_ns = s.packet_drains = s.packet_drain_ns = 0;
 	}
+	std::printf("PERF cpsnapshot %.1fs: stages=%" PRIu64 " reads=%" PRIu64 " reads_copied=%" PRIu64
+	            " traded=%" PRIu64 "/%" PRIu64 "\n",
+	            seconds, s.snapshots, s.snapshot_reads, s.snapshot_reads_copied, s.snapshot_traded, s.snapshots * 5);
+	s.snapshots = s.snapshot_reads = s.snapshot_reads_copied = s.snapshot_traded = 0;
 	if (WriterDrawsMode() != 0) {
 		std::printf("PERF cpwriters %.1fs: queued=%" PRIu64 " ranges=%" PRIu64 " hazards=%" PRIu64 " stale=%" PRIu64
 		            " walk_redos=%" PRIu64 " queued_faults=%" PRIu64 " verify: writers=%" PRIu64 " hits=%" PRIu64
