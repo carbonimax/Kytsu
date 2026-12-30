@@ -208,6 +208,12 @@ public:
 
 	template <DirtySource source, bool enable>
 	void ChangeState(uint64_t offset, uint64_t size) {
+		ChangeState<source, enable>(offset, size, [] {});
+	}
+
+	// `before_protect` is called once the state is set, before the pages change protection.
+	template <DirtySource source, bool enable, typename BeforeProtect>
+	void ChangeState(uint64_t offset, uint64_t size, BeforeProtect&& before_protect) {
 		const auto [start, end] = GetPageRange(offset, size);
 		if constexpr (source == DirtySource::Cpu && enable) {
 			if (m_gpu_dirty.Any(start, end)) {
@@ -238,6 +244,7 @@ public:
 				m_region_cpu_epoch.fetch_add(1, std::memory_order_acq_rel);
 			}
 		}
+		before_protect();
 		if constexpr (source == DirtySource::Cpu) {
 			UpdateProtection<!enable, false>(changed);
 		} else {
