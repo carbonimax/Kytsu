@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/dispatchChainPolicy.h"
+#include "graphics/host_gpu/renderer/uploadHeadPolicy.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -242,6 +243,43 @@ int main() {
 		      "a skip whose chain closed before the dispatch must trigger");
 		Check(CheckSkippedImage(State {}, skip, uses, Cmd, Barrier::None) == SkipFault::Closed,
 		      "a skip with no open chain must trigger");
+	}
+	{
+		// KYTY_UPLOAD_HEAD: which uploads may run before the whole command buffer.
+		using Libs::Graphics::UploadHead::TouchLog;
+		using Libs::Graphics::UploadHead::Use;
+		TouchLog log;
+		Check(log.Find(0, UINT64_MAX) == Use::Free, "nothing recorded yet: any upload may move");
+		log.StartOperation();
+		log.Note(0x1000, 0x2000);
+		Check(log.Find(0x0, 0x1000) == Use::Free && log.Find(0x2000, 0x3000) == Use::Free,
+		      "ranges that only touch at an end do not overlap");
+		Check(log.Find(0x1fff, 0x3000) == Use::Touched && log.Find(0x0, 0x1001) == Use::Touched &&
+		          log.Find(0x0, 0x9000) == Use::Touched && log.Find(0x1800, 0x1801) == Use::Touched,
+		      "one shared byte keeps the upload in place");
+		log.Note(0x1000, 0x1800);
+		Check(log.Size() == 1, "a range inside the last one of the same operation is not kept twice");
+		// A submission inside the operation: its commands are recorded after it.
+		log.Restart();
+		Check(log.Find(0x1000, 0x2000) == Use::Touched, "the open operation keeps its ranges across a submission");
+		log.StartOperation();
+		log.Note(0x1000, 0x1800);
+		Check(log.Size() == 2, "a repeat by a new operation is kept: the earlier entry may be forgotten");
+		log.Restart();
+		Check(log.Find(0x1000, 0x1800) == Use::Touched && log.Find(0x1800, 0x2000) == Use::Free,
+		      "a new command buffer forgets the finished operations only");
+		log.NoteAll();
+		Check(log.Find(0x9000, 0x9001) == Use::Unknown, "after an address reader nothing moves");
+		log.StartOperation();
+		log.Note(0x5000, 0x6000);
+		Check(log.Find(0x9000, 0x9001) == Use::Unknown, "the next operations do not move either");
+		log.Restart();
+		Check(log.Find(0x9000, 0x9001) == Use::Free && log.Find(0x5000, 0x5001) == Use::Touched,
+		      "the next command buffer starts again, with the open operation's ranges");
+		for (uint64_t i = 0; i <= TouchLog::MaxRanges; i++) {
+			log.Note(0x10000 + i * 0x20, 0x10010 + i * 0x20);
+		}
+		Check(log.Find(0x9000, 0x9001) == Use::Unknown, "a full log moves nothing");
 	}
 	std::printf("DispatchChainPolicyTests: ok\n");
 	return 0;

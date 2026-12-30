@@ -1130,7 +1130,7 @@ uint32_t ResolveInplaceMode() noexcept {
 	return mode;
 }
 
-// KYTY_TEXTURE_SLOT_MEMO (default 0 = off; 1 = on; 2 = verify), with KYTY_RESOLVE_INPLACE and
+// KYTY_TEXTURE_SLOT_MEMO (default 1 = on; 0 = off; 2 = verify), with KYTY_RESOLVE_INPLACE and
 // KYTY_FIND_IMAGE_MEMO=1: a texture slot whose program texture and T# are those of the previous draw in
 // that slot keeps the description it already holds and its view, while no image was (un)registered.
 // It skips the hash and table read of the description memo, the copy of the description, the
@@ -1142,7 +1142,7 @@ uint32_t ResolveInplaceMode() noexcept {
 uint32_t TextureSlotMemoMode() noexcept {
 	static const uint32_t mode = [] {
 		const char* value = std::getenv("KYTY_TEXTURE_SLOT_MEMO");
-		const auto  m     = value == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
+		const auto  m     = value == nullptr ? 1u : static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
 		if (value != nullptr) {
 			std::printf("KYTY_TEXTURE_SLOT_MEMO=%u\n", m);
 		}
@@ -2668,7 +2668,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 				// The range is as clean as when it was bound: the lookup would find the same buffer
 				// and have nothing to upload.
 				GpuCapture::Touch(source.address, source.size);
-				cache.TouchBinding(*memo.buffer);
+				cache.TouchBinding(*memo.buffer, source.address, source.size);
 				prepared.buffers[index] = memo.info;
 				buffer_offset           = memo.offset;
 			} else {

@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/uploadHeadCheck.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -1590,6 +1591,7 @@ void WindowContext::CreateVulkan() {
 	g_window_graphics = &graphic_ctx;
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
 	CmdRecord::Install(graphic_ctx.device);
+	UploadHead::Check::Install();
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
 	EXIT_IF(graphic_ctx.queue == nullptr);
 	if (graphic_ctx.readback_family != static_cast<uint32_t>(-1)) {

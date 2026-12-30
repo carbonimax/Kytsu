@@ -201,6 +201,22 @@ enum class Counter : uint32_t {
 	StagingWriteBytes,
 	StagingWriteCount,
 	BufferSourceUploadBytes,
+	// Uploads into cached buffers ("PERF uploadhead" line): groups recorded in place (one barrier
+	// pair each); with KYTY_UPLOAD_HEAD, submissions with a head, uploads moved there (with their
+	// copies and bytes), uploads left in place because an earlier command uses their bytes or after an
+	// address reader, time of that decision and ranges noted. KYTY_UPLOAD_HEAD=2: uploads left in place
+	// whose earlier use the recorded calls show too, and uploads the notes would have moved over one.
+	UploadInPlaceGroups,
+	UploadHeadSubmits,
+	UploadHeadMoved,
+	UploadHeadCopies,
+	UploadHeadBytes,
+	UploadHeadTouched,
+	UploadHeadUnknown,
+	UploadHeadNs,
+	UploadHeadNotes,
+	UploadHeadSeen,
+	UploadHeadMissed,
 	ImageSourceUploadBytes,
 	GuestScopeImageSourceUploadBytes,
 	GuestBufferStreamBytes,

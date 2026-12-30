@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/unmapWaitPolicy.h"
+#include "graphics/host_gpu/renderer/uploadHeadCheck.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
@@ -1525,6 +1526,7 @@ void BufferCache::RecordCollected(Buffer& buffer, std::vector<vk::BufferCopy> co
 	auto& download = temporary ? *temporary : m_download_buffer;
 	for (auto& copy: copies) {
 		copy.dstOffset += offset;
+		NoteTouch(buffer_address + copy.srcOffset, copy.size);
 	}
 
 	if (barriers) {
@@ -2818,6 +2820,7 @@ bool BufferCache::WriteGpuOwned(uint64_t vaddr, const void* data, uint64_t size)
 		return false;
 	}
 	LateRead::NoteBackingWrite(vaddr, size, true); // a command-processor write (before and after)
+	NoteTouch(vaddr, size);
 	if (buffer.IsImported()) {
 		// The buffer is the guest memory: the bytes land there at this point of the stream, and
 		// guest readers wait for it (PublishImported).
@@ -2897,6 +2900,7 @@ void BufferCache::RecordGuestComputeDownload(uint64_t address,uint64_t size,Buff
  if(!id || !*id || !m_slot_buffers[*id].IsInBounds(address,size)) throw std::runtime_error("GUEST_COMPUTE_REFUSED buffer_readback_missing");
  auto& source=m_slot_buffers[*id];
  result.CopyFrom(m_scheduler.Current(),source,source.Offset(address),0,size);
+ NoteTouch(address,size);
  vk::BufferMemoryBarrier barrier{};barrier.srcAccessMask=vk::AccessFlagBits::eTransferWrite;barrier.dstAccessMask=vk::AccessFlagBits::eHostRead;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;barrier.buffer=result.Handle();barrier.size=size;
  m_scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,vk::PipelineStageFlagBits::eHost,{},0,nullptr,1,&barrier,0,nullptr);
 }
@@ -3153,6 +3157,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 		}
 		g_import_stats.join_copies.fetch_add(ranges.size(), std::memory_order_relaxed);
 	}
+	NoteTouch(overlap.CpuAddress(), overlap.Size()); // read from the old buffer, written to the new one
 	DeleteBuffer(overlap_id);
 }
 
@@ -3350,6 +3355,91 @@ static bool CopyBufferUpload(RenderContext& context, uint64_t address, uint8_t* 
 	return EopAtGpu::OverlayPending(address, destination, size);
 }
 
+void BufferCache::NoteTouch(uint64_t vaddr, uint64_t size) {
+	if (UploadHeadEnabled()) {
+		m_scheduler.CurrentUnchecked().Touches().Note(vaddr, vaddr + size);
+	}
+}
+
+Buffer* BufferCache::GetBdaPageTableBuffer() {
+	if (UploadHeadEnabled()) {
+		m_scheduler.CurrentUnchecked().Touches().NoteAll();
+	}
+	return &m_bda_pagetable_buffer;
+}
+
+// KYTY_AB_FLAG=upload_head: the forced-off arm records in place; the log is kept in both arms.
+bool BufferCache::HoistUpload(const Buffer& buffer, vk::Buffer source,
+                              std::span<const vk::BufferCopy> copies) {
+	if (!UploadHeadEnabled()) {
+		return false;
+	}
+	PerfStats::ScopedTimer timer(PerfStats::Counter::UploadHeadNs);
+	auto&                  command = m_scheduler.Current();
+	auto&                  touches = command.Touches();
+	const auto             base    = buffer.CpuAddress();
+	uint64_t               begin   = UINT64_MAX;
+	uint64_t               end     = 0;
+	uint64_t               bytes   = 0;
+	for (const auto& copy: copies) {
+		begin = std::min<uint64_t>(begin, copy.dstOffset);
+		end   = std::max<uint64_t>(end, copy.dstOffset + copy.size);
+		bytes += copy.size;
+	}
+	// The envelope first: one walk of the log for most uploads.
+	auto use = touches.Find(base + begin, base + end);
+	if (use == UploadHead::Use::Touched && copies.size() > 1) {
+		const bool touched = std::any_of(copies.begin(), copies.end(), [&](const vk::BufferCopy& copy) {
+			const auto first = base + copy.dstOffset;
+			return touches.Find(first, first + copy.size) != UploadHead::Use::Free;
+		});
+		use = touched ? UploadHead::Use::Touched : UploadHead::Use::Free;
+	}
+	for (const auto& copy: copies) {
+		touches.Note(base + copy.dstOffset, base + copy.dstOffset + copy.size);
+	}
+	if (UploadHeadMode() == 2) [[unlikely]] {
+		// "seen" shows that the check finds the uses the log knows; "missed" must stay 0.
+		const char* command = nullptr;
+		for (const auto& copy: copies) {
+			if (command == nullptr) {
+				command = UploadHead::Check::FindUse(buffer.Handle(), copy.dstOffset, copy.dstOffset + copy.size);
+			}
+		}
+		// Its first byte: only a shader binding covers it (guest page 0 is never mapped, and the initial
+		// fill is in the first command buffer, which the check does not follow).
+		if (command == nullptr && use != UploadHead::Use::Touched &&
+		    UploadHead::Check::FindUse(m_bda_pagetable_buffer.Handle(), 0, 1) != nullptr) {
+			command = "address reader";
+		}
+		if (command != nullptr && use != UploadHead::Use::Free) {
+			PerfStats::Add(PerfStats::Counter::UploadHeadSeen, 1);
+		} else if (command != nullptr) {
+			PerfStats::Add(PerfStats::Counter::UploadHeadMissed, 1);
+			static std::atomic<uint32_t> logged {0};
+			if (logged.fetch_add(1, std::memory_order_relaxed) < 32) {
+				std::printf("PERF uploadhead missed: 0x%016" PRIx64 "-0x%016" PRIx64 " used by: %s\n", base + begin,
+				            base + end, command);
+			}
+			return false; // in place, where it is right
+		}
+	}
+	if (use != UploadHead::Use::Free) {
+		PerfStats::Add(use == UploadHead::Use::Touched ? PerfStats::Counter::UploadHeadTouched
+		                                               : PerfStats::Counter::UploadHeadUnknown,
+		               1);
+		return false;
+	}
+	if (PerfStats::AbOff("upload_head")) {
+		return false;
+	}
+	command.HoistUploadCopies(source, buffer.Handle(), copies);
+	PerfStats::Add(PerfStats::Counter::UploadHeadMoved, 1);
+	PerfStats::Add(PerfStats::Counter::UploadHeadCopies, copies.size());
+	PerfStats::Add(PerfStats::Counter::UploadHeadBytes, bytes);
+	return true;
+}
+
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer, ImageId image) {
 	MemTrackProf::Timer prof_timer(MemTrackProf::Counter::SyncNs, MemTrackProf::Counter::SyncCount);
@@ -3437,6 +3527,8 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	if (source) {
 		m_sync_uploads++;
 		NoteBufferWrite(vaddr, size, true);
+	}
+	if (source && !HoistUpload(buffer, source, copies)) {
 		auto& command = m_scheduler.Current();
 		const bool batch = m_upload_batch_depth != 0;
 		// Evaluated before any handle use: a pending trailing barrier means the previous recorded
@@ -4111,6 +4203,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		EagerNoteWrite(vaddr, size);
 	}
 	(void)SynchronizeBuffer(buffer, vaddr, end - vaddr, is_written, is_texel_buffer, image);
+	NoteTouch(vaddr, end - vaddr); // after its own uploads, which its commands follow
 	if (is_written) {
 		if (buffer.IsImported()) {
 			LateRead::NoteBackingWrite(vaddr, size, true); // the GPU writes guest memory itself
@@ -4144,6 +4237,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 				TouchBuffer(buffer);
 				NoteUse(vaddr, size);
 				(void)SynchronizeBuffer(buffer, vaddr, size, false, false);
+				NoteTouch(vaddr, size);
 				return {&buffer, buffer.Offset(vaddr)};
 			}
 		}

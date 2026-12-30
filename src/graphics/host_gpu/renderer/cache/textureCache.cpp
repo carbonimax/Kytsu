@@ -3907,6 +3907,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, ImageId selected) {
 	}
 	ForgetColorMetadataChecks(image.info.data.address, copy_size);
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
+	NoteTouch(image.info.data.address, copy_size); // may reach past the binding that asked for it
 	// The copy moves the image's GPU-written bytes into the buffer, recorded now, with no mark.
 	return true;
 }
