@@ -1,6 +1,7 @@
 #include "common/common.h"
 #include "common/file.h"
 #include "common/guestMemory.h"
+#include "common/interruptibleWait.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "kernel/fileSystem.h"
@@ -174,14 +175,15 @@ private:
 			const auto ready = [&] { return state->quit || !state->events.empty(); };
 			if (!ready() && state->held_stop) {
 				const auto limit = *state->held_stop;
-				state->condition.wait_until(lock, limit);
+				Common::WaitPolled(state->condition, lock,
+				                   [&] { return ready() || state->held_stop != limit; }, limit);
 				if (!ready() && state->held_stop && *state->held_stop <= std::chrono::steady_clock::now()) {
 					state->held_stop.reset();
 					state->events.emplace_back(AVPLAYER_EVENT_STATE_STOP, std::nullopt);
 					LOGF("\t AvPlayer: a thread stopped polling, STATE_STOP is no longer held\n");
 				}
 			} else {
-				state->condition.wait(lock, [&] { return ready() || state->held_stop; });
+				Common::WaitPolled(state->condition, lock, [&] { return ready() || state->held_stop; });
 			}
 			if (state->quit) {
 				return nullptr;

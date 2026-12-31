@@ -26,6 +26,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/interruptibleWait.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "kernel/descriptors.h"
@@ -1790,9 +1791,10 @@ int KYTY_SYSV_ABI EpollWait(int eid, NetEpollEvent* events, int maxevents, int t
 				return current == nullptr || !current->registrations.empty();
 			};
 			if (timeout < 0) {
-				g_epoll_changed.wait(lock, ready);
+				Common::WaitPolled(g_epoll_changed, lock, ready);
 			} else {
-				g_epoll_changed.wait_for(lock, std::chrono::microseconds(timeout), ready);
+				Common::WaitPolled(g_epoll_changed, lock, ready,
+				                   std::chrono::steady_clock::now() + std::chrono::microseconds(timeout));
 			}
 			slot = GetEpollSlot(eid);
 			if (slot == nullptr) {

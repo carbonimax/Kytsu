@@ -1,4 +1,5 @@
 #include "common/abi.h"
+#include "common/interruptibleWait.h"
 #include "graphics/host_gpu/renderer/mipStats.h"
 #include "common/assert.h"
 #include "common/file.h"
@@ -496,7 +497,7 @@ static int CompleteSubmission(uint32_t submission_id) {
 	if (!g_submissions.contains(submission_id)) {
 		return LibKernel::KERNEL_ERROR_ESRCH;
 	}
-	g_submission_cv.wait(lock, [submission_id] {
+	Common::WaitPolled(g_submission_cv, lock, [submission_id] {
 		const auto it = g_submissions.find(submission_id);
 		return it == g_submissions.end() || it->second;
 	});
