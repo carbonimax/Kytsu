@@ -7556,7 +7556,7 @@ void TestSrtWalkReuse() {
 // KYTY_SPEC_SHAPE_MEMO: after any one bit of an image, sampler or buffer descriptor changed, the call that may
 // keep the last specialization gives what a call without it gives.
 void TestSpecializationShape() {
-  for (const bool wide : {false, true}) {
+  for (const auto [wide, emulated_lod] : {std::pair{false, false}, {true, false}, {false, true}, {true, true}}) {
     Fixture fixture;
     std::array<Value, 16> words;
     for (uint32_t word = 0; word < words.size(); ++word) words[word] = fixture.UserData(word);
@@ -7600,7 +7600,7 @@ void TestSpecializationShape() {
     ResourceSpecialization specialization;
     SpecializationShape shape;
     const auto refresh = [&] {
-      return MaterializeResources(plan, runtime, snapshot, specialization, false, nullptr, &shape);
+      return MaterializeResources(plan, runtime, snapshot, specialization, emulated_lod, nullptr, &shape);
     };
     uint32_t kept = 0;
     uint32_t rebuilt = 0;
@@ -7610,14 +7610,20 @@ void TestSpecializationShape() {
       user_data[bit / 32u] ^= 1u << (bit % 32u);
       ResourceSnapshot expected_snapshot;
       ResourceSpecialization expected;
-      const bool built = MaterializeResources(plan, runtime, expected_snapshot, expected);
-      Check(refresh() == built && shape.valid == built, "a kept specialization hid a failure");
+      const bool built = MaterializeResources(plan, runtime, expected_snapshot, expected, emulated_lod);
+      Check(refresh() == built && (emulated_lod ? !shape.valid || built : shape.valid == built),
+            "a kept specialization hid a failure"); // an emulated minimum LOD that takes effect is never kept
       Check(!built || (snapshot == expected_snapshot && specialization == expected),
             "a kept specialization misses a descriptor field");
       ++(shape.same ? kept : rebuilt);
       user_data[bit / 32u] ^= 1u << (bit % 32u);
     }
     Check(kept != 0u && rebuilt != 0u, "every changed field was kept, or none");
+    if (emulated_lod && !wide) {
+      user_data[1] |= 0x100u << 8u; // a minimum LOD of one level
+      Check(!refresh() || !shape.valid, "an emulated minimum LOD was kept");
+      user_data[1] &= ~(0x100u << 8u);
+    }
 
     Check(refresh(), "the base descriptors failed");
     specialization.buffers[0].descriptor_swizzle = 0x5au; // marks the kept one

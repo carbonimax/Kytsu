@@ -2297,10 +2297,12 @@ static bool OnlyDirectDescriptors(const ResourcePlan& program) {
 }
 
 // Fills the descriptors of a plan with OnlyDirectDescriptors as MaterializeResources does, and lists in `shape.next`
-// every field of them that its loops and BuildResourceSpecialization read (without the emulated minimum LOD).
+// every field of them that its loops and BuildResourceSpecialization read. Fails when an emulated minimum LOD takes
+// effect, whose clamp depends on more fields.
 // A field added there must be added here; KYTY_SPEC_SHAPE_MEMO=2 finds one that is missing.
 template <typename Evaluate>
-static bool ReadSpecializationShape(const ResourcePlan& program, bool null_descriptor_supported, const Evaluate& evaluate,
+static bool ReadSpecializationShape(const ResourcePlan& program, bool null_descriptor_supported, bool emulate_image_min_lod,
+                                    const Evaluate& evaluate,
                                     ResourceSnapshot& snapshot, SpecializationShape& shape) {
 	auto& words = shape.next;
 	words.clear();
@@ -2338,6 +2340,11 @@ static bool ReadSpecializationShape(const ResourcePlan& program, bool null_descr
 		                                               base.resource_class != ImageResourceClass::Storage)) {
 			shape.direct = false; // an image leaves the list, or more of its fields are checked
 			return false;
+		}
+		if (emulate_image_min_lod && base.mip_mode != ImageMipMode::Dynamic) {
+			ShaderTextureResource texture {};
+			std::copy_n(value.dwords.begin(), 8, texture.fields);
+			if (std::min<uint32_t>(texture.MinLod(), texture.LastLevel() * 256u) > texture.BaseLevel() * 256u) return false;
 		}
 		// The format; then channels, tiling and type, with the levels of a per-level view.
 		words.push_back((value.dwords[1] & 0x1ff00000u) | 1u);
@@ -2446,10 +2453,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 	};
 	bool shape_read = false;
 	std::optional<std::pair<ResourceSnapshot, ResourceSpecialization>> shaped; // SpecializationShape::check
-	if (shape != nullptr && !emulate_image_min_lod) {
+	if (shape != nullptr) {
 		if (!shape->direct) shape->direct = OnlyDirectDescriptors(program);
 		shape_read = *shape->direct &&
-		             ReadSpecializationShape(program, runtime.null_descriptor_supported, evaluate, snapshot, *shape);
+		             ReadSpecializationShape(program, runtime.null_descriptor_supported, emulate_image_min_lod, evaluate, snapshot,
+		                                     *shape);
 		shape->same = shape_read && shape_held && shape->next == shape->words;
 		if (shape->same) {
 			snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
