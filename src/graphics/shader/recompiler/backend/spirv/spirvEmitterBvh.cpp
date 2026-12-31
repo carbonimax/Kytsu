@@ -1,5 +1,7 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 namespace {
 
@@ -146,36 +148,39 @@ uint32_t EmitBvhTriangle(EmitterState& s, const std::array<Vec3, 3>& positions,
 
 namespace {
 
-std::array<uint32_t, 6> Box(EmitterState& s, uint32_t first, uint32_t second,
-                           uint32_t half, uint32_t child) {
+// The bounds of the four children, read together: reading them child by child made every node wait
+// for the memory once per child.
+std::array<std::array<uint32_t, 6>, 4> NodeBounds(EmitterState& s, uint32_t first, uint32_t second,
+                                                  uint32_t half) {
 	const auto f = TypeF32(s);
 	const auto half_label = s.builder.AllocateId(), full_label = s.builder.AllocateId();
 	const auto merge = s.builder.AllocateId();
 	s.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
 	s.builder.AddFunction(spv::OpBranchConditional, half, half_label, full_label);
 	EmitLabel(s, half_label);
-	std::array<uint32_t, 6> packed, full, result;
-	for (uint32_t pair = 0; pair < 3; ++pair) {
-		const auto word = BvhNodeWord(s, first, ConstantU32(s, 4 + child * 3 + pair));
-		const auto unpacked = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(s, word);
+	std::array<uint32_t, 24> packed, full;
+	for (uint32_t pair = 0; pair < 12; ++pair) {
+		const auto unpacked = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(
+		    s, BvhNodeWord(s, first, ConstantU32(s, 4 + pair)));
 		packed[pair * 2] = Extract(s, f, unpacked, 0);
 		packed[pair * 2 + 1] = Extract(s, f, unpacked, 1);
 	}
 	s.builder.AddFunction(spv::OpBranch, merge);
 	EmitLabel(s, full_label);
-	for (uint32_t component = 0; component < 6; ++component) {
-		const auto word = 4 + child * 6 + component;
+	for (uint32_t component = 0; component < 24; ++component) {
+		const auto word = 4 + component;
 		full[component] = Unary(s, spv::OpBitcast, f,
 		    BvhNodeWord(s, word < 16 ? first : second, ConstantU32(s, word % 16)));
 	}
 	s.builder.AddFunction(spv::OpBranch, merge);
 	EmitLabel(s, merge);
-	for (uint32_t component = 0; component < 6; ++component) {
-		result[component] = s.builder.AllocateId();
-		s.builder.AddFunction(spv::OpPhi, f, result[component], packed[component], half_label,
-		                      full[component], full_label);
+	std::array<std::array<uint32_t, 6>, 4> bounds;
+	for (uint32_t component = 0; component < 24; ++component) {
+		const auto value = bounds[component / 6][component % 6] = s.builder.AllocateId();
+		s.builder.AddFunction(spv::OpPhi, f, value, packed[component], half_label, full[component],
+		                      full_label);
 	}
-	return result;
+	return bounds;
 }
 
 uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
@@ -186,21 +191,25 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 	Vec3 forward;
 	for (uint32_t axis = 0; axis < 3; ++axis)
 		forward[axis] = Binary(s, spv::OpFOrdGreaterThanEqual, b, inverse[axis], zero);
+	std::array<uint32_t, 4> links;
+	for (uint32_t child = 0; child < 4; ++child)
+		links[child] = BvhNodeWord(s, first, ConstantU32(s, child));
+	const auto bounds = NodeBounds(s, first, second, half);
 	for (uint32_t child = 0; child < 4; ++child) {
-		const auto box = Box(s, first, second, half, child);
-		Vec3 near, far;
+		const auto& box = bounds[child];
+		Vec3 enter, leave;
 		for (uint32_t axis = 0; axis < 3; ++axis) {
 			const auto lo = Binary(s, spv::OpFMul, f,
 			    Binary(s, spv::OpFSub, f, box[axis], origin[axis]), inverse[axis]);
 			const auto hi = Binary(s, spv::OpFMul, f,
 			    Binary(s, spv::OpFSub, f, box[axis + 3], origin[axis]), inverse[axis]);
-			near[axis] = Select(s, f, forward[axis], lo, hi);
-			far[axis] = Select(s, f, forward[axis], hi, lo);
+			enter[axis] = Select(s, f, forward[axis], lo, hi);
+			leave[axis] = Select(s, f, forward[axis], hi, lo);
 		}
 		const auto entry = EmitGlsl<GLSLstd450FMax, IR::Type::F32>(s,
-		    EmitGlsl<GLSLstd450FMax, IR::Type::F32>(s, near[0], near[1]), near[2]);
+		    EmitGlsl<GLSLstd450FMax, IR::Type::F32>(s, enter[0], enter[1]), enter[2]);
 		const auto exit = EmitGlsl<GLSLstd450FMin, IR::Type::F32>(s,
-		    EmitGlsl<GLSLstd450FMin, IR::Type::F32>(s, far[0], far[1]), far[2]);
+		    EmitGlsl<GLSLstd450FMin, IR::Type::F32>(s, leave[0], leave[1]), leave[2]);
 		// Valid hits have nonnegative exit distance. Saturate ULP growth at +infinity.
 		const auto bits = Unary(s, spv::OpBitcast, u, Select(s, f,
 		    Binary(s, spv::OpFOrdEqual, b, exit, zero), zero, exit));
@@ -215,8 +224,7 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 		depths[child] = Unary(s, spv::OpBitcast, u, Select(s, f, hit,
 		    Select(s, f, Binary(s, spv::OpFOrdGreaterThan, b, entry, zero), entry, zero),
 		    ConstantF32(s, 0x7f800000)));
-		indices[child] =
-		    Select(s, u, hit, BvhNodeWord(s, first, ConstantU32(s, child)), ConstantU32(s, ~0u));
+		indices[child] = Select(s, u, hit, links[child], ConstantU32(s, ~0u));
 	}
 	// A select network keeps the original child order when sorting is disabled.
 	constexpr std::array<std::pair<uint32_t, uint32_t>, 5> network {{{0,1}, {2,3}, {0,2}, {1,3}, {1,2}}};
@@ -312,13 +320,18 @@ void DefineBvhIntersect(EmitterState& s) {
 	const auto invalid = Vector(s, vec4, invalid_words);
 	const auto result = EmitValueOrDefaultIfCondition(s, valid, vec4, invalid, [&] {
 		const auto first = GetBdaPointer(s, address);
-		const auto second  = EmitValueOrDefaultIfCondition(s, full, wide, ConstantU64(s, 0), [&] {
+		// Nodes are 64-byte aligned: the second half is on another page only after a page's last slot.
+		const auto last_slot = Binary(s, spv::OpIEqual, b,
+		    and_bits(Unary(s, spv::OpUConvert, u, address), BufferCache::CACHING_PAGESIZE - 1),
+		    ConstantU32(s, BufferCache::CACHING_PAGESIZE - 64));
+		const auto second = EmitValueOrDefaultIfCondition(
+		    s, Binary(s, spv::OpLogicalAnd, b, full, last_slot), wide,
+		    Binary(s, spv::OpIAdd, wide, first, ConstantU64(s, 64)), [&] {
 			return GetBdaPointer(s, Binary(s, spv::OpIAdd, wide, address, ConstantU64(s, 64)));
 		});
-		const auto present = Binary(
-		    s, spv::OpLogicalAnd, b, Binary(s, spv::OpINotEqual, b, first, ConstantU64(s, 0)),
-		    Binary(s, spv::OpLogicalOr, b, Unary(s, spv::OpLogicalNot, b, full),
-		           Binary(s, spv::OpINotEqual, b, second, ConstantU64(s, 0))));
+		const auto present = Binary(s, spv::OpLogicalAnd, b,
+		    Binary(s, spv::OpINotEqual, b, first, ConstantU64(s, 0)),
+		    Binary(s, spv::OpINotEqual, b, second, ConstantU64(s, 0)));
 		return EmitValueOrDefaultIfCondition(s, present, vec4, invalid, [&] {
 			const auto block = BvhNode(s, first);
 			const auto tri_label = s.builder.AllocateId(), box_label = s.builder.AllocateId();

@@ -516,12 +516,14 @@ TestCase FlatStackApertures(u32 wave_size) {
   return test;
 }
 
-TestCase BvhIntersections(bool barycentrics, bool sorted, u32 grow = 0, bool wide = false) {
+TestCase BvhIntersections(bool barycentrics, bool sorted, u32 grow = 0, bool wide = false,
+                          bool half_node_missing = false) {
   TestCase test;
   test.name = barycentrics ? (sorted ? "BvhBarycentricSorted" : "BvhBarycentricUnsorted")
                           : (sorted ? "BvhTriangleIdSorted" : "BvhTriangleIdUnsorted");
   if (grow != 0) test.name = "BvhBoxExitGrowth";
   if (wide) test.name = "Bvh64HighNodePointers";
+  if (half_node_missing) test.name = "BvhNodeSecondPageMissing";
   constexpr u32 NodeStart = 1024, OutputStart = 512, LaneCount = 32;
   constexpr uint64_t GuestBase = 0x10000;
   const u32 node_base = wide ? 1u << 29 : 0;
@@ -617,6 +619,7 @@ TestCase BvhIntersections(bool barycentrics, bool sorted, u32 grow = 0, bool wid
                         barycentrics ? bits(-2) : 0};
     } else if (lane == 29) {
       data[input] = (255 << 3) | 5;
+      if (half_node_missing) expected[lane] = {Invalid, Invalid, Invalid, Invalid};
     }
     if (wide) {
       // Keep the same small backing while placing nodes beyond the 32-bit pointer range.
@@ -671,6 +674,13 @@ TestCase BvhIntersections(bool barycentrics, bool sorted, u32 grow = 0, bool wid
   const auto nodes_address = GuestBase + (uint64_t{node_base} << 6);
   test.bda_mappings = {{nodes_address, NodeStart * sizeof(u32)},
                        {nodes_address + 0x4000, (NodeStart + 257 * 16) * sizeof(u32)}};
+  if (half_node_missing) {
+    // The nodes fill one page; the straddling node's second half is on the next one, unmapped.
+    test.initial.resize(NodeStart + 256 * 16);
+    test.expected.resize(NodeStart + 256 * 16);
+    test.bda_mappings.pop_back();
+    test.fault_address = nodes_address + 0x4000;
+  }
   test.compute_info.wave_size = LaneCount;
   test.compute_info.threads_num[0] = LaneCount;
   test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
