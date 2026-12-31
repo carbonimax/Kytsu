@@ -1,6 +1,7 @@
 #include "common/common.h"
 #include "common/file.h"
 #include "common/guestMemory.h"
+#include "common/interruptibleWait.h"
 #include "common/logging/log.h"
 #include "graphics/host_gpu/renderer/perfStats.h"
 #include "kernel/fileSystem.h"
@@ -174,14 +175,15 @@ private:
 			const auto ready = [&] { return state->quit || !state->events.empty(); };
 			if (!ready() && state->held_stop) {
 				const auto limit = *state->held_stop;
-				state->condition.wait_until(lock, limit);
+				Common::WaitPolled(state->condition, lock,
+				                   [&] { return ready() || state->held_stop != limit; }, limit);
 				if (!ready() && state->held_stop && *state->held_stop <= std::chrono::steady_clock::now()) {
 					state->held_stop.reset();
 					state->events.emplace_back(AVPLAYER_EVENT_STATE_STOP, std::nullopt);
 					LOGF("\t AvPlayer: a thread stopped polling, STATE_STOP is no longer held\n");
 				}
 			} else {
-				state->condition.wait(lock, [&] { return ready() || state->held_stop; });
+				Common::WaitPolled(state->condition, lock, [&] { return ready() || state->held_stop; });
 			}
 			if (state->quit) {
 				return nullptr;
@@ -431,7 +433,7 @@ public:
 		const auto size =
 		    value.packet == nullptr ? 0u : static_cast<size_t>(std::max(value.packet->size, 0));
 		std::unique_lock lock(mutex);
-		available.wait(lock, [&] {
+		Common::WaitPolled(available, lock, [&] {
 			const bool   other_starves = other != nullptr && other->queue.empty();
 			const size_t limit         = other_starves ? AVPLAYER_DEMUX_STARVED_MAX : capacity;
 			return stop || bytes + size <= limit || (queue.empty() && bytes == 0);
@@ -447,7 +449,7 @@ public:
 	std::optional<DemuxPacket> WaitPop(const std::atomic_bool& stop,
 	                                   const std::atomic_bool& finished) {
 		std::unique_lock lock(mutex);
-		available.wait(lock, [&] { return stop || finished || !queue.empty(); });
+		Common::WaitPolled(available, lock, [&] { return stop || finished || !queue.empty(); });
 		if (stop || queue.empty()) {
 			return std::nullopt;
 		}
@@ -558,7 +560,7 @@ public:
 	}
 	std::optional<T> WaitPop(const std::atomic_bool& stop) {
 		std::unique_lock lock(mutex);
-		available.wait(lock, [&] { return stop || !queue.empty(); });
+		Common::WaitPolled(available, lock, [&] { return stop || !queue.empty(); });
 		if (stop || queue.empty()) {
 			return std::nullopt;
 		}
@@ -572,8 +574,9 @@ public:
 		return queue.empty();
 	}
 	void Clear() {
+		std::deque<T>   cleared; // frees game memory through the game's function: not under the lock
 		std::lock_guard lock(mutex);
-		queue.clear();
+		cleared.swap(queue);
 		available.notify_all();
 	}
 	void Notify() {
@@ -1919,8 +1922,9 @@ private:
 	std::atomic_bool                         demux_eof {true};
 	std::atomic_bool                         video_done {true};
 	std::atomic_bool                         audio_done {true};
-	std::mutex                               lifecycle_mutex;
-	mutable std::mutex                       mutex;
+	// Both stay held while the game's allocator and file functions run.
+	Common::PolledMutex<std::mutex>          lifecycle_mutex;
+	mutable Common::PolledMutex<std::mutex>  mutex;
 	State                                    state                    = State::Ready;
 	bool                                     paused                   = false;
 	bool                                     seek_video_frame_pending = false;

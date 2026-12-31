@@ -196,7 +196,8 @@ int KernelEventFlagPrivate::Wait(uint64_t bits, uint32_t mode, uint64_t* result,
 		if (timeout == nullptr) {
 			waiter.cond_var.Wait(&m_mutex);
 		} else {
-			waiter.cond_var.WaitFor(&m_mutex, static_cast<uint32_t>((deadline - now + 999) / 1000));
+			waiter.cond_var.WaitForPolled(&m_mutex,
+			                              static_cast<uint32_t>((deadline - now + 999) / 1000));
 		}
 	}
 	if (!waiter.released) {

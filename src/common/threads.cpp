@@ -1,6 +1,7 @@
 #include "common/threads.h"
 
 #include "common/assert.h"
+#include "common/interruptibleWait.h"
 
 #include <algorithm>
 #include <atomic>
@@ -30,20 +31,24 @@ constexpr DWORD KYTY_CS_SPIN_COUNT = 4000;
 #endif
 
 // High-resolution waitable timers need Windows 10 1803, the floor MapViewOfFile3 already sets.
-static void SleepHighResolution100ns(uint64_t units_100ns) {
+static void SleepHighResolution100ns(uint64_t units_100ns, bool alertable = false) {
 	if (units_100ns == 0) {
 		return;
 	}
 	// Closed when the thread exits.
-	thread_local const std::unique_ptr<void, decltype(&CloseHandle)> timer {
-	    CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-		                       TIMER_ALL_ACCESS),
-	    &CloseHandle};
+	thread_local std::unique_ptr<void, decltype(&CloseHandle)> idle_timer {nullptr, &CloseHandle};
+	// Taken while in use: a signal handler can sleep in the middle of the sleep it interrupted.
+	auto timer = std::move(idle_timer);
+	if (timer == nullptr) {
+		timer.reset(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+		                                   TIMER_ALL_ACCESS));
+	}
 	LARGE_INTEGER due_time {};
 	due_time.QuadPart = -static_cast<LONGLONG>(units_100ns);
 	if (SetWaitableTimerEx(timer.get(), &due_time, 0, nullptr, nullptr, nullptr, 0) != 0) {
-		WaitForSingleObject(timer.get(), INFINITE);
+		WaitForSingleObjectEx(timer.get(), INFINITE, alertable ? TRUE : FALSE);
 	}
+	idle_timer = std::move(timer);
 }
 
 // IWYU pragma: no_include <minwindef.h>
@@ -65,8 +70,37 @@ static CONDITION_VARIABLE* ToCv(void** storage) {
 namespace Common {
 
 static wait_poll_func_t g_cond_wait_poll_callback = nullptr;
+static bool             g_cond_poll_every_wait    = false;
 
 static std::thread::id g_main_thread;
+
+static thread_local WaitSlot* g_wait_slot = nullptr;
+
+void WaitSlot::SetCurrent(WaitSlot* slot) {
+	g_wait_slot = slot;
+}
+
+void WaitSlot::Interrupt() {
+	std::lock_guard lock(m_mutex); // keeps the thread, and so the object, in the wait
+	if (m_wake != nullptr) {
+		m_wake(m_object);
+	}
+}
+
+InterruptibleWait::InterruptibleWait(void (*wake)(void* object), void* object): m_slot(g_wait_slot) {
+	if (m_slot != nullptr) {
+		std::lock_guard lock(m_slot->m_mutex);
+		m_slot->m_wake   = wake;
+		m_slot->m_object = object;
+	}
+}
+
+InterruptibleWait::~InterruptibleWait() {
+	if (m_slot != nullptr) {
+		std::lock_guard lock(m_slot->m_mutex);
+		m_slot->m_wake = nullptr;
+	}
+}
 
 void InitializeThreads() {
 	g_main_thread = std::this_thread::get_id();
@@ -109,6 +143,12 @@ void Thread::SleepNano(uint64_t nanos) {
 	}
 #endif
 }
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+void Thread::SleepNanoInterruptible(uint64_t nanos) {
+	SleepHighResolution100ns((nanos + 99) / 100, true);
+}
+#endif
 
 bool Thread::IsMainThread() {
 	return g_main_thread == std::this_thread::get_id();
@@ -171,19 +211,40 @@ void CondVar::Wait(Mutex* mutex) {
 #else
 		m_cv.wait(mutex->m_mutex);
 #endif
-	} else if (!WaitFor(mutex, 10000)) {
+	} else if (!WaitFor(mutex, 10000) || g_cond_poll_every_wait) {
 		mutex->Unlock();
 		callback();
 		mutex->Lock();
 	}
 }
 
-void CondVar::SetWaitPollCallback(wait_poll_func_t callback) {
+void CondVar::SetWaitPollCallback(wait_poll_func_t callback, bool every_wait) {
 	g_cond_wait_poll_callback = callback;
+	g_cond_poll_every_wait    = every_wait;
+}
+
+bool CondVar::PollsEveryWait() {
+	return g_cond_poll_every_wait;
+}
+
+void CondVar::Poll() {
+	if (g_cond_wait_poll_callback != nullptr) {
+		g_cond_wait_poll_callback();
+	}
+}
+
+void CondVar::WaitForPolled(Mutex* mutex, uint32_t micros) {
+	if (g_cond_poll_every_wait && micros > 10000) {
+		Wait(mutex);
+	} else {
+		WaitFor(mutex, micros);
+	}
 }
 
 bool CondVar::WaitFor(Mutex* mutex, uint32_t micros) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const InterruptibleWait interruptible(
+	    [](void* cv) { WakeAllConditionVariable(static_cast<CONDITION_VARIABLE*>(cv)); }, ToCv(&m_cv));
 	return SleepConditionVariableCS(ToCv(&m_cv), ToCs(mutex->m_cs),
 	                                micros < 1000 ? 1 : micros / 1000) != 0 ||
 	       GetLastError() != ERROR_TIMEOUT;

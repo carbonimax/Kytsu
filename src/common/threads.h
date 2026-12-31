@@ -21,6 +21,10 @@ namespace Thread {
 
 void SleepMicro(uint32_t micros);
 void SleepNano(uint64_t nanos);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// SleepNano that an APC ends early.
+void SleepNanoInterruptible(uint64_t nanos);
+#endif
 bool IsMainThread();
 // Host logical CPU the calling thread runs on; 0 if the platform cannot tell.
 uint32_t GetCurrentCpu();
@@ -68,6 +72,8 @@ public:
 
 	void Wait(Mutex* mutex);
 	bool WaitFor(Mutex* mutex, uint32_t micros);
+	// WaitFor for a wait that checks its condition again: calls the poll callback if it polls every wait.
+	void WaitForPolled(Mutex* mutex, uint32_t micros);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	void Signal();
 	void SignalAll();
@@ -76,7 +82,10 @@ public:
 	void SignalAll() { m_cv.notify_all(); }
 #endif
 
-	static void SetWaitPollCallback(wait_poll_func_t callback);
+	// every_wait: also for timed waits, waits that are woken and Common::WaitPolled.
+	static void SetWaitPollCallback(wait_poll_func_t callback, bool every_wait = false);
+	static bool PollsEveryWait();
+	static void Poll();
 
 	KYTY_CLASS_NO_COPY(CondVar);
 

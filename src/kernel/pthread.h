@@ -150,6 +150,37 @@ int KYTY_SYSV_ABI     PthreadGetaffinity(Pthread thread, KernelCpumask* mask);
 // Guest threads still run: only the emergency shutdown runs, not the static destructors.
 [[noreturn]] void     ExitGame(int code);
 uint64_t              PthreadGetHostThreadId(Pthread thread);
+// KYTY_SIGNAL_ON_TARGET=1 (off by default, Windows): the handler of a signal always runs on the thread
+// it is raised for, never on a stand-in while that thread goes on.
+bool                  KernelSignalOnTarget();
+// With that switch: a signal waits for this thread, and its handler will hold the thread.
+bool                  KernelSignalWillHoldThread();
+// Around a system call that can block for long and takes no emulator lock a handler could need: the
+// handler of a signal may run in the middle of it.
+class PthreadBlockingCall {
+public:
+	PthreadBlockingCall();
+	~PthreadBlockingCall();
+	KYTY_CLASS_NO_COPY(PthreadBlockingCall);
+
+private:
+	Pthread m_thread;
+};
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// Leaves the signal for the thread. False when the thread has ended.
+bool                  PthreadRaisePendingSignal(Pthread thread, int signum);
+// Ends a wait of the thread that looks for signals, and queues an APC unless the last one has not
+// arrived yet. False when the thread has ended.
+bool                  PthreadInterruptForSignal(Pthread thread, void (*queue_apc)(uint64_t host_thread_id, Pthread thread));
+// For the APC: true when it runs on that thread.
+bool                  PthreadSignalApcArrived(Pthread thread);
+// Takes a signal of the current thread, or returns -1. A signal waits for the end of the handler that
+// runs: the game can raise a single signal number, which its own handler masks.
+int                   PthreadBeginSignal();
+void                  PthreadEndSignal();
+// Sets whether the current thread is in a PthreadBlockingCall, and returns the last value.
+bool                  PthreadSetInBlockingCall(bool in_call);
+#endif
 void                  PthreadWakeForSignal(Pthread thread);
 void                  PthreadQueuePendingSignal(Pthread thread, int signum);
 bool                  PthreadHasPendingSignal(Pthread thread, int signum);

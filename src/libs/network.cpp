@@ -26,6 +26,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/interruptibleWait.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "kernel/descriptors.h"
@@ -931,7 +932,7 @@ struct SocketTransport {
 	std::atomic<NativeSocket> socket;
 	const int                type;
 #if defined(_WIN32)
-	std::mutex         receive_mutex;
+	Common::PolledMutex<std::mutex> receive_mutex;
 	std::vector<char>  receive_buffer;
 	std::atomic_size_t buffered_bytes   = 0;
 	std::atomic_bool   receive_shutdown = false;
@@ -1357,6 +1358,12 @@ static int AllocSocketFd(const std::shared_ptr<SocketTransport>& transport, bool
 	return fd;
 }
 
+template <typename Call>
+static auto BlockingCall(Call call) {
+	const LibKernel::PthreadBlockingCall blocking;
+	return call();
+}
+
 static int SelectSockets(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
                          timeval* timeout,
                          const std::vector<std::shared_ptr<SocketTransport>>& stream_reads) {
@@ -1390,7 +1397,7 @@ static int SelectSockets(int nfds, fd_set* readfds, fd_set* writefds, fd_set* ex
 			}
 			timeval slice {};
 			slice.tv_usec = static_cast<long>(wait.count());
-			int result = ::select(nfds, readfds, writefds, exceptfds, &slice);
+			int result = BlockingCall([&] { return ::select(nfds, readfds, writefds, exceptfds, &slice); });
 			if (result < 0) {
 				return result;
 			}
@@ -1411,7 +1418,7 @@ static int SelectSockets(int nfds, fd_set* readfds, fd_set* writefds, fd_set* ex
 		}
 	}
 #endif
-	return ::select(nfds, readfds, writefds, exceptfds, timeout);
+	return BlockingCall([&] { return ::select(nfds, readfds, writefds, exceptfds, timeout); });
 }
 
 static bool GuestFdIsSet(const void* fds, int fd) {
@@ -1790,9 +1797,10 @@ int KYTY_SYSV_ABI EpollWait(int eid, NetEpollEvent* events, int maxevents, int t
 				return current == nullptr || !current->registrations.empty();
 			};
 			if (timeout < 0) {
-				g_epoll_changed.wait(lock, ready);
+				Common::WaitPolled(g_epoll_changed, lock, ready);
 			} else {
-				g_epoll_changed.wait_for(lock, std::chrono::microseconds(timeout), ready);
+				Common::WaitPolled(g_epoll_changed, lock, ready,
+				                   std::chrono::steady_clock::now() + std::chrono::microseconds(timeout));
 			}
 			slot = GetEpollSlot(eid);
 			if (slot == nullptr) {
@@ -2105,7 +2113,9 @@ int KYTY_SYSV_ABI Connect(int s, const void* addr, uint32_t addrlen) {
 		return -1;
 	}
 
-	if (::connect(socket, reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen) != 0) {
+	if (BlockingCall([&] {
+		    return ::connect(socket, reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen);
+	    }) != 0) {
 		return SetHostSocketError();
 	}
 
@@ -2146,8 +2156,8 @@ int KYTY_SYSV_ABI Accept(int s, void* addr, uint32_t* addrlen) {
 
 	sockaddr_storage host_addr {};
 	SocketLength     host_addrlen = sizeof(host_addr);
-	NativeSocket     accepted =
-	    ::accept(socket, reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen);
+	NativeSocket     accepted = BlockingCall(
+	    [&] { return ::accept(socket, reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen); });
 	if (accepted == INVALID_NATIVE_SOCKET) {
 		return SetHostSocketError();
 	}
@@ -2508,15 +2518,17 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 	}
 	int64_t result = 0;
 	if (addr == nullptr) {
-		result = ::send(socket, data, host_len, host_flags);
+		result = BlockingCall([&] { return ::send(socket, data, host_len, host_flags); });
 	} else {
 		sockaddr_storage host_addr {};
 		SocketLength     host_addrlen = 0;
 		if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 			return -1;
 		}
-		result = ::sendto(socket, data, host_len, host_flags,
-		                  reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen);
+		result = BlockingCall([&] {
+			return ::sendto(socket, data, host_len, host_flags,
+			                reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen);
+		});
 	}
 	if (result < 0) {
 		return SetHostSocketError();
@@ -2579,7 +2591,9 @@ static int ReceiveStream(SocketTransport& transport, char* output, int length, i
 			buffered.resize(previous_size + requested);
 			destination = buffered.data() + previous_size;
 		}
-		const int received = ::recv(socket, destination, requested, flags);
+		// A signal handler may run in here with the lock held: other receivers wait for it with a poll.
+		const int received =
+		    BlockingCall([&] { return ::recv(socket, destination, requested, flags); });
 		if (peek) {
 			if (received > 0) {
 				std::memcpy(output + copied, destination, received);
@@ -2678,10 +2692,12 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 	{
 		state.transport.reset();
 		if (addr == nullptr) {
-			result = ::recv(socket, output, host_len, host_flags);
+			result = BlockingCall([&] { return ::recv(socket, output, host_len, host_flags); });
 		} else {
-			result = ::recvfrom(socket, output, host_len, host_flags,
-			                    reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen);
+			result = BlockingCall([&] {
+				return ::recvfrom(socket, output, host_len, host_flags,
+				                  reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen);
+			});
 		}
 	}
 #if defined(_WIN32)
@@ -2814,7 +2830,8 @@ int KYTY_SYSV_ABI Select(int nfds, void* readfds, void* writefds, void* exceptfd
 		    guest_timeout->tv_usec >= 1'000'000) {
 			return SetGuestSocketError(Posix::POSIX_EINVAL);
 		}
-		host_timeout.tv_sec = static_cast<decltype(host_timeout.tv_sec)>(guest_timeout->tv_sec);
+		host_timeout.tv_sec = static_cast<decltype(host_timeout.tv_sec)>(
+		    std::min<int64_t>(guest_timeout->tv_sec, INT32_MAX)); // 32 bits wide on Windows
 		host_timeout.tv_usec = static_cast<decltype(host_timeout.tv_usec)>(guest_timeout->tv_usec);
 		host_timeout_ptr = &host_timeout;
 	}
@@ -2826,8 +2843,21 @@ int KYTY_SYSV_ABI Select(int nfds, void* readfds, void* writefds, void* exceptfd
 	int result = 0;
 #if defined(_WIN32)
 	if (descriptors.empty()) {
-		Sleep(host_timeout_ptr == nullptr ? INFINITE :
-		      static_cast<DWORD>(host_timeout.tv_sec * 1000 + host_timeout.tv_usec / 1000));
+		if (!LibKernel::KernelSignalOnTarget()) {
+			Sleep(host_timeout_ptr == nullptr ? INFINITE :
+			      static_cast<DWORD>(host_timeout.tv_sec * 1000 + host_timeout.tv_usec / 1000));
+		} else { // KernelUsleep looks for signals
+			using Clock         = std::chrono::steady_clock;
+			const auto deadline = host_timeout_ptr == nullptr
+			                          ? Clock::time_point::max()
+			                          : Clock::now() + std::chrono::seconds(host_timeout.tv_sec) +
+			                                std::chrono::microseconds(host_timeout.tv_usec);
+			for (auto now = Clock::now(); now < deadline; now = Clock::now()) {
+				const auto slice = std::min<Clock::duration>(deadline - now, std::chrono::seconds(1));
+				LibKernel::KernelUsleep(static_cast<uint32_t>(
+				    std::chrono::ceil<std::chrono::microseconds>(slice).count()));
+			}
+		}
 	} else
 #endif
 	{
@@ -3825,7 +3855,8 @@ struct NetCtlCallbackSlot {
 	int            last_event = 0;
 };
 
-static Common::Mutex                     g_net_ctl_callbacks_mutex;
+// Held while the game's callbacks run.
+static Common::PolledMutex<Common::Mutex> g_net_ctl_callbacks_mutex;
 static std::array<NetCtlCallbackSlot, 8> g_net_ctl_callbacks;
 
 struct HostNetworkInfo {
@@ -4000,7 +4031,7 @@ int KYTY_SYSV_ABI NetCtlInit() {
 void KYTY_SYSV_ABI NetCtlTerm() {
 	PRINT_NAME();
 
-	Common::LockGuard lock(g_net_ctl_callbacks_mutex);
+	std::lock_guard lock(g_net_ctl_callbacks_mutex);
 
 	for (auto& cb: g_net_ctl_callbacks) {
 		cb = {};
@@ -4023,7 +4054,7 @@ int KYTY_SYSV_ABI NetCtlGetNatInfo(NetCtlNatInfo* nat_info) {
 int KYTY_SYSV_ABI NetCtlCheckCallback() {
 	PRINT_NAME();
 
-	Common::LockGuard lock(g_net_ctl_callbacks_mutex);
+	std::lock_guard lock(g_net_ctl_callbacks_mutex);
 	const int event = (NetCtlConnected() ? NET_CTL_EVENT_IPOBTAINED : NET_CTL_EVENT_DISCONNECTED);
 	for (auto& cb: g_net_ctl_callbacks) {
 		if (cb.func != nullptr && cb.last_event != event) {
@@ -4066,7 +4097,7 @@ int KYTY_SYSV_ABI NetCtlRegisterCallback(NetCtlCallback func, void* arg, int* ci
 		return NET_CTL_ERROR_INVALID_ADDR;
 	}
 
-	Common::LockGuard lock(g_net_ctl_callbacks_mutex);
+	std::lock_guard lock(g_net_ctl_callbacks_mutex);
 
 	for (int i = 0; i < NET_CTL_CALLBACK_MAX; i++) {
 		if (g_net_ctl_callbacks[static_cast<size_t>(i)].func == nullptr) {
@@ -4088,7 +4119,7 @@ int KYTY_SYSV_ABI NetCtlUnregisterCallback(int cid) {
 		return NET_CTL_ERROR_INVALID_ID;
 	}
 
-	Common::LockGuard lock(g_net_ctl_callbacks_mutex);
+	std::lock_guard lock(g_net_ctl_callbacks_mutex);
 
 	auto& cb = g_net_ctl_callbacks[static_cast<size_t>(cid)];
 

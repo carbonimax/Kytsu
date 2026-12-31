@@ -1,4 +1,5 @@
 #include "kernel/semaphore.h"
+#include "kernel/pthread.h"
 #include "kernel/syncTrace.h"
 #include <optional>
 
@@ -14,6 +15,7 @@
 #include <atomic>
 #include <limits>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::LibKernel {
@@ -58,6 +60,7 @@ private:
 		int             need_count = 0;
 		Result          result     = Result::TimedOut;
 		bool            ready      = false;
+		bool            held       = false; // by a signal handler: gets no counts others may need
 		Common::CondVar cond_var;
 	};
 
@@ -175,7 +178,7 @@ void KernelSemaPrivate::RemoveWaiter(WaitingThread* waiter) {
 
 void KernelSemaPrivate::WakeWaiters() {
 	for (auto* waiter: m_waiting_threads) {
-		if (waiter->ready) continue;
+		if (waiter->ready || waiter->held) continue;
 		if (waiter->need_count > m_count) break;
 		m_count -= waiter->need_count;
 		waiter->result = Result::Ok;
@@ -232,11 +235,21 @@ KernelSemaPrivate::Result KernelSemaPrivate::Wait(int need_count, uint32_t* ptr_
 			return Result::TimedOut;
 		}
 
-		waiter.cond_var.WaitFor(&m_mutex, infinitely ? SIGNAL_APC_POLL_MICROS : micros - elapsed);
+		uint32_t slice = infinitely ? SIGNAL_APC_POLL_MICROS : micros - elapsed;
+		if (KernelSignalOnTarget()) {
+			slice = std::min(slice, SIGNAL_APC_POLL_MICROS);
+		}
+		waiter.cond_var.WaitFor(&m_mutex, slice);
 
+		waiter.held = KernelSignalWillHoldThread();
 		m_mutex.Unlock();
-		LibKernel::KernelDispatchPendingSignalForCurrentThread();
+		if (waiter.held || !KernelSignalOnTarget()) {
+			LibKernel::KernelDispatchPendingSignalForCurrentThread();
+		}
 		m_mutex.Lock();
+		if (std::exchange(waiter.held, false)) {
+			WakeWaiters();
+		}
 
 		elapsed = static_cast<uint32_t>(t.GetTimeS() * 1000000.0);
 	}
@@ -421,7 +434,10 @@ public:
 			SyncGuest();
 
 			if (timed_wait) {
-				m_cond_var.WaitFor(&m_mutex, *micros - elapsed);
+				const uint32_t left = *micros - elapsed;
+				m_cond_var.WaitFor(&m_mutex, LibKernel::KernelSignalOnTarget()
+				                                 ? std::min(left, SIGNAL_APC_POLL_MICROS)
+				                                 : left);
 			} else {
 				m_cond_var.WaitFor(&m_mutex, SIGNAL_APC_POLL_MICROS);
 			}

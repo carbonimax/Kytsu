@@ -4179,11 +4179,13 @@ void* RuntimeLinker::ApplicationHeapMemalign(uint64_t alignment, uint64_t size) 
  EXIT("GUEST_HEAP_CALLBACK_MARSHAL_UNQUALIFIED\n");
 #endif
  EXIT_NOT_IMPLEMENTED(Common::GuestMemory::base!=0);
-	Common::LockGuard lock(m_mutex);
+	m_mutex.Lock();
+	const auto function = m_application_heap_posix_memalign;
+	m_mutex.Unlock();
 
-	if (m_application_heap_posix_memalign != nullptr) {
+	if (function != nullptr) { // game code: called without the lock
 		void* ptr = nullptr;
-		return m_application_heap_posix_memalign(&ptr, alignment, size) == 0 ? ptr : nullptr;
+		return function(&ptr, alignment, size) == 0 ? ptr : nullptr;
 	}
 
 	return nullptr;
@@ -4194,9 +4196,11 @@ void* RuntimeLinker::ApplicationHeapMalloc(uint64_t size) {
  EXIT("GUEST_HEAP_CALLBACK_MARSHAL_UNQUALIFIED\n");
 #endif
  EXIT_NOT_IMPLEMENTED(Common::GuestMemory::base!=0);
-	Common::LockGuard lock(m_mutex);
+	m_mutex.Lock();
+	const auto function = m_application_heap_malloc;
+	m_mutex.Unlock();
 
-	return m_application_heap_malloc != nullptr ? m_application_heap_malloc(size) : nullptr;
+	return function != nullptr ? function(size) : nullptr;
 }
 
 } // namespace Loader

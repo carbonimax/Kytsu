@@ -1,4 +1,5 @@
 #include "libs/audio3d.h"
+#include "common/interruptibleWait.h"
 
 #include "libs/audio_internal.h"
 #include "libs/errno.h"
@@ -276,7 +277,7 @@ int KYTY_SYSV_ABI Audio3dPortPush(uint32_t id, uint32_t blocking) {
 	std::unique_lock lock(p->mutex);
 	p->playable = p->queued;
 	p->changed.notify_all();
-	if (blocking) p->changed.wait(lock, [&] { return p->closed || p->queued < p->grains.size(); });
+	if (blocking) Common::WaitPolled(p->changed, lock, [&] { return p->closed || p->queued < p->grains.size(); });
 	return p->closed ? INVALID_PORT : OK;
 }
 

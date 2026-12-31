@@ -1,4 +1,5 @@
 #include "common/assert.h"
+#include "common/interruptibleWait.h"
 #include "common/logging/log.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
@@ -38,8 +39,8 @@ struct UltUlthreadRuntimeOptParam {
 };
 
 struct UltMutexState {
-	std::recursive_mutex mutex;
-	uint32_t             attribute = 0;
+	Common::PolledMutex<std::recursive_mutex> mutex;
+	uint32_t                                  attribute = 0;
 };
 
 struct UltSemaphoreState {
@@ -630,7 +631,8 @@ static int KYTY_SYSV_ABI UltSemaphoreAcquire(void* semaphore, int32_t num_resour
 		return ULT_ERROR_STATE;
 	}
 	state->waiters++;
-	state->available.wait(lock, [&] { return !state->alive || state->resources >= num_resource; });
+	Common::WaitPolled(state->available, lock,
+	                   [&] { return !state->alive || state->resources >= num_resource; });
 	state->waiters--;
 	if (!state->alive) {
 		return ULT_ERROR_STATE;

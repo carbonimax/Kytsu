@@ -1099,6 +1099,10 @@ target_link_libraries(kernel_file_system_tests ZArchive::zarchive)
 
 add_kyty_full_emulator_test(kernel_module_info_tests "${KYTY_TESTS_DIR}/KernelModuleInfoTests.cpp")
 target_link_libraries(kernel_module_info_tests kyty_test_gtest)
+if(WIN32)
+	add_kyty_full_emulator_test(signal_target_tests "${KYTY_TESTS_DIR}/SignalTargetTests.cpp")
+	target_link_libraries(signal_target_tests kyty_test_gtest)
+endif()
 
 add_executable(sync_on_address_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SyncOnAddressTests.cpp"
@@ -1474,7 +1478,7 @@ if(BUILD_TESTING)
 		add_test(NAME virtual_memory_allocation_view_index_${view_index}
 			COMMAND $<TARGET_FILE:virtual_memory_allocation_tests>)
 		set_tests_properties(virtual_memory_allocation_view_index_${view_index} PROPERTIES
-			ENVIRONMENT KYTY_VIEW_INDEX=${view_index})
+			ENVIRONMENT "KYTY_VIEW_INDEX=${view_index};KYTY_SIGNAL_ON_TARGET=0")
 	endforeach()
 	# Windows commits the whole guest memory (12.5 GiB) in each process: one of the three at a time.
 	set_tests_properties(virtual_memory_allocation virtual_memory_allocation_view_index_0
@@ -1747,6 +1751,15 @@ if(BUILD_TESTING)
 		psml_tests
 		user_service_tests
 	)
+	if(WIN32)
+		# Handlers on the thread a signal is raised for.
+		add_dependencies(kyty_tests signal_target_tests)
+		add_test(NAME signal_on_target COMMAND $<TARGET_FILE:signal_target_tests>)
+		set_tests_properties(signal_on_target PROPERTIES ENVIRONMENT KYTY_SIGNAL_ON_TARGET=1)
+		# These two check the old way: a handler beside its thread, a mutex given to a thread in a handler.
+		set_tests_properties(virtual_memory_allocation kernel_file_system PROPERTIES
+			ENVIRONMENT KYTY_SIGNAL_ON_TARGET=0)
+	endif()
 endif()
 
 # Test Darwin signal-context restoration for SSE4a instructions.

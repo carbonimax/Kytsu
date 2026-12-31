@@ -9,6 +9,7 @@ namespace Loader { struct Program; }
 #include "loader/timer.h" // IWYU pragma: keep
 
 #include <fmt/format.h>
+#include <type_traits>
 
 #if defined(KYTY_FEX_GUEST)
 #include "loader/hleContracts.h"
@@ -47,10 +48,50 @@ namespace Loader { struct Program; }
 	} while (false)
 #define LIB_OBJECT(n, f) s->Add({n, g_library, g_module, Loader::SymbolType::Object, g_library_version, g_module_version_major, g_module_version_minor}, reinterpret_cast<uint64_t>(f), "" #f LIB_HLE_OBJECT(f))
 #else
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#define LIB_FUNC_WITH_HLE_NAME(l, n, f, name) s->Add({n, l, g_module, Loader::SymbolType::Func}, ::Libs::ImportAddress<f>(), "" #f)
+#else
 #define LIB_FUNC_WITH_HLE_NAME(l, n, f, name) s->Add({n, l, g_module, Loader::SymbolType::Func}, reinterpret_cast<uint64_t>(f), "" #f)
+#endif
 #define LIB_OBJECT(n, f) s->Add({n, g_library, g_module, Loader::SymbolType::Object}, reinterpret_cast<uint64_t>(f), "" #f)
 #endif
 #define LIB_HLE_NAME_PREFIX ""
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && !defined(KYTY_FEX_GUEST)
+namespace Libs {
+
+// Called before an import returns to the game. Set before the imports are registered, or never.
+inline void (*g_before_import_returns)() = nullptr;
+
+template <auto Function>
+struct ImportThatReports {
+	static constexpr auto Call = Function; // a variadic function keeps its own address
+};
+
+template <typename Result, typename... Arguments, Result(KYTY_SYSV_ABI* Function)(Arguments...)>
+struct ImportThatReports<Function> {
+	static KYTY_SYSV_ABI Result Call(Arguments... arguments) {
+		if constexpr (std::is_void_v<Result>) {
+			Function(arguments...);
+			g_before_import_returns();
+		} else {
+			Result result = Function(arguments...);
+			g_before_import_returns();
+			return result;
+		}
+	}
+};
+
+template <auto Function>
+uint64_t ImportAddress() {
+	return g_before_import_returns == nullptr
+	           ? reinterpret_cast<uint64_t>(Function)
+	           : reinterpret_cast<uint64_t>(ImportThatReports<Function>::Call);
+}
+
+} // namespace Libs
+#endif
+
 #define LIB_FUNC_IN(l, n, f) LIB_FUNC_WITH_HLE_NAME(l, n, f, LIB_HLE_NAME_PREFIX #f)
 #define LIB_FUNC(n, f) LIB_FUNC_IN(g_library, n, f)
 
