@@ -7,6 +7,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
+#include <thread>
 
 namespace Common {
 
@@ -67,6 +68,51 @@ void WaitPolled(std::condition_variable& condition, std::unique_lock<std::mutex>
 		lock.lock();
 	}
 }
+
+// A lock that stays held while game code runs, so a signal handler may hold its owner for long. Whoever
+// waits for it calls the poll callback of CondVar meanwhile: take it with no ordinary lock held.
+template <typename Base>
+class PolledMutex {
+public:
+	PolledMutex() = default;
+	KYTY_CLASS_NO_COPY(PolledMutex);
+
+	void lock() {
+		if (!CondVar::PollsEveryWait()) {
+			if constexpr (requires { m_mutex.lock(); }) {
+				m_mutex.lock();
+			} else {
+				m_mutex.Lock();
+			}
+			return;
+		}
+		for (int tries = 0; !try_lock(); tries++) {
+			CondVar::Poll();
+			if (tries < 16) {
+				std::this_thread::yield();
+			} else {
+				Thread::SleepMicro(100);
+			}
+		}
+	}
+	bool try_lock() {
+		if constexpr (requires { m_mutex.try_lock(); }) {
+			return m_mutex.try_lock();
+		} else {
+			return m_mutex.TryLock();
+		}
+	}
+	void unlock() {
+		if constexpr (requires { m_mutex.unlock(); }) {
+			m_mutex.unlock();
+		} else {
+			m_mutex.Unlock();
+		}
+	}
+
+private:
+	Base m_mutex;
+};
 
 } // namespace Common
 

@@ -41,6 +41,9 @@
 
 namespace Libs {
 void InitLibKernel_1(Loader::SymbolDatabase* symbols);
+namespace LibUlt {
+void InitUlt_1(Loader::SymbolDatabase* symbols);
+} // namespace LibUlt
 } // namespace Libs
 
 namespace {
@@ -70,6 +73,7 @@ uint64_t Import(const char* nid) {
 	static Loader::SymbolDatabase symbols;
 	static const bool             filled = [] {
         Libs::InitLibKernel_1(&symbols);
+        Libs::LibUlt::InitUlt_1(&symbols);
         return true;
 	}();
 	(void)filled;
@@ -635,6 +639,145 @@ TEST_F(SignalTarget, WaitsForTheEndOfALongCallUnderALock) {
 	}
 	EXPECT_EQ(g_held.off_target, 0);
 	EndTarget(target, [] {});
+}
+
+struct {
+	std::atomic<int>  stopped {0};
+	std::atomic<int>  off_target {0};
+	std::atomic<int>  left {0};
+	std::atomic<bool> go {false};
+} g_world;
+
+void KYTY_SYSV_ABI StopUntilToldToGo(int /*signum*/, void* /*context*/) {
+	if (PthreadGetHostThreadId(PthreadSelf()) != GetCurrentThreadId()) {
+		g_world.off_target++;
+	}
+	g_world.stopped++;
+	while (!g_world.go) {
+		KernelUsleep(200);
+	}
+	g_world.left++;
+}
+
+// Stops all these threads at once, then lets them go on. One may wait for what another one owns.
+void StopTheWorld(const std::vector<Target*>& targets) {
+	const auto remove  = reinterpret_cast<int(KYTY_SYSV_ABI*)(int)>(Import("Qhv5ARAoOEc"));
+	const auto install = reinterpret_cast<int(KYTY_SYSV_ABI*)(int, void*)>(Import("WkwEd3N7w0Y"));
+	const int  count   = static_cast<int>(targets.size());
+	ASSERT_EQ(remove(SIGUSR1_GUEST), OK);
+	ASSERT_EQ(install(SIGUSR1_GUEST, reinterpret_cast<void*>(StopUntilToldToGo)), OK);
+	g_world.stopped    = 0;
+	g_world.off_target = 0;
+	g_world.left       = 0;
+	g_world.go         = false;
+	for (auto* target: targets) {
+		ASSERT_EQ(Raise(target->thread), OK);
+	}
+	EXPECT_TRUE(WaitFor([&] { return g_world.stopped == count; }))
+	    << g_world.stopped << " of " << count << " threads stopped";
+	g_world.go = true;
+	ASSERT_FALSE(testing::Test::HasFailure());
+	ASSERT_TRUE(WaitFor([&] { return g_world.left == count; }));
+	EXPECT_EQ(g_world.off_target, 0);
+}
+
+// The library's mutex stays locked while its owner runs game code.
+TEST_F(SignalTarget, StopsAThreadThatWaitsForALibraryMutex) {
+	alignas(16) static std::array<uint8_t, 256> mutex;
+	using Function    = int(KYTY_SYSV_ABI*)(void*);
+	const auto create = reinterpret_cast<int(KYTY_SYSV_ABI*)(void*, const char*, void*, const void*, uint32_t)>(
+	    Import("mmt8Sa6tL6c"));
+	const auto lock   = Import("8hEGkR1pfr8");
+	const auto unlock = Import("h0XebKiMBtk");
+	ASSERT_EQ(create(mutex.data(), "m", nullptr, nullptr, 0), OK);
+	ASSERT_EQ(reinterpret_cast<Function>(lock)(mutex.data()), OK);
+	auto* target = StartTarget({MakeCall(lock, mutex.data()), MakeCall(unlock, mutex.data())});
+	std::this_thread::sleep_for(5ms);
+	for (int i = 0; i < 5; i++) {
+		StopTheWorld({target});
+		ASSERT_FALSE(HasFailure());
+	}
+	EXPECT_EQ(target->progress, 0);
+	ASSERT_EQ(reinterpret_cast<Function>(unlock)(mutex.data()), OK);
+	EXPECT_TRUE(WaitFor([&] { return target->progress > 0; }));
+	EndTarget(target, [] {});
+}
+
+std::atomic<int>  g_callbacks {0};
+std::atomic<bool> g_callback_go {false};
+
+void KYTY_SYSV_ABI SlowCallback(int /*event*/, void* /*arg*/) {
+	g_callbacks++;
+	while (!g_callback_go) {
+		KernelUsleep(200);
+	}
+}
+
+// The emulator calls the game with its lock held: both the caller and a thread that waits for the
+// lock must stop.
+TEST_F(SignalTarget, StopsThreadsAroundACallbackUnderALock) {
+	namespace NetCtl = Libs::Network::NetCtl;
+	int id           = 0;
+	ASSERT_EQ(NetCtl::NetCtlRegisterCallback(SlowCallback, nullptr, &id), OK);
+	auto* caller = StartTarget({MakeCall(Address(NetCtl::NetCtlCheckCallback))});
+	ASSERT_TRUE(WaitFor([] { return g_callbacks == 1; }));
+	auto* waiter = StartTarget({MakeCall(Address(NetCtl::NetCtlCheckCallback))});
+	std::this_thread::sleep_for(5ms);
+	for (int i = 0; i < 5; i++) {
+		StopTheWorld({waiter, caller});
+		ASSERT_FALSE(HasFailure());
+	}
+	EXPECT_EQ(caller->progress + waiter->progress, 0);
+	g_callback_go = true;
+	EndTarget(caller, [] {});
+	EndTarget(waiter, [] {});
+	EXPECT_EQ(NetCtl::NetCtlUnregisterCallback(id), OK);
+}
+
+TEST_F(SignalTarget, StopsTwoReceiversOfOneSocket) {
+	namespace Net = Libs::Network::Net;
+	std::array<uint8_t, 16> address {16, 2, 0, 0, 127, 0, 0, 1};
+	uint32_t                size     = address.size();
+	const int               listener = Net::Socket(2, 1, 0);
+	const int               sender   = Net::Socket(2, 1, 0);
+	ASSERT_EQ(Net::Bind(listener, address.data(), size), 0);
+	ASSERT_EQ(Net::Listen(listener, 1), 0);
+	ASSERT_EQ(Net::Getsockname(listener, address.data(), &size), 0);
+	ASSERT_EQ(Net::Connect(sender, address.data(), size), 0);
+	const int receiver = Net::Accept(listener, nullptr, nullptr);
+	ASSERT_GE(receiver, 0);
+	static char byte;
+	const auto  receive = MakeCall(Address(Net::Recv), receiver, &byte, 1, 0);
+	auto*       first   = StartTarget({receive});
+	auto*       second  = StartTarget({receive});
+	std::this_thread::sleep_for(5ms);
+	for (int i = 0; i < 5; i++) {
+		StopTheWorld({first, second});
+		ASSERT_FALSE(HasFailure());
+	}
+	const auto wake = [&] { Net::Send(sender, "xx", 2, 0); }; // one byte for each, whoever is first
+	first->stop = second->stop = 1;
+	EndTarget(first, wake);
+	EndTarget(second, wake);
+	for (const int socket: {receiver, sender, listener}) {
+		EXPECT_EQ(Net::SocketClose(socket), 0);
+	}
+}
+
+TEST_F(SignalTarget, HoldsASelectWithoutSockets) {
+	const auto               select = Address(Libs::Network::Net::Select);
+	static constexpr int64_t TIMEOUT[2] {0, 40000};
+	HoldInWait({MakeCall(select, 0, nullptr, nullptr, nullptr, TIMEOUT)}, [] {});
+	auto* target = StartTarget({MakeCall(select, 0, nullptr, nullptr, nullptr, nullptr)});
+	StopTheWorld({target}); // left behind: nothing ends this wait
+	std::this_thread::sleep_for(5ms);
+	ASSERT_FALSE(HasFailure());
+	StopTheWorld({target});
+	EXPECT_EQ(target->progress, 0);
+}
+
+TEST_F(SignalTarget, RefusesToJoinItself) {
+	EXPECT_EQ(PthreadJoin(PthreadSelf(), nullptr), KERNEL_ERROR_EDEADLK);
 }
 
 TEST_F(SignalTarget, RunsARaiseDuringTheHandlerAfterIt) {

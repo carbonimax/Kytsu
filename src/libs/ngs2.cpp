@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/file.h"
+#include "common/interruptibleWait.h"
 #include "common/logging/log.h"
 #include "common/threads.h"
 #include "kernel/fileSystem.h"
@@ -467,8 +468,9 @@ struct Ngs2Internal {
 	Ngs2Internal*         next         = nullptr;
 	uint64_t              render_count = 0;
 	uint32_t              uid          = 0;
-	Common::Mutex         mutex;
-	Ngs2UserLock          user_lock;
+	// Held while the game's voice callbacks and effect modules run.
+	Common::PolledMutex<Common::Mutex> mutex;
+	Ngs2UserLock                       user_lock;
 };
 
 enum class Ngs2RackType {
@@ -2131,7 +2133,7 @@ int KYTY_SYSV_ABI Ngs2SystemGetInfo(uintptr_t system_handle, Ngs2SystemInfo* inf
 		return NGS2_ERROR_INVALID_SYSTEM_HANDLE;
 	}
 
-	Common::LockGuard lock(ngs->mutex);
+	std::lock_guard lock(ngs->mutex);
 
 	*info = {};
 	std::memcpy(info->name, ngs->option.name, sizeof(info->name));
@@ -2164,7 +2166,7 @@ int KYTY_SYSV_ABI Ngs2SystemSetGrainSamples(uintptr_t system_handle, uint32_t nu
 	EXIT_NOT_IMPLEMENTED(system_handle == 0);
 
 	auto*             ngs = reinterpret_cast<Ngs2Internal*>(system_handle);
-	Common::LockGuard lock(ngs->mutex);
+	std::lock_guard lock(ngs->mutex);
 	ngs->option.num_grain_samples = num_samples;
 
 	return OK;
@@ -2202,7 +2204,7 @@ int KYTY_SYSV_ABI Ngs2SystemDestroy(uintptr_t system_handle, Ngs2ContextBufferIn
 	}
 	{
 		// Waits for a render in progress. The racks are disconnected from every patch.
-		Common::LockGuard lock(ngs->mutex);
+		std::lock_guard lock(ngs->mutex);
 		Common::LockGuard racks_lock(g_racks_mutex);
 		Ngs2DisconnectPorts(ngs, 0, UINTPTR_MAX);
 		for (auto* rack = g_racks_list; rack != nullptr; rack = rack->next) {
@@ -2315,7 +2317,7 @@ int KYTY_SYSV_ABI Ngs2RackCreate(uintptr_t system_handle, uint32_t rack_id,
 	auto* rack   = new (buffer_info->host_buffer) Ngs2RackInternal {};
 	auto* voices = reinterpret_cast<Ngs2VoiceInternal*>(rack + 1);
 
-	Common::LockGuard lock(ngs->mutex);
+	std::lock_guard lock(ngs->mutex);
 
 	switch (rack_id) {
 		case 0x1000:
@@ -2476,7 +2478,7 @@ int KYTY_SYSV_ABI Ngs2RackDestroy(uintptr_t rack_handle, Ngs2ContextBufferInfo* 
 	{
 		// Waits for a render in progress, which collected the rack before it was unlinked, and
 		// disconnects the ports whose destination is a voice of the rack.
-		Common::LockGuard lock(rack->ngs->mutex);
+		std::lock_guard lock(rack->ngs->mutex);
 		Common::LockGuard racks_lock(g_racks_mutex);
 		Ngs2DisconnectPorts(rack->ngs, reinterpret_cast<uintptr_t>(voices),
 		                    sizeof(Ngs2VoiceInternal) * rack->option.common.max_voices);
@@ -3798,7 +3800,7 @@ int KYTY_SYSV_ABI Ngs2SystemRender(uintptr_t system_handle, const Ngs2RenderBuff
 	if (ngs == nullptr) {
 		return NGS2_ERROR_INVALID_SYSTEM_HANDLE;
 	}
-	Common::LockGuard lock(ngs->mutex);
+	std::lock_guard lock(ngs->mutex);
 	const auto        grain  = ngs->option.num_grain_samples;
 	const auto        result = Ngs2CheckRenderBuffers(buffer_info, num_buffer_info, grain);
 	if (result != OK) {
@@ -4465,7 +4467,7 @@ int KYTY_SYSV_ABI Ngs2RackGetInfo(uintptr_t rack_handle, Ngs2RackInfo* info, siz
 		return NGS2_ERROR_INVALID_RACK_HANDLE;
 	}
 
-	Common::LockGuard lock(rack->ngs->mutex);
+	std::lock_guard lock(rack->ngs->mutex);
 
 	std::memset(info, 0, info_size);
 
@@ -4533,7 +4535,7 @@ int KYTY_SYSV_ABI Ngs2VoiceControl(uintptr_t voice_handle, const Ngs2VoiceParamH
 
 	auto* voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
 
-	Common::LockGuard lock(voice->rack->ngs->mutex);
+	std::lock_guard lock(voice->rack->ngs->mutex);
 
 	const auto* param = param_list;
 
@@ -5040,7 +5042,7 @@ int KYTY_SYSV_ABI Ngs2VoiceRunCommands(uintptr_t voice_handle, const void* comma
 		return NGS2_ERROR_INVALID_VOICE_HANDLE;
 	}
 	auto*             voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
-	Common::LockGuard lock(voice->rack->ngs->mutex);
+	std::lock_guard lock(voice->rack->ngs->mutex);
 	const auto*       params = static_cast<const Ngs2VoiceCommand*>(commands);
 	// No command applies unless all of them pass.
 	for (size_t i = 0; i < num_commands; ++i) {
@@ -5103,7 +5105,7 @@ int KYTY_SYSV_ABI Ngs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* stat
 
 	auto* voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
 
-	Common::LockGuard lock(voice->rack->ngs->mutex);
+	std::lock_guard lock(voice->rack->ngs->mutex);
 
 	// A voice not in use reads as zeros. Otherwise the header is written first and stays written
 	// when the rack's part is too small.
@@ -5201,7 +5203,7 @@ int KYTY_SYSV_ABI Ngs2VoiceGetStateFlags(uintptr_t voice_handle, uint32_t* state
 
 	auto* voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
 
-	Common::LockGuard lock(voice->rack->ngs->mutex);
+	std::lock_guard lock(voice->rack->ngs->mutex);
 
 	*state_flags = voice->state_flags;
 
@@ -5223,7 +5225,7 @@ int KYTY_SYSV_ABI Ngs2VoiceQueryInfo(uintptr_t voice_handle, uint32_t query_id, 
 
 	auto* voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
 
-	Common::LockGuard lock(voice->rack->ngs->mutex);
+	std::lock_guard lock(voice->rack->ngs->mutex);
 
 	*static_cast<SetupInfo*>(info) = {voice->channels, 0};
 
@@ -5247,7 +5249,7 @@ int KYTY_SYSV_ABI Ngs2VoiceGetPortInfo(uintptr_t voice_handle, uint32_t port, vo
 
 	auto* voice = reinterpret_cast<Ngs2VoiceInternal*>(voice_handle);
 
-	Common::LockGuard lock(voice->rack->ngs->mutex);
+	std::lock_guard lock(voice->rack->ngs->mutex);
 
 	EXIT_NOT_IMPLEMENTED(port >= voice->ports.size());
 	const auto& p = voice->ports[port];

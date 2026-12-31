@@ -4009,7 +4009,8 @@ int KYTY_SYSV_ABI PthreadJoin(Pthread thread, void** value) {
 	native_lock.unlock();
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	if (KernelSignalOnTarget()) { // pthread_join does not look for signals
+	// pthread_join does not look for signals. It refuses a thread that joins itself.
+	if (KernelSignalOnTarget() && thread != PthreadSelfOrNull()) {
 		while (WaitForSingleObject(pthread_gethandle(native_thread), SIGNAL_APC_POLL_MICROS / 1000) ==
 		       WAIT_TIMEOUT) {
 			KernelDispatchPendingSignalForCurrentThread();

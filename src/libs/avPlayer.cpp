@@ -433,7 +433,7 @@ public:
 		const auto size =
 		    value.packet == nullptr ? 0u : static_cast<size_t>(std::max(value.packet->size, 0));
 		std::unique_lock lock(mutex);
-		available.wait(lock, [&] {
+		Common::WaitPolled(available, lock, [&] {
 			const bool   other_starves = other != nullptr && other->queue.empty();
 			const size_t limit         = other_starves ? AVPLAYER_DEMUX_STARVED_MAX : capacity;
 			return stop || bytes + size <= limit || (queue.empty() && bytes == 0);
@@ -449,7 +449,7 @@ public:
 	std::optional<DemuxPacket> WaitPop(const std::atomic_bool& stop,
 	                                   const std::atomic_bool& finished) {
 		std::unique_lock lock(mutex);
-		available.wait(lock, [&] { return stop || finished || !queue.empty(); });
+		Common::WaitPolled(available, lock, [&] { return stop || finished || !queue.empty(); });
 		if (stop || queue.empty()) {
 			return std::nullopt;
 		}
@@ -560,7 +560,7 @@ public:
 	}
 	std::optional<T> WaitPop(const std::atomic_bool& stop) {
 		std::unique_lock lock(mutex);
-		available.wait(lock, [&] { return stop || !queue.empty(); });
+		Common::WaitPolled(available, lock, [&] { return stop || !queue.empty(); });
 		if (stop || queue.empty()) {
 			return std::nullopt;
 		}
@@ -574,8 +574,9 @@ public:
 		return queue.empty();
 	}
 	void Clear() {
+		std::deque<T>   cleared; // frees game memory through the game's function: not under the lock
 		std::lock_guard lock(mutex);
-		queue.clear();
+		cleared.swap(queue);
 		available.notify_all();
 	}
 	void Notify() {
@@ -1921,8 +1922,9 @@ private:
 	std::atomic_bool                         demux_eof {true};
 	std::atomic_bool                         video_done {true};
 	std::atomic_bool                         audio_done {true};
-	std::mutex                               lifecycle_mutex;
-	mutable std::mutex                       mutex;
+	// Both stay held while the game's allocator and file functions run.
+	Common::PolledMutex<std::mutex>          lifecycle_mutex;
+	mutable Common::PolledMutex<std::mutex>  mutex;
 	State                                    state                    = State::Ready;
 	bool                                     paused                   = false;
 	bool                                     seek_video_frame_pending = false;

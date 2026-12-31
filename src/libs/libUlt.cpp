@@ -39,8 +39,8 @@ struct UltUlthreadRuntimeOptParam {
 };
 
 struct UltMutexState {
-	std::recursive_mutex mutex;
-	uint32_t             attribute = 0;
+	Common::PolledMutex<std::recursive_mutex> mutex;
+	uint32_t                                  attribute = 0;
 };
 
 struct UltSemaphoreState {

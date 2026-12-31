@@ -1,6 +1,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/interruptibleWait.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "kernel/module.h"
@@ -45,7 +46,8 @@ struct Module {
  Loader::Program* program=nullptr;
 };
 
-static std::mutex                          g_module_mutex;
+// Held while the start and stop functions of game modules run.
+static Common::PolledMutex<std::mutex>     g_module_mutex;
 static std::unordered_map<uint16_t, Module> g_modules;
 
 #if defined(KYTY_FEX_GUEST)

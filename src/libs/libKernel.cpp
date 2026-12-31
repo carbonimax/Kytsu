@@ -3773,6 +3773,9 @@ int KYTY_SYSV_ABI KernelAioWaitRequests(int32_t* ids, int32_t num, int32_t* stat
 				return LibKernel::KERNEL_ERROR_ETIMEDOUT;
 			}
 		}
+		if (LibKernel::KernelSignalOnTarget()) {
+			LibKernel::KernelDispatchPendingSignalForCurrentThread();
+		}
 		Common::Thread::SleepMicro(10);
 	}
 }
