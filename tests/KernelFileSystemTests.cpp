@@ -518,6 +518,11 @@ void TestTempUnlink() {
   Check(!created.refusal && created.result >= 3 && fs::exists("_TempData/CASESENSITIVETEST"), "temp create keeps the requested name");
   const auto written = FileSystem::WriteSaveData(created.result, "ab", 2);
   Check(!written.refusal && written.result == 2 && FileSystem::CloseGuest(created.result).value == 0, "write and close a temp file");
+  const auto large = FileSystem::OpenSaveData("/temp0/large", 0x602);
+  const std::string block(0x10001, 'z');
+  const auto large_written = FileSystem::WriteSaveData(large.result, block.data(), block.size());
+  Check(!large.refusal && !large_written.refusal && large_written.result == int(block.size()) && FileSystem::CloseGuest(large.result).value == 0 && fs::file_size("_TempData/large") == block.size(), "write more than 64 KiB in one call");
+  Check(fs::remove("_TempData/large"), "remove the large temp file");
   const auto folded = FileSystem::StatGuest("/temp0/casesensitivetest", &stat);
   Check(!folded.refusal && folded.result == OK && stat.st_size == 2, "temp lookup folds case like native");
   const auto linked = FileSystem::OpenSaveData("/temp0/parent-link/keep", 0x401);

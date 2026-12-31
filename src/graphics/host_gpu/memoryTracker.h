@@ -86,7 +86,9 @@ public:
 	// FEX watched-store bridge: one CPU-clean, not GPU-dirty tracker page whose only page watcher is this tracker's
 	// becomes CPU-modified (unwatched) in one critical section of its region. Never waits for the region lock and never
 	// flushes; false refuses (the state may then be CPU-modified with another watcher that appeared meanwhile).
-	[[nodiscard]] bool TryCpuWriteFault(uint64_t page) {
+	// `on_marked` is called once the page is marked, before it turns writable, as in InvalidateRegion.
+	template <typename Marked>
+	[[nodiscard]] bool TryCpuWriteFault(uint64_t page, Marked&& on_marked) {
 		if (s_upload_owner == this || page % TRACKER_PAGE_SIZE || !GuestRange {page, TRACKER_PAGE_SIZE}.Valid()) return false;
 		auto* manager = m_regions[page / TRACKER_REGION_SIZE].load(std::memory_order_acquire);
 		if (manager == nullptr) return false;
@@ -94,7 +96,7 @@ public:
 		const auto offset = page % TRACKER_REGION_SIZE;
 		if (!lock.owns_lock() || manager->IsModified<DirtySource::Gpu>(offset, TRACKER_PAGE_SIZE) ||
 		    manager->IsModified<DirtySource::Cpu>(offset, TRACKER_PAGE_SIZE) || !m_page_manager.SoleWriteWatcher(page)) return false;
-		manager->ChangeState<DirtySource::Cpu, true>(offset, TRACKER_PAGE_SIZE);
+		manager->ChangeState<DirtySource::Cpu, true>(offset, TRACKER_PAGE_SIZE, on_marked);
 		return manager->IsModified<DirtySource::Cpu>(offset, TRACKER_PAGE_SIZE) && m_page_manager.UnwatchedPage(page);
 	}
 	void               MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size);
@@ -223,7 +225,9 @@ public:
 		s_upload_owner = previous_upload_owner;
 	}
 
-    const char* WithLoaderCpuWrite(std::span<const LibKernel::Memory::AgcSetFlipView> views,const std::function<const char*()>& effect) {
+    // `on_marked(address)` is called for each page once marked, before it turns writable, as in InvalidateRegion.
+    template <typename Marked>
+    const char* WithLoaderCpuWrite(std::span<const LibKernel::Memory::AgcSetFlipView> views,const std::function<const char*()>& effect,Marked&& on_marked) {
         CheckNotInUploadCallback();
         if (!effect || views.empty() || views.size()>4096) return "LOADER_WRITE_TRACKER_RANGE";
         std::vector<RegionManager*> managers;
@@ -245,7 +249,7 @@ public:
         }
         for (const auto& view:views) {
             auto* manager=m_regions[view.address/TRACKER_REGION_SIZE].load(std::memory_order_acquire);
-            manager->ChangeState<DirtySource::Cpu,true>(view.address,view.size);
+            manager->ChangeState<DirtySource::Cpu,true>(view.address%TRACKER_REGION_SIZE,view.size,[&] { on_marked(view.address); });
         }
         return effect();
     }

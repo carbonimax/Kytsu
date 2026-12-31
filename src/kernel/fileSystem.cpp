@@ -1484,17 +1484,30 @@ KernelResult OpenSaveData(const std::string& path, int flags) try {
 	return {0, "KERNEL_SAVE_OPEN_ALLOC"};
 }
 
-KernelResult WriteSaveData(int descriptor, const void* bytes, size_t count, const int64_t* position) {
+std::weak_ptr<const void> DescriptorOwner(int descriptor) {
+	if (descriptor < DESCRIPTOR_MIN) return {};
+#if defined(KYTY_FEX_HOST_FS)
+	std::lock_guard lifecycle(g_guest_fs_lifecycle);
+	std::shared_ptr<GuestDescriptor> file;
+	if (g_files) (void)g_files->FindDirectory(descriptor, &file, true);
+	return file;
+#else
+	return {};
+#endif
+}
+
+KernelResult WriteSaveData(int descriptor, const void* bytes, size_t count, const int64_t* position, const std::weak_ptr<const void>* owner) {
 	if (descriptor < DESCRIPTOR_MIN) return {position ? KERNEL_ERROR_EPERM : KERNEL_ERROR_EBADF};
 	if (!bytes) return {KERNEL_ERROR_EFAULT};
 	if (position && *position < 0) return {KERNEL_ERROR_EINVAL};
-	if (count > 0x10000) return {0, "KERNEL_WRITE_SIZE"};
+	if (count > SAVE_WRITE_LIMIT) return {0, "KERNEL_WRITE_SIZE"};
 #if defined(KYTY_FEX_HOST_FS)
 	std::lock_guard lifecycle(g_guest_fs_lifecycle);
 	std::lock_guard mounts(g_guest_fs_mount_lifecycle);
 	if (!g_files) return {0, "KERNEL_SAVE_LIFECYCLE"};
 	std::shared_ptr<GuestDescriptor> file;
 	(void)g_files->FindDirectory(descriptor, &file, true);
+	if (owner && (owner->owner_before(file) || file.owner_before(*owner))) return {KERNEL_ERROR_EBADF};
 	if (!file || !file->root || !file->root->private_save) return {0, "KERNEL_WRITE_DESCRIPTOR"};
 	const auto& root = file->root;
 	if (!root->live.load(std::memory_order_acquire)) return {0, SAVE_ROOT_RETIRED};

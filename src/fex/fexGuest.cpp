@@ -4265,6 +4265,32 @@ bool ReadHleSnapshot(uint64_t guest,void* cell,size_t bytes,size_t alignment) {
         mach_vm_read_overwrite(mach_task_self(),host,bytes,reinterpret_cast<mach_vm_address_t>(cell),&got)==KERN_SUCCESS && got==bytes;
 }
 #if defined(KYTY_FEX_GUEST)
+// After a refused snapshot, caller under E alone (no registry, port lock or memory guard): opens the pages the GPU owns.
+// nullptr: validate and copy everything again, 16 copies at most per round counter. The service can wait for the GPU
+// thread, so E is released for it, as ServeIdentityGpuFault does; never from a guest callback, which borrows its parent's E.
+const char* OpenHleInput(uint64_t address,uint64_t bytes,unsigned& round,const char* refused,const char* aborted) {
+ namespace M=Libs::LibKernel::Memory;
+ if(!Common::GuestMemory::guest_identity || !Common::GuestMemory::Valid(address,bytes) || g->call_depth!=1 || ++round>=16) return refused;
+ {
+  M::FiberMemoryGuard memory; // no half-made mapping change
+  if(!M::IsCpuReadable(address,bytes)) return refused; // the game itself may not read it
+ }
+ uint64_t page=address&~uint64_t(0x3fff);
+ while(page<address+bytes && KeyWatchHostWritable(page,VM_PROT_READ)) page+=0x4000;
+ if(page>=address+bytes) return nullptr; // another thread opened the pages meanwhile
+ EpochBlockGuest epoch;
+ epoch.Release();
+ if(!epoch.Released()) return refused;
+#if defined(KYTY_FEX_TEST_HOOKS)
+ if(audio_phase_hook) audio_phase_hook(21,0,address,bytes);
+#endif
+ bool open=true;
+ for(;open && page<address+bytes;page+=0x4000) open=KeyWatchHostWritable(page,VM_PROT_READ) || IdentityGpuServe(std::max(page,address),false);
+ epoch.Reacquire();
+ // Another thread publishes the stop before this one is told.
+ if(AudioOut2Stopping() || first_stop_state.load(std::memory_order_acquire)!=0) return aborted;
+ return open ? nullptr : refused;
+}
 const char* CheckHleOutputResources(uint64_t out,uint64_t bytes,uint64_t rsp,const char* fiber_error) {
  namespace M=Libs::LibKernel::Memory;
  const auto self=PthreadCurrentToken(),active=g->active_fiber_guest;
@@ -4355,8 +4381,9 @@ const char* LegacyAudioOutCall(std::string_view name,SysvCall& call) {
   return nullptr;
  }
  if(batch) {
-  M::FiberMemoryGuard memory;
-  if(!ReadHleSnapshot(call.gp[0],entries.data(),count*sizeof(GuestOutput),alignof(GuestOutput))) return "AUDIOOUT_OUTPUT_TABLE";
+  const auto copy=[&] { M::FiberMemoryGuard memory; return ReadHleSnapshot(call.gp[0],entries.data(),count*sizeof(GuestOutput),alignof(GuestOutput)); };
+  unsigned round=0;
+  while(!copy()) if(const char* error=OpenHleInput(call.gp[0],count*sizeof(GuestOutput),round,"AUDIOOUT_OUTPUT_TABLE","AUDIOOUT_OUTPUT_ABORTED")) return error;
  } else entries[0]={int32_t(call.gp[0]),0,call.gp[1]};
  std::array<Port,A::OUT_PORTS_MAX> snapshots{};
  {
@@ -4376,17 +4403,21 @@ const char* LegacyAudioOutCall(std::string_view name,SysvCall& call) {
  }
  std::array<A::OutputParam,A::OUT_PORTS_MAX> outputs{};
  std::array<std::vector<uint32_t>,A::OUT_PORTS_MAX> pcm;
- {
+ std::array<unsigned,A::OUT_PORTS_MAX> rounds{};
+ uint32_t closed=0;
+ const auto copy_pcm=[&] {
   M::FiberMemoryGuard memory;
   for(uint32_t i=0;i<count;++i) {
    outputs[i].handle=entries[i].handle;
    if(!entries[i].pcm) continue;
    const auto& port=snapshots[i];
    pcm[i].resize((port.bytes+3)/4);
-   if(!ReadHleSnapshot(entries[i].pcm,pcm[i].data(),port.bytes,port.alignment)) return "AUDIOOUT_OUTPUT_PCM";
+   if(!ReadHleSnapshot(entries[i].pcm,pcm[i].data(),port.bytes,port.alignment)) { closed=i; return false; }
    outputs[i].data=pcm[i].data();
   }
- }
+  return true;
+ };
+ while(!copy_pcm()) if(const char* error=OpenHleInput(entries[closed].pcm,snapshots[closed].bytes,rounds[closed],"AUDIOOUT_OUTPUT_PCM","AUDIOOUT_OUTPUT_ABORTED")) return error;
  {
   EpochBlockGuest epoch;
   epoch.ReleaseNativeWait();
@@ -4554,12 +4585,18 @@ const char* SaveDataPathCall(const Import& import,SysvCall& call,uint64_t rsp) {
   const size_t extents[]={sizeof(payload),sizeof(payload.title)-1,sizeof(payload.sub_title)-1,sizeof(payload.detail)-1,sizeof(payload.user_param)};
   const size_t bytes=type==0 || type==4 ? (size>=extents[type] ? extents[type] : 0) : std::min(size,extents[type]);
   if(bytes) {
-   M::FiberMemoryGuard memory;
-   if(!ReadHleSnapshot(input,&point,sizeof(point),alignof(SaveDataMountPoint))) return "SAVE_DATA_SET_PARAM_MOUNT_POINT_MEMORY";
-   if(std::memchr(point.data,0,sizeof(point.data))) {
-    if(!ReadHleSnapshot(call.gp[2],&payload,bytes,1)) return "SAVE_DATA_SET_PARAM_INPUT";
-    param_input=&payload;
-   }
+   std::pair<uint64_t,uint64_t> closed{};
+   const auto copy=[&]() -> const char* {
+    M::FiberMemoryGuard memory;
+    if(!ReadHleSnapshot(input,&point,sizeof(point),alignof(SaveDataMountPoint))) { closed={input,sizeof(point)}; return "SAVE_DATA_SET_PARAM_MOUNT_POINT_MEMORY"; }
+    if(std::memchr(point.data,0,sizeof(point.data))) {
+     if(!ReadHleSnapshot(call.gp[2],&payload,bytes,1)) { closed={call.gp[2],bytes}; return "SAVE_DATA_SET_PARAM_INPUT"; }
+     param_input=&payload;
+    }
+    return nullptr;
+   };
+   unsigned round=0;
+   while(const char* refused=copy()) if(const char* error=OpenHleInput(closed.first,closed.second,round,refused,"SAVE_DATA_PATH_ABORTED")) return error;
   }
  }
  EpochBlockGuest epoch;
@@ -4751,19 +4788,19 @@ const char* PluginHleCall(const PluginHleBinding& binding,const Import& import,S
 #if !defined(KYTY_FEX_GUEST)
   if(fd!=1 && fd!=2) return "KERNEL_WRITE_DESCRIPTOR";
 #endif
-  if(bytes>65536) return "KERNEL_WRITE_SIZE";
+  if(bytes>FileSystem::SAVE_WRITE_LIMIT) return "KERNEL_WRITE_SIZE";
+  const auto owner=FileSystem::DescriptorOwner(fd); // the waits below let another guest thread close and reuse fd
   std::vector<std::byte> snapshot(std::max<uint64_t>(1,bytes));
-  if(bytes) {
-   M::FiberMemoryGuard memory;
-   if(!ReadHleSnapshot(address,snapshot.data(),bytes,1)) return "KERNEL_WRITE_INPUT";
-  }
+  const auto copy=[&] { M::FiberMemoryGuard memory; return ReadHleSnapshot(address,snapshot.data(),bytes,1); };
+  unsigned round=0;
+  while(bytes!=0 && !copy()) if(const char* error=OpenHleInput(address,bytes,round,"KERNEL_WRITE_INPUT","KERNEL_WRITE_ABORTED")) return error;
   EpochBlockGuest epoch;
   epoch.ReleaseNativeWait();
   if(!epoch.Released()) return "KERNEL_WRITE_EPOCH";
   if(AudioOut2Stopping()) return "KERNEL_WRITE_ABORTED";
 #if defined(KYTY_FEX_GUEST)
   if(fd>=3) {
-   const auto result=FileSystem::WriteSaveData(fd,snapshot.data(),bytes,positional ? &offset : nullptr);
+   const auto result=FileSystem::WriteSaveData(fd,snapshot.data(),bytes,positional ? &offset : nullptr,&owner);
    epoch.Reacquire();
    if(result.refusal) return result.refusal;
    if(!result.SaveRootCurrent()) return "KERNEL_SAVE_ROOT_RETIRED";
@@ -4789,12 +4826,16 @@ const char* PluginHleCall(const PluginHleBinding& binding,const Import& import,S
  if(binding.route==Route::AuthId && int32_t(call.gp[0])<INT32_MIN+0x10000001) return "NP_AUTH_REQUEST_ID_OVERFLOW";
  std::array<std::string,6> strings;
  const bool strict_strings=binding.name.starts_with("LibHttp2::") || binding.route==Route::InetPton || binding.route==Route::HttpUri || binding.route==Route::Net || binding.route==Route::Unlink || binding.route==Route::Rename;
+ uint64_t closed_char=0; // address the strict copy could not read, 0 for another refusal
  const auto snapshot_strings=[&] {
+  closed_char=0;
   for(unsigned slot=0;slot<strings.size();++slot) if((binding.strings&(1u<<slot)) && call.gp[slot]) {
    if(strict_strings) {
+    strings[slot].clear();
     for(uint64_t i=0;;++i) {
      char byte=0;
-     if(i==4096 || call.gp[slot]>UINT64_MAX-i || !ReadHleSnapshot(call.gp[slot]+i,&byte,1,1)) return false;
+     if(i==4096 || call.gp[slot]>UINT64_MAX-i) return false;
+     if(!ReadHleSnapshot(call.gp[slot]+i,&byte,1,1)) { closed_char=call.gp[slot]+i; return false; }
      if(!byte) break;
      strings[slot].push_back(byte);
     }
@@ -4816,10 +4857,9 @@ const char* PluginHleCall(const PluginHleBinding& binding,const Import& import,S
    SetSysvResult(&call,rmdir || truncate ? KERNEL_ERROR_EFAULT : KERNEL_ERROR_EINVAL);
    return nullptr;
   }
-  {
-   M::FiberMemoryGuard memory;
-   if(!snapshot_strings()) return path_refusal[kind];
-  }
+  const auto copy=[&] { M::FiberMemoryGuard memory; return snapshot_strings(); };
+  unsigned round=0;
+  while(!copy()) if(const char* error=OpenHleInput(closed_char,1,round,path_refusal[kind],aborted[kind])) return error;
   EpochBlockGuest epoch;
   epoch.ReleaseNativeWait();
   if(!epoch.Released()) return epoch_refusal[kind];
@@ -4844,25 +4884,30 @@ const char* PluginHleCall(const PluginHleBinding& binding,const Import& import,S
   SaveDataMountPoint point{};
   SaveDataPrepareParam prepare_param{};
   SaveDataCommitParam commit_param{};
-  {
+  std::pair<uint64_t,uint64_t> closed{};
+  const auto copy=[&]() -> const char* {
    M::FiberMemoryGuard memory;
+   closed={};
    if((prepare && call.gp[0] && call.gp[1]) || (unmount && call.gp[1])) {
     const size_t slot=unmount ? 1 : 0;
-    if(!ReadHleSnapshot(call.gp[slot],&point,sizeof(point),alignof(SaveDataMountPoint))) return "SAVE_DATA_MOUNT_POINT_MEMORY";
+    if(!ReadHleSnapshot(call.gp[slot],&point,sizeof(point),alignof(SaveDataMountPoint))) { closed={call.gp[slot],sizeof(point)}; return "SAVE_DATA_MOUNT_POINT_MEMORY"; }
     if(!std::memchr(point.data,0,sizeof(point.data))) return "SAVE_DATA_MOUNT_POINT_LIMIT";
     native.gp[slot]=reinterpret_cast<uint64_t>(&point);
    }
    if(prepare) {
     if(!call.gp[0] || !call.gp[1]) native.gp[0]=native.gp[1]=0;
     else {
-     if(!ReadHleSnapshot(call.gp[1],&prepare_param,offsetof(SaveDataPrepareParam,reserved),alignof(SaveDataPrepareParam))) return "SAVE_DATA_PREPARE_MEMORY";
+     if(!ReadHleSnapshot(call.gp[1],&prepare_param,offsetof(SaveDataPrepareParam,reserved),alignof(SaveDataPrepareParam))) { closed={call.gp[1],offsetof(SaveDataPrepareParam,reserved)}; return "SAVE_DATA_PREPARE_MEMORY"; }
      native.gp[1]=reinterpret_cast<uint64_t>(&prepare_param);
     }
    } else if(!unmount && call.gp[0]) {
-    if(!ReadHleSnapshot(call.gp[0],&commit_param,offsetof(SaveDataCommitParam,reserved),alignof(SaveDataCommitParam))) return "SAVE_DATA_COMMIT_MEMORY";
+    if(!ReadHleSnapshot(call.gp[0],&commit_param,offsetof(SaveDataCommitParam,reserved),alignof(SaveDataCommitParam))) { closed={call.gp[0],offsetof(SaveDataCommitParam,reserved)}; return "SAVE_DATA_COMMIT_MEMORY"; }
     native.gp[0]=reinterpret_cast<uint64_t>(&commit_param);
    }
-  }
+   return nullptr;
+  };
+  unsigned round=0;
+  while(const char* refused=copy()) if(const char* error=OpenHleInput(closed.first,closed.second,round,refused,"SAVE_DATA_ABORTED")) return error;
   EpochBlockGuest epoch;
   if(!prepare) {
    epoch.ReleaseNativeWait();

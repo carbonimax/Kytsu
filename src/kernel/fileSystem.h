@@ -84,7 +84,12 @@ bool MountPrivateSave(const std::filesystem::path& folder, const std::string& po
 bool WithPrivateSaveRoot(const std::string& point, const std::function<bool(int)>& operation);
 bool IsSaveDataPath(std::string_view path);
 KernelResult OpenSaveData(const std::string& path, int flags);
-KernelResult WriteSaveData(int descriptor, const void* bytes, size_t count, const int64_t* position = nullptr);
+// shortcut: one ARM64 write call is copied whole and stops the game past this size, write in pieces if a game needs more.
+constexpr size_t SAVE_WRITE_LIMIT = 16u * 1024u * 1024u;
+// The open file behind a descriptor, without keeping it open; empty when the descriptor is not an open guest file.
+std::weak_ptr<const void> DescriptorOwner(int descriptor);
+// With owner, the descriptor must still be that open file: closed or reused since is EBADF.
+KernelResult WriteSaveData(int descriptor, const void* bytes, size_t count, const int64_t* position = nullptr, const std::weak_ptr<const void>* owner = nullptr);
 KernelResult RenameSaveData(const std::string& from, const std::string& to);
 OpenResult OpenReadOnly(const std::string& path,int flags,bool fiber_active=false,bool legacy_regular=false);
 int64_t SeekGuest(int descriptor,int64_t offset,int whence);
