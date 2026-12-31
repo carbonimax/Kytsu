@@ -2287,7 +2287,80 @@ ResourcePlan ExtractResourcePlan(const Program& program) {
 	return plan;
 }
 
-bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot, ResourceSpecialization& specialization, bool emulate_image_min_lod, bool* retry) {
+static bool OnlyDirectDescriptors(const ResourcePlan& program) {
+	return program.call_table_reads.empty() &&
+	       std::ranges::none_of(program.descriptor_sources,
+	                            [](const DescriptorSource& source) { return source.indirect_descriptor.has_value(); }) &&
+	       std::ranges::none_of(program.info.images, [](const ImageResource& image) {
+		       return image.heap || image.indirect_root != ImageResource::NoIndirectImage;
+	       });
+}
+
+// Fills the descriptors of a plan with OnlyDirectDescriptors as MaterializeResources does, and lists in `shape.next`
+// every field of them that its loops and BuildResourceSpecialization read (without the emulated minimum LOD).
+// A field added there must be added here; KYTY_SPEC_SHAPE_MEMO=2 finds one that is missing.
+template <typename Evaluate>
+static bool ReadSpecializationShape(const ResourcePlan& program, bool null_descriptor_supported, const Evaluate& evaluate,
+                                    ResourceSnapshot& snapshot, SpecializationShape& shape) {
+	auto& words = shape.next;
+	words.clear();
+	words.push_back(null_descriptor_supported ? 1u : 0u);
+	snapshot.buffers.resize(program.info.buffers.size());
+	for (size_t i = 0; i < snapshot.buffers.size(); ++i) {
+		const auto&          base  = program.info.buffers[i];
+		auto&                value = snapshot.buffers[i];
+		ShaderBufferResource descriptor;
+		if (!evaluate(base.source, value) || !DecodeBufferDescriptor(value, descriptor)) return false;
+		if (descriptor.Type() != 0) {
+			value.dwords.fill(0);
+			descriptor = {};
+		}
+		const bool empty = descriptor.GetSize() == 0u;
+		// The stride and its swizzle; then index stride, thread id and bounds mode, with the format and the
+		// channels of a formatted access.
+		words.push_back((descriptor.fields[1] & 0xbfff0000u) | (base.scalar && empty ? 1u : 0u) |
+		                (!null_descriptor_supported && (empty || descriptor.Base48() == 0u) ? 2u : 0u));
+		words.push_back(descriptor.fields[3] & (base.formatted ? 0x30e7ffffu : 0x30e00000u));
+	}
+	snapshot.images.resize(program.info.images.size());
+	for (uint32_t i = 0; i < snapshot.images.size(); ++i) {
+		const auto& base  = program.info.images[i];
+		auto&       value = snapshot.images[i];
+		if (!evaluate(base.source, value)) return false;
+		if (!WalkedImageActive(program, i) || !ValidImageDescriptor(value, base.r128)) value.dwords.fill(0);
+		if (NullImageDescriptor(value)) {
+			words.push_back(0u);
+			words.push_back(0u);
+			continue;
+		}
+		const auto format = static_cast<Prospero::BufferFormat>((value.dwords[1] >> 20u) & 0x1ffu);
+		if (Prospero::IsFmaskTextureFormat(format) || (format == Prospero::BufferFormat::k11_11_10UNorm &&
+		                                               base.resource_class != ImageResourceClass::Storage)) {
+			shape.direct = false; // an image leaves the list, or more of its fields are checked
+			return false;
+		}
+		// The format; then channels, tiling and type, with the levels of a per-level view.
+		words.push_back((value.dwords[1] & 0x1ff00000u) | 1u);
+		words.push_back(base.mip_mode == ImageMipMode::Dynamic ? value.dwords[3] : value.dwords[3] & ~0x000ff000u);
+	}
+	snapshot.samplers.resize(program.info.samplers.size());
+	for (size_t i = 0; i < snapshot.samplers.size(); ++i) {
+		const auto& base  = program.info.samplers[i];
+		auto&       value = snapshot.samplers[i];
+		if (!evaluate(base.source, value)) return false;
+		// Comparison function, unnormalized coordinates and SKIP_DEGAMMA.
+		words.push_back(value.dwords[0] & 0x8000f000u);
+		if ((value.dwords[0] & (1u << 15u)) != 0u || base.texel_coords || base.gather_lod) {
+			words.push_back(value.dwords[1]);
+			words.push_back(value.dwords[2]);
+		}
+	}
+	return true;
+}
+
+bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot, ResourceSpecialization& specialization, bool emulate_image_min_lod, bool* retry, SpecializationShape* shape) {
+	const bool shape_held = shape != nullptr && std::exchange(shape->valid, false); // none until this call succeeds
+	if (shape != nullptr) shape->same = shape->differs = false;
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) {
 		// A table-linked call adds captured reads, so an incomplete plan can come from a global
@@ -2371,6 +2444,24 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		return SpecializationFail(fmt::format("indirect {} resource={} source={} candidates={}",
 		    kind, resource, source, candidates));
 	};
+	bool shape_read = false;
+	std::optional<std::pair<ResourceSnapshot, ResourceSpecialization>> shaped; // SpecializationShape::check
+	if (shape != nullptr && !emulate_image_min_lod) {
+		if (!shape->direct) shape->direct = OnlyDirectDescriptors(program);
+		shape_read = *shape->direct &&
+		             ReadSpecializationShape(program, runtime.null_descriptor_supported, evaluate, snapshot, *shape);
+		shape->same = shape_read && shape_held && shape->next == shape->words;
+		if (shape->same) {
+			snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
+			if (!shape->check) {
+				if (times.enabled) times.eval_ns += elapsed_ns(mark, now());
+				shape->valid = true;
+				return true;
+			}
+			shaped.emplace(snapshot, specialization);
+			shape->differs = true; // until the end finds them equal
+		}
+	}
 	bool validate_buffer_keys = false;
 	snapshot.buffers.resize(program.info.buffers.size());
 	specialization.buffers.assign(program.info.buffers.size(), {});
@@ -2548,13 +2639,17 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 		}
 	}
 	snapshot.user_data.assign(runtime.user_data.begin(), runtime.user_data.end());
-	if (!times.enabled) {
-		return BuildResourceSpecialization(program, snapshot, specialization, runtime.null_descriptor_supported, emulate_image_min_lod);
-	}
-	const auto evaluated = now();
-	times.eval_ns += elapsed_ns(mark, evaluated);
+	const auto evaluated = times.enabled ? now() : mark;
 	const bool built = BuildResourceSpecialization(program, snapshot, specialization, runtime.null_descriptor_supported, emulate_image_min_lod);
-	times.spec_ns += elapsed_ns(evaluated, now());
+	if (times.enabled) {
+		times.eval_ns += elapsed_ns(mark, evaluated);
+		times.spec_ns += elapsed_ns(evaluated, now());
+	}
+	if (built && shape_read) {
+		if (shaped) shape->differs = shaped->first != snapshot || shaped->second != specialization;
+		shape->words.swap(shape->next);
+		shape->valid = true;
+	}
 	return built;
 }
 

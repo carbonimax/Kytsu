@@ -928,6 +928,18 @@ void MaybeReport(void (*before_report)(void*), void* context) noexcept {
 		            seconds, n(Counter::BvFindChecked), n(Counter::BvFindDiffs), n(Counter::BvBindChecked),
 		            n(Counter::BvBindDiffs), n(Counter::BvBindRaced), n(Counter::BvBindMisses));
 	}
+	if (n(Counter::SpecShapeOff) + n(Counter::SpecShapeSame) + n(Counter::SpecShapeOther) != 0) {
+		const auto mean_us = [&](Counter count, Counter time) {
+			return n(count) != 0 ? static_cast<double>(n(time)) / 1e3 / static_cast<double>(n(count)) : 0.0;
+		};
+		std::printf("PERF specshape %.1fs: frames=%" PRIu64 " off=%" PRIu64 "(%.2fus) same=%" PRIu64
+		            "(%.2fus) other=%" PRIu64 "(%.2fus) tables=%" PRIu64 " diffs=%" PRIu64 "\n",
+		            seconds, n(Counter::Frames), n(Counter::SpecShapeOff),
+		            mean_us(Counter::SpecShapeOff, Counter::SpecShapeOffNs), n(Counter::SpecShapeSame),
+		            mean_us(Counter::SpecShapeSame, Counter::SpecShapeSameNs), n(Counter::SpecShapeOther),
+		            mean_us(Counter::SpecShapeOther, Counter::SpecShapeOtherNs), n(Counter::SpecShapeTables),
+		            n(Counter::SpecShapeDiffs));
+	}
 	const auto walk = ShaderRecompiler::IR::TakeWalkStats();
 	if (walk.walks != 0 || walk.reuse_checks != 0) {
 		std::printf("PERF srtwalk %.1fs: walk=%.0fms(%" PRIu64 ") backing_reads=%" PRIu64

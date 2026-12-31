@@ -113,6 +113,16 @@ enum class Counter : uint32_t {
 	BindObtainNs,      // of buffers: NativeStorageBuffer (buffer cache, uploads)
 	BindUploadNs,      // of buffers: flattened SRT + shader data stream uploads
 	BindViewNs,        // of images: TextureCache::FindTexture (views)
+	// KYTY_SPEC_SHAPE_MEMO!=0 ("PERF specshape" line): program lookups and their time (table walk included) in the
+	// off arm of KYTY_AB_FLAG; with the descriptor fields of the program's last lookup; with others.
+	SpecShapeOff,
+	SpecShapeOffNs,
+	SpecShapeSame,
+	SpecShapeSameNs,
+	SpecShapeOther,
+	SpecShapeOtherNs,
+	SpecShapeTables,   //   of others: the plan has descriptor tables, never kept
+	SpecShapeDiffs,    // KYTY_SPEC_SHAPE_MEMO=2: the rebuilt result or its permutation was another
 	// KYTY_BIND_PROF (1 or 2): CP back thread only (records of KYTY_CP_PIPELINE), "PERF bindback" line.
 	BackResolveNs,     // PrepareDrawRenderState after the lookup: color/depth target resolution
 	BackTargetsNs,     // AcquireRenderTargets

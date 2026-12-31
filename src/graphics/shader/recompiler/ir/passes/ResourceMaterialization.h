@@ -3,6 +3,8 @@
 
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
+#include <optional>
+
 namespace Libs::Graphics::ShaderRecompiler::IR {
 
 // Canonical module-affecting resource state. Runtime addresses and descriptor payloads remain in
@@ -85,10 +87,24 @@ struct MaterializeTimes {
 };
 inline thread_local MaterializeTimes t_materialize_times;
 
+// KYTY_SPEC_SHAPE_MEMO: kept between MaterializeResources calls by a caller that passes the same plan and
+// specialization each time. Without descriptor tables the specialization follows from the plan and a few fields of
+// the descriptors (formats, types, strides, swizzles, what is null): a call that finds the same fields fills the
+// snapshot with its own descriptors and leaves the specialization of the last call as it is.
+struct SpecializationShape {
+	bool                  check   = false; // In: build the specialization all the same and compare.
+	bool                  same    = false; // Out: the specialization is the one of the last call.
+	bool                  differs = false; // Out, check: it should have been, but the rebuilt result is another.
+	bool                  valid   = false; // `words` describe the specialization; its owner clears it when it edits that.
+	std::optional<bool>   direct;          // The plan has no descriptor table, and no image whose other fields count.
+	std::vector<uint32_t> words;
+	std::vector<uint32_t> next; // of the current call
+};
+
 // Refreshes cached resources and specialization in place. A failed refresh must not be used.
 // `retry` (optional) is set when the failure is specific to this dispatch — a write overlapping
 // the function table a linked call was resolved from — so the caller can skip and re-link later.
-bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot, ResourceSpecialization& specialization, bool emulate_image_min_lod = false, bool* retry = nullptr);
+bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime, ResourceSnapshot& snapshot, ResourceSpecialization& specialization, bool emulate_image_min_lod = false, bool* retry = nullptr, SpecializationShape* shape = nullptr);
 
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);

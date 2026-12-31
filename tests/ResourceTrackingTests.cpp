@@ -7553,6 +7553,85 @@ void TestSrtWalkReuse() {
         "other user data validated the last walk");
 }
 
+// KYTY_SPEC_SHAPE_MEMO: after any one bit of an image, sampler or buffer descriptor changed, the call that may
+// keep the last specialization gives what a call without it gives.
+void TestSpecializationShape() {
+  for (const bool wide : {false, true}) {
+    Fixture fixture;
+    std::array<Value, 16> words;
+    for (uint32_t word = 0; word < words.size(); ++word) words[word] = fixture.UserData(word);
+    const auto image = fixture.Image({words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7]});
+    const auto sampler = fixture.Sampler({words[8], words[9], words[10], words[11]});
+    MemoryInfo sampled;
+    sampled.kind = ResourceKind::Image;
+    sampled.image_dimension = Decoder::ImageDimension::Dim2D;
+    fixture.Emit(ValueOpcode::ImageSampleRaw, {image, sampler, fixture.ImageAddress(), Value(true)},
+                 fixture.AddMemory(sampled, 0x80));
+    MemoryInfo loaded;
+    loaded.kind = ResourceKind::Buffer;
+    fixture.Emit(ValueOpcode::LoadBufferU32,
+                 {fixture.Buffer({words[12], words[13], words[14], words[15]}), Value(0u), Value(0u), Value(0u),
+                  Value(true)},
+                 fixture.AddMemory(loaded, 0x90));
+    fixture.PlanAndTrack();
+    auto plan = ExtractResourcePlan(fixture.program);
+    Check(plan.info.images.size() == 1u && plan.info.samplers.size() == 1u && plan.info.buffers.size() == 1u,
+          "specialization shape fixture");
+    if (wide) { // the accesses that read more of each descriptor
+      plan.info.images[0].depth_compare = true;
+      plan.info.images[0].mip_mode = ImageMipMode::Dynamic;
+      plan.info.samplers[0].texel_coords = true;
+      plan.info.samplers[0].gather_lod = true;
+      plan.info.buffers[0].formatted = true;
+      plan.info.buffers[0].scalar = true;
+    }
+    std::array<uint32_t, 16> user_data{};
+    user_data[0] = 0x100u;
+    user_data[1] = static_cast<uint32_t>(Libs::Graphics::Prospero::BufferFormat::k32_32_32_32Float) << 20u;
+    user_data[3] = Libs::Graphics::DstSel(4, 5, 6, 7) | (3u << 16u) |
+        (static_cast<uint32_t>(Libs::Graphics::Prospero::TileMode::kRenderTarget) << 20u) |
+        (static_cast<uint32_t>(Libs::Graphics::Prospero::ImageType::kColor2D) << 28u);
+    user_data[12] = 0x1000u;
+    user_data[13] = 16u << 16u;
+    user_data[14] = 64u;
+    user_data[15] = Libs::Graphics::DstSel(4, 5, 6, 7);
+    const SrtRuntime runtime{.user_data = user_data, .null_descriptor_supported = !wide};
+    ResourceSnapshot snapshot;
+    ResourceSpecialization specialization;
+    SpecializationShape shape;
+    const auto refresh = [&] {
+      return MaterializeResources(plan, runtime, snapshot, specialization, false, nullptr, &shape);
+    };
+    uint32_t kept = 0;
+    uint32_t rebuilt = 0;
+    for (uint32_t bit = 0; bit < user_data.size() * 32u; ++bit) {
+      shape = {}; // an FMASK or packed format makes the plan give up
+      Check(refresh() && shape.valid, "the base descriptors have no specialization");
+      user_data[bit / 32u] ^= 1u << (bit % 32u);
+      ResourceSnapshot expected_snapshot;
+      ResourceSpecialization expected;
+      const bool built = MaterializeResources(plan, runtime, expected_snapshot, expected);
+      Check(refresh() == built && shape.valid == built, "a kept specialization hid a failure");
+      Check(!built || (snapshot == expected_snapshot && specialization == expected),
+            "a kept specialization misses a descriptor field");
+      ++(shape.same ? kept : rebuilt);
+      user_data[bit / 32u] ^= 1u << (bit % 32u);
+    }
+    Check(kept != 0u && rebuilt != 0u, "every changed field was kept, or none");
+
+    Check(refresh(), "the base descriptors failed");
+    specialization.buffers[0].descriptor_swizzle = 0x5au; // marks the kept one
+    user_data[12] = 0x2000u;
+    Check(refresh() && shape.same && specialization.buffers[0].descriptor_swizzle == 0x5au &&
+              snapshot.buffers[0].dwords[0] == 0x2000u,
+          "another address did not keep the specialization with the new descriptor");
+    shape.check = true;
+    Check(refresh() && shape.same && shape.differs && specialization.buffers[0].descriptor_swizzle != 0x5au,
+          "the check missed a specialization that differs");
+    Check(refresh() && shape.same && !shape.differs, "the check reported equal specializations");
+  }
+}
+
 void TestDeepScalarReadChain() {
   // Each scalar read takes its buffer base from the previous one, and the consumer's block
   // comes first, so planning reaches the whole chain from its last read. It must not
@@ -12301,6 +12380,7 @@ int main(int argc, char **argv) {
     Run("counted row image selector", TestCountedRowImageSelector);
     Run("shared append selector bounds", TestSharedAppendSelectorBounds);
     Run("descending image range", TestDescendingImageRange);
+    Run("specialization shape", TestSpecializationShape);
     Run("deep scalar read chain", TestDeepScalarReadChain);
     Run("SRT runtime", TestSrtFlatteningAndRuntimeMemoization);
     Run("scalar data control flow", TestScalarDataReadControlFlow);
