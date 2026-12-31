@@ -36,6 +36,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -1107,6 +1108,134 @@ static void PostSignalRequest(Pthread thread, int signum, exception_handler_func
 	PthreadQueuePendingSignal(thread, signum);
 }
 
+// The system call under every wait for a lock or a condition.
+static const auto g_nt_wait_for_alert = reinterpret_cast<uint64_t>(
+    GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtWaitForAlertByThreadId"));
+
+// KYTY_SIGNAL_ON_TARGET: takes one signal and runs its handler here, on the thread it was raised for.
+// guest is the interrupted game code, or null at a point where no emulator lock is held.
+static void RunSignalOnTarget(CONTEXT* guest) {
+	// What the game keeps in these registers may be in no other place that a collector reads.
+	alignas(16) uint64_t kept[6];
+	asm volatile("movq %%rbx, 0(%0)\n\t"
+	             "movq %%rbp, 8(%0)\n\t"
+	             "movq %%r12, 16(%0)\n\t"
+	             "movq %%r13, 24(%0)\n\t"
+	             "movq %%r14, 32(%0)\n\t"
+	             "movq %%r15, 40(%0)\n\t"
+	             :
+	             : "r"(kept)
+	             : "memory");
+
+	const int signum = PthreadBeginSignal();
+	if (signum < 0) {
+		return;
+	}
+	auto* handler = reinterpret_cast<exception_handler_func_t>(g_exception_handlers[signum]);
+	if (handler != nullptr && guest != nullptr) {
+		auto ctx = CreateSignalUcontext(guest);
+		handler(signum, &ctx);
+		ApplySignalUcontext(guest, ctx);
+	} else if (handler != nullptr) {
+		SignalUcontext ctx {};
+		auto&          registers = ctx.uc_mcontext;
+		registers.mc_rbx         = kept[0];
+		registers.mc_rbp         = kept[1];
+		registers.mc_r12         = kept[2];
+		registers.mc_r13         = kept[3];
+		registers.mc_r14         = kept[4];
+		registers.mc_r15         = kept[5];
+		registers.mc_len         = sizeof(SignalMcontext);
+		uint64_t   stack_addr    = 0;
+		uint64_t   stack_size    = 0;
+		Pthread    current       = PthreadSelfOrNull();
+		const auto here          = reinterpret_cast<uint64_t>(kept);
+		const bool on_stack      = PthreadGetGuestStack(current, &stack_addr, &stack_size) &&
+		                      IsAddressInRange(here, stack_addr, stack_size);
+		registers.mc_rsp = on_stack ? here : GetFallbackStackPointer(current);
+		handler(signum, &ctx);
+	}
+	PthreadEndSignal();
+}
+
+// Emulator code can hold any lock, of ours or of Windows, so the APC starts no handler there: the
+// signal waits for a wait that looks for signals, or for the return to the game. The exception is a
+// system call made in a PthreadBlockingCall.
+static void SignalApcOnTarget(void* arg1, void* /*arg2*/, void* /*arg3*/, PCONTEXT context) {
+	if (!PthreadSignalApcArrived(static_cast<Pthread>(arg1)) || !KernelSignalWillHoldThread()) {
+		return;
+	}
+	if (Loader::RuntimeLinker::IsGuestCodeAddress(context->Rip)) {
+		RunSignalOnTarget(context);
+		return;
+	}
+	if (!PthreadSetInBlockingCall(false)) {
+		return;
+	}
+	// Not in a wait for a lock: a wait of the handler could take the wake-up meant for it.
+	constexpr uint16_t SYSCALL      = 0x050f;
+	constexpr uint64_t SYSCALL_STUB = 32;
+	if (*reinterpret_cast<const uint16_t*>(context->Rip - sizeof(SYSCALL)) == SYSCALL &&
+	    context->Rip - g_nt_wait_for_alert >= SYSCALL_STUB) {
+		RunSignalOnTarget(nullptr);
+	}
+	PthreadSetInBlockingCall(true);
+}
+
+static void QueueSignalApc(uint64_t host_thread_id, Pthread thread) {
+	HANDLE handle = OpenThread(THREAD_SET_CONTEXT, FALSE, static_cast<DWORD>(host_thread_id));
+	if (handle == nullptr) {
+		return;
+	}
+	KytyUserApcOption option {};
+	option.UserApcFlags = KytyQueueUserApcFlagsSpecialUserApc;
+	GetNtQueueApcThreadEx()(handle, option, SignalApcOnTarget, thread, nullptr, nullptr);
+	CloseHandle(handle);
+}
+
+static std::mutex              g_signal_retry_mutex;
+static std::condition_variable g_signal_retry_changed;
+static std::vector<Pthread>    g_signal_retry_threads;
+
+// Interrupts every thread with a waiting signal again and again: the first time finds most in emulator code.
+static void SignalRetryThread() {
+	std::unique_lock lock(g_signal_retry_mutex);
+	for (;;) {
+		g_signal_retry_changed.wait(lock, [] { return !g_signal_retry_threads.empty(); });
+		lock.unlock();
+		Common::Thread::SleepMicro(1000);
+		lock.lock();
+		std::erase_if(g_signal_retry_threads, [](Pthread thread) {
+			return !PthreadHasAnyPendingSignal(thread) ||
+			       !PthreadInterruptForSignal(thread, QueueSignalApc);
+		});
+	}
+}
+
+static int RaiseOnTarget(Pthread thread, int signum) {
+	if (GetNtQueueApcThreadEx() == nullptr) {
+		return KERNEL_ERROR_EINVAL;
+	}
+	if (!PthreadRaisePendingSignal(thread, signum)) {
+		return KERNEL_ERROR_ESRCH;
+	}
+	if (thread == PthreadSelfOrNull()) {
+		RunSignalOnTarget(nullptr);
+	} else {
+		PthreadInterruptForSignal(thread, QueueSignalApc);
+	}
+	if (PthreadHasAnyPendingSignal(thread)) {
+		static std::once_flag started;
+		std::call_once(started, [] { std::thread(SignalRetryThread).detach(); });
+		std::lock_guard lock(g_signal_retry_mutex);
+		if (std::ranges::find(g_signal_retry_threads, thread) == g_signal_retry_threads.end()) {
+			g_signal_retry_threads.push_back(thread);
+		}
+		g_signal_retry_changed.notify_one();
+	}
+	return OK;
+}
+
 static void SignalApcHandler(void* arg1, void* arg2, void* /*arg3*/, PCONTEXT context) {
 	auto*      thread = static_cast<Pthread>(arg1);
 	const auto signum = static_cast<int>(reinterpret_cast<intptr_t>(arg2));
@@ -1138,6 +1267,12 @@ void KernelDispatchPendingSignalForCurrentThread() {
 	if (!PthreadHasAnyPendingSignal(current)) {
 		return;
 	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (KernelSignalOnTarget()) {
+		RunSignalOnTarget(nullptr);
+		return;
+	}
+#endif
 
 	for (int signum = 0; signum < static_cast<int>(std::size(g_exception_handlers)); signum++) {
 		if (!PthreadTakePendingSignal(current, signum)) {
@@ -1154,6 +1289,16 @@ void KernelDispatchPendingSignalForCurrentThread() {
 		return;
 	}
 }
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && !defined(KYTY_FEX_GUEST)
+// A thread that calls the emulator back to back is almost never interrupted in game code.
+[[maybe_unused]] static const bool g_imports_report = [] {
+	if (KernelSignalOnTarget()) {
+		g_before_import_returns = KernelDispatchPendingSignalForCurrentThread;
+	}
+	return true;
+}();
+#endif
 
 static int KYTY_SYSV_ABI KernelInstallExceptionHandler(int signum, void* handler) {
 	PRINT_NAME();
@@ -1196,6 +1341,9 @@ static int KYTY_SYSV_ABI KernelRaiseException(Pthread thread, int signum) {
 	auto* handler = reinterpret_cast<exception_handler_func_t>(g_exception_handlers[signum]);
 	if (handler != nullptr) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (KernelSignalOnTarget()) {
+			return RaiseOnTarget(thread, signum);
+		}
 		const auto target_thread_id       = PthreadGetHostThreadId(thread);
 		auto*      nt_queue_apc_thread_ex = GetNtQueueApcThreadEx();
 		if (target_thread_id == 0) {

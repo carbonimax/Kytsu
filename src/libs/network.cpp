@@ -1358,6 +1358,12 @@ static int AllocSocketFd(const std::shared_ptr<SocketTransport>& transport, bool
 	return fd;
 }
 
+template <typename Call>
+static auto BlockingCall(Call call) {
+	const LibKernel::PthreadBlockingCall blocking;
+	return call();
+}
+
 static int SelectSockets(int nfds, fd_set* readfds, fd_set* writefds, fd_set* exceptfds,
                          timeval* timeout,
                          const std::vector<std::shared_ptr<SocketTransport>>& stream_reads) {
@@ -1391,7 +1397,7 @@ static int SelectSockets(int nfds, fd_set* readfds, fd_set* writefds, fd_set* ex
 			}
 			timeval slice {};
 			slice.tv_usec = static_cast<long>(wait.count());
-			int result = ::select(nfds, readfds, writefds, exceptfds, &slice);
+			int result = BlockingCall([&] { return ::select(nfds, readfds, writefds, exceptfds, &slice); });
 			if (result < 0) {
 				return result;
 			}
@@ -1412,7 +1418,7 @@ static int SelectSockets(int nfds, fd_set* readfds, fd_set* writefds, fd_set* ex
 		}
 	}
 #endif
-	return ::select(nfds, readfds, writefds, exceptfds, timeout);
+	return BlockingCall([&] { return ::select(nfds, readfds, writefds, exceptfds, timeout); });
 }
 
 static bool GuestFdIsSet(const void* fds, int fd) {
@@ -2107,7 +2113,9 @@ int KYTY_SYSV_ABI Connect(int s, const void* addr, uint32_t addrlen) {
 		return -1;
 	}
 
-	if (::connect(socket, reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen) != 0) {
+	if (BlockingCall([&] {
+		    return ::connect(socket, reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen);
+	    }) != 0) {
 		return SetHostSocketError();
 	}
 
@@ -2148,8 +2156,8 @@ int KYTY_SYSV_ABI Accept(int s, void* addr, uint32_t* addrlen) {
 
 	sockaddr_storage host_addr {};
 	SocketLength     host_addrlen = sizeof(host_addr);
-	NativeSocket     accepted =
-	    ::accept(socket, reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen);
+	NativeSocket     accepted = BlockingCall(
+	    [&] { return ::accept(socket, reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen); });
 	if (accepted == INVALID_NATIVE_SOCKET) {
 		return SetHostSocketError();
 	}
@@ -2510,15 +2518,17 @@ int64_t KYTY_SYSV_ABI Sendto(int s, const void* buf, uint64_t len, int flags, co
 	}
 	int64_t result = 0;
 	if (addr == nullptr) {
-		result = ::send(socket, data, host_len, host_flags);
+		result = BlockingCall([&] { return ::send(socket, data, host_len, host_flags); });
 	} else {
 		sockaddr_storage host_addr {};
 		SocketLength     host_addrlen = 0;
 		if (ConvertGuestSockaddr(addr, addrlen, &host_addr, &host_addrlen) != 0) {
 			return -1;
 		}
-		result = ::sendto(socket, data, host_len, host_flags,
-		                  reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen);
+		result = BlockingCall([&] {
+			return ::sendto(socket, data, host_len, host_flags,
+			                reinterpret_cast<const sockaddr*>(&host_addr), host_addrlen);
+		});
 	}
 	if (result < 0) {
 		return SetHostSocketError();
@@ -2581,7 +2591,9 @@ static int ReceiveStream(SocketTransport& transport, char* output, int length, i
 			buffered.resize(previous_size + requested);
 			destination = buffered.data() + previous_size;
 		}
-		const int received = ::recv(socket, destination, requested, flags);
+		// The lock held here stops only other receives on this socket.
+		const int received =
+		    BlockingCall([&] { return ::recv(socket, destination, requested, flags); });
 		if (peek) {
 			if (received > 0) {
 				std::memcpy(output + copied, destination, received);
@@ -2680,10 +2692,12 @@ int64_t KYTY_SYSV_ABI Recvfrom(int s, void* buf, uint64_t len, int flags, void* 
 	{
 		state.transport.reset();
 		if (addr == nullptr) {
-			result = ::recv(socket, output, host_len, host_flags);
+			result = BlockingCall([&] { return ::recv(socket, output, host_len, host_flags); });
 		} else {
-			result = ::recvfrom(socket, output, host_len, host_flags,
-			                    reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen);
+			result = BlockingCall([&] {
+				return ::recvfrom(socket, output, host_len, host_flags,
+				                  reinterpret_cast<sockaddr*>(&host_addr), &host_addrlen);
+			});
 		}
 	}
 #if defined(_WIN32)

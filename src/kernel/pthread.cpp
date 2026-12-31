@@ -15,6 +15,7 @@
 #include "common/emulatorConfig.h"
 #include "common/fpEnv.h"
 #include "common/hostException.h"
+#include "common/interruptibleWait.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
 #include "common/stringUtils.h"
@@ -368,6 +369,7 @@ struct PthreadMutexPrivate {
 	struct Waiter {
 		Pthread                 thread = nullptr;
 		std::condition_variable cv;
+		bool                    held     = false; // by a signal handler: not given the mutex
 		Waiter*                 previous = nullptr;
 		Waiter*                 next     = nullptr;
 	};
@@ -427,13 +429,17 @@ struct PthreadPrivate {
 	int                   unique_id;
 	std::atomic_bool      detached;
 	std::atomic<PthreadState> state {PthreadState::Retired};
-	uint64_t              host_thread_id;
+	std::atomic<uint64_t> host_thread_id;
 	uintptr_t             guest_host_rbx;
 	uintptr_t             guest_host_rsp;
 	uintptr_t             guest_host_rbp;
 	uint64_t              cond_sequence = 0;
 	std::condition_variable cond_cv;
 	std::atomic<uint64_t> pending_signal_mask {0};
+	std::atomic_bool      signal_apc_queued {false};
+	bool                  in_signal_handler = false; // used by the thread itself only
+	std::atomic_bool      in_blocking_call {false};
+	Common::WaitSlot      wait_slot;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	// Set by PthreadCancel; PthreadTestcancel honors it without winpthread's longjmp.
 	std::atomic_bool cancel_requested {false};
@@ -546,6 +552,95 @@ static void CondWakeWaiter(PthreadCondPrivate* cond, Pthread thread) {
 	thread->cond_cv.notify_one();
 }
 
+bool KernelSignalOnTarget() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && !defined(KYTY_FEX_GUEST)
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_SIGNAL_ON_TARGET");
+		return value != nullptr && std::strcmp(value, "1") == 0;
+	}();
+	return on;
+#else
+	return false;
+#endif
+}
+
+bool KernelSignalWillHoldThread() {
+	auto* self = PthreadSelfOrNull();
+	return KernelSignalOnTarget() && PthreadHasAnyPendingSignal(self) && !self->in_signal_handler;
+}
+
+PthreadBlockingCall::PthreadBlockingCall()
+    : m_thread(KernelSignalOnTarget() ? PthreadSelfOrNull() : nullptr) {
+	if (m_thread != nullptr) {
+		m_thread->in_blocking_call = true;
+	}
+}
+
+// Uses no thread-local variable: that could change the error the call left.
+PthreadBlockingCall::~PthreadBlockingCall() {
+	if (m_thread != nullptr) {
+		m_thread->in_blocking_call = false;
+	}
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+bool PthreadInterruptForSignal(Pthread thread, void (*queue_apc)(uint64_t host_thread_id, Pthread thread)) {
+	std::lock_guard lock(thread->native_mutex);
+	if (thread->state != PthreadState::Running) {
+		return false;
+	}
+	// 0: the thread has not started yet.
+	if (const uint64_t id = thread->host_thread_id;
+	    id != 0 && !thread->signal_apc_queued.exchange(true)) {
+		queue_apc(id, thread);
+	}
+	// The APC waits for the end of a wait for a lock or a condition.
+	thread->wait_slot.Interrupt();
+	thread->cond_cv.notify_one();
+	return true;
+}
+
+bool PthreadRaisePendingSignal(Pthread thread, int signum) {
+	std::lock_guard lock(thread->native_mutex);
+	if (thread->state != PthreadState::Running) {
+		return false;
+	}
+	PthreadQueuePendingSignal(thread, signum);
+	return true;
+}
+
+bool PthreadSignalApcArrived(Pthread thread) {
+	if (PthreadSelfOrNull() != thread) {
+		return false;
+	}
+	thread->signal_apc_queued = false;
+	return true;
+}
+
+int PthreadBeginSignal() {
+	auto* self = PthreadSelfOrNull();
+	if (self == nullptr || self->in_signal_handler) {
+		return -1;
+	}
+	for (int signum = 0; signum < 64; signum++) {
+		if (PthreadTakePendingSignal(self, signum)) {
+			self->in_signal_handler = true;
+			return signum;
+		}
+	}
+	return -1;
+}
+
+void PthreadEndSignal() {
+	PthreadSelfOrNull()->in_signal_handler = false;
+}
+
+bool PthreadSetInBlockingCall(bool in_call) {
+	auto* self = PthreadSelfOrNull();
+	return self != nullptr && self->in_blocking_call.exchange(in_call);
+}
+#endif
+
 void PthreadWakeForSignal(Pthread thread) {
 	if (thread != nullptr) {
 		thread->cond_cv.notify_one();
@@ -573,7 +668,15 @@ static void SleepNanoWithSignalPoll(uint64_t nanoseconds) {
 	constexpr uint64_t poll_nanos = static_cast<uint64_t>(SIGNAL_APC_POLL_MICROS) * 1000ull;
 	const auto         start      = Common::SteadyNs();
 	for (uint64_t slept = 0; slept < nanoseconds; slept = Common::SteadyNs() - start) {
-		Common::Thread::SleepNano(std::min(nanoseconds - slept, poll_nanos));
+		const uint64_t slice = std::min(nanoseconds - slept, poll_nanos);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		if (KernelSignalOnTarget()) {
+			Common::Thread::SleepNanoInterruptible(slice);
+			KernelDispatchPendingSignalForCurrentThread();
+			continue;
+		}
+#endif
+		Common::Thread::SleepNano(slice);
 		KernelDispatchPendingSignalForCurrentThread();
 	}
 }
@@ -1066,6 +1169,9 @@ void PthreadInitSelfForMainThread() {
 #endif
 	g_pthread_self->host_thread_id = os_thread_id;
 	g_pthread_main                 = g_pthread_self;
+	if (KernelSignalOnTarget()) {
+		Common::WaitSlot::SetCurrent(&g_pthread_self->wait_slot);
+	}
 
 	LOGF("\tPthread main self: id = %d, os_thread_id = %" PRIu64 ", stack_addr = 0x%016" PRIx64
 	     ", stack_size = %" PRIu64 "\n",
@@ -1137,7 +1243,8 @@ void Initialize() {
 
 	g_pthread_context->SetPthreadStaticObjects(new PthreadStaticObjects);
 	g_pthread_context->SetPthreadPool(new PthreadPool);
-	Common::CondVar::SetWaitPollCallback(KernelDispatchPendingSignalForCurrentThread);
+	Common::CondVar::SetWaitPollCallback(KernelDispatchPendingSignalForCurrentThread,
+	                                     KernelSignalOnTarget());
 
 	PthreadMutexattr  default_mutexattr  = nullptr;
 	PthreadRwlockattr default_rwlockattr = nullptr;
@@ -1399,8 +1506,11 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 #if defined(KYTY_FEX_GUEST)
  epoch.Release();
 #endif
-		waiter.cv.wait_until(lock, std::min(effective_deadline, now +
-		    std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+		{
+			const Common::InterruptibleWait interruptible(waiter.cv);
+			waiter.cv.wait_until(lock, std::min(effective_deadline, now +
+			    std::chrono::microseconds(SIGNAL_APC_POLL_MICROS)));
+		}
 		if (mutex->owner != self) {
 #if defined(KYTY_FEX_GUEST)
 			if (Loader::FexGuest::GuestExceptionWaitInterruptPending()) {
@@ -1414,9 +1524,17 @@ static int NativeMutexLock(PthreadMutexPrivate* mutex, KernelUseconds* timeout_u
 				return EINTR;
 			}
 #endif
+			waiter.held = KernelSignalWillHoldThread();
 			lock.unlock();
-			KernelDispatchPendingSignalForCurrentThread();
+			if (waiter.held || !KernelSignalOnTarget()) {
+				KernelDispatchPendingSignalForCurrentThread();
+			}
 			lock.lock();
+			if (std::exchange(waiter.held, false) && mutex->owner == nullptr) {
+				NativeMutexRemoveWaiter(mutex, &waiter);
+				mutex->owner = self;
+				mutex->count = 1;
+			}
 		}
 	}
 	lock.unlock();
@@ -1474,7 +1592,11 @@ static int NativeMutexUnlock(PthreadMutexPrivate* mutex, uint32_t* recurse = nul
 		return OK;
 	}
 
-	if (auto* waiter = mutex->first_waiter) {
+	auto* waiter = mutex->first_waiter;
+	while (waiter != nullptr && waiter->held) {
+		waiter = waiter->next;
+	}
+	if (waiter != nullptr) {
 		NativeMutexRemoveWaiter(mutex, waiter);
 		// Transfer ownership in FIFO order before waking the selected waiter.
 		mutex->owner = waiter->thread;
@@ -2574,6 +2696,7 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 				}
 			}
 
+			const Common::InterruptibleWait interruptible(rwlock->cv);
 			if (has_timeout) {
 				const auto now = std::chrono::steady_clock::now();
 				if (*timeout_us == 0 || now >= deadline) {
@@ -2612,6 +2735,16 @@ static int RwlockLockCooperative(PthreadRwlock rwlock, bool write, KernelUsecond
 			return KERNEL_ERROR_EINTR;
 		}
 #endif
+		if (KernelSignalOnTarget()) {
+			if (!KernelSignalWillHoldThread()) {
+				continue;
+			}
+			if (writer_wait_registered) { // must not keep the readers out during the handler
+				std::lock_guard lock(rwlock->m);
+				rwlock->waiting_writers--;
+				writer_wait_registered = false;
+			}
+		}
 		KernelDispatchPendingSignalForCurrentThread();
 	}
 }
@@ -3560,7 +3693,7 @@ void ExitGame(int code) {
 }
 
 uint64_t PthreadGetHostThreadId(Pthread thread) {
-	return thread != nullptr ? thread->host_thread_id : 0;
+	return thread != nullptr ? thread->host_thread_id.load() : 0;
 }
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
@@ -3679,9 +3812,15 @@ static void CleanupThread(void* arg) {
 	RunThreadDestructors();
 
 	// Guest signal handlers stop here: they would run on freed TLS.
-	{
+	for (;;) {
+		if (KernelSignalOnTarget()) {
+			KernelDispatchPendingSignalForCurrentThread(); // whoever raised it may wait for the handler
+		}
 		std::lock_guard lock(thread->native_mutex);
-		thread->state = PthreadState::Exiting;
+		if (!KernelSignalWillHoldThread()) {
+			thread->state = PthreadState::Exiting;
+			break;
+		}
 	}
 	Loader::RuntimeLinker::DeleteThreadTls();
 }
@@ -3710,6 +3849,9 @@ static void* RunThread(void* arg) {
 	os_thread_id = GetHostThreadId();
 #endif
 	thread->host_thread_id = os_thread_id;
+	if (KernelSignalOnTarget()) {
+		Common::WaitSlot::SetCurrent(&thread->wait_slot);
+	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	if (!thread->name.empty()) {
 #if defined(__APPLE__)
@@ -3789,6 +3931,10 @@ int KYTY_SYSV_ABI PthreadCreate(Pthread* thread, const PthreadAttr* attr,
 		created_thread->arg             = arg;
 		created_thread->guest.thread_id = ++g_pthread_thread_id;
 		created_thread->pending_signal_mask.store(0, std::memory_order_relaxed);
+		created_thread->signal_apc_queued = false;
+		created_thread->in_signal_handler = false;
+		created_thread->in_blocking_call  = false;
+		created_thread->host_thread_id    = 0; // the descriptor may come from a thread that ended
 		created_thread->detached        = created_thread->attr->detached;
 		created_thread->unique_id       = -1;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -3862,6 +4008,14 @@ int KYTY_SYSV_ABI PthreadJoin(Pthread thread, void** value) {
 	const auto native_thread = thread->p;
 	native_lock.unlock();
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (KernelSignalOnTarget()) { // pthread_join does not look for signals
+		while (WaitForSingleObject(pthread_gethandle(native_thread), SIGNAL_APC_POLL_MICROS / 1000) ==
+		       WAIT_TIMEOUT) {
+			KernelDispatchPendingSignalForCurrentThread();
+		}
+	}
+#endif
 	int result = pthread_join(native_thread, value);
 
 	if (PRINT_NAME_ENABLED) {
